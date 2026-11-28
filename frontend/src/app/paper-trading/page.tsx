@@ -44,9 +44,10 @@ export default function PaperTradingPage() {
   const [account, setAccount] = useState<PaperAccount | null>(null);
   const [orders, setOrders] = useState<PaperOrderRow[]>([]);
   const [positions, setPositions] = useState<PaperPositionRow[]>([]);
-  const [symbol, setSymbol] = useState("NIFTY03DEC2624500CE");
-  const [stopLoss, setStopLoss] = useState("118.00");
-  const [target, setTarget] = useState("135.00");
+  const [symbol, setSymbol] = useState("");
+  const [stopLoss, setStopLoss] = useState("");
+  const [target, setTarget] = useState("");
+  const [ready, setReady] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   async function refresh() {
@@ -59,9 +60,12 @@ export default function PaperTradingPage() {
         apiRequest<PaperAccount>("/paper/account"),
         apiRequest<PaperOrderRow[]>("/paper/orders"),
         apiRequest<PaperPositionRow[]>("/paper/positions"),
-        apiRequest<{ strikes: Array<{ is_atm: boolean; CE?: { trading_symbol: string; ltp: string } }> }>(
-          "/market/options/chain?underlying=NIFTY"
-        ),
+        apiRequest<{
+          strikes: Array<{
+            is_atm: boolean;
+            CE?: { trading_symbol: string; ltp: string; ask_price: string | null };
+          }>;
+        }>("/market/options/chain?underlying=NIFTY"),
       ]);
       setAccount(acc);
       setOrders(ords);
@@ -69,12 +73,15 @@ export default function PaperTradingPage() {
       const atm = chain.strikes.find((s) => s.is_atm);
       if (atm?.CE?.trading_symbol) {
         setSymbol(atm.CE.trading_symbol);
-        const ltp = Number(atm.CE.ltp);
-        if (ltp > 10) {
-          setStopLoss((ltp - 2.5).toFixed(2));
-          setTarget((ltp + 6.0).toFixed(2));
+        const entry = Number(atm.CE.ask_price || atm.CE.ltp);
+        if (entry > 10) {
+          const sl = Math.round((entry - 2.0) * 20) / 20;
+          const tgt = Math.round((entry + 5.0) * 20) / 20;
+          setStopLoss(sl.toFixed(2));
+          setTarget(tgt.toFixed(2));
         }
       }
+      setReady(true);
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Failed to load paper trading state");
     }
@@ -204,7 +211,8 @@ export default function PaperTradingPage() {
           </label>
           <button
             type="submit"
-            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded bg-sky-600 hover:bg-sky-500 text-white font-sans font-medium"
+            disabled={!ready || !symbol}
+            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-sans font-medium"
           >
             <Activity className="w-3.5 h-3.5" />
             <span>Place 1-Lot Paper Buy</span>

@@ -1,6 +1,13 @@
 import { getStoredAccessToken } from "@/lib/api";
 
-const WS_BASE = process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:8000/ws/v1/stream";
+function getWsBase(): string {
+  if (process.env.NEXT_PUBLIC_WS_URL) return process.env.NEXT_PUBLIC_WS_URL;
+  if (typeof window !== "undefined") {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${window.location.hostname}:8000/ws/v1/stream`;
+  }
+  return "ws://127.0.0.1:8000/ws/v1/stream";
+}
 
 export interface StreamEnvelope {
   channel?: string;
@@ -30,7 +37,7 @@ export function connectTerminalStream(
 
   const connect = () => {
     if (closed) return;
-    ws = new WebSocket(`${WS_BASE}?token=${encodeURIComponent(token)}`);
+    ws = new WebSocket(`${getWsBase()}?token=${encodeURIComponent(token)}`);
 
     ws.onopen = () => {
       backoffMs = 1000;

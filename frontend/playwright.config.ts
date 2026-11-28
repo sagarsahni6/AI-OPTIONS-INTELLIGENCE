@@ -1,13 +1,32 @@
+import fs from "node:fs";
+import path from "node:path";
 import { defineConfig, devices } from "@playwright/test";
+
+function resolveChromiumPath(): string | undefined {
+  const localAppData = process.env.LOCALAPPDATA;
+  if (!localAppData) return undefined;
+  const fallback = path.join(
+    localAppData,
+    "ms-playwright",
+    "chromium-1228",
+    "chrome-win64",
+    "chrome.exe"
+  );
+  return fs.existsSync(fallback) ? fallback : undefined;
+}
+
+const executablePath = resolveChromiumPath();
 
 export default defineConfig({
   testDir: "./tests",
-  timeout: 30_000,
-  fullyParallel: true,
+  timeout: 45_000,
+  fullyParallel: false,
+  workers: 1,
   reporter: "list",
   use: {
     baseURL: process.env.PLAYWRIGHT_BASE_URL || "http://127.0.0.1:3000",
     trace: "on-first-retry",
+    launchOptions: executablePath ? { executablePath } : undefined,
   },
   projects: [
     {

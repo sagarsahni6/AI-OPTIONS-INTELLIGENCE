@@ -56,11 +56,14 @@ export default function ApprovalsPage() {
     setNotice(null);
     try {
       const chain = await apiRequest<{
-        strikes: Array<{ is_atm: boolean; CE?: { trading_symbol: string; ltp: string } }>;
+        strikes: Array<{
+          is_atm: boolean;
+          CE?: { trading_symbol: string; ltp: string; ask_price: string | null };
+        }>;
       }>("/market/options/chain?underlying=NIFTY");
       const atm = chain.strikes.find((s) => s.is_atm);
       const sym = atm?.CE?.trading_symbol;
-      const ltp = Number(atm?.CE?.ltp || 140);
+      const entry = Number(atm?.CE?.ask_price || atm?.CE?.ltp || 140);
       if (!sym) throw new Error("No option contract found");
       await apiRequest("/approvals/proposals", {
         method: "POST",
@@ -69,8 +72,8 @@ export default function ApprovalsPage() {
           strategy_code: "LONG_CALL_MOMENTUM",
           side: "BUY",
           order_type: "LIMIT",
-          stop_loss_price: (ltp - 2.5).toFixed(2),
-          target_price: (ltp + 6.0).toFixed(2),
+          stop_loss_price: (Math.round((entry - 2.0) * 20) / 20).toFixed(2),
+          target_price: (Math.round((entry + 5.0) * 20) / 20).toFixed(2),
           ttl_seconds: 120,
         }),
       });

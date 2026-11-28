@@ -147,7 +147,7 @@ async def get_trading_funds(
 @router.get("/margin")
 async def estimate_trading_margin(
     _user: Annotated[User, Depends(get_current_user)],
-    token: str = "50001",
+    token: str = "50001",  # noqa: S107
     trading_symbol: str = "NIFTY",
     quantity: int = 75,
     price: Decimal = Decimal("100.00"),

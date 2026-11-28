@@ -59,7 +59,7 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
     encryption_master_key: str = ""
-    cors_origins: str = "http://localhost:3000"
+    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     mfa_issuer: str = "AI Options Intelligence"
     rate_limit_per_minute: int = 120
     auth_rate_limit_per_minute: int = 20
