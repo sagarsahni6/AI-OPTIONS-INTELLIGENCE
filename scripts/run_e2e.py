@@ -56,6 +56,11 @@ def main() -> int:
         env["TRADING_MODE"] = "PAPER"
         env["LIVE_EXECUTION_ENABLED"] = "false"
         env["BROKER_ADAPTER"] = "mock"
+        env["NVIDIA_API_KEY"] = ""
+        env["ANGEL_API_KEY"] = ""
+        env["ANGEL_CLIENT_ID"] = ""
+        env["ANGEL_PASSWORD"] = ""
+        env["ANGEL_TOTP_SECRET"] = ""
         env["DATABASE_URL"] = f"sqlite+aiosqlite:///{db_file.as_posix()}"
         env["SYNC_DATABASE_URL"] = f"sqlite:///{db_file.as_posix()}"
         env["JWT_SECRET_KEY"] = "e2e_test_jwt_secret_key_with_at_least_32_characters"  # noqa: S105

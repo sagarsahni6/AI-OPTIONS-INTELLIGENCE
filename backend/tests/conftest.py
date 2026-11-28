@@ -10,6 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 os.environ.setdefault("ENVIRONMENT", "test")
 os.environ.setdefault("TRADING_MODE", "OFFLINE")
 os.environ.setdefault("LIVE_EXECUTION_ENABLED", "false")
+os.environ["BROKER_ADAPTER"] = "mock"
+os.environ["NVIDIA_API_KEY"] = ""
+os.environ["ANGEL_API_KEY"] = ""
+os.environ["ANGEL_CLIENT_ID"] = ""
+os.environ["ANGEL_PASSWORD"] = ""
+os.environ["ANGEL_TOTP_SECRET"] = ""
 os.environ.setdefault("JWT_SECRET_KEY", "test_jwt_secret_key_with_sufficient_length_12345")
 os.environ.setdefault("ENCRYPTION_MASTER_KEY", "test_encryption_master_key_with_sufficient_length")
 

@@ -214,37 +214,40 @@ class MarketDataService:
         from_dt = to_dt - timedelta(minutes=step_min * limit)
 
         candles = await self.broker.get_historical_candles(inst.exchange, inst.token, timeframe, from_dt, to_dt)
-        # Persist latest batch idempotently if empty
-        existing_ts = set(
-            (
-                await db.scalars(
-                    select(MarketCandle.candle_ts).where(
-                        MarketCandle.instrument_id == inst.id,
-                        MarketCandle.timeframe == timeframe,
-                        MarketCandle.candle_ts >= from_dt,
+        if candles:
+            min_ts = min(to_utc(c.candle_ts_utc) for c in candles) - timedelta(seconds=1)
+            # Normalize SQLite naive datetimes via to_utc before membership comparison
+            existing_ts = {
+                to_utc(row_ts)
+                for row_ts in (
+                    await db.scalars(
+                        select(MarketCandle.candle_ts).where(
+                            MarketCandle.instrument_id == inst.id,
+                            MarketCandle.timeframe == timeframe,
+                            MarketCandle.candle_ts >= min_ts,
+                        )
                     )
-                )
-            ).all()
-        )
-        for c in candles:
-            ts = to_utc(c.candle_ts_utc)
-            if ts not in existing_ts:
-                db.add(
-                    MarketCandle(
-                        candle_ts=ts,
-                        instrument_id=inst.id,
-                        timeframe=timeframe,
-                        open_price=c.open_price,
-                        high_price=c.high_price,
-                        low_price=c.low_price,
-                        close_price=c.close_price,
-                        volume=c.volume,
-                        open_interest=c.open_interest,
-                        provenance=c.provenance.value,
+                ).all()
+            }
+            for c in candles:
+                ts = to_utc(c.candle_ts_utc)
+                if ts not in existing_ts:
+                    db.add(
+                        MarketCandle(
+                            candle_ts=ts,
+                            instrument_id=inst.id,
+                            timeframe=timeframe,
+                            open_price=c.open_price,
+                            high_price=c.high_price,
+                            low_price=c.low_price,
+                            close_price=c.close_price,
+                            volume=c.volume,
+                            open_interest=c.open_interest,
+                            provenance=c.provenance.value,
+                        )
                     )
-                )
-                existing_ts.add(ts)
-        await db.commit()
+                    existing_ts.add(ts)
+            await db.commit()
         return inst, candles[-limit:]
 
     async def get_quote_for_symbol(self, db: AsyncSession, symbol: str) -> dict[str, Any]:

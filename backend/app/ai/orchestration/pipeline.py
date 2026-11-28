@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import uuid
@@ -41,6 +42,14 @@ from app.models.ai import (
 logger = get_logger(__name__)
 
 _ANALYSIS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+_AGENT_SCHEMA_INSTRUCTIONS = (
+    "Output ONLY a strict JSON object with NO markdown fences and NO extra keys. Allowed keys ONLY: "
+    "agent_key (string), summary (5-800 chars), bias (BULLISH|BEARISH|NEUTRAL), "
+    "confidence (integer 0-100), observations (array of <=10 short strings), "
+    "warnings (array of <=10 short strings), invalidating_conditions (array of <=10 short strings), "
+    "validation_verdict (null, or APPROVE_FOR_RISK_CHECK|REJECT|INSUFFICIENT_DATA for independent_validation)."
+)
 
 
 def should_trigger_ai_analysis(quant_snapshot: dict[str, Any]) -> tuple[bool, str]:
@@ -168,20 +177,23 @@ class MultiAgentOrchestrator:
             },
         }
 
-    async def _invoke_single_agent(
+    async def _invoke_agent_resolved(
         self,
-        db: AsyncSession,
         agent: AgentDefinition,
         context_payload: dict[str, Any],
+        *,
+        model_id: str,
+        temp: float,
+        max_tok: int,
+        fb_model: str,
     ) -> tuple[AgentOutputEnvelope, str, int, int, int, Decimal, str]:
-        """Run one agent via NIM (with fallback profile on failure) or structured degraded fallback."""
-        model_id, temp, max_tok = await resolve_model_for_profile(db, agent.model_profile, self.settings)
+        """Execute a single agent NIM inference using pre-resolved profile settings (DB-free for gather safety)."""
 
         async def _call_nim(profile: ModelProfile, m_id: str) -> NIMCompletionResult:
             return await self.nim_client.chat_completion(
                 profile=profile,
                 model_id=m_id,
-                system_prompt=agent.system_prompt,
+                system_prompt=f"{agent.system_prompt}\n\n{_AGENT_SCHEMA_INSTRUCTIONS}",
                 user_payload={"agent_key": agent.agent_key, "snapshot": context_payload},
                 temperature=temp,
                 max_tokens=max_tok,
@@ -201,8 +213,6 @@ class MultiAgentOrchestrator:
                     "VALID",
                 )
             except (NIMUnavailableError, ValueError) as primary_exc:
-                # Try FALLBACK profile if available
-                fb_model, _, _ = await resolve_model_for_profile(db, ModelProfile.FALLBACK, self.settings)
                 if fb_model and fb_model != model_id:
                     try:
                         res = await _call_nim(ModelProfile.FALLBACK, fb_model)
@@ -233,6 +243,24 @@ class MultiAgentOrchestrator:
             warning="NVIDIA_NIM_UNCONFIGURED_WAIT_MODE",
         )
         return env, "offline-deterministic-placeholder", 0, 0, 0, Decimal("0.0000"), "UNCONFIGURED_PLACEHOLDER"
+
+    async def _invoke_single_agent(
+        self,
+        db: AsyncSession,
+        agent: AgentDefinition,
+        context_payload: dict[str, Any],
+    ) -> tuple[AgentOutputEnvelope, str, int, int, int, Decimal, str]:
+        """Run one agent via NIM (with fallback profile on failure) or structured degraded fallback."""
+        model_id, temp, max_tok = await resolve_model_for_profile(db, agent.model_profile, self.settings)
+        fb_model, _, _ = await resolve_model_for_profile(db, ModelProfile.FALLBACK, self.settings)
+        return await self._invoke_agent_resolved(
+            agent,
+            context_payload,
+            model_id=model_id,
+            temp=temp,
+            max_tok=max_tok,
+            fb_model=fb_model,
+        )
 
     @staticmethod
     def _deterministic_offline_agent_output(
@@ -365,8 +393,28 @@ class MultiAgentOrchestrator:
         agent_outputs: dict[str, AgentOutputEnvelope] = {}
         primary_agents = [a for a in NINE_AGENTS if a.agent_key not in {"independent_validation", "performance"}]
 
-        for agent in primary_agents:
-            env, m_id, latency_ms, p_tok, c_tok, cost, val_status = await self._invoke_single_agent(db, agent, snapshot)
+        # Resolve DB model configs sequentially before running HTTP inference concurrently
+        fb_model, _, _ = await resolve_model_for_profile(db, ModelProfile.FALLBACK, self.settings)
+        resolved_profiles = [
+            await resolve_model_for_profile(db, agent.model_profile, self.settings) for agent in primary_agents
+        ]
+        primary_results = await asyncio.gather(
+            *(
+                self._invoke_agent_resolved(
+                    agent,
+                    snapshot,
+                    model_id=m_id,
+                    temp=temp,
+                    max_tok=max_tok,
+                    fb_model=fb_model,
+                )
+                for agent, (m_id, temp, max_tok) in zip(primary_agents, resolved_profiles, strict=True)
+            )
+        )
+
+        for agent, (env, m_id, latency_ms, p_tok, c_tok, cost, val_status) in zip(
+            primary_agents, primary_results, strict=True
+        ):
             agent_outputs[agent.agent_key] = env
             db.add(
                 AIAgentOutput(
