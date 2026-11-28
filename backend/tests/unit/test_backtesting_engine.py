@@ -45,9 +45,10 @@ def test_point_in_time_window_prevents_lookahead_and_future_expiry_leakage() -> 
 
 
 def test_nse_csv_option_parser_and_reproducible_simulation() -> None:
+    ts_str = datetime(2026, 11, 2, 4, 0, tzinfo=UTC).isoformat()
     csv_text = (
         "bar_ts,trading_symbol,expiry_date,strike_price,option_type,open,high,low,close,volume,open_interest\n"
-        f"{datetime(2026, 11, 2, 4, 0, tzinfo=UTC).isoformat()},NIFTY05NOV2624500CE,2026-11-05,24500,CE,140,145,138,142,12000,300000\n"
+        f"{ts_str},NIFTY05NOV2624500CE,2026-11-05,24500,CE,140,145,138,142,12000,300000\n"
     )
     parsed = parse_nse_option_csv(csv_text, underlying_name="NIFTY", lot_size=75)
     assert len(parsed) == 1

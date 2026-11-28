@@ -6,7 +6,7 @@ from app.risk.sizing import calculate_long_option_size, calculate_multi_leg_size
 
 
 def test_long_option_floor_position_sizing() -> None:
-    # Capital=50,000, risk=1% -> budget=500. Entry=100, SL=96 (stop=4), lot=50 -> 1 lot risk=200 -> FLOOR(500/200)=2 lots
+    # Capital=50,000, risk=1% -> budget=500. Entry=100, SL=96 (stop=4), lot=50 -> FLOOR(500/200)=2 lots
     res = calculate_long_option_size(
         capital_inr=Decimal("50000.00"),
         risk_pct=Decimal("1.00"),

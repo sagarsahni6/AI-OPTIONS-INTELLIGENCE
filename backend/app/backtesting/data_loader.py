@@ -118,7 +118,7 @@ def generate_synthetic_historical_dataset(
                 o = spot
                 c = max(1000.0, spot + delta_move)
                 h = max(o, c) + 12.0
-                l = min(o, c) - 12.0
+                low = min(o, c) - 12.0
                 spot = c
 
                 underlying_bars.append(
@@ -126,7 +126,7 @@ def generate_synthetic_historical_dataset(
                         candle_ts_utc=bar_utc,
                         open_price=Decimal(str(round(o, 2))),
                         high_price=Decimal(str(round(h, 2))),
-                        low_price=Decimal(str(round(l, 2))),
+                        low_price=Decimal(str(round(low, 2))),
                         close_price=Decimal(str(round(c, 2))),
                         volume=45000 + (k % 10) * 4000,
                         provenance=DataProvenance.BACKTEST,
