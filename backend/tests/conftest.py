@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+import os
+from collections.abc import AsyncGenerator
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+os.environ.setdefault("ENVIRONMENT", "test")
+os.environ.setdefault("TRADING_MODE", "OFFLINE")
+os.environ.setdefault("LIVE_EXECUTION_ENABLED", "false")
+os.environ.setdefault("JWT_SECRET_KEY", "test_jwt_secret_key_with_sufficient_length_12345")
+os.environ.setdefault("ENCRYPTION_MASTER_KEY", "test_encryption_master_key_with_sufficient_length")
+
+import app.models  # noqa: F401
+from app.core.config import get_settings
+from app.database.base import Base
+from app.database.session import get_db_session
+from app.main import create_app
+
+
+@pytest.fixture
+async def test_session_factory(tmp_path):
+    db_file = tmp_path / "test_suite.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    engine = create_async_engine(db_url, future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    yield factory
+    await engine.dispose()
+
+
+@pytest.fixture
+async def db_session(test_session_factory) -> AsyncGenerator[AsyncSession, None]:
+    async with test_session_factory() as session:
+        yield session
+
+
+@pytest.fixture
+async def client(test_session_factory) -> AsyncGenerator[AsyncClient, None]:
+    get_settings.cache_clear()
+    app = create_app()
+
+    async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
+        async with test_session_factory() as session:
+            try:
+                yield session
+            except Exception:
+                await session.rollback()
+                raise
+
+    app.dependency_overrides[get_db_session] = override_get_db
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as async_client:
+        yield async_client
+    app.dependency_overrides.clear()

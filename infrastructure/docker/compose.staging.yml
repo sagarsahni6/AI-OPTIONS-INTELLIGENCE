@@ -1,0 +1,17 @@
+services:
+  backend:
+    environment:
+      ENVIRONMENT: staging
+      TRADING_MODE: PAPER
+      LIVE_EXECUTION_ENABLED: "false"
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "1.0"
+  frontend:
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"

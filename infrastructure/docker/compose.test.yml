@@ -1,0 +1,19 @@
+services:
+  postgres:
+    environment:
+      POSTGRES_DB: ai_options_intel_test
+      POSTGRES_USER: trading_test
+      POSTGRES_PASSWORD: test_only_password
+    tmpfs:
+      - /var/lib/postgresql/data
+  redis:
+    tmpfs:
+      - /data
+  backend:
+    environment:
+      ENVIRONMENT: test
+      TRADING_MODE: OFFLINE
+      LIVE_EXECUTION_ENABLED: "false"
+      BROKER_ADAPTER: mock
+      DATABASE_URL: postgresql+asyncpg://trading_test:test_only_password@postgres:5432/ai_options_intel_test
+      SYNC_DATABASE_URL: postgresql+psycopg://trading_test:test_only_password@postgres:5432/ai_options_intel_test

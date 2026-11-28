@@ -1,0 +1,46 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+ENV/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Node / Next.js
+node_modules/
+frontend/.next/
+frontend/out/
+frontend/build/
+frontend/playwright-report/
+frontend/test-results/
+*.tsbuildinfo
+
+# Databases & Local Data
+*.db
+*.sqlite
+*.sqlite3
+data/raw/
+data/cache/
+backups/*.sql*
+backups/*.enc
+
+# Logs & OS
+*.log
+logs/
+.DS_Store
+Thumbs.db

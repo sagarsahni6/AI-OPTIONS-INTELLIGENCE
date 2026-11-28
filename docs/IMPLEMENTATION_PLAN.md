@@ -1,0 +1,15 @@
+# Implementation Plan & Phase Tracker — AI Options Intelligence
+
+| Phase | Scope | Status |
+| --- | --- | --- |
+| Phase 0 | Repository audit, API/regulatory research, implementation plan | Completed |
+| Phase 1 | Foundation: FastAPI, Next.js, PostgreSQL+TimescaleDB schema/migrations, Redis, Auth/MFA/RBAC, Docker, Logging | Completed |
+| Phase 2 | Angel One SmartAPI Adapter, Scrip Master, Historical Candles, WebSocket Streaming, Data Quality | In Progress |
+| Phase 3 | Quantitative Engine (Indicators, Option Chain, BSM Greeks, IV Solver, Volatility, Regimes, Liquidity) | Pending |
+| Phase 4 | Hosted NVIDIA NIM Client, Model Registry/Routing, Circuit Breaker, 9 Specialized Agents | Pending |
+| Phase 5 | Versioned Strategy Engine (Buying, Defined-Risk Selling, Scalping, Multi-Factor Scoring) | Pending |
+| Phase 6 | Deterministic Risk Management Engine (₹50,000 defaults, FLOOR sizing, 15-point check, Kill Switch) | Pending |
+| Phase 7 | Event-Driven Backtesting Engine (Bhavcopy/CSV loader, Indian cost model, Walk-Forward, Monte Carlo) | Pending |
+| Phase 8 | Isolated Paper Trading Engine, Trade Journal, In-App Notifications | Pending |
+| Phase 9 | Semi-Automated Live Approval Workflow, Order Reconciliation, Regulatory Compliance Gate | Pending |
+| Phase 10 | Production Hardening, Monitoring Dashboards, Security Audit, Full Documentation, E2E Verification | Pending |
