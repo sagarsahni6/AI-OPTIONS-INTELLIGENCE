@@ -1,0 +1,21 @@
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from app.ai.orchestration.pipeline import MultiAgentOrchestrator
+from app.brokers.factory import get_broker_adapter
+from app.database.session import get_session_factory
+from workers.celery_app import celery_app
+
+
+async def _run_analysis_task(instrument: str, timeframe: str) -> dict[str, Any]:
+    orch = MultiAgentOrchestrator(broker=get_broker_adapter())
+    session_factory = get_session_factory()
+    async with session_factory() as db:
+        return await orch.analyze_instrument(db, underlying=instrument, timeframe=timeframe, force=False)
+
+
+@celery_app.task(name="workers.ai.analyze_instrument", queue="ai")
+def analyze_instrument_task(instrument: str = "NIFTY", timeframe: str = "5m") -> dict[str, Any]:
+    return asyncio.run(_run_analysis_task(instrument, timeframe))
