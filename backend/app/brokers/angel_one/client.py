@@ -57,8 +57,8 @@ class AngelOneAdapter(BrokerAdapter):
         self._feed_token: str | None = None
         self._auth_lock = asyncio.Lock()
 
-        self._hist_limiter = AsyncTokenBucketLimiter(rate_per_second=3.0, capacity=3)
-        self._quote_limiter = AsyncTokenBucketLimiter(rate_per_second=9.0, capacity=9)
+        self._hist_limiter = AsyncTokenBucketLimiter(rate_per_second=2.0, capacity=1)
+        self._quote_limiter = AsyncTokenBucketLimiter(rate_per_second=5.0, capacity=2)
         self._order_limiter = AsyncTokenBucketLimiter(rate_per_second=8.0, capacity=8)
 
     async def _ensure_authenticated(self) -> None:
@@ -110,10 +110,22 @@ class AngelOneAdapter(BrokerAdapter):
                     refreshed_auth = True
                     await self.refresh_session()
                     continue
-                if response.status_code == 429 and retry_safe and attempt < attempts - 1:
-                    await asyncio.sleep(0.5 * (2**attempt))
-                    continue
-                payload = response.json()
+                if response.status_code in {403, 429, 500, 502, 503, 504}:
+                    if retry_safe and attempt < attempts - 1:
+                        await asyncio.sleep(0.6 * (2**attempt))
+                        continue
+                    raise BrokerError(f"SmartAPI HTTP {response.status_code}", code=f"HTTP_{response.status_code}")
+                try:
+                    payload = response.json()
+                except ValueError as exc:
+                    last_exc = exc
+                    if retry_safe and attempt < attempts - 1:
+                        await asyncio.sleep(0.6 * (2**attempt))
+                        continue
+                    raise BrokerError(
+                        f"Unexpected SmartAPI non-JSON response (HTTP {response.status_code})",
+                        code="INVALID_BROKER_RESPONSE",
+                    ) from exc
                 if not isinstance(payload, dict):
                     raise BrokerError("Unexpected SmartAPI non-object response")
                 if not payload.get("status", False):

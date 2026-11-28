@@ -98,11 +98,9 @@ def parse_scrip_master_records(
         if not token or not trading_symbol or not underlying_name:
             continue
 
-        # Identify cash equities, indices, and F&O contracts
+        # Identify cash equities, indices, and F&O contracts (ignore empty-type legacy index duplicates like 26000)
         if exchange == "NSE" and inst_type == "":
-            if underlying_name in SUPPORTED_INDICES:
-                normalized_type = "INDEX"
-            elif trading_symbol.endswith("-EQ"):
+            if trading_symbol.endswith("-EQ"):
                 normalized_type = "EQ"
             else:
                 continue
@@ -156,7 +154,7 @@ def parse_scrip_master_records(
                 is_eligible_fno=normalized_type in {"OPTIDX", "OPTSTK", "FUTIDX", "FUTSTK"}
                 or underlying_name in SUPPORTED_INDICES
                 or (allowed_underlyings is not None and underlying_name in allowed_underlyings),
-                raw_spec=row,
+                raw_spec={"source": "angel_one", "exch_seg": exchange, "token": token},
             )
         )
 

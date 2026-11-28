@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any, cast
@@ -19,6 +20,8 @@ from app.models.market import Instrument, InstrumentExpiry, MarketCandle, Market
 INDEX_SYMBOLS = ("NIFTY", "BANKNIFTY", "FINNIFTY")
 SUPPORTED_TIMEFRAMES = {"1m", "3m", "5m", "15m", "30m", "60m", "1D"}
 _CANDLE_WRITE_LOCK = asyncio.Lock()
+_LIVE_CANDLE_CACHE: dict[tuple[str, str, str], tuple[float, list[BrokerCandle]]] = {}
+_LIVE_CANDLE_CACHE_TTL_S = 15.0
 
 
 class MarketDataService:
@@ -29,13 +32,17 @@ class MarketDataService:
 
     async def ensure_instruments_synced(self, db: AsyncSession) -> int:
         if getattr(self.broker, "adapter_name", "mock") == "angel_one":
-            live_count = await db.scalar(
-                select(func.count())
-                .select_from(Instrument)
-                .where(Instrument.raw_spec.is_not(None), Instrument.is_active.is_(True))
+            sample = await db.scalar(
+                select(Instrument.raw_spec)
+                .where(Instrument.instrument_type == "INDEX", Instrument.is_active.is_(True))
+                .limit(1)
             )
-            if live_count and live_count > 0:
-                return int(live_count)
+            has_live_master = isinstance(sample, dict) and sample.get("source") == "angel_one"
+            if has_live_master:
+                count = await db.scalar(
+                    select(func.count()).select_from(Instrument).where(Instrument.is_active.is_(True))
+                )
+                return int(count or 0)
             await db.execute(update(Instrument).values(is_active=False))
             await db.execute(update(InstrumentExpiry).values(is_active=False))
             await db.commit()
@@ -74,12 +81,15 @@ class MarketDataService:
                 db.add(row)
             else:
                 row.trading_symbol = spec.trading_symbol
+                row.underlying_name = spec.underlying_name
+                row.instrument_type = spec.instrument_type
                 row.lot_size = spec.lot_size
                 row.tick_size = spec.tick_size
                 row.freeze_quantity = spec.freeze_quantity
                 row.expiry_date = spec.expiry_date
                 row.strike_price = spec.strike_price
                 row.is_eligible_fno = spec.is_eligible_fno
+                row.raw_spec = spec.raw_spec
                 row.is_active = True
 
             if spec.expiry_date is not None:
@@ -248,17 +258,31 @@ class MarketDataService:
         inst = await self.get_instrument(db, symbol)
         to_dt = utc_now()
         step_min = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "60m": 60, "1D": 1440}[timeframe]
-        # Widen lookback across weekends/holidays for live broker intraday candle history
-        if getattr(self.broker, "adapter_name", "mock") == "angel_one":
-            min_lookback = timedelta(days=180 if timeframe == "1D" else 5)
-            from_dt = min(to_dt - timedelta(minutes=step_min * limit), to_dt - min_lookback)
-        else:
-            from_dt = to_dt - timedelta(minutes=step_min * limit)
+        is_live_broker = getattr(self.broker, "adapter_name", "mock") == "angel_one"
+        cache_key = (inst.exchange, inst.token, timeframe)
 
-        candles = await self.broker.get_historical_candles(inst.exchange, inst.token, timeframe, from_dt, to_dt)
-        if candles:
-            min_ts = min(to_utc(c.candle_ts_utc) for c in candles) - timedelta(seconds=1)
-            async with _CANDLE_WRITE_LOCK:
+        # Deduplicate concurrent UI /candles + /indicators + /market-regime live historical fetches
+        if is_live_broker:
+            cached = _LIVE_CANDLE_CACHE.get(cache_key)
+            if cached and (time.monotonic() - cached[0]) < _LIVE_CANDLE_CACHE_TTL_S:
+                return inst, cached[1][-limit:]
+
+        async with _CANDLE_WRITE_LOCK:
+            if is_live_broker:
+                cached = _LIVE_CANDLE_CACHE.get(cache_key)
+                if cached and (time.monotonic() - cached[0]) < _LIVE_CANDLE_CACHE_TTL_S:
+                    return inst, cached[1][-limit:]
+                min_lookback = timedelta(days=180 if timeframe == "1D" else 5)
+                from_dt = min(to_dt - timedelta(minutes=step_min * limit), to_dt - min_lookback)
+            else:
+                from_dt = to_dt - timedelta(minutes=step_min * limit)
+
+            candles = await self.broker.get_historical_candles(inst.exchange, inst.token, timeframe, from_dt, to_dt)
+            if is_live_broker and candles:
+                _LIVE_CANDLE_CACHE[cache_key] = (time.monotonic(), list(candles))
+
+            if candles:
+                min_ts = min(to_utc(c.candle_ts_utc) for c in candles) - timedelta(seconds=1)
                 existing_ts = {
                     to_utc(row_ts)
                     for row_ts in (
@@ -418,11 +442,14 @@ class MarketDataService:
         total_put_vol = 0
         settings = get_settings()
 
+        has_batch = getattr(self.broker, "get_quotes_batch", None) is not None
         for c in contracts:
             if c.strike_price is None or c.option_type not in {"CE", "PE"}:
                 continue
             q = quotes_map.get((c.exchange, c.token))
             if q is None:
+                if has_batch:
+                    continue
                 q = await self.broker.get_quote(c.exchange, c.token, c.trading_symbol)
             qual = validate_quote_quality(q, max_stale_ms=settings.market_data_stale_ms)
             bucket = strikes_map.setdefault(
