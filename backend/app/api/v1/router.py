@@ -5,8 +5,10 @@ from fastapi import APIRouter
 from app.api.v1 import (
     ai,
     analytics,
+    approvals,
     auth,
     backtests,
+    compliance,
     dashboard,
     journal,
     market,
@@ -16,6 +18,7 @@ from app.api.v1 import (
     signals,
     strategies,
     system,
+    trading,
 )
 
 api_v1_router = APIRouter(prefix="/api/v1")
@@ -26,9 +29,12 @@ api_v1_router.include_router(analytics.router)
 api_v1_router.include_router(ai.router)
 api_v1_router.include_router(strategies.router)
 api_v1_router.include_router(signals.router)
+api_v1_router.include_router(approvals.router)
+api_v1_router.include_router(trading.router)
 api_v1_router.include_router(risk.router)
 api_v1_router.include_router(backtests.router)
 api_v1_router.include_router(paper.router)
 api_v1_router.include_router(journal.router)
 api_v1_router.include_router(notifications.router)
+api_v1_router.include_router(compliance.router)
 api_v1_router.include_router(system.router)

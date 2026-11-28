@@ -11,5 +11,5 @@
 | Phase 6 | Deterministic Risk Management Engine (₹50,000 defaults, FLOOR sizing, 15-point check, Kill Switch) | Completed |
 | Phase 7 | Event-Driven Backtesting Engine (Bhavcopy/CSV loader, Indian cost model, Walk-Forward, Monte Carlo) | Completed |
 | Phase 8 | Isolated Paper Trading Engine, Trade Journal, In-App Notifications | Completed |
-| Phase 9 | Semi-Automated Live Approval Workflow, Order Reconciliation, Regulatory Compliance Gate | In Progress |
-| Phase 10 | Production Hardening, Monitoring Dashboards, Security Audit, Full Documentation, E2E Verification | Pending |
+| Phase 9 | Semi-Automated Live Approval Workflow, Order Reconciliation, Regulatory Compliance Gate | Completed |
+| Phase 10 | Production Hardening, Monitoring Dashboards, Security Audit, Full Documentation, E2E Verification | In Progress |

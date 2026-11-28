@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+import uuid
+from decimal import Decimal
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel, Field
+from sqlalchemy import desc, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.auth.dependencies import get_current_user, require_roles
+from app.brokers.base import MarginLegRequest
+from app.brokers.factory import get_broker_adapter
+from app.core.config import UserRole
+from app.core.exceptions import NotFoundError
+from app.core.time_utils import utc_now
+from app.database.session import get_db_session
+from app.execution.live_executor import LiveOrderExecutor
+from app.execution.reconciler import reconcile_orders_and_trades
+from app.models.trading import BrokerOrder, Execution, Position
+from app.models.user import User
+
+router = APIRouter(prefix="/trading", tags=["Trading"])
+
+
+class ApprovedOrderSubmitRequest(BaseModel):
+    proposal_id: uuid.UUID
+    approval_id: uuid.UUID
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+@router.get("/orders")
+async def list_live_orders(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[dict[str, Any]]:
+    rows = (
+        await db.scalars(
+            select(BrokerOrder)
+            .where(BrokerOrder.user_id == current_user.id)
+            .order_by(desc(BrokerOrder.created_at))
+            .limit(50)
+        )
+    ).all()
+    return [
+        {
+            "id": str(r.id),
+            "proposal_id": str(r.proposal_id),
+            "broker_order_id": r.broker_order_id,
+            "order_tag": r.order_tag,
+            "trading_symbol": r.trading_symbol,
+            "side": r.side,
+            "quantity": r.quantity,
+            "filled_quantity": r.filled_quantity,
+            "status": r.status,
+            "created_at": r.created_at.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+@router.get("/orders/{order_id}")
+async def get_live_order(
+    order_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    r = await db.scalar(select(BrokerOrder).where(BrokerOrder.id == order_id, BrokerOrder.user_id == current_user.id))
+    if r is None:
+        raise NotFoundError("BrokerOrder", str(order_id))
+    return {
+        "id": str(r.id),
+        "broker_order_id": r.broker_order_id,
+        "idempotency_key": r.idempotency_key,
+        "trading_symbol": r.trading_symbol,
+        "side": r.side,
+        "quantity": r.quantity,
+        "filled_quantity": r.filled_quantity,
+        "status": r.status,
+        "rejection_reason": r.rejection_reason,
+    }
+
+
+@router.get("/positions")
+async def list_live_positions(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[dict[str, Any]]:
+    rows = (
+        await db.scalars(
+            select(Position).where(Position.user_id == current_user.id).order_by(desc(Position.opened_at)).limit(50)
+        )
+    ).all()
+    return [
+        {
+            "id": str(r.id),
+            "trading_symbol": r.trading_symbol,
+            "side": r.side,
+            "quantity": r.quantity,
+            "average_entry_price": str(r.average_entry_price),
+            "current_price": str(r.current_price),
+            "realized_pnl_inr": str(r.realized_pnl_inr),
+            "unrealized_pnl_inr": str(r.unrealized_pnl_inr),
+            "status": r.status,
+        }
+        for r in rows
+    ]
+
+
+@router.get("/executions")
+async def list_live_executions(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[dict[str, Any]]:
+    rows = (
+        await db.scalars(
+            select(Execution)
+            .join(BrokerOrder, Execution.broker_order_id_fk == BrokerOrder.id)
+            .where(BrokerOrder.user_id == current_user.id)
+            .order_by(desc(Execution.executed_at))
+            .limit(50)
+        )
+    ).all()
+    return [
+        {
+            "id": str(r.id),
+            "broker_trade_id": r.broker_trade_id,
+            "trading_symbol": r.trading_symbol,
+            "side": r.side,
+            "quantity": r.quantity,
+            "fill_price": str(r.fill_price),
+            "executed_at": r.executed_at.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+@router.get("/funds")
+async def get_trading_funds(
+    _user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    funds = await get_broker_adapter().get_funds()
+    return funds.model_dump(mode="json")
+
+
+@router.get("/margin")
+async def estimate_trading_margin(
+    _user: Annotated[User, Depends(get_current_user)],
+    token: str = "50001",
+    trading_symbol: str = "NIFTY",
+    quantity: int = 75,
+    price: Decimal = Decimal("100.00"),
+) -> dict[str, Any]:
+    margin = await get_broker_adapter().get_margin(
+        [
+            MarginLegRequest(
+                token=token,
+                trading_symbol=trading_symbol,
+                side="BUY",
+                quantity=quantity,
+                price=price,
+            )
+        ]
+    )
+    return margin.model_dump(mode="json")
+
+
+@router.post("/orders")
+async def submit_approved_live_order(
+    payload: ApprovedOrderSubmitRequest,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Never allows generic unapproved order placement; binds strictly to approved proposal."""
+    executor = LiveOrderExecutor(get_broker_adapter())
+    return await executor.execute_approved_proposal(
+        db,
+        user_id=current_user.id,
+        proposal_id=payload.proposal_id,
+        approval_id=payload.approval_id,
+        idempotency_key=payload.idempotency_key,
+    )
+
+
+@router.post("/orders/{order_id}/cancel")
+async def cancel_live_order(
+    order_id: uuid.UUID,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    order = await db.scalar(
+        select(BrokerOrder).where(BrokerOrder.id == order_id, BrokerOrder.user_id == current_user.id)
+    )
+    if order is None:
+        raise NotFoundError("BrokerOrder", str(order_id))
+    if not order.broker_order_id:
+        return {"status": order.status, "message": "No broker_order_id assigned"}
+    res = await get_broker_adapter().cancel_order(order.broker_order_id)
+    if res.accepted:
+        order.status = "CANCEL_REQUESTED"
+        await db.commit()
+    return {"order_id": str(order.id), "status": order.status, "broker_accepted": res.accepted}
+
+
+@router.post("/positions/{position_id}/exit")
+async def exit_live_position(
+    position_id: uuid.UUID,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    pos = await db.scalar(select(Position).where(Position.id == position_id, Position.user_id == current_user.id))
+    if pos is None:
+        raise NotFoundError("Position", str(position_id))
+    pos.status = "EXIT_PENDING"
+    pos.closed_at = utc_now()
+    await db.commit()
+    return {"position_id": str(pos.id), "status": pos.status}
+
+
+@router.post("/reconcile")
+async def trigger_reconciliation(
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    return await reconcile_orders_and_trades(db, broker=get_broker_adapter(), user_id=current_user.id)
