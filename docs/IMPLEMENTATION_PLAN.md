@@ -7,8 +7,8 @@
 | Phase 2 | Angel One SmartAPI Adapter, Scrip Master, Historical Candles, WebSocket Streaming, Data Quality | Completed |
 | Phase 3 | Quantitative Engine (Indicators, Option Chain, BSM Greeks, IV Solver, Volatility, Regimes, Liquidity) | Completed |
 | Phase 4 | Hosted NVIDIA NIM Client, Model Registry/Routing, Circuit Breaker, 9 Specialized Agents | Completed |
-| Phase 5 | Versioned Strategy Engine (Buying, Defined-Risk Selling, Scalping, Multi-Factor Scoring) | In Progress |
-| Phase 6 | Deterministic Risk Management Engine (₹50,000 defaults, FLOOR sizing, 15-point check, Kill Switch) | Pending |
+| Phase 5 | Versioned Strategy Engine (Buying, Defined-Risk Selling, Scalping, Multi-Factor Scoring) | Completed |
+| Phase 6 | Deterministic Risk Management Engine (₹50,000 defaults, FLOOR sizing, 15-point check, Kill Switch) | In Progress |
 | Phase 7 | Event-Driven Backtesting Engine (Bhavcopy/CSV loader, Indian cost model, Walk-Forward, Monte Carlo) | Pending |
 | Phase 8 | Isolated Paper Trading Engine, Trade Journal, In-App Notifications | Pending |
 | Phase 9 | Semi-Automated Live Approval Workflow, Order Reconciliation, Regulatory Compliance Gate | Pending |
