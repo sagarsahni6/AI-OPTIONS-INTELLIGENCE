@@ -61,7 +61,7 @@ class Settings(BaseSettings):
     encryption_master_key: str = ""
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     mfa_issuer: str = "AI Options Intelligence"
-    rate_limit_per_minute: int = 120
+    rate_limit_per_minute: int = 300
     auth_rate_limit_per_minute: int = 20
 
     # Database & Redis

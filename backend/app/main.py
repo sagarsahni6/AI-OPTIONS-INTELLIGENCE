@@ -53,14 +53,6 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=settings.cors_origin_list,
-        allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Correlation-ID", "X-CSRF-Token"],
-    )
-
     @app.middleware("http")
     async def security_observability_middleware(
         request: Request,
@@ -71,27 +63,35 @@ def create_app() -> FastAPI:
         user_token = user_id_ctx.set(None)
         started = time.perf_counter()
 
-        # Rate limiting
-        client_ip = request.client.host if request.client else "unknown"
+        # Rate limiting (skip CORS preflights; restrict strict bucket to credential/MFA endpoints)
         is_auth_path = request.url.path.startswith("/api/v1/auth/")
-        limit = settings.auth_rate_limit_per_minute if is_auth_path else settings.rate_limit_per_minute
-        redis = await get_redis()
-        limiter = SlidingWindowRateLimiter(redis_client=redis) if redis else _fallback_limiter
-        allowed = await limiter.is_allowed(f"{client_ip}:{is_auth_path}", limit=limit)
-        if not allowed and settings.environment != "test":
-            correlation_id_ctx.reset(corr_token)
-            user_id_ctx.reset(user_token)
-            return JSONResponse(
-                status_code=429,
-                content={
-                    "error": {
-                        "code": "RATE_LIMITED",
-                        "message": "Too many requests",
-                        "correlation_id": corr_id,
-                    }
-                },
-                headers={"X-Correlation-ID": corr_id},
-            )
+        is_sensitive_auth = request.url.path in {
+            "/api/v1/auth/login",
+            "/api/v1/auth/refresh",
+            "/api/v1/auth/bootstrap",
+            "/api/v1/auth/mfa/verify",
+            "/api/v1/auth/mfa/setup",
+        }
+        if request.method != "OPTIONS" and settings.environment != "test":
+            client_ip = request.client.host if request.client else "unknown"
+            limit = settings.auth_rate_limit_per_minute if is_sensitive_auth else settings.rate_limit_per_minute
+            redis = await get_redis()
+            limiter = SlidingWindowRateLimiter(redis_client=redis) if redis else _fallback_limiter
+            allowed = await limiter.is_allowed(f"{client_ip}:{is_sensitive_auth}", limit=limit)
+            if not allowed:
+                correlation_id_ctx.reset(corr_token)
+                user_id_ctx.reset(user_token)
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "error": {
+                            "code": "RATE_LIMITED",
+                            "message": "Too many requests",
+                            "correlation_id": corr_id,
+                        }
+                    },
+                    headers={"X-Correlation-ID": corr_id},
+                )
 
         try:
             response = await call_next(request)
@@ -113,6 +113,15 @@ def create_app() -> FastAPI:
         http_requests_total.labels(request.method, request.url.path, str(response.status_code)).inc()
         http_request_duration_seconds.labels(request.method, request.url.path).observe(elapsed)
         return response
+
+    # Register CORSMiddleware AFTER http middleware so CORS headers apply outermost even on 429/500 responses.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origin_list,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Correlation-ID", "X-CSRF-Token"],
+    )
 
     @app.exception_handler(AppError)
     async def app_error_handler(_request: Request, exc: AppError) -> JSONResponse:

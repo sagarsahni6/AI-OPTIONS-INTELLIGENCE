@@ -60,6 +60,7 @@ export default function MarketPage() {
   const [candles, setCandles] = useState<CandlePoint[]>([]);
   const [indicators, setIndicators] = useState<IndicatorData | null>(null);
   const [regime, setRegime] = useState<RegimeData | null>(null);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -74,21 +75,38 @@ export default function MarketPage() {
 
   useEffect(() => {
     if (!getStoredAccessToken()) return;
+    let cancelled = false;
+    setLoading(true);
+    setCandles([]);
+    setIndicators(null);
+    setRegime(null);
     Promise.all([
       apiRequest<CandleResponse>(`/market/candles?symbol=${symbol}&timeframe=${timeframe}&limit=100`),
       apiRequest<IndicatorData>(`/analytics/indicators?symbol=${symbol}&timeframe=${timeframe}&limit=100`),
       apiRequest<RegimeData>(`/analytics/market-regime?symbol=${symbol}&timeframe=${timeframe}`),
     ])
       .then(([cRes, iRes, rRes]) => {
+        if (cancelled) return;
         setCandles(cRes.candles);
         setIndicators(iRes);
         setRegime(rRes);
         setError(null);
       })
-      .catch((e) => setError(e instanceof Error ? e.message : "Failed to load market analytics"));
+      .catch((e) => {
+        if (!cancelled) {
+          setError(e instanceof Error ? e.message : "Failed to load market analytics");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [symbol, timeframe]);
 
   const latestClose = candles.length > 0 ? candles[candles.length - 1].close_price : "--";
+  const feedProvenance: DataProvenance = indices[0]?.provenance ?? "PAPER";
 
   return (
     <AppShell>
@@ -97,7 +115,7 @@ export default function MarketPage() {
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-lg font-semibold text-white">Live Market &amp; Charts</h1>
-              <ProvenanceBadge label="PAPER" />
+              <ProvenanceBadge label={feedProvenance} />
               {regime && (
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded border border-sky-500/40 bg-sky-500/15 text-sky-300">
                   REGIME: {regime.regime} ({regime.bias})
@@ -160,6 +178,7 @@ export default function MarketPage() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-3 text-xs font-mono">
               <span className="text-white font-semibold">{symbol}</span>
+              {loading && <span className="text-sky-400">Loading...</span>}
               <span className="text-sky-300 tabular-nums">Close: {latestClose}</span>
               <span className="text-sky-400">EMA9: {indicators?.ema_9 ?? "-"}</span>
               <span className="text-amber-400">EMA20: {indicators?.ema_20 ?? "-"}</span>

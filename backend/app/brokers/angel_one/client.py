@@ -55,10 +55,18 @@ class AngelOneAdapter(BrokerAdapter):
         self._jwt_token: str | None = None
         self._refresh_token: str | None = None
         self._feed_token: str | None = None
+        self._auth_lock = asyncio.Lock()
 
         self._hist_limiter = AsyncTokenBucketLimiter(rate_per_second=3.0, capacity=3)
         self._quote_limiter = AsyncTokenBucketLimiter(rate_per_second=9.0, capacity=9)
         self._order_limiter = AsyncTokenBucketLimiter(rate_per_second=8.0, capacity=8)
+
+    async def _ensure_authenticated(self) -> None:
+        if self._jwt_token:
+            return
+        async with self._auth_lock:
+            if not self._jwt_token:
+                await self.authenticate()
 
     def _headers(self) -> dict[str, str]:
         if not self.settings.angel_api_key:
@@ -85,14 +93,23 @@ class AngelOneAdapter(BrokerAdapter):
         limiter: AsyncTokenBucketLimiter,
         json_body: dict[str, Any] | None = None,
         retry_safe: bool = True,
+        requires_auth: bool = True,
     ) -> dict[str, Any]:
+        if requires_auth:
+            await self._ensure_authenticated()
+
         last_exc: Exception | None = None
         attempts = 3 if retry_safe else 1
+        refreshed_auth = False
         for attempt in range(attempts):
             await limiter.acquire()
             try:
-                async with httpx.AsyncClient(base_url=SMARTAPI_BASE_URL, timeout=15.0) as client:
+                async with httpx.AsyncClient(base_url=SMARTAPI_BASE_URL, timeout=20.0) as client:
                     response = await client.request(method, path, headers=self._headers(), json=json_body)
+                if response.status_code == 401 and requires_auth and retry_safe and not refreshed_auth:
+                    refreshed_auth = True
+                    await self.refresh_session()
+                    continue
                 if response.status_code == 429 and retry_safe and attempt < attempts - 1:
                     await asyncio.sleep(0.5 * (2**attempt))
                     continue
@@ -102,6 +119,11 @@ class AngelOneAdapter(BrokerAdapter):
                 if not payload.get("status", False):
                     err_code = str(payload.get("errorcode", "SMARTAPI_ERROR"))
                     err_msg = str(payload.get("message", "SmartAPI request failed"))
+                    is_token_expired = err_code in {"AG8001", "AG8002", "AB1010"}
+                    if is_token_expired and requires_auth and retry_safe and not refreshed_auth:
+                        refreshed_auth = True
+                        await self.authenticate()
+                        continue
                     raise BrokerError(f"SmartAPI {err_code}: {err_msg}", code=err_code)
                 return payload
             except BrokerError:
@@ -123,7 +145,11 @@ class AngelOneAdapter(BrokerAdapter):
                 self.settings.angel_totp_secret,
             ]
         ):
-            raise BrokerError("Angel One credentials incomplete", code="BROKER_CREDS_MISSING")
+            raise BrokerError(
+                "Angel One credentials incomplete "
+                "(ensure ANGEL_API_KEY, ANGEL_CLIENT_ID, ANGEL_PASSWORD, ANGEL_TOTP_SECRET are set)",
+                code="BROKER_CREDS_MISSING",
+            )
 
         totp_code = pyotp.TOTP(self.settings.angel_totp_secret).now()
         payload = await self._request(
@@ -136,6 +162,7 @@ class AngelOneAdapter(BrokerAdapter):
                 "totp": totp_code,
             },
             retry_safe=False,
+            requires_auth=False,
         )
         data = payload.get("data") or {}
         self._jwt_token = data.get("jwtToken")
@@ -152,6 +179,7 @@ class AngelOneAdapter(BrokerAdapter):
             limiter=self._quote_limiter,
             json_body={"refreshToken": self._refresh_token},
             retry_safe=False,
+            requires_auth=False,
         )
         data = payload.get("data") or {}
         self._jwt_token = data.get("jwtToken")
@@ -168,7 +196,7 @@ class AngelOneAdapter(BrokerAdapter):
         return dict(payload.get("data") or {})
 
     async def get_instruments(self) -> list[InstrumentSpec]:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=90.0) as client:
             res = await client.get(self.settings.angel_scrip_master_url)
             res.raise_for_status()
             records = res.json()
@@ -176,24 +204,17 @@ class AngelOneAdapter(BrokerAdapter):
             raise BrokerError("Scrip master did not return JSON array")
         return parse_scrip_master_records(records)
 
-    async def get_quote(self, exchange: str, token: str, trading_symbol: str) -> BrokerQuote:
-        payload = await self._request(
-            "POST",
-            "/rest/secure/angelbroking/market/v1/quote/",
-            limiter=self._quote_limiter,
-            json_body={"mode": "FULL", "exchangeTokens": {exchange: [token]}},
-        )
-        fetched = (payload.get("data") or {}).get("fetched") or []
-        if not fetched:
-            raise BrokerError(f"Empty quote response for {exchange}:{token}")
-        q = fetched[0]
+    @staticmethod
+    def _parse_quote_item(exchange: str, token: str, trading_symbol: str, q: dict[str, Any]) -> BrokerQuote:
         depth = q.get("depth") or {}
         buy_levels = depth.get("buy") or []
         sell_levels = depth.get("sell") or []
-        bid_p = Decimal(str(buy_levels[0]["price"])) if buy_levels else None
-        ask_p = Decimal(str(sell_levels[0]["price"])) if sell_levels else None
-        bid_q = int(buy_levels[0]["quantity"]) if buy_levels else None
-        ask_q = int(sell_levels[0]["quantity"]) if sell_levels else None
+        bid_top = buy_levels[0] if buy_levels else {}
+        sell_top = sell_levels[0] if sell_levels else {}
+        bid_p = Decimal(str(bid_top["price"])) if bid_top.get("price") is not None else None
+        ask_p = Decimal(str(sell_top["price"])) if sell_top.get("price") is not None else None
+        bid_q = int(bid_top["quantity"]) if bid_top.get("quantity") is not None else None
+        ask_q = int(sell_top["quantity"]) if sell_top.get("quantity") is not None else None
 
         return BrokerQuote(
             exchange=exchange,
@@ -213,6 +234,46 @@ class AngelOneAdapter(BrokerAdapter):
             quote_ts_utc=utc_now(),
             provenance=DataProvenance.LIVE,
         )
+
+    async def get_quotes_batch(self, items: list[tuple[str, str, str]]) -> dict[tuple[str, str], BrokerQuote]:
+        """Batch-fetch quotes via SmartAPI /quote/ (max 50 tokens per request)."""
+        if not items:
+            return {}
+        sym_by_key = {(ex, tok): sym for ex, tok, sym in items}
+        by_exchange: dict[str, list[str]] = {}
+        for ex, tok, _ in items:
+            by_exchange.setdefault(ex, []).append(tok)
+
+        result: dict[tuple[str, str], BrokerQuote] = {}
+        for ex, tokens in by_exchange.items():
+            for i in range(0, len(tokens), 50):
+                chunk = tokens[i : i + 50]
+                payload = await self._request(
+                    "POST",
+                    "/rest/secure/angelbroking/market/v1/quote/",
+                    limiter=self._quote_limiter,
+                    json_body={"mode": "FULL", "exchangeTokens": {ex: chunk}},
+                )
+                for q in (payload.get("data") or {}).get("fetched") or []:
+                    tok = str(q.get("symbolToken") or "")
+                    if not tok:
+                        continue
+                    q_ex = str(q.get("exchange") or ex)
+                    sym = sym_by_key.get((q_ex, tok), str(q.get("tradingSymbol") or tok))
+                    result[(q_ex, tok)] = self._parse_quote_item(q_ex, tok, sym, q)
+        return result
+
+    async def get_quote(self, exchange: str, token: str, trading_symbol: str) -> BrokerQuote:
+        payload = await self._request(
+            "POST",
+            "/rest/secure/angelbroking/market/v1/quote/",
+            limiter=self._quote_limiter,
+            json_body={"mode": "FULL", "exchangeTokens": {exchange: [token]}},
+        )
+        fetched = (payload.get("data") or {}).get("fetched") or []
+        if not fetched:
+            raise BrokerError(f"Empty quote response for {exchange}:{token}")
+        return self._parse_quote_item(exchange, token, trading_symbol, fetched[0])
 
     async def get_historical_candles(
         self,

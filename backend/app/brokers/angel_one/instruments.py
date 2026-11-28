@@ -8,6 +8,15 @@ from app.brokers.base import InstrumentSpec
 
 SUPPORTED_INDICES = {"NIFTY", "BANKNIFTY", "FINNIFTY"}
 
+INDEX_ALIAS_MAP: dict[str, str] = {
+    "NIFTY 50": "NIFTY",
+    "NIFTY BANK": "BANKNIFTY",
+    "NIFTY FIN SERVICE": "FINNIFTY",
+    "FINNIFTY": "FINNIFTY",
+    "BANKNIFTY": "BANKNIFTY",
+    "NIFTY": "NIFTY",
+}
+
 # Configurable exchange freeze limits (units, updated dynamically when provided by master/settings)
 DEFAULT_FREEZE_QUANTITIES: dict[str, int] = {
     "NIFTY": 1800,
@@ -61,6 +70,18 @@ def parse_scrip_master_records(
     Equities/indices use negative sentinel strikes such as '-1.000000'.
     """
     freeze_map = {**DEFAULT_FREEZE_QUANTITIES, **(freeze_overrides or {})}
+    if eligible_underlyings is None:
+        discovered_fno = {
+            str(r.get("name", "")).strip().upper()
+            for r in records
+            if str(r.get("exch_seg", "")).strip().upper() == "NFO"
+            and str(r.get("instrumenttype", "")).strip().upper() in {"OPTIDX", "OPTSTK", "FUTIDX", "FUTSTK"}
+            and str(r.get("name", "")).strip()
+        }
+        allowed_underlyings: set[str] | None = (discovered_fno | SUPPORTED_INDICES) if discovered_fno else None
+    else:
+        allowed_underlyings = eligible_underlyings
+
     parsed: list[InstrumentSpec] = []
 
     for row in records:
@@ -70,7 +91,8 @@ def parse_scrip_master_records(
 
         token = str(row.get("token", "")).strip()
         trading_symbol = str(row.get("symbol", "")).strip()
-        underlying_name = str(row.get("name", "")).strip().upper()
+        raw_name = str(row.get("name", "")).strip().upper()
+        underlying_name = INDEX_ALIAS_MAP.get(raw_name) or INDEX_ALIAS_MAP.get(trading_symbol.upper()) or raw_name
         inst_type = str(row.get("instrumenttype", "")).strip().upper()
 
         if not token or not trading_symbol or not underlying_name:
@@ -78,21 +100,23 @@ def parse_scrip_master_records(
 
         # Identify cash equities, indices, and F&O contracts
         if exchange == "NSE" and inst_type == "":
-            if underlying_name in SUPPORTED_INDICES or trading_symbol.endswith("-EQ"):
-                normalized_type = "INDEX" if underlying_name in SUPPORTED_INDICES else "EQ"
-            else:
+            if underlying_name in SUPPORTED_INDICES:
+                normalized_type = "INDEX"
+            elif trading_symbol.endswith("-EQ"):
                 normalized_type = "EQ"
+            else:
+                continue
         elif inst_type in {"OPTIDX", "OPTSTK", "FUTIDX", "FUTSTK"}:
             normalized_type = inst_type
         elif exchange == "NSE" and inst_type in {"AMXIDX", "INDEX"}:
+            if underlying_name not in SUPPORTED_INDICES:
+                continue
             normalized_type = "INDEX"
         else:
             continue
 
-        if eligible_underlyings is not None and underlying_name not in eligible_underlyings:
-            # Keep cash equity if same underlying or supported index
-            if underlying_name not in SUPPORTED_INDICES:
-                continue
+        if allowed_underlyings is not None and underlying_name not in allowed_underlyings:
+            continue
 
         expiry_dt = _parse_expiry(row.get("expiry"))
         raw_strike = _parse_decimal(row.get("strike"), scale=Decimal("100"))
@@ -107,8 +131,14 @@ def parse_scrip_master_records(
         except (TypeError, ValueError):
             lot_size = 1
 
+        raw_freeze = row.get("freeze_qty")
+        try:
+            parsed_freeze = int(float(str(raw_freeze))) if raw_freeze not in (None, "", "0") else None
+        except (TypeError, ValueError):
+            parsed_freeze = None
+        freeze_qty = parsed_freeze if parsed_freeze and parsed_freeze > 0 else freeze_map.get(underlying_name)
+
         option_type = _extract_option_type(trading_symbol, normalized_type)
-        freeze_qty = freeze_map.get(underlying_name)
 
         parsed.append(
             InstrumentSpec(
@@ -124,7 +154,8 @@ def parse_scrip_master_records(
                 tick_size=tick_size,
                 freeze_quantity=freeze_qty,
                 is_eligible_fno=normalized_type in {"OPTIDX", "OPTSTK", "FUTIDX", "FUTSTK"}
-                or underlying_name in SUPPORTED_INDICES,
+                or underlying_name in SUPPORTED_INDICES
+                or (allowed_underlyings is not None and underlying_name in allowed_underlyings),
                 raw_spec=row,
             )
         )

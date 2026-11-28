@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import date, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.brokers.base import BrokerAdapter, BrokerCandle, BrokerQuote
@@ -16,6 +18,7 @@ from app.models.market import Instrument, InstrumentExpiry, MarketCandle, Market
 
 INDEX_SYMBOLS = ("NIFTY", "BANKNIFTY", "FINNIFTY")
 SUPPORTED_TIMEFRAMES = {"1m", "3m", "5m", "15m", "30m", "60m", "1D"}
+_CANDLE_WRITE_LOCK = asyncio.Lock()
 
 
 class MarketDataService:
@@ -25,7 +28,20 @@ class MarketDataService:
         self.broker = broker
 
     async def ensure_instruments_synced(self, db: AsyncSession) -> int:
-        count = await db.scalar(select(func.count()).select_from(Instrument))
+        if getattr(self.broker, "adapter_name", "mock") == "angel_one":
+            live_count = await db.scalar(
+                select(func.count())
+                .select_from(Instrument)
+                .where(Instrument.raw_spec.is_not(None), Instrument.is_active.is_(True))
+            )
+            if live_count and live_count > 0:
+                return int(live_count)
+            await db.execute(update(Instrument).values(is_active=False))
+            await db.execute(update(InstrumentExpiry).values(is_active=False))
+            await db.commit()
+            return await self.sync_instruments(db)
+
+        count = await db.scalar(select(func.count()).select_from(Instrument).where(Instrument.is_active.is_(True)))
         if count and count > 0:
             return int(count)
         return await self.sync_instruments(db)
@@ -70,9 +86,10 @@ class MarketDataService:
                 expiries_seen.add((spec.underlying_name, spec.instrument_type, spec.expiry_date))
 
         existing_exp = (await db.scalars(select(InstrumentExpiry))).all()
-        exp_keys = {(e.underlying_name, e.instrument_type, e.expiry_date) for e in existing_exp}
+        exp_by_key = {(e.underlying_name, e.instrument_type, e.expiry_date): e for e in existing_exp}
         for underlying, inst_type, exp_dt in expiries_seen:
-            if (underlying, inst_type, exp_dt) not in exp_keys:
+            existing_row = exp_by_key.get((underlying, inst_type, exp_dt))
+            if existing_row is None:
                 db.add(
                     InstrumentExpiry(
                         underlying_name=underlying,
@@ -83,6 +100,8 @@ class MarketDataService:
                         is_active=True,
                     )
                 )
+            else:
+                existing_row.is_active = True
 
         await db.commit()
         return len(specs)
@@ -107,6 +126,18 @@ class MarketDataService:
             raise NotFoundError("Instrument", symbol_or_underlying)
         return inst
 
+    async def _fetch_quotes_map(self, instruments: list[Instrument]) -> dict[tuple[str, str], BrokerQuote]:
+        batch_fn = getattr(self.broker, "get_quotes_batch", None)
+        if batch_fn is not None and instruments:
+            items = [(inst.exchange, inst.token, inst.trading_symbol) for inst in instruments]
+            return cast(dict[tuple[str, str], BrokerQuote], await batch_fn(items))
+        out: dict[tuple[str, str], BrokerQuote] = {}
+        for inst in instruments:
+            out[(inst.exchange, inst.token)] = await self.broker.get_quote(
+                inst.exchange, inst.token, inst.trading_symbol
+            )
+        return out
+
     async def get_indices_quotes(self, db: AsyncSession) -> list[dict[str, Any]]:
         await self.ensure_instruments_synced(db)
         settings = get_settings()
@@ -120,9 +151,12 @@ class MarketDataService:
             )
         ).all()
 
+        quotes_map = await self._fetch_quotes_map(list(rows))
         results: list[dict[str, Any]] = []
         for inst in rows:
-            quote = await self.broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
+            quote = quotes_map.get((inst.exchange, inst.token))
+            if quote is None:
+                quote = await self.broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
             quality = validate_quote_quality(quote, max_stale_ms=settings.market_data_stale_ms)
             change = (
                 (quote.ltp - quote.prev_close)
@@ -167,9 +201,12 @@ class MarketDataService:
             )
         ).all()
 
+        quotes_map = await self._fetch_quotes_map(list(spot_rows))
         items: list[dict[str, Any]] = []
         for inst in spot_rows:
-            quote = await self.broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
+            quote = quotes_map.get((inst.exchange, inst.token))
+            if quote is None:
+                quote = await self.broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
             quality = validate_quote_quality(quote, max_stale_ms=settings.market_data_stale_ms)
             fno_lot = await db.scalar(
                 select(Instrument.lot_size).where(
@@ -211,43 +248,54 @@ class MarketDataService:
         inst = await self.get_instrument(db, symbol)
         to_dt = utc_now()
         step_min = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "60m": 60, "1D": 1440}[timeframe]
-        from_dt = to_dt - timedelta(minutes=step_min * limit)
+        # Widen lookback across weekends/holidays for live broker intraday candle history
+        if getattr(self.broker, "adapter_name", "mock") == "angel_one":
+            min_lookback = timedelta(days=180 if timeframe == "1D" else 5)
+            from_dt = min(to_dt - timedelta(minutes=step_min * limit), to_dt - min_lookback)
+        else:
+            from_dt = to_dt - timedelta(minutes=step_min * limit)
 
         candles = await self.broker.get_historical_candles(inst.exchange, inst.token, timeframe, from_dt, to_dt)
         if candles:
             min_ts = min(to_utc(c.candle_ts_utc) for c in candles) - timedelta(seconds=1)
-            # Normalize SQLite naive datetimes via to_utc before membership comparison
-            existing_ts = {
-                to_utc(row_ts)
-                for row_ts in (
-                    await db.scalars(
-                        select(MarketCandle.candle_ts).where(
-                            MarketCandle.instrument_id == inst.id,
-                            MarketCandle.timeframe == timeframe,
-                            MarketCandle.candle_ts >= min_ts,
+            async with _CANDLE_WRITE_LOCK:
+                existing_ts = {
+                    to_utc(row_ts)
+                    for row_ts in (
+                        await db.scalars(
+                            select(MarketCandle.candle_ts).where(
+                                MarketCandle.instrument_id == inst.id,
+                                MarketCandle.timeframe == timeframe,
+                                MarketCandle.candle_ts >= min_ts,
+                            )
                         )
-                    )
-                ).all()
-            }
-            for c in candles:
-                ts = to_utc(c.candle_ts_utc)
-                if ts not in existing_ts:
-                    db.add(
-                        MarketCandle(
-                            candle_ts=ts,
-                            instrument_id=inst.id,
-                            timeframe=timeframe,
-                            open_price=c.open_price,
-                            high_price=c.high_price,
-                            low_price=c.low_price,
-                            close_price=c.close_price,
-                            volume=c.volume,
-                            open_interest=c.open_interest,
-                            provenance=c.provenance.value,
+                    ).all()
+                }
+                added = False
+                for c in candles:
+                    ts = to_utc(c.candle_ts_utc)
+                    if ts not in existing_ts:
+                        db.add(
+                            MarketCandle(
+                                candle_ts=ts,
+                                instrument_id=inst.id,
+                                timeframe=timeframe,
+                                open_price=c.open_price,
+                                high_price=c.high_price,
+                                low_price=c.low_price,
+                                close_price=c.close_price,
+                                volume=c.volume,
+                                open_interest=c.open_interest,
+                                provenance=c.provenance.value,
+                            )
                         )
-                    )
-                    existing_ts.add(ts)
-            await db.commit()
+                        existing_ts.add(ts)
+                        added = True
+                if added:
+                    try:
+                        await db.commit()
+                    except IntegrityError:
+                        await db.rollback()
         return inst, candles[-limit:]
 
     async def get_quote_for_symbol(self, db: AsyncSession, symbol: str) -> dict[str, Any]:
@@ -313,18 +361,31 @@ class MarketDataService:
         spot_inst = await self.get_instrument(db, u_name)
         spot_quote = await self.broker.get_quote(spot_inst.exchange, spot_inst.token, spot_inst.trading_symbol)
 
+        today_ist = utc_now().astimezone(IST).date()
         exp_rows = (
             await db.scalars(
                 select(InstrumentExpiry.expiry_date)
-                .where(InstrumentExpiry.underlying_name == u_name, InstrumentExpiry.is_active.is_(True))
+                .where(
+                    InstrumentExpiry.underlying_name == u_name,
+                    InstrumentExpiry.is_active.is_(True),
+                    InstrumentExpiry.expiry_date >= today_ist,
+                )
                 .order_by(InstrumentExpiry.expiry_date)
             )
         ).all()
         if not exp_rows:
+            exp_rows = (
+                await db.scalars(
+                    select(InstrumentExpiry.expiry_date)
+                    .where(InstrumentExpiry.underlying_name == u_name, InstrumentExpiry.is_active.is_(True))
+                    .order_by(InstrumentExpiry.expiry_date)
+                )
+            ).all()
+        if not exp_rows:
             raise NotFoundError("Option expiries", u_name)
         target_expiry = expiry_date or exp_rows[0]
 
-        contracts = (
+        all_contracts = (
             await db.scalars(
                 select(Instrument)
                 .where(
@@ -337,6 +398,19 @@ class MarketDataService:
             )
         ).all()
 
+        # Trim wide chains to the nearest 25 strikes around ATM (max 50 contracts) for single-batch quote speed
+        valid_strikes = sorted({c.strike_price for c in all_contracts if c.strike_price is not None})
+        if len(valid_strikes) > 25:
+            atm_idx = min(range(len(valid_strikes)), key=lambda idx: abs(valid_strikes[idx] - spot_quote.ltp))
+            lo = max(0, atm_idx - 12)
+            hi = min(len(valid_strikes), lo + 25)
+            lo = max(0, hi - 25)
+            kept_strikes = set(valid_strikes[lo:hi])
+            contracts = [c for c in all_contracts if c.strike_price in kept_strikes]
+        else:
+            contracts = list(all_contracts)
+
+        quotes_map = await self._fetch_quotes_map(contracts)
         strikes_map: dict[Decimal, dict[str, Any]] = {}
         total_call_oi = 0
         total_put_oi = 0
@@ -347,7 +421,9 @@ class MarketDataService:
         for c in contracts:
             if c.strike_price is None or c.option_type not in {"CE", "PE"}:
                 continue
-            q = await self.broker.get_quote(c.exchange, c.token, c.trading_symbol)
+            q = quotes_map.get((c.exchange, c.token))
+            if q is None:
+                q = await self.broker.get_quote(c.exchange, c.token, c.trading_symbol)
             qual = validate_quote_quality(q, max_stale_ms=settings.market_data_stale_ms)
             bucket = strikes_map.setdefault(
                 c.strike_price,
