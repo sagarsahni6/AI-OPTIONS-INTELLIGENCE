@@ -1,0 +1,96 @@
+from __future__ import annotations
+
+from httpx import AsyncClient
+from starlette.testclient import TestClient
+
+from app.core.security import JWTManager
+from app.main import create_app
+
+
+async def _auth_headers(client: AsyncClient) -> dict[str, str]:
+    await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "trader@aioptions.in",
+            "username": "trader_one",
+            "full_name": "Trader One",
+            "password": "StrongPassword#2026",
+        },
+    )
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "trader_one", "password": "StrongPassword#2026"},
+    )
+    return {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+
+async def test_market_indices_watchlist_candles_and_option_chain(client: AsyncClient) -> None:
+    headers = await _auth_headers(client)
+
+    sync_res = await client.post("/api/v1/market/instruments/sync", headers=headers)
+    assert sync_res.status_code == 200
+    assert sync_res.json()["synced_count"] > 20
+
+    indices = await client.get("/api/v1/market/indices", headers=headers)
+    assert indices.status_code == 200
+    names = {item["underlying_name"] for item in indices.json()}
+    assert {"NIFTY", "BANKNIFTY", "FINNIFTY"}.issubset(names)
+
+    watchlist = await client.get("/api/v1/market/watchlist", headers=headers)
+    assert watchlist.status_code == 200
+    assert len(watchlist.json()) >= 3
+
+    candles = await client.get("/api/v1/market/candles?symbol=NIFTY&timeframe=5m&limit=40", headers=headers)
+    assert candles.status_code == 200
+    assert len(candles.json()["candles"]) == 40
+
+    chain = await client.get("/api/v1/market/options/chain?underlying=NIFTY", headers=headers)
+    assert chain.status_code == 200
+    chain_body = chain.json()
+    assert chain_body["underlying_name"] == "NIFTY"
+    assert len(chain_body["strikes"]) >= 5
+    assert chain_body["pcr_oi"] is not None
+
+    overview = await client.get("/api/v1/dashboard/overview", headers=headers)
+    assert overview.status_code == 200
+    assert overview.json()["total_capital_inr"] == "50000.00"
+    assert overview.json()["live_execution_enabled"] is False
+
+
+def test_authenticated_websocket_isolation() -> None:
+    app = create_app()
+    jwt_mgr = JWTManager()
+    token, _ = jwt_mgr.create_access_token(
+        user_id="user-alpha",
+        role="TRADER",
+        session_id="sess-1",
+    )
+
+    with TestClient(app) as tc:
+        # Unauthenticated websocket must fail
+        try:
+            with tc.websocket_connect("/ws/v1/stream"):
+                raise AssertionError("Unauthenticated WS should not stay open")
+        except Exception:
+            pass
+
+        with tc.websocket_connect(f"/ws/v1/stream?token={token}") as ws:
+            hello = ws.receive_json()
+            assert hello["event_type"] == "CONNECTED"
+
+            ws.send_json(
+                {
+                    "action": "subscribe",
+                    "channels": ["market:quotes", "user:user-alpha:orders", "user:user-beta:orders"],
+                }
+            )
+            sub_ack = ws.receive_json()
+            assert sub_ack["event_type"] == "SUBSCRIBED"
+            assert "market:quotes" in sub_ack["accepted"]
+            assert "user:user-alpha:orders" in sub_ack["accepted"]
+            # Must block subscribing to another user's private channel
+            assert "user:user-beta:orders" in sub_ack["rejected"]
+
+            ws.send_json({"action": "ping"})
+            pong = ws.receive_json()
+            assert pong["event_type"] == "pong"

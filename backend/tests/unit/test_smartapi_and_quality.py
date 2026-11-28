@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+
+from app.brokers.angel_one.instruments import parse_scrip_master_records
+from app.brokers.angel_one.websocket import DuplicateTickFilter, normalize_smartapi_tick
+from app.brokers.base import BrokerQuote
+from app.brokers.factory import get_broker_adapter, reset_broker_adapter
+from app.core.config import DataProvenance, Settings, TradingMode
+from app.core.exceptions import BrokerError
+from app.market_data.quality.validator import validate_quote_quality
+
+
+def test_scrip_master_scaling_and_option_parsing() -> None:
+    records = [
+        {
+            "token": "99926000",
+            "symbol": "NIFTY",
+            "name": "NIFTY",
+            "expiry": "",
+            "strike": "-1.000000",
+            "lotsize": "1",
+            "instrumenttype": "AMXIDX",
+            "exch_seg": "NSE",
+            "tick_size": "5.000000",
+        },
+        {
+            "token": "48215",
+            "symbol": "NIFTY03DEC2624500CE",
+            "name": "NIFTY",
+            "expiry": "03DEC2026",
+            "strike": "2450000.000000",
+            "lotsize": "75",
+            "instrumenttype": "OPTIDX",
+            "exch_seg": "NFO",
+            "tick_size": "5.000000",
+        },
+    ]
+    specs = parse_scrip_master_records(records)
+    assert len(specs) == 2
+
+    idx_spec, opt_spec = specs
+    assert idx_spec.instrument_type == "INDEX"
+    assert idx_spec.strike_price is None
+    assert idx_spec.tick_size == Decimal("0.05")
+
+    assert opt_spec.instrument_type == "OPTIDX"
+    assert opt_spec.option_type == "CE"
+    assert opt_spec.expiry_date == date(2026, 12, 3)
+    assert opt_spec.strike_price == Decimal("24500.000000")
+    assert opt_spec.lot_size == 75
+    assert opt_spec.freeze_quantity == 1800
+
+
+def test_smartapi_websocket_tick_normalization_and_dedup() -> None:
+    raw = {
+        "exchange_type": 2,
+        "token": "48215",
+        "last_traded_price": 14525,  # 145.25 INR
+        "volume_trade_for_the_day": 120000,
+        "open_interest": 950000,
+        "exchange_timestamp": 1764310000000,
+        "sequence_number": 101,
+        "best_5_buy_data": [{"price": 14500}],
+        "best_5_sell_data": [{"price": 14550}],
+    }
+    tick = normalize_smartapi_tick(raw)
+    assert tick.exchange == "NFO"
+    assert tick.ltp == Decimal("145.25")
+    assert tick.bid_price == Decimal("145.00")
+    assert tick.ask_price == Decimal("145.50")
+
+    flt = DuplicateTickFilter()
+    assert flt.accept(tick) is True
+    # Duplicate tick must be dropped
+    assert flt.accept(tick) is False
+    # Older timestamp must be dropped
+    older = normalize_smartapi_tick({**raw, "exchange_timestamp": 1764309990000})
+    assert flt.accept(older) is False
+
+
+def test_quote_quality_freshness_and_bid_ask_validation() -> None:
+    now = datetime(2026, 11, 28, 6, 0, tzinfo=UTC)
+    good = BrokerQuote(
+        exchange="NFO",
+        token="48215",
+        trading_symbol="NIFTY03DEC2624500CE",
+        ltp=Decimal("150.00"),
+        bid_price=Decimal("149.50"),
+        ask_price=Decimal("150.50"),
+        volume=10000,
+        quote_ts_utc=now - timedelta(milliseconds=800),
+        provenance=DataProvenance.LIVE,
+    )
+    res_good = validate_quote_quality(good, max_stale_ms=5000, now_utc=now, require_depth_prices=True)
+    assert res_good.is_valid is True
+    assert res_good.provenance == DataProvenance.LIVE
+    assert res_good.spread_points == Decimal("1.00")
+
+    stale = good.model_copy(update={"quote_ts_utc": now - timedelta(seconds=12)})
+    res_stale = validate_quote_quality(stale, max_stale_ms=5000, now_utc=now)
+    assert res_stale.is_valid is False
+    assert res_stale.provenance == DataProvenance.STALE
+
+    crossed = good.model_copy(update={"bid_price": Decimal("151.00"), "ask_price": Decimal("149.00")})
+    res_crossed = validate_quote_quality(crossed, max_stale_ms=5000, now_utc=now)
+    assert res_crossed.is_valid is False
+    assert "CROSSED_BID_ASK" in res_crossed.warnings
+
+
+def test_live_mode_forbids_mock_fallback() -> None:
+    reset_broker_adapter()
+    live_cfg = Settings(
+        environment="test",
+        trading_mode=TradingMode.LIVE_APPROVAL_REQUIRED,
+        broker_adapter="mock",
+    )
+    with pytest.raises(BrokerError):
+        get_broker_adapter(live_cfg)
+    reset_broker_adapter()

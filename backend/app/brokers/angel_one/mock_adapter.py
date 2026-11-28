@@ -1,0 +1,355 @@
+from __future__ import annotations
+
+import math
+import uuid
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+from app.brokers.base import (
+    BrokerAdapter,
+    BrokerCandle,
+    BrokerChargeEstimate,
+    BrokerFunds,
+    BrokerOptionGreekItem,
+    BrokerOrderRequest,
+    BrokerOrderResult,
+    BrokerOrderStatusItem,
+    BrokerPositionItem,
+    BrokerQuote,
+    BrokerTradeItem,
+    DepthLevel,
+    InstrumentSpec,
+    MarginEstimate,
+    MarginLegRequest,
+)
+from app.core.config import DataProvenance
+from app.core.time_utils import IST, to_utc, utc_now
+
+
+def _next_thursday(from_date: date) -> date:
+    days_ahead = (3 - from_date.weekday()) % 7
+    if days_ahead == 0:
+        days_ahead = 7
+    return from_date + timedelta(days=days_ahead)
+
+
+class MockBrokerAdapter(BrokerAdapter):
+    """Deterministic simulated/offline broker adapter for paper testing and development."""
+
+    adapter_name = "mock"
+
+    def __init__(self, initial_cash_inr: Decimal = Decimal("50000.00")) -> None:
+        self._authenticated = True
+        self._cash_inr = initial_cash_inr
+        self._subscribed: set[tuple[str, str]] = set()
+        self._orders: dict[str, BrokerOrderStatusItem] = {}
+        self._trades: list[BrokerTradeItem] = []
+        self._positions: dict[str, BrokerPositionItem] = {}
+        self._instruments = self._build_default_instruments()
+
+    @staticmethod
+    def _build_default_instruments() -> list[InstrumentSpec]:
+        today_ist = utc_now().astimezone(IST).date()
+        exp1 = _next_thursday(today_ist)
+        exp2 = exp1 + timedelta(days=7)
+
+        specs: list[InstrumentSpec] = []
+        underlyings = [
+            ("NIFTY", "99926000", Decimal("24500"), 75, 50, 1800),
+            ("BANKNIFTY", "99926009", Decimal("52200"), 30, 100, 900),
+            ("FINNIFTY", "99926037", Decimal("23800"), 65, 50, 1800),
+            ("RELIANCE", "2885", Decimal("1310"), 500, 20, 10000),
+            ("TCS", "11536", Decimal("4150"), 175, 50, 5000),
+        ]
+
+        token_counter = 50000
+        for name, spot_tok, atm, lot, step, freeze in underlyings:
+            inst_type = "INDEX" if name in {"NIFTY", "BANKNIFTY", "FINNIFTY"} else "EQ"
+            opt_type_code = "OPTIDX" if inst_type == "INDEX" else "OPTSTK"
+            specs.append(
+                InstrumentSpec(
+                    exchange="NSE",
+                    token=spot_tok,
+                    trading_symbol=f"{name}-EQ" if inst_type == "EQ" else name,
+                    underlying_name=name,
+                    instrument_type=inst_type,
+                    lot_size=1,
+                    tick_size=Decimal("0.05"),
+                    freeze_quantity=freeze,
+                    is_eligible_fno=True,
+                )
+            )
+            for exp in (exp1, exp2):
+                exp_label = exp.strftime("%d%b%y").upper()
+                for offset in range(-5, 6):
+                    strike = atm + Decimal(offset * step)
+                    for opt in ("CE", "PE"):
+                        token_counter += 1
+                        specs.append(
+                            InstrumentSpec(
+                                exchange="NFO",
+                                token=str(token_counter),
+                                trading_symbol=f"{name}{exp_label}{int(strike)}{opt}",
+                                underlying_name=name,
+                                instrument_type=opt_type_code,
+                                option_type=opt,
+                                expiry_date=exp,
+                                strike_price=strike,
+                                lot_size=lot,
+                                tick_size=Decimal("0.05"),
+                                freeze_quantity=freeze,
+                                is_eligible_fno=True,
+                            )
+                        )
+        return specs
+
+    def _spot_for_underlying(self, name: str) -> Decimal:
+        base = {
+            "NIFTY": Decimal("24525.40"),
+            "BANKNIFTY": Decimal("52260.80"),
+            "FINNIFTY": Decimal("23815.20"),
+            "RELIANCE": Decimal("1312.50"),
+            "TCS": Decimal("4155.00"),
+        }
+        return base.get(name, Decimal("1000.00"))
+
+    async def authenticate(self) -> bool:
+        self._authenticated = True
+        return True
+
+    async def refresh_session(self) -> bool:
+        self._authenticated = True
+        return True
+
+    async def get_profile(self) -> dict[str, Any]:
+        return {
+            "clientcode": "MOCK_PAPER_USER",
+            "name": "Paper Simulation Profile",
+            "exchanges": ["NSE", "NFO"],
+            "provenance": DataProvenance.PAPER.value,
+        }
+
+    async def get_instruments(self) -> list[InstrumentSpec]:
+        return list(self._instruments)
+
+    async def get_quote(self, exchange: str, token: str, trading_symbol: str) -> BrokerQuote:
+        now = utc_now()
+        inst = next((i for i in self._instruments if i.token == token), None)
+        if inst is None:
+            ltp = Decimal("150.00")
+            oi = 125000
+            vol = 45000
+        elif inst.instrument_type in {"INDEX", "EQ"}:
+            ltp = self._spot_for_underlying(inst.underlying_name)
+            oi = None
+            vol = 2_450_000
+        else:
+            spot = self._spot_for_underlying(inst.underlying_name)
+            strike = inst.strike_price or spot
+            intrinsic = (
+                max(Decimal("0"), spot - strike) if inst.option_type == "CE" else max(Decimal("0"), strike - spot)
+            )
+            distance = abs(spot - strike)
+            time_val = max(Decimal("12.00"), Decimal("145.00") - distance * Decimal("0.18"))
+            ltp = (intrinsic + time_val).quantize(Decimal("0.05"))
+            oi = 1_450_000 if distance <= Decimal("200") else 620_000
+            vol = 385_000 if distance <= Decimal("200") else 110_000
+
+        spread = Decimal("0.50") if ltp >= Decimal("50") else Decimal("0.15")
+        bid = max(Decimal("0.05"), (ltp - spread / 2).quantize(Decimal("0.05")))
+        ask = (ltp + spread / 2).quantize(Decimal("0.05"))
+
+        return BrokerQuote(
+            exchange=exchange,
+            token=token,
+            trading_symbol=trading_symbol,
+            ltp=ltp,
+            open_price=(ltp * Decimal("0.985")).quantize(Decimal("0.05")),
+            high_price=(ltp * Decimal("1.025")).quantize(Decimal("0.05")),
+            low_price=(ltp * Decimal("0.975")).quantize(Decimal("0.05")),
+            prev_close=(ltp * Decimal("0.992")).quantize(Decimal("0.05")),
+            bid_price=bid,
+            ask_price=ask,
+            bid_qty=450,
+            ask_qty=525,
+            volume=vol,
+            open_interest=oi,
+            quote_ts_utc=now,
+            provenance=DataProvenance.PAPER,
+            bids=[DepthLevel(price=bid, quantity=450, orders=3)],
+            asks=[DepthLevel(price=ask, quantity=525, orders=4)],
+        )
+
+    async def get_historical_candles(
+        self,
+        exchange: str,
+        token: str,
+        timeframe: str,
+        from_dt_utc: datetime,
+        to_dt_utc: datetime,
+    ) -> list[BrokerCandle]:
+        step_minutes = {
+            "1m": 1,
+            "3m": 3,
+            "5m": 5,
+            "15m": 15,
+            "30m": 30,
+            "60m": 60,
+            "1D": 1440,
+        }.get(timeframe, 5)
+        inst = next((i for i in self._instruments if i.token == token), None)
+        base_price = self._spot_for_underlying(inst.underlying_name) if inst else Decimal("24500.00")
+        if inst and inst.option_type in {"CE", "PE"}:
+            base_price = Decimal("145.00")
+
+        candles: list[BrokerCandle] = []
+        cursor = to_utc(from_dt_utc)
+        end = to_utc(to_dt_utc)
+        idx = 0
+        while cursor <= end and idx < 250:
+            wave = Decimal(str(round(math.sin(idx * 0.35) * float(base_price) * 0.004, 2)))
+            drift = Decimal(str(round(idx * float(base_price) * 0.00025, 2)))
+            open_p = (base_price + wave + drift).quantize(Decimal("0.05"))
+            close_p = (open_p + Decimal(str(round(math.cos(idx * 0.5) * float(base_price) * 0.002, 2)))).quantize(
+                Decimal("0.05")
+            )
+            high_p = max(open_p, close_p) + (base_price * Decimal("0.0015")).quantize(Decimal("0.05"))
+            low_p = max(
+                Decimal("0.05"), min(open_p, close_p) - (base_price * Decimal("0.0015")).quantize(Decimal("0.05"))
+            )
+            candles.append(
+                BrokerCandle(
+                    candle_ts_utc=cursor,
+                    open_price=open_p,
+                    high_price=high_p,
+                    low_price=low_p,
+                    close_price=close_p,
+                    volume=12000 + (idx % 7) * 2300,
+                    open_interest=500000 + idx * 1200 if inst and inst.option_type else None,
+                    provenance=DataProvenance.PAPER,
+                )
+            )
+            cursor += timedelta(minutes=step_minutes)
+            idx += 1
+        return candles
+
+    async def subscribe_market_data(self, tokens: list[tuple[str, str]]) -> None:
+        self._subscribed.update(tokens)
+
+    async def unsubscribe_market_data(self, tokens: list[tuple[str, str]]) -> None:
+        self._subscribed.difference_update(tokens)
+
+    async def get_funds(self) -> BrokerFunds:
+        return BrokerFunds(
+            available_cash_inr=self._cash_inr,
+            collateral_inr=Decimal("0.00"),
+            utilized_margin_inr=Decimal("0.00"),
+            net_available_inr=self._cash_inr,
+            provenance=DataProvenance.PAPER,
+        )
+
+    async def get_margin(self, legs: list[MarginLegRequest]) -> MarginEstimate:
+        total = Decimal("0.00")
+        for leg in legs:
+            if leg.side.upper() == "BUY":
+                total += leg.price * Decimal(leg.quantity)
+            else:
+                # Conservative defined-risk spread / short leg placeholder estimate
+                total += max(Decimal("18000.00"), leg.price * Decimal(leg.quantity) * Decimal("3.5"))
+        return MarginEstimate(
+            total_margin_inr=total.quantize(Decimal("0.01")),
+            span_margin_inr=(total * Decimal("0.70")).quantize(Decimal("0.01")),
+            exposure_margin_inr=(total * Decimal("0.30")).quantize(Decimal("0.01")),
+            is_estimated=True,
+            provenance=DataProvenance.ESTIMATED,
+        )
+
+    async def get_option_greeks(self, underlying_name: str, expiry_date: date) -> list[BrokerOptionGreekItem]:
+        return []
+
+    async def estimate_charges(self, order: BrokerOrderRequest) -> BrokerChargeEstimate:
+        turnover = order.price * Decimal(order.quantity)
+        brokerage = Decimal("20.00")
+        stt = (turnover * Decimal("0.001")).quantize(Decimal("0.01")) if order.side == "SELL" else Decimal("0.00")
+        exch = (turnover * Decimal("0.0003503")).quantize(Decimal("0.01"))
+        sebi = (turnover * Decimal("0.000001")).quantize(Decimal("0.01"))
+        stamp = (turnover * Decimal("0.00003")).quantize(Decimal("0.01")) if order.side == "BUY" else Decimal("0.00")
+        gst = ((brokerage + exch + sebi) * Decimal("0.18")).quantize(Decimal("0.01"))
+        total = brokerage + stt + exch + sebi + stamp + gst
+        return BrokerChargeEstimate(
+            total_charges_inr=total,
+            brokerage_inr=brokerage,
+            stt_inr=stt,
+            exchange_txn_inr=exch,
+            sebi_fee_inr=sebi,
+            stamp_duty_inr=stamp,
+            gst_inr=gst,
+            is_estimated=True,
+        )
+
+    async def place_order(self, order: BrokerOrderRequest) -> BrokerOrderResult:
+        order_id = f"MOCK-{uuid.uuid4().hex[:12].upper()}"
+        fill_price = order.price if order.price > Decimal("0") else Decimal("120.00")
+        now = utc_now()
+        item = BrokerOrderStatusItem(
+            broker_order_id=order_id,
+            trading_symbol=order.trading_symbol,
+            symbol_token=order.symbol_token,
+            side=order.side,
+            order_type=order.order_type,
+            quantity=order.quantity,
+            filled_quantity=order.quantity,
+            average_price=fill_price,
+            status="COMPLETE",
+            order_tag=order.order_tag,
+            updated_at_utc=now,
+        )
+        self._orders[order_id] = item
+        self._trades.append(
+            BrokerTradeItem(
+                broker_trade_id=f"TRD-{uuid.uuid4().hex[:10].upper()}",
+                broker_order_id=order_id,
+                trading_symbol=order.trading_symbol,
+                side=order.side,
+                quantity=order.quantity,
+                fill_price=fill_price,
+                executed_at_utc=now,
+            )
+        )
+        return BrokerOrderResult(
+            accepted=True,
+            uncertain=False,
+            broker_order_id=order_id,
+            status="COMPLETE",
+            message="Mock order simulated",
+        )
+
+    async def modify_order(self, broker_order_id: str, order: BrokerOrderRequest) -> BrokerOrderResult:
+        existing = self._orders.get(broker_order_id)
+        if not existing:
+            return BrokerOrderResult(accepted=False, status="NOT_FOUND", message="Order not found")
+        existing.average_price = order.price
+        existing.quantity = order.quantity
+        existing.updated_at_utc = utc_now()
+        return BrokerOrderResult(accepted=True, broker_order_id=broker_order_id, status=existing.status)
+
+    async def cancel_order(self, broker_order_id: str, variety: str = "NORMAL") -> BrokerOrderResult:
+        existing = self._orders.get(broker_order_id)
+        if not existing:
+            return BrokerOrderResult(accepted=False, status="NOT_FOUND", message="Order not found")
+        existing.status = "CANCELLED"
+        existing.updated_at_utc = utc_now()
+        return BrokerOrderResult(accepted=True, broker_order_id=broker_order_id, status="CANCELLED")
+
+    async def get_order_book(self) -> list[BrokerOrderStatusItem]:
+        return list(self._orders.values())
+
+    async def get_order_status(self, broker_order_id: str) -> BrokerOrderStatusItem | None:
+        return self._orders.get(broker_order_id)
+
+    async def get_trade_book(self) -> list[BrokerTradeItem]:
+        return list(self._trades)
+
+    async def get_positions(self) -> list[BrokerPositionItem]:
+        return list(self._positions.values())

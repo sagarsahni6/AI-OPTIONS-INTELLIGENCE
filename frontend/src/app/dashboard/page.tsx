@@ -3,74 +3,99 @@
 import React, { useEffect, useState } from "react";
 import { AppShell } from "@/components/common/AppShell";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
-import { apiRequest } from "@/lib/api";
-import type { ReadinessStatus, SystemHealth } from "@/types/trading";
+import { apiRequest, getStoredAccessToken } from "@/lib/api";
+import type { DataProvenance, ReadinessStatus, SystemHealth } from "@/types/trading";
+
+interface DashboardOverview {
+  provenance: DataProvenance;
+  trading_mode: string;
+  live_execution_enabled: boolean;
+  total_capital_inr: string;
+  available_funds_inr: string;
+  today_realized_pnl_inr: string;
+  unrealized_pnl_inr: string;
+  weekly_pnl_inr: string;
+  max_drawdown_pct: string;
+  daily_loss_remaining_inr: string;
+  open_positions_count: number;
+  pending_approvals_count: number;
+  kill_switch_active: boolean;
+  market_regime: string;
+  broker_status: string;
+  ai_service_status: string;
+  timestamp_ist: string;
+}
 
 interface StatCard {
   label: string;
   value: string;
   sublabel: string;
-  provenance: "LIVE" | "PAPER" | "ESTIMATED" | "DELAYED";
+  provenance: DataProvenance;
   accent?: string;
 }
 
 export default function DashboardPage() {
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [readiness, setReadiness] = useState<ReadinessStatus | null>(null);
+  const [overview, setOverview] = useState<DashboardOverview | null>(null);
 
   useEffect(() => {
     apiRequest<SystemHealth>("/system/health").then(setHealth).catch(() => {});
     apiRequest<ReadinessStatus>("/system/readiness").then(setReadiness).catch(() => {});
+    if (getStoredAccessToken()) {
+      apiRequest<DashboardOverview>("/dashboard/overview").then(setOverview).catch(() => {});
+    }
   }, []);
 
+  const prov: DataProvenance = overview?.provenance || "PAPER";
   const cards: StatCard[] = [
     {
       label: "Total Capital",
-      value: "₹50,000.00",
+      value: `₹${overview?.total_capital_inr ?? "50000.00"}`,
       sublabel: "Configured base capital",
-      provenance: "PAPER",
+      provenance: prov,
     },
     {
       label: "Available Funds",
-      value: "₹50,000.00",
+      value: `₹${overview?.available_funds_inr ?? "50000.00"}`,
       sublabel: "Unencumbered margin",
-      provenance: "PAPER",
+      provenance: prov,
     },
     {
       label: "Today's Realized P&L",
-      value: "₹0.00",
+      value: `₹${overview?.today_realized_pnl_inr ?? "0.00"}`,
       sublabel: "Closed intraday trades",
-      provenance: "PAPER",
+      provenance: prov,
     },
     {
       label: "Unrealized P&L",
-      value: "₹0.00",
+      value: `₹${overview?.unrealized_pnl_inr ?? "0.00"}`,
       sublabel: "Mark-to-market open legs",
-      provenance: "PAPER",
+      provenance: prov,
     },
     {
       label: "Weekly P&L",
-      value: "₹0.00",
+      value: `₹${overview?.weekly_pnl_inr ?? "0.00"}`,
       sublabel: "Weekly limit: 4.00% (₹2,000)",
-      provenance: "PAPER",
+      provenance: prov,
     },
     {
       label: "Daily Loss Remaining",
-      value: "₹1,000.00",
+      value: `₹${overview?.daily_loss_remaining_inr ?? "1000.00"}`,
       sublabel: "2.00% daily cap",
-      provenance: "PAPER",
+      provenance: prov,
       accent: "text-emerald-300",
     },
     {
       label: "Open Positions / Approvals",
-      value: "0 / 0",
+      value: `${overview?.open_positions_count ?? 0} / ${overview?.pending_approvals_count ?? 0}`,
       sublabel: "Max simultaneous: 2",
-      provenance: "PAPER",
+      provenance: prov,
     },
     {
       label: "Market Regime",
-      value: "WAIT",
-      sublabel: "Awaiting live/candle ingestion",
+      value: overview?.market_regime ?? "WAIT",
+      sublabel: `Broker: ${overview?.broker_status ?? readiness?.broker_adapter ?? "MOCK"}`,
       provenance: "DELAYED",
     },
   ];
@@ -124,7 +149,9 @@ export default function DashboardPage() {
               <h2 className="text-xs font-mono uppercase tracking-wider text-terminal-muted">
                 Safety &amp; Regulatory Guardrails
               </h2>
-              <span className="text-[11px] font-mono text-emerald-300">ACTIVE</span>
+              <span className="text-[11px] font-mono text-emerald-300">
+                {overview?.kill_switch_active ? "KILL SWITCH ACTIVE" : "ACTIVE"}
+              </span>
             </div>
             <div className="grid sm:grid-cols-2 gap-2 text-xs">
               <div className="rounded border border-terminal-border bg-terminal-bg/60 p-2.5">
@@ -162,13 +189,13 @@ export default function DashboardPage() {
                 <span className="text-emerald-300">{readiness?.database?.toUpperCase() || "..."}</span>
               </div>
               <div className="flex justify-between py-1 border-b border-terminal-border/60">
-                <span className="text-terminal-muted">Redis Stream Bus</span>
-                <span className="text-amber-300">{readiness?.redis?.toUpperCase() || "..."}</span>
+                <span className="text-terminal-muted">NVIDIA NIM Service</span>
+                <span className="text-amber-300">{overview?.ai_service_status ?? "UNCONFIGURED"}</span>
               </div>
               <div className="flex justify-between py-1">
                 <span className="text-terminal-muted">IST Timestamp</span>
                 <span className="text-slate-300 truncate max-w-[160px]">
-                  {health?.timestamp_ist?.slice(11, 19) || "--:--:--"}
+                  {(overview?.timestamp_ist || health?.timestamp_ist)?.slice(11, 19) || "--:--:--"}
                 </span>
               </div>
             </div>

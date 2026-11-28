@@ -18,6 +18,7 @@ from app.core.security import SlidingWindowRateLimiter
 from app.database.redis_client import close_redis, get_redis
 from app.database.session import get_engine
 from app.monitoring.metrics import http_request_duration_seconds, http_requests_total
+from app.websocket.hub import router as ws_router
 
 logger = get_logger(__name__)
 _fallback_limiter = SlidingWindowRateLimiter(redis_client=None)
@@ -146,6 +147,7 @@ def create_app() -> FastAPI:
         return PlainTextResponse(generate_latest().decode("utf-8"), media_type=CONTENT_TYPE_LATEST)
 
     app.include_router(api_v1_router)
+    app.include_router(ws_router)
     return app
 
 

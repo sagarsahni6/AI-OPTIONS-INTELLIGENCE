@@ -1,0 +1,531 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any
+
+import httpx
+import pyotp
+
+from app.brokers.angel_one.instruments import parse_scrip_master_records
+from app.brokers.angel_one.rate_limiter import AsyncTokenBucketLimiter
+from app.brokers.base import (
+    BrokerAdapter,
+    BrokerCandle,
+    BrokerChargeEstimate,
+    BrokerFunds,
+    BrokerOptionGreekItem,
+    BrokerOrderRequest,
+    BrokerOrderResult,
+    BrokerOrderStatusItem,
+    BrokerPositionItem,
+    BrokerQuote,
+    BrokerTradeItem,
+    InstrumentSpec,
+    MarginEstimate,
+    MarginLegRequest,
+)
+from app.core.config import DataProvenance, Settings, get_settings
+from app.core.exceptions import BrokerError
+from app.core.logging import get_logger
+from app.core.time_utils import IST, to_utc, utc_now
+
+logger = get_logger(__name__)
+
+SMARTAPI_BASE_URL = "https://apiconnect.angelone.in"
+TIMEFRAME_TO_SMARTAPI = {
+    "1m": "ONE_MINUTE",
+    "3m": "THREE_MINUTE",
+    "5m": "FIVE_MINUTE",
+    "15m": "FIFTEEN_MINUTE",
+    "30m": "THIRTY_MINUTE",
+    "60m": "ONE_HOUR",
+    "1D": "ONE_DAY",
+}
+
+
+class AngelOneAdapter(BrokerAdapter):
+    """Production Angel One SmartAPI REST adapter with strict rate limits and error classification."""
+
+    adapter_name = "angel_one"
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+        self._jwt_token: str | None = None
+        self._refresh_token: str | None = None
+        self._feed_token: str | None = None
+
+        self._hist_limiter = AsyncTokenBucketLimiter(rate_per_second=3.0, capacity=3)
+        self._quote_limiter = AsyncTokenBucketLimiter(rate_per_second=9.0, capacity=9)
+        self._order_limiter = AsyncTokenBucketLimiter(rate_per_second=8.0, capacity=8)
+
+    def _headers(self) -> dict[str, str]:
+        if not self.settings.angel_api_key:
+            raise BrokerError("Angel One API key is not configured", code="BROKER_NOT_CONFIGURED")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-UserType": "USER",
+            "X-SourceID": "WEB",
+            "X-ClientLocalIP": self.settings.angel_static_ip or "127.0.0.1",
+            "X-ClientPublicIP": self.settings.angel_static_ip or "127.0.0.1",
+            "X-MACAddress": "00:00:00:00:00:00",
+            "X-PrivateKey": self.settings.angel_api_key,
+        }
+        if self._jwt_token:
+            headers["Authorization"] = f"Bearer {self._jwt_token}"
+        return headers
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        limiter: AsyncTokenBucketLimiter,
+        json_body: dict[str, Any] | None = None,
+        retry_safe: bool = True,
+    ) -> dict[str, Any]:
+        last_exc: Exception | None = None
+        attempts = 3 if retry_safe else 1
+        for attempt in range(attempts):
+            await limiter.acquire()
+            try:
+                async with httpx.AsyncClient(base_url=SMARTAPI_BASE_URL, timeout=15.0) as client:
+                    response = await client.request(method, path, headers=self._headers(), json=json_body)
+                if response.status_code == 429 and retry_safe and attempt < attempts - 1:
+                    await asyncio.sleep(0.5 * (2**attempt))
+                    continue
+                payload = response.json()
+                if not isinstance(payload, dict):
+                    raise BrokerError("Unexpected SmartAPI non-object response")
+                if not payload.get("status", False):
+                    err_code = str(payload.get("errorcode", "SMARTAPI_ERROR"))
+                    err_msg = str(payload.get("message", "SmartAPI request failed"))
+                    raise BrokerError(f"SmartAPI {err_code}: {err_msg}", code=err_code)
+                return payload
+            except BrokerError:
+                raise
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
+                if retry_safe and attempt < attempts - 1:
+                    await asyncio.sleep(0.5 * (2**attempt))
+                    continue
+                raise BrokerError(f"SmartAPI transport failure: {type(exc).__name__}") from exc
+        raise BrokerError(f"SmartAPI request exhausted retries: {last_exc}")
+
+    async def authenticate(self) -> bool:
+        if not all(
+            [
+                self.settings.angel_api_key,
+                self.settings.angel_client_id,
+                self.settings.angel_password,
+                self.settings.angel_totp_secret,
+            ]
+        ):
+            raise BrokerError("Angel One credentials incomplete", code="BROKER_CREDS_MISSING")
+
+        totp_code = pyotp.TOTP(self.settings.angel_totp_secret).now()
+        payload = await self._request(
+            "POST",
+            "/rest/auth/angelbroking/user/v1/loginByPassword",
+            limiter=self._quote_limiter,
+            json_body={
+                "clientcode": self.settings.angel_client_id,
+                "password": self.settings.angel_password,
+                "totp": totp_code,
+            },
+            retry_safe=False,
+        )
+        data = payload.get("data") or {}
+        self._jwt_token = data.get("jwtToken")
+        self._refresh_token = data.get("refreshToken")
+        self._feed_token = data.get("feedToken")
+        return bool(self._jwt_token)
+
+    async def refresh_session(self) -> bool:
+        if not self._refresh_token:
+            return await self.authenticate()
+        payload = await self._request(
+            "POST",
+            "/rest/auth/angelbroking/jwt/v1/generateTokens",
+            limiter=self._quote_limiter,
+            json_body={"refreshToken": self._refresh_token},
+            retry_safe=False,
+        )
+        data = payload.get("data") or {}
+        self._jwt_token = data.get("jwtToken")
+        self._refresh_token = data.get("refreshToken", self._refresh_token)
+        self._feed_token = data.get("feedToken", self._feed_token)
+        return bool(self._jwt_token)
+
+    async def get_profile(self) -> dict[str, Any]:
+        payload = await self._request(
+            "GET",
+            "/rest/secure/angelbroking/user/v1/getProfile",
+            limiter=self._quote_limiter,
+        )
+        return dict(payload.get("data") or {})
+
+    async def get_instruments(self) -> list[InstrumentSpec]:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            res = await client.get(self.settings.angel_scrip_master_url)
+            res.raise_for_status()
+            records = res.json()
+        if not isinstance(records, list):
+            raise BrokerError("Scrip master did not return JSON array")
+        return parse_scrip_master_records(records)
+
+    async def get_quote(self, exchange: str, token: str, trading_symbol: str) -> BrokerQuote:
+        payload = await self._request(
+            "POST",
+            "/rest/secure/angelbroking/market/v1/quote/",
+            limiter=self._quote_limiter,
+            json_body={"mode": "FULL", "exchangeTokens": {exchange: [token]}},
+        )
+        fetched = (payload.get("data") or {}).get("fetched") or []
+        if not fetched:
+            raise BrokerError(f"Empty quote response for {exchange}:{token}")
+        q = fetched[0]
+        depth = q.get("depth") or {}
+        buy_levels = depth.get("buy") or []
+        sell_levels = depth.get("sell") or []
+        bid_p = Decimal(str(buy_levels[0]["price"])) if buy_levels else None
+        ask_p = Decimal(str(sell_levels[0]["price"])) if sell_levels else None
+        bid_q = int(buy_levels[0]["quantity"]) if buy_levels else None
+        ask_q = int(sell_levels[0]["quantity"]) if sell_levels else None
+
+        return BrokerQuote(
+            exchange=exchange,
+            token=token,
+            trading_symbol=trading_symbol,
+            ltp=Decimal(str(q.get("ltp", "0"))),
+            open_price=Decimal(str(q["open"])) if q.get("open") is not None else None,
+            high_price=Decimal(str(q["high"])) if q.get("high") is not None else None,
+            low_price=Decimal(str(q["low"])) if q.get("low") is not None else None,
+            prev_close=Decimal(str(q["close"])) if q.get("close") is not None else None,
+            bid_price=bid_p,
+            ask_price=ask_p,
+            bid_qty=bid_q,
+            ask_qty=ask_q,
+            volume=int(q.get("tradeVolume", 0) or 0),
+            open_interest=int(q["opnInterest"]) if q.get("opnInterest") is not None else None,
+            quote_ts_utc=utc_now(),
+            provenance=DataProvenance.LIVE,
+        )
+
+    async def get_historical_candles(
+        self,
+        exchange: str,
+        token: str,
+        timeframe: str,
+        from_dt_utc: datetime,
+        to_dt_utc: datetime,
+    ) -> list[BrokerCandle]:
+        interval = TIMEFRAME_TO_SMARTAPI.get(timeframe)
+        if not interval:
+            raise BrokerError(f"Unsupported SmartAPI candle timeframe: {timeframe}")
+
+        from_ist = to_utc(from_dt_utc).astimezone(IST).strftime("%Y-%m-%d %H:%M")
+        to_ist = to_utc(to_dt_utc).astimezone(IST).strftime("%Y-%m-%d %H:%M")
+        payload = await self._request(
+            "POST",
+            "/rest/secure/angelbroking/historical/v1/getCandleData",
+            limiter=self._hist_limiter,
+            json_body={
+                "exchange": exchange,
+                "symboltoken": token,
+                "interval": interval,
+                "fromdate": from_ist,
+                "todate": to_ist,
+            },
+        )
+        rows = payload.get("data") or []
+        candles: list[BrokerCandle] = []
+        for row in rows:
+            ts = datetime.fromisoformat(str(row[0])).astimezone(utc_now().tzinfo)
+            candles.append(
+                BrokerCandle(
+                    candle_ts_utc=ts,
+                    open_price=Decimal(str(row[1])),
+                    high_price=Decimal(str(row[2])),
+                    low_price=Decimal(str(row[3])),
+                    close_price=Decimal(str(row[4])),
+                    volume=int(row[5]),
+                    provenance=DataProvenance.LIVE,
+                )
+            )
+        return candles
+
+    async def subscribe_market_data(self, tokens: list[tuple[str, str]]) -> None:
+        logger.info("angel_one_subscribe_requested", count=len(tokens))
+
+    async def unsubscribe_market_data(self, tokens: list[tuple[str, str]]) -> None:
+        logger.info("angel_one_unsubscribe_requested", count=len(tokens))
+
+    async def get_funds(self) -> BrokerFunds:
+        payload = await self._request(
+            "GET",
+            "/rest/secure/angelbroking/user/v1/getRMS",
+            limiter=self._quote_limiter,
+        )
+        data = payload.get("data") or {}
+        avail = Decimal(str(data.get("availablecash", "0")))
+        net = Decimal(str(data.get("net", avail)))
+        util = Decimal(str(data.get("utiliseddebits", "0")))
+        col = Decimal(str(data.get("collateral", "0")))
+        return BrokerFunds(
+            available_cash_inr=avail,
+            collateral_inr=col,
+            utilized_margin_inr=util,
+            net_available_inr=net,
+            provenance=DataProvenance.LIVE,
+        )
+
+    async def get_margin(self, legs: list[MarginLegRequest]) -> MarginEstimate:
+        positions_body = [
+            {
+                "exchange": leg.exchange,
+                "qty": leg.quantity,
+                "price": float(leg.price),
+                "productType": leg.product_type,
+                "token": leg.token,
+                "tradeType": leg.side.upper(),
+            }
+            for leg in legs[:50]
+        ]
+        payload = await self._request(
+            "POST",
+            "/rest/secure/angelbroking/margin/v1/batch",
+            limiter=self._quote_limiter,
+            json_body={"positions": positions_body},
+        )
+        data = payload.get("data") or {}
+        comps = data.get("marginComponents") or {}
+        return MarginEstimate(
+            total_margin_inr=Decimal(str(data.get("totalMarginRequired", "0"))),
+            span_margin_inr=Decimal(str(comps.get("spanMargin", "0"))),
+            exposure_margin_inr=Decimal(str(comps.get("exposureMargin", "0"))),
+            is_estimated=False,
+            provenance=DataProvenance.LIVE,
+        )
+
+    async def get_option_greeks(self, underlying_name: str, expiry_date: date) -> list[BrokerOptionGreekItem]:
+        payload = await self._request(
+            "POST",
+            "/rest/secure/angelbroking/marketData/v1/optionGreek",
+            limiter=self._quote_limiter,
+            json_body={
+                "name": underlying_name.upper(),
+                "expirydate": expiry_date.strftime("%d%b%Y").upper(),
+            },
+        )
+        items: list[BrokerOptionGreekItem] = []
+        for row in payload.get("data") or []:
+            items.append(
+                BrokerOptionGreekItem(
+                    strike_price=Decimal(str(row.get("strikePrice", "0"))),
+                    option_type=str(row.get("optionType", "")),
+                    delta=Decimal(str(row["delta"])) if row.get("delta") is not None else None,
+                    gamma=Decimal(str(row["gamma"])) if row.get("gamma") is not None else None,
+                    theta=Decimal(str(row["theta"])) if row.get("theta") is not None else None,
+                    vega=Decimal(str(row["vega"])) if row.get("vega") is not None else None,
+                    implied_volatility=Decimal(str(row["impliedVolatility"]))
+                    if row.get("impliedVolatility") is not None
+                    else None,
+                    trade_volume=int(row["tradeVolume"]) if row.get("tradeVolume") is not None else None,
+                )
+            )
+        return items
+
+    async def estimate_charges(self, order: BrokerOrderRequest) -> BrokerChargeEstimate:
+        payload = await self._request(
+            "POST",
+            "/rest/secure/angelbroking/brokerage/v1/estimateCharges",
+            limiter=self._quote_limiter,
+            json_body={
+                "orders": [
+                    {
+                        "product_type": order.product_type,
+                        "transaction_type": order.side,
+                        "quantity": str(order.quantity),
+                        "price": str(order.price),
+                        "exchange": order.exchange,
+                        "symbol_name": order.trading_symbol,
+                        "token": order.symbol_token,
+                    }
+                ]
+            },
+        )
+        summary = (payload.get("data") or {}).get("summary") or {}
+        total = Decimal(str(summary.get("total_charges", "0")))
+        return BrokerChargeEstimate(
+            total_charges_inr=total,
+            brokerage_inr=Decimal(str(summary.get("trade_value", "0"))),
+            stt_inr=Decimal("0.00"),
+            exchange_txn_inr=Decimal("0.00"),
+            sebi_fee_inr=Decimal("0.00"),
+            stamp_duty_inr=Decimal("0.00"),
+            gst_inr=Decimal("0.00"),
+            is_estimated=False,
+        )
+
+    async def place_order(self, order: BrokerOrderRequest) -> BrokerOrderResult:
+        """Submit order ONCE. Never auto-retries on timeout/uncertain outcome."""
+        body = {
+            "variety": order.variety,
+            "tradingsymbol": order.trading_symbol,
+            "symboltoken": order.symbol_token,
+            "transactiontype": order.side,
+            "exchange": order.exchange,
+            "ordertype": order.order_type,
+            "producttype": order.product_type,
+            "duration": order.duration,
+            "price": str(order.price),
+            "triggerprice": str(order.trigger_price),
+            "quantity": str(order.quantity),
+            "ordertag": order.order_tag[:20],
+        }
+        try:
+            payload = await self._request(
+                "POST",
+                "/rest/secure/angelbroking/order/v1/placeOrder",
+                limiter=self._order_limiter,
+                json_body=body,
+                retry_safe=False,
+            )
+            data = payload.get("data") or {}
+            return BrokerOrderResult(
+                accepted=True,
+                uncertain=False,
+                broker_order_id=data.get("orderid"),
+                status="SUBMITTED",
+                message=str(payload.get("message", "Order submitted")),
+                raw_response=payload,
+            )
+        except BrokerError as exc:
+            uncertain = "transport failure" in exc.message.lower() or "timeout" in exc.message.lower()
+            return BrokerOrderResult(
+                accepted=False,
+                uncertain=uncertain,
+                broker_order_id=None,
+                status="UNCERTAIN" if uncertain else "REJECTED",
+                message=exc.message,
+            )
+
+    async def modify_order(self, broker_order_id: str, order: BrokerOrderRequest) -> BrokerOrderResult:
+        payload = await self._request(
+            "POST",
+            "/rest/secure/angelbroking/order/v1/modifyOrder",
+            limiter=self._order_limiter,
+            json_body={
+                "variety": order.variety,
+                "orderid": broker_order_id,
+                "ordertype": order.order_type,
+                "producttype": order.product_type,
+                "duration": order.duration,
+                "price": str(order.price),
+                "triggerprice": str(order.trigger_price),
+                "quantity": str(order.quantity),
+                "tradingsymbol": order.trading_symbol,
+                "symboltoken": order.symbol_token,
+                "exchange": order.exchange,
+            },
+            retry_safe=False,
+        )
+        return BrokerOrderResult(
+            accepted=True,
+            broker_order_id=broker_order_id,
+            status="MODIFIED",
+            raw_response=payload,
+        )
+
+    async def cancel_order(self, broker_order_id: str, variety: str = "NORMAL") -> BrokerOrderResult:
+        payload = await self._request(
+            "POST",
+            "/rest/secure/angelbroking/order/v1/cancelOrder",
+            limiter=self._order_limiter,
+            json_body={"variety": variety, "orderid": broker_order_id},
+            retry_safe=False,
+        )
+        return BrokerOrderResult(
+            accepted=True,
+            broker_order_id=broker_order_id,
+            status="CANCEL_REQUESTED",
+            raw_response=payload,
+        )
+
+    async def get_order_book(self) -> list[BrokerOrderStatusItem]:
+        payload = await self._request(
+            "GET",
+            "/rest/secure/angelbroking/order/v1/getOrderBook",
+            limiter=self._quote_limiter,
+        )
+        items: list[BrokerOrderStatusItem] = []
+        for row in payload.get("data") or []:
+            items.append(
+                BrokerOrderStatusItem(
+                    broker_order_id=str(row.get("orderid", "")),
+                    trading_symbol=str(row.get("tradingsymbol", "")),
+                    symbol_token=str(row.get("symboltoken", "")),
+                    side=str(row.get("transactiontype", "")),
+                    order_type=str(row.get("ordertype", "")),
+                    quantity=int(row.get("quantity", 0) or 0),
+                    filled_quantity=int(row.get("filledshares", 0) or 0),
+                    average_price=Decimal(str(row.get("averageprice", "0"))) if row.get("averageprice") else None,
+                    status=str(row.get("orderstatus", "UNKNOWN")).upper(),
+                    order_tag=row.get("ordertag"),
+                    updated_at_utc=utc_now(),
+                    raw_payload=row,
+                )
+            )
+        return items
+
+    async def get_order_status(self, broker_order_id: str) -> BrokerOrderStatusItem | None:
+        orders = await self.get_order_book()
+        return next((o for o in orders if o.broker_order_id == broker_order_id), None)
+
+    async def get_trade_book(self) -> list[BrokerTradeItem]:
+        payload = await self._request(
+            "GET",
+            "/rest/secure/angelbroking/order/v1/getTradeBook",
+            limiter=self._quote_limiter,
+        )
+        items: list[BrokerTradeItem] = []
+        for row in payload.get("data") or []:
+            items.append(
+                BrokerTradeItem(
+                    broker_trade_id=str(row.get("fillid", "")),
+                    broker_order_id=str(row.get("orderid", "")),
+                    trading_symbol=str(row.get("tradingsymbol", "")),
+                    side=str(row.get("transactiontype", "")),
+                    quantity=int(row.get("fillsize", 0) or 0),
+                    fill_price=Decimal(str(row.get("fillprice", "0"))),
+                    executed_at_utc=utc_now(),
+                )
+            )
+        return items
+
+    async def get_positions(self) -> list[BrokerPositionItem]:
+        payload = await self._request(
+            "GET",
+            "/rest/secure/angelbroking/order/v1/getPosition",
+            limiter=self._quote_limiter,
+        )
+        items: list[BrokerPositionItem] = []
+        for row in payload.get("data") or []:
+            items.append(
+                BrokerPositionItem(
+                    exchange=str(row.get("exchange", "NFO")),
+                    trading_symbol=str(row.get("tradingsymbol", "")),
+                    symbol_token=str(row.get("symboltoken", "")),
+                    product_type=str(row.get("producttype", "INTRADAY")),
+                    net_quantity=int(row.get("netqty", 0) or 0),
+                    buy_avg_price=Decimal(str(row.get("buyavgprice", "0"))),
+                    sell_avg_price=Decimal(str(row.get("sellavgprice", "0"))),
+                    ltp=Decimal(str(row.get("ltp", "0"))),
+                    realized_pnl_inr=Decimal(str(row.get("realised", "0"))),
+                    unrealized_pnl_inr=Decimal(str(row.get("unrealised", "0"))),
+                )
+            )
+        return items
