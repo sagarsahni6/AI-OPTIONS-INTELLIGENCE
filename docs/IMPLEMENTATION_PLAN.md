@@ -9,7 +9,7 @@
 | Phase 4 | Hosted NVIDIA NIM Client, Model Registry/Routing, Circuit Breaker, 9 Specialized Agents | Completed |
 | Phase 5 | Versioned Strategy Engine (Buying, Defined-Risk Selling, Scalping, Multi-Factor Scoring) | Completed |
 | Phase 6 | Deterministic Risk Management Engine (₹50,000 defaults, FLOOR sizing, 15-point check, Kill Switch) | Completed |
-| Phase 7 | Event-Driven Backtesting Engine (Bhavcopy/CSV loader, Indian cost model, Walk-Forward, Monte Carlo) | In Progress |
-| Phase 8 | Isolated Paper Trading Engine, Trade Journal, In-App Notifications | Pending |
+| Phase 7 | Event-Driven Backtesting Engine (Bhavcopy/CSV loader, Indian cost model, Walk-Forward, Monte Carlo) | Completed |
+| Phase 8 | Isolated Paper Trading Engine, Trade Journal, In-App Notifications | In Progress |
 | Phase 9 | Semi-Automated Live Approval Workflow, Order Reconciliation, Regulatory Compliance Gate | Pending |
 | Phase 10 | Production Hardening, Monitoring Dashboards, Security Audit, Full Documentation, E2E Verification | Pending |
