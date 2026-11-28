@@ -364,6 +364,7 @@ class AngelOneAdapter(BrokerAdapter):
                 "productType": leg.product_type,
                 "token": leg.token,
                 "tradeType": leg.side.upper(),
+                "orderType": "LIMIT" if leg.price > 0 else "MARKET",
             }
             for leg in legs[:50]
         ]
