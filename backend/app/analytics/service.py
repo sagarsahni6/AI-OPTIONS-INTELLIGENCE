@@ -1,0 +1,243 @@
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.brokers.base import BrokerAdapter
+from app.core.time_utils import utc_now
+from app.greeks.bsm import compute_option_greeks, time_to_expiry_years
+from app.indicators.engine import IndicatorBundle, calculate_indicators
+from app.market_data.ingestion.service import MarketDataService
+from app.models.analytics import (
+    IndicatorSnapshot,
+    LiquiditySnapshot,
+    RegimeSnapshot,
+    VolatilitySnapshot,
+)
+from app.option_chain.analyzer import enrich_option_chain, score_contract_liquidity
+from app.regimes.classifier import RegimeClassification, classify_market_regime
+from app.volatility.metrics import (
+    compute_expected_move,
+    compute_historical_volatility,
+    compute_iv_percentile_and_rank,
+    compute_parkinson_volatility,
+)
+
+
+class AnalyticsService:
+    """Facade combining market data ingestion with deterministic quantitative analytics."""
+
+    def __init__(self, broker: BrokerAdapter) -> None:
+        self.market_svc = MarketDataService(broker)
+
+    async def get_indicators(
+        self,
+        db: AsyncSession,
+        symbol: str,
+        timeframe: str = "5m",
+        limit: int = 120,
+    ) -> tuple[str, IndicatorBundle]:
+        inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=timeframe, limit=limit)
+        bundle = calculate_indicators(candles, timeframe=timeframe)
+        if bundle.latest_ts_utc is not None:
+            db.add(
+                IndicatorSnapshot(
+                    snapshot_ts=bundle.latest_ts_utc,
+                    instrument_id=inst.id,
+                    timeframe=timeframe,
+                    ema_9=bundle.ema_9,
+                    ema_20=bundle.ema_20,
+                    ema_50=bundle.ema_50,
+                    vwap=bundle.vwap,
+                    rsi_14=bundle.rsi_14,
+                    macd=bundle.macd,
+                    macd_signal=bundle.macd_signal,
+                    atr_14=bundle.atr_14,
+                    bb_upper=bundle.bb_upper,
+                    bb_middle=bundle.bb_middle,
+                    bb_lower=bundle.bb_lower,
+                    extra_indicators={
+                        "adx_14": str(bundle.adx_14) if bundle.adx_14 is not None else None,
+                        "breakout_signal": bundle.breakout_signal,
+                    },
+                )
+            )
+            await db.commit()
+        return inst.trading_symbol, bundle
+
+    async def get_enriched_option_chain(
+        self,
+        db: AsyncSession,
+        underlying: str,
+        expiry_date: date | None = None,
+    ) -> dict[str, Any]:
+        raw = await self.market_svc.get_option_chain_raw(db, underlying, expiry_date=expiry_date)
+        return enrich_option_chain(raw)
+
+    async def get_greeks(
+        self,
+        db: AsyncSession,
+        underlying: str,
+        expiry_date: date | None = None,
+        strike_price: Decimal | None = None,
+    ) -> dict[str, Any]:
+        chain = await self.get_enriched_option_chain(db, underlying, expiry_date=expiry_date)
+        rows = chain["strikes"]
+        if strike_price is not None:
+            rows = [r for r in rows if Decimal(r["strike_price"]) == strike_price]
+        return {
+            "underlying_name": chain["underlying_name"],
+            "expiry_date": chain["expiry_date"],
+            "spot_price": chain["spot_price"],
+            "atm_strike": chain["atm_strike"],
+            "pricing_model": "BSM_EUROPEAN",
+            "strikes": rows,
+        }
+
+    async def get_volatility(
+        self,
+        db: AsyncSession,
+        underlying: str,
+        expiry_date: date | None = None,
+    ) -> dict[str, Any]:
+        inst, candles = await self.market_svc.get_candles(db, underlying, timeframe="1D", limit=60)
+        hv_20 = compute_historical_volatility(candles, window=20)
+        parkinson_hv = compute_parkinson_volatility(candles, window=20)
+        chain = await self.get_enriched_option_chain(db, underlying, expiry_date=expiry_date)
+        atm_iv = Decimal(chain["atm_iv"]) if chain.get("atm_iv") is not None else None
+        exp_dt = date.fromisoformat(chain["expiry_date"])
+        t_years = time_to_expiry_years(exp_dt)
+        exp_pts, exp_pct = compute_expected_move(
+            spot_price=Decimal(chain["spot_price"]),
+            atm_iv_pct=atm_iv,
+            time_to_expiry_years=t_years,
+        )
+        ivp, ivr, iv_hist_status = compute_iv_percentile_and_rank(
+            float(atm_iv) if atm_iv is not None else 0.0,
+            [],
+        )
+
+        db.add(
+            VolatilitySnapshot(
+                instrument_id=inst.id,
+                snapshot_ts=utc_now(),
+                atm_iv=atm_iv,
+                iv_percentile=ivp,
+                hv_20=hv_20,
+                expected_move_points=exp_pts,
+                expected_move_pct=exp_pct,
+                payload={"iv_history_status": iv_hist_status},
+            )
+        )
+        await db.commit()
+
+        return {
+            "underlying_name": chain["underlying_name"],
+            "expiry_date": chain["expiry_date"],
+            "spot_price": chain["spot_price"],
+            "atm_iv_pct": str(atm_iv) if atm_iv is not None else None,
+            "hv_20_pct": str(hv_20) if hv_20 is not None else None,
+            "parkinson_hv_pct": str(parkinson_hv) if parkinson_hv is not None else None,
+            "iv_percentile": str(ivp) if ivp is not None else None,
+            "iv_rank": str(ivr) if ivr is not None else None,
+            "iv_history_status": iv_hist_status,
+            "expected_move_points": str(exp_pts) if exp_pts is not None else None,
+            "expected_move_pct": str(exp_pct) if exp_pct is not None else None,
+            "provenance": chain["provenance"],
+        }
+
+    async def get_market_regime(
+        self,
+        db: AsyncSession,
+        symbol: str,
+        timeframe: str = "5m",
+    ) -> tuple[RegimeClassification, IndicatorBundle]:
+        inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=timeframe, limit=100)
+        indicators = calculate_indicators(candles, timeframe=timeframe)
+        hv_20 = compute_historical_volatility(candles, window=20)
+        regime = classify_market_regime(indicators, hv_20_pct=hv_20)
+        db.add(
+            RegimeSnapshot(
+                instrument_id=inst.id,
+                snapshot_ts=utc_now(),
+                timeframe=timeframe,
+                regime=regime.regime,
+                bias=regime.bias,
+                trend_strength=regime.trend_strength,
+                volatility_regime=regime.volatility_regime,
+                evidence={
+                    "supporting": regime.supporting_evidence,
+                    "invalidating": regime.invalidating_conditions,
+                },
+            )
+        )
+        await db.commit()
+        return regime, indicators
+
+    async def get_liquidity(self, db: AsyncSession, symbol: str) -> dict[str, Any]:
+        inst = await self.market_svc.get_instrument(db, symbol)
+        quote = await self.market_svc.get_quote_for_symbol(db, inst.trading_symbol)
+        bid = Decimal(str(quote["bid_price"])) if quote.get("bid_price") is not None else None
+        ask = Decimal(str(quote["ask_price"])) if quote.get("ask_price") is not None else None
+        score, warnings = score_contract_liquidity(
+            bid_price=bid,
+            ask_price=ask,
+            volume=int(quote.get("volume") or 0),
+            open_interest=int(quote.get("open_interest") or 0),
+        )
+        is_liquid = score >= Decimal("50.0") and not any("CROSS" in w or "ZERO" in w for w in warnings)
+        db.add(
+            LiquiditySnapshot(
+                instrument_id=inst.id,
+                snapshot_ts=utc_now(),
+                spread_points=Decimal(str(quote["spread_points"])) if quote.get("spread_points") else None,
+                spread_pct=Decimal(str(quote["spread_pct"])) if quote.get("spread_pct") else None,
+                liquidity_score=score,
+                is_liquid=is_liquid,
+                metrics_payload={"warnings": warnings},
+            )
+        )
+        await db.commit()
+        return {
+            "trading_symbol": inst.trading_symbol,
+            "liquidity_score": str(score),
+            "is_liquid": is_liquid,
+            "spread_points": str(quote["spread_points"]) if quote.get("spread_points") is not None else None,
+            "spread_pct": str(quote["spread_pct"]) if quote.get("spread_pct") is not None else None,
+            "volume": quote.get("volume", 0),
+            "open_interest": quote.get("open_interest"),
+            "warnings": warnings,
+            "provenance": quote["provenance"],
+        }
+
+    @staticmethod
+    def calculate_single_contract_greeks(
+        *,
+        spot: Decimal,
+        strike: Decimal,
+        expiry_date: date,
+        option_type: str,
+        market_price: Decimal | None = None,
+    ) -> dict[str, Any]:
+        res = compute_option_greeks(
+            spot_price=spot,
+            strike_price=strike,
+            expiry_date=expiry_date,
+            option_type=option_type,
+            market_price=market_price,
+        )
+        return {
+            "theoretical_price": str(res.theoretical_price),
+            "delta": str(res.delta),
+            "gamma": str(res.gamma),
+            "theta_per_day": str(res.theta_per_day),
+            "vega_per_1pct": str(res.vega_per_1pct),
+            "rho_per_1pct": str(res.rho_per_1pct),
+            "implied_volatility": str(res.implied_volatility) if res.implied_volatility is not None else None,
+            "iv_status": res.iv_status,
+            "pricing_model": res.pricing_model,
+            "assumptions_note": res.assumptions_note,
+        }

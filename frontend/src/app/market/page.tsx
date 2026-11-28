@@ -2,7 +2,11 @@
 
 import React, { useEffect, useState } from "react";
 import { AppShell } from "@/components/common/AppShell";
-import { CandlestickChart, type CandlePoint } from "@/components/charts/CandlestickChart";
+import {
+  CandlestickChart,
+  type CandlePoint,
+  type OverlayLinePoint,
+} from "@/components/charts/CandlestickChart";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
 import type { DataProvenance } from "@/types/trading";
@@ -14,14 +18,36 @@ interface IndexQuote {
   change: string;
   change_pct: string;
   provenance: DataProvenance;
-  is_fresh: boolean;
 }
 
 interface CandleResponse {
-  trading_symbol: string;
-  underlying_name: string;
-  timeframe: string;
   candles: CandlePoint[];
+}
+
+interface IndicatorData {
+  ema_9: string | null;
+  ema_20: string | null;
+  ema_50: string | null;
+  vwap: string | null;
+  rsi_14: string | null;
+  macd: string | null;
+  atr_14: string | null;
+  adx_14: string | null;
+  support_levels: string[];
+  resistance_levels: string[];
+  breakout_signal: string;
+  series: {
+    ema9: OverlayLinePoint[];
+    ema20: OverlayLinePoint[];
+    vwap: OverlayLinePoint[];
+  };
+}
+
+interface RegimeData {
+  regime: string;
+  bias: string;
+  trend_strength: string;
+  volatility_regime: string;
 }
 
 const SYMBOLS = ["NIFTY", "BANKNIFTY", "FINNIFTY", "RELIANCE", "TCS"];
@@ -32,11 +58,13 @@ export default function MarketPage() {
   const [timeframe, setTimeframe] = useState("5m");
   const [indices, setIndices] = useState<IndexQuote[]>([]);
   const [candles, setCandles] = useState<CandlePoint[]>([]);
+  const [indicators, setIndicators] = useState<IndicatorData | null>(null);
+  const [regime, setRegime] = useState<RegimeData | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!getStoredAccessToken()) {
-      setError("Sign in on /login to stream market quotes and candles.");
+      setError("Sign in on /login to stream market quotes, candles, and indicators.");
       return;
     }
     apiRequest<IndexQuote[]>("/market/indices")
@@ -46,12 +74,18 @@ export default function MarketPage() {
 
   useEffect(() => {
     if (!getStoredAccessToken()) return;
-    apiRequest<CandleResponse>(`/market/candles?symbol=${symbol}&timeframe=${timeframe}&limit=100`)
-      .then((res) => {
-        setCandles(res.candles);
+    Promise.all([
+      apiRequest<CandleResponse>(`/market/candles?symbol=${symbol}&timeframe=${timeframe}&limit=100`),
+      apiRequest<IndicatorData>(`/analytics/indicators?symbol=${symbol}&timeframe=${timeframe}&limit=100`),
+      apiRequest<RegimeData>(`/analytics/market-regime?symbol=${symbol}&timeframe=${timeframe}`),
+    ])
+      .then(([cRes, iRes, rRes]) => {
+        setCandles(cRes.candles);
+        setIndicators(iRes);
+        setRegime(rRes);
         setError(null);
       })
-      .catch((e) => setError(e instanceof Error ? e.message : "Failed to load candles"));
+      .catch((e) => setError(e instanceof Error ? e.message : "Failed to load market analytics"));
   }, [symbol, timeframe]);
 
   const latestClose = candles.length > 0 ? candles[candles.length - 1].close_price : "--";
@@ -64,9 +98,14 @@ export default function MarketPage() {
             <div className="flex items-center gap-2">
               <h1 className="text-lg font-semibold text-white">Live Market &amp; Charts</h1>
               <ProvenanceBadge label="PAPER" />
+              {regime && (
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded border border-sky-500/40 bg-sky-500/15 text-sky-300">
+                  REGIME: {regime.regime} ({regime.bias})
+                </span>
+              )}
             </div>
             <p className="text-xs text-terminal-muted">
-              NIFTY, BANKNIFTY, FINNIFTY &amp; F&amp;O price action with multi-timeframe candles
+              Candlesticks, EMA 9/20/50, VWAP, RSI, MACD, ATR, Support/Resistance &amp; Regime
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -96,18 +135,12 @@ export default function MarketPage() {
                 className="cursor-pointer rounded-lg border border-terminal-border bg-terminal-panel p-3 hover:border-sky-500/50 transition-colors"
               >
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-mono font-semibold text-white">
-                    {idx.underlying_name}
-                  </span>
+                  <span className="text-xs font-mono font-semibold text-white">{idx.underlying_name}</span>
                   <ProvenanceBadge label={idx.provenance} />
                 </div>
                 <div className="mt-1 flex items-baseline justify-between font-mono tabular-nums">
                   <span className="text-lg font-semibold text-white">{idx.ltp}</span>
-                  <span
-                    className={`text-xs ${
-                      Number(idx.change) >= 0 ? "text-emerald-400" : "text-rose-400"
-                    }`}
-                  >
+                  <span className={`text-xs ${Number(idx.change) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
                     {Number(idx.change) >= 0 ? "+" : ""}
                     {idx.change} ({idx.change_pct}%)
                   </span>
@@ -127,8 +160,10 @@ export default function MarketPage() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-3 text-xs font-mono">
               <span className="text-white font-semibold">{symbol}</span>
-              <span className="text-terminal-muted">Last Close:</span>
-              <span className="text-sky-300 tabular-nums">{latestClose}</span>
+              <span className="text-sky-300 tabular-nums">Close: {latestClose}</span>
+              <span className="text-sky-400">EMA9: {indicators?.ema_9 ?? "-"}</span>
+              <span className="text-amber-400">EMA20: {indicators?.ema_20 ?? "-"}</span>
+              <span className="text-purple-400">VWAP: {indicators?.vwap ?? "-"}</span>
             </div>
             <div className="flex items-center gap-1">
               {TIMEFRAMES.map((tf) => (
@@ -137,9 +172,7 @@ export default function MarketPage() {
                   type="button"
                   onClick={() => setTimeframe(tf)}
                   className={`px-2 py-1 rounded text-[11px] font-mono ${
-                    timeframe === tf
-                      ? "bg-sky-600 text-white"
-                      : "bg-terminal-bg text-terminal-muted hover:text-white"
+                    timeframe === tf ? "bg-sky-600 text-white" : "bg-terminal-bg text-terminal-muted hover:text-white"
                   }`}
                 >
                   {tf}
@@ -148,7 +181,42 @@ export default function MarketPage() {
             </div>
           </div>
 
-          <CandlestickChart candles={candles} height={420} />
+          <CandlestickChart
+            candles={candles}
+            ema9={indicators?.series?.ema9 || []}
+            ema20={indicators?.series?.ema20 || []}
+            vwap={indicators?.series?.vwap || []}
+            height={400}
+          />
+
+          {indicators && (
+            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 pt-2 border-t border-terminal-border text-xs font-mono tabular-nums">
+              <div>
+                <span className="text-terminal-muted">RSI(14): </span>
+                <span className="text-white">{indicators.rsi_14 ?? "-"}</span>
+              </div>
+              <div>
+                <span className="text-terminal-muted">MACD: </span>
+                <span className="text-white">{indicators.macd ?? "-"}</span>
+              </div>
+              <div>
+                <span className="text-terminal-muted">ATR(14): </span>
+                <span className="text-white">{indicators.atr_14 ?? "-"}</span>
+              </div>
+              <div>
+                <span className="text-terminal-muted">ADX(14): </span>
+                <span className="text-white">{indicators.adx_14 ?? "-"}</span>
+              </div>
+              <div>
+                <span className="text-terminal-muted">S: </span>
+                <span className="text-emerald-300">{indicators.support_levels.slice(-2).join(", ") || "-"}</span>
+              </div>
+              <div>
+                <span className="text-terminal-muted">R: </span>
+                <span className="text-rose-300">{indicators.resistance_levels.slice(-2).join(", ") || "-"}</span>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </AppShell>

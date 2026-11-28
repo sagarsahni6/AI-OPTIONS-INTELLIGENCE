@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.analytics.service import AnalyticsService
 from app.audit.service import record_audit_log
 from app.auth.dependencies import get_current_user, require_roles
 from app.brokers.factory import get_broker_adapter
@@ -173,7 +174,9 @@ async def get_option_chain(
     underlying: str = Query(default="NIFTY"),
     expiry_date: date | None = Query(default=None),
 ) -> dict[str, Any]:
-    return await _service().get_option_chain_raw(db, underlying, expiry_date=expiry_date)
+    return await AnalyticsService(get_broker_adapter()).get_enriched_option_chain(
+        db, underlying, expiry_date=expiry_date
+    )
 
 
 @router.get("/options/contract")
