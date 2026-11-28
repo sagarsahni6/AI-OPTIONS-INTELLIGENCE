@@ -129,12 +129,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <span>AI OPTIONS INTELLIGENCE</span>
           </Link>
           <ModeBadge mode={mode} />
-          <ProvenanceBadge label={mode === "PAPER" ? "PAPER" : mode === "BACKTEST" ? "BACKTEST" : "DELAYED"} />
+          <ProvenanceBadge
+            label={
+              mode === "LIVE_APPROVAL_REQUIRED"
+                ? "LIVE"
+                : mode === "PAPER"
+                  ? "PAPER"
+                  : mode === "BACKTEST"
+                    ? "BACKTEST"
+                    : "DELAYED"
+            }
+          />
         </div>
 
         <div className="flex items-center gap-3 text-xs font-mono">
           <span className="hidden sm:inline text-terminal-muted tabular-nums">{istClock}</span>
-          <span className="hidden md:inline px-2 py-0.5 rounded bg-terminal-surface border border-terminal-border text-emerald-300">
+          <span
+            className={`hidden md:inline px-2 py-0.5 rounded border ${
+              health?.live_execution_enabled
+                ? "bg-amber-500/15 border-amber-500/40 text-amber-300"
+                : "bg-terminal-surface border-terminal-border text-emerald-300"
+            }`}
+          >
             LIVE EXEC: {health?.live_execution_enabled ? "ENABLED" : "LOCKED"}
           </span>
           <Link
