@@ -54,6 +54,8 @@ class RiskEvaluationInput:
     broker_healthy: bool = True
     compliance_gate_passed: bool = False
     event_risk_active: bool = False
+    is_equity_cash: bool = False
+    trading_style: str = "INTRADAY"
     proposal_id: uuid.UUID | None = None
     now_utc: datetime | None = None
 
@@ -95,11 +97,14 @@ class DeterministicRiskEngine:
                 risk_checks_rejected_total.labels(code).inc()
 
         # 1. Validate instrument
-        r01_ok = req.instrument_active and req.is_eligible_fno and req.lot_size > 0
+        r01_ok = req.instrument_active and (req.is_eligible_fno or req.is_equity_cash) and req.lot_size > 0
         record(
             "R01_INSTRUMENT_VALID",
             r01_ok,
-            f"active={req.instrument_active}, eligible={req.is_eligible_fno}, lot={req.lot_size}",
+            (
+                f"active={req.instrument_active}, eligible={req.is_eligible_fno}, "
+                f"equity={req.is_equity_cash}, lot={req.lot_size}"
+            ),
         )
 
         # 2. Validate expiry
@@ -129,6 +134,13 @@ class DeterministicRiskEngine:
         # 5. Validate entry price, stop-loss, and defined risk
         if req.is_multi_leg:
             price_ok = req.entry_price >= Decimal("0") and req.stop_loss_price > Decimal("0")
+        elif req.side.upper() == "SELL":
+            price_ok = (
+                req.entry_price > Decimal("0")
+                and req.stop_loss_price > req.entry_price
+                and req.target_price > Decimal("0")
+                and req.target_price < req.entry_price
+            )
         else:
             price_ok = (
                 req.entry_price > Decimal("0")
@@ -145,9 +157,29 @@ class DeterministicRiskEngine:
         )
 
         # 6 & 7. Calculate max loss & FLOOR position size
-        effective_risk_pct = min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct)
+        style_key = (req.trading_style or "INTRADAY").upper()
+        style_pct = {
+            "SCALPING": getattr(profile, "scalping_risk_pct", None),
+            "SWING": getattr(profile, "swing_risk_pct", None),
+            "INTRADAY": getattr(profile, "intraday_risk_pct", None),
+        }.get(style_key)
+        if style_pct is None or (style_pct == Decimal("0.50") and profile.risk_per_trade_pct != Decimal("0.50")):
+            style_pct = profile.risk_per_trade_pct
+        effective_risk_pct = min(style_pct, profile.max_risk_per_trade_pct)
         if req.is_multi_leg or req.max_loss_per_lot_override_inr is not None:
             per_lot_loss = req.max_loss_per_lot_override_inr or req.required_margin_per_lot_inr
+            sizing = calculate_multi_leg_size(
+                capital_inr=profile.capital_inr,
+                risk_pct=effective_risk_pct,
+                max_loss_per_lot_inr=per_lot_loss,
+                lot_size=req.lot_size,
+                freeze_quantity=req.freeze_quantity,
+            )
+        elif req.side.upper() == "SELL":
+            stop_dist = max(Decimal("0.00"), req.stop_loss_price - req.entry_price)
+            per_lot_loss = (stop_dist * Decimal(req.lot_size) + req.estimated_charges_per_lot_inr).quantize(
+                Decimal("0.01")
+            )
             sizing = calculate_multi_leg_size(
                 capital_inr=profile.capital_inr,
                 risk_pct=effective_risk_pct,

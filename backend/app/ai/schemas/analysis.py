@@ -58,7 +58,7 @@ class AIStrategyCandidate(BaseModel):
 
     strategy_code: str = Field(min_length=2, max_length=64)
     direction: AIBias
-    trading_style: str = Field(pattern=r"^(SCALPING|INTRADAY)$")
+    trading_style: str = Field(pattern=r"^(SCALPING|INTRADAY|SWING)$")
     rationale: str = Field(min_length=5, max_length=500)
     invalidation_rule: str = Field(min_length=5, max_length=300)
     ttl_seconds: int = Field(ge=15, le=14400)

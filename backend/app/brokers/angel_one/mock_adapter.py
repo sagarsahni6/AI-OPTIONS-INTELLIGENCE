@@ -102,6 +102,46 @@ class MockBrokerAdapter(BrokerAdapter):
                                 is_eligible_fno=True,
                             )
                         )
+
+        fut_label = exp1.strftime("%d%b%y").upper()
+        for name, _spot_tok, _atm, lot, _step, freeze in underlyings:
+            token_counter += 1
+            fut_type = "FUTIDX" if name in {"NIFTY", "BANKNIFTY", "FINNIFTY"} else "FUTSTK"
+            specs.append(
+                InstrumentSpec(
+                    exchange="NFO",
+                    token=str(token_counter),
+                    trading_symbol=f"{name}{fut_label}FUT",
+                    underlying_name=name,
+                    instrument_type=fut_type,
+                    expiry_date=exp1,
+                    lot_size=lot,
+                    tick_size=Decimal("0.05"),
+                    freeze_quantity=freeze,
+                    is_eligible_fno=True,
+                )
+            )
+
+        sector_specs = [
+            ("NIFTY_IT", "99926020"),
+            ("NIFTY_AUTO", "99926029"),
+            ("NIFTY_PHARMA", "99926023"),
+            ("NIFTY_METAL", "99926030"),
+            ("NIFTY_FMCG", "99926021"),
+        ]
+        for sec_name, sec_tok in sector_specs:
+            specs.append(
+                InstrumentSpec(
+                    exchange="NSE",
+                    token=sec_tok,
+                    trading_symbol=sec_name,
+                    underlying_name=sec_name,
+                    instrument_type="INDEX",
+                    lot_size=1,
+                    tick_size=Decimal("0.05"),
+                    is_eligible_fno=False,
+                )
+            )
         return specs
 
     def _spot_for_underlying(self, name: str) -> Decimal:
@@ -111,6 +151,11 @@ class MockBrokerAdapter(BrokerAdapter):
             "FINNIFTY": Decimal("23815.20"),
             "RELIANCE": Decimal("1312.50"),
             "TCS": Decimal("4155.00"),
+            "NIFTY_IT": Decimal("42950.00"),
+            "NIFTY_AUTO": Decimal("23640.00"),
+            "NIFTY_PHARMA": Decimal("22410.00"),
+            "NIFTY_METAL": Decimal("9180.00"),
+            "NIFTY_FMCG": Decimal("57420.00"),
         }
         return base.get(name, Decimal("1000.00"))
 
@@ -136,13 +181,19 @@ class MockBrokerAdapter(BrokerAdapter):
     async def get_quote(self, exchange: str, token: str, trading_symbol: str) -> BrokerQuote:
         now = utc_now()
         inst = next((i for i in self._instruments if i.token == token), None)
+        oi: int | None
         if inst is None:
             ltp = Decimal("150.00")
             oi = 125000
             vol = 45000
-        elif inst.instrument_type in {"INDEX", "EQ"}:
-            ltp = self._spot_for_underlying(inst.underlying_name)
-            oi = None
+        elif inst.instrument_type in {"INDEX", "EQ", "FUTIDX", "FUTSTK"}:
+            spot_base = self._spot_for_underlying(inst.underlying_name)
+            ltp = (
+                (spot_base * Decimal("1.002")).quantize(Decimal("0.05"))
+                if inst.instrument_type.startswith("FUT")
+                else spot_base
+            )
+            oi = 1_850_000 if inst.instrument_type.startswith("FUT") else None
             vol = 2_450_000
         else:
             spot = self._spot_for_underlying(inst.underlying_name)
@@ -159,6 +210,23 @@ class MockBrokerAdapter(BrokerAdapter):
         spread = Decimal("0.50") if ltp >= Decimal("50") else Decimal("0.15")
         bid = max(Decimal("0.05"), (ltp - spread / 2).quantize(Decimal("0.05")))
         ask = (ltp + spread / 2).quantize(Decimal("0.05"))
+        tick = inst.tick_size if inst else Decimal("0.05")
+        bid_levels = [
+            DepthLevel(
+                price=max(Decimal("0.05"), (bid - tick * Decimal(i * 2)).quantize(Decimal("0.05"))),
+                quantity=450 + i * 225,
+                orders=3 + i * 2,
+            )
+            for i in range(5)
+        ]
+        ask_levels = [
+            DepthLevel(
+                price=(ask + tick * Decimal(i * 2)).quantize(Decimal("0.05")),
+                quantity=525 + i * 180,
+                orders=4 + i * 2,
+            )
+            for i in range(5)
+        ]
 
         return BrokerQuote(
             exchange=exchange,
@@ -177,8 +245,8 @@ class MockBrokerAdapter(BrokerAdapter):
             open_interest=oi,
             quote_ts_utc=now,
             provenance=DataProvenance.PAPER,
-            bids=[DepthLevel(price=bid, quantity=450, orders=3)],
-            asks=[DepthLevel(price=ask, quantity=525, orders=4)],
+            bids=bid_levels,
+            asks=ask_levels,
         )
 
     async def get_historical_candles(
@@ -250,13 +318,19 @@ class MockBrokerAdapter(BrokerAdapter):
         )
 
     async def get_margin(self, legs: list[MarginLegRequest]) -> MarginEstimate:
+        has_buy = any(leg.side.upper() == "BUY" for leg in legs)
+        has_sell = any(leg.side.upper() == "SELL" for leg in legs)
+        hedged = has_buy and has_sell
         total = Decimal("0.00")
         for leg in legs:
+            notional = leg.price * Decimal(leg.quantity)
             if leg.side.upper() == "BUY":
-                total += leg.price * Decimal(leg.quantity)
+                total += notional
+            elif hedged:
+                # Hedged multi-leg spreads receive SPAN hedge margin reduction vs naked shorts
+                total += max(Decimal("5500.00"), notional * Decimal("1.25"))
             else:
-                # Conservative defined-risk spread / short leg placeholder estimate
-                total += max(Decimal("18000.00"), leg.price * Decimal(leg.quantity) * Decimal("3.5"))
+                total += max(Decimal("18000.00"), notional * Decimal("3.5"))
         return MarginEstimate(
             total_margin_inr=total.quantize(Decimal("0.01")),
             span_margin_inr=(total * Decimal("0.70")).quantize(Decimal("0.01")),

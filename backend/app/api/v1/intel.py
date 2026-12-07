@@ -1,0 +1,254 @@
+from __future__ import annotations
+
+import uuid
+from datetime import date
+from decimal import Decimal
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import desc, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.audit.service import record_audit_log
+from app.auth.dependencies import get_current_user, require_roles
+from app.brokers.factory import get_broker_adapter
+from app.core.config import UserRole
+from app.core.exceptions import NotFoundError
+from app.database.session import get_db_session
+from app.intel.market_pulse import get_market_pulse
+from app.intel.service import (
+    get_intel_context,
+    import_fii_dii_csv,
+    is_event_risk_active,
+    sync_nse_expiry_calendar,
+)
+from app.models.market_intel import FiiDiiSnapshot, MarketEventEntry
+from app.models.user import User
+
+router = APIRouter(prefix="/intel", tags=["Market Intelligence"])
+
+
+class UpsertFiiDiiRequest(BaseModel):
+    trade_date: date
+    fii_net_cash_inr: Decimal
+    dii_net_cash_inr: Decimal
+    fii_index_fut_net_inr: Decimal = Decimal("0.00")
+    fii_index_opt_net_inr: Decimal = Decimal("0.00")
+    notes: str | None = Field(default=None, max_length=500)
+
+
+class CreateMarketEventRequest(BaseModel):
+    title: str = Field(min_length=3, max_length=160)
+    category: str = Field(default="CUSTOM", max_length=32)
+    event_date: date
+    start_time_ist: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    end_time_ist: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    impact_level: str = Field(default="HIGH", pattern=r"^(HIGH|MEDIUM|LOW)$")
+    block_new_trades: bool = True
+    notes: str | None = Field(default=None, max_length=500)
+
+
+class FiiDiiCsvImportRequest(BaseModel):
+    csv_text: str = Field(min_length=15)
+
+
+@router.get("/market-pulse")
+async def get_live_market_pulse(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    return await get_market_pulse(db, get_broker_adapter())
+
+
+@router.post("/fii-dii/import-csv")
+async def import_fii_dii_from_csv(
+    payload: FiiDiiCsvImportRequest,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    return await import_fii_dii_csv(db, csv_text=payload.csv_text, user_id=current_user.id)
+
+
+@router.post("/events/sync-expiry-calendar")
+async def sync_expiry_calendar_events(
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    return await sync_nse_expiry_calendar(db, created_by_user_id=current_user.id)
+
+
+@router.get("/summary")
+async def get_market_intel_summary(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    return await get_intel_context(db)
+
+
+@router.get("/fii-dii")
+async def list_fii_dii_snapshots(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    limit: int = Query(default=15, ge=1, le=60),
+) -> list[dict[str, Any]]:
+    rows = (await db.scalars(select(FiiDiiSnapshot).order_by(desc(FiiDiiSnapshot.trade_date)).limit(limit))).all()
+    return [
+        {
+            "id": str(r.id),
+            "trade_date": r.trade_date.isoformat(),
+            "fii_net_cash_inr": str(r.fii_net_cash_inr),
+            "dii_net_cash_inr": str(r.dii_net_cash_inr),
+            "fii_index_fut_net_inr": str(r.fii_index_fut_net_inr),
+            "fii_index_opt_net_inr": str(r.fii_index_opt_net_inr),
+            "combined_net_inr": str((r.fii_net_cash_inr + r.dii_net_cash_inr).quantize(Decimal("0.01"))),
+            "net_bias": r.net_bias,
+            "notes": r.notes,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/fii-dii")
+async def upsert_fii_dii_snapshot(
+    payload: UpsertFiiDiiRequest,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    combined = payload.fii_net_cash_inr + payload.dii_net_cash_inr + payload.fii_index_fut_net_inr
+    bias = "BULLISH" if combined > Decimal("250.00") else ("BEARISH" if combined < Decimal("-250.00") else "NEUTRAL")
+
+    row = await db.scalar(select(FiiDiiSnapshot).where(FiiDiiSnapshot.trade_date == payload.trade_date))
+    if row is None:
+        row = FiiDiiSnapshot(
+            trade_date=payload.trade_date,
+            fii_net_cash_inr=payload.fii_net_cash_inr,
+            dii_net_cash_inr=payload.dii_net_cash_inr,
+            fii_index_fut_net_inr=payload.fii_index_fut_net_inr,
+            fii_index_opt_net_inr=payload.fii_index_opt_net_inr,
+            net_bias=bias,
+            notes=payload.notes,
+            updated_by_user_id=current_user.id,
+        )
+        db.add(row)
+    else:
+        row.fii_net_cash_inr = payload.fii_net_cash_inr
+        row.dii_net_cash_inr = payload.dii_net_cash_inr
+        row.fii_index_fut_net_inr = payload.fii_index_fut_net_inr
+        row.fii_index_opt_net_inr = payload.fii_index_opt_net_inr
+        row.net_bias = bias
+        row.notes = payload.notes
+        row.updated_by_user_id = current_user.id
+
+    await record_audit_log(
+        db,
+        action="FII_DII_UPDATED",
+        resource_type="fii_dii_snapshot",
+        actor_user_id=current_user.id,
+        details={"trade_date": payload.trade_date.isoformat(), "net_bias": bias},
+    )
+    await db.commit()
+    return {
+        "id": str(row.id),
+        "trade_date": row.trade_date.isoformat(),
+        "fii_net_cash_inr": str(row.fii_net_cash_inr),
+        "dii_net_cash_inr": str(row.dii_net_cash_inr),
+        "fii_index_fut_net_inr": str(row.fii_index_fut_net_inr),
+        "fii_index_opt_net_inr": str(row.fii_index_opt_net_inr),
+        "net_bias": row.net_bias,
+        "notes": row.notes,
+    }
+
+
+@router.get("/events")
+async def list_market_events(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    rows = (
+        await db.scalars(
+            select(MarketEventEntry)
+            .where(MarketEventEntry.is_active.is_(True))
+            .order_by(MarketEventEntry.event_date.asc(), MarketEventEntry.created_at.desc())
+            .limit(50)
+        )
+    ).all()
+    active_block, blocking = await is_event_risk_active(db)
+    return {
+        "event_risk_active": active_block,
+        "blocking_events": blocking,
+        "events": [
+            {
+                "id": str(r.id),
+                "title": r.title,
+                "category": r.category,
+                "event_date": r.event_date.isoformat(),
+                "start_time_ist": r.start_time_ist,
+                "end_time_ist": r.end_time_ist,
+                "impact_level": r.impact_level,
+                "block_new_trades": r.block_new_trades,
+                "notes": r.notes,
+            }
+            for r in rows
+        ],
+    }
+
+
+@router.post("/events")
+async def create_market_event(
+    payload: CreateMarketEventRequest,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    row = MarketEventEntry(
+        title=payload.title.strip(),
+        category=payload.category.strip().upper(),
+        event_date=payload.event_date,
+        start_time_ist=payload.start_time_ist,
+        end_time_ist=payload.end_time_ist,
+        impact_level=payload.impact_level.upper(),
+        block_new_trades=payload.block_new_trades,
+        notes=payload.notes,
+        created_by_user_id=current_user.id,
+        is_active=True,
+    )
+    db.add(row)
+    await db.flush()
+    await record_audit_log(
+        db,
+        action="MARKET_EVENT_CREATED",
+        resource_type="market_event_entry",
+        actor_user_id=current_user.id,
+        resource_id=str(row.id),
+        details={"title": row.title, "event_date": row.event_date.isoformat(), "block": row.block_new_trades},
+    )
+    await db.commit()
+    return {
+        "id": str(row.id),
+        "title": row.title,
+        "category": row.category,
+        "event_date": row.event_date.isoformat(),
+        "impact_level": row.impact_level,
+        "block_new_trades": row.block_new_trades,
+    }
+
+
+@router.delete("/events/{event_id}")
+async def deactivate_market_event(
+    event_id: uuid.UUID,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    row = await db.get(MarketEventEntry, event_id)
+    if row is None or not row.is_active:
+        raise NotFoundError("MarketEventEntry", str(event_id))
+    row.is_active = False
+    await record_audit_log(
+        db,
+        action="MARKET_EVENT_REMOVED",
+        resource_type="market_event_entry",
+        actor_user_id=current_user.id,
+        resource_id=str(row.id),
+    )
+    await db.commit()
+    return {"id": str(row.id), "is_active": False}

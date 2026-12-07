@@ -3,7 +3,10 @@
 import React, { useEffect, useState } from "react";
 import { FlaskConical } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
+import { PayoffChart, type PayoffLegInput } from "@/components/charts/PayoffChart";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
+import { NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
+import { useTerminal } from "@/components/common/TerminalProvider";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
 
 interface StrategyRow {
@@ -29,23 +32,118 @@ interface GeneratedCandidate {
   direction: string;
   quality_score: string;
   status: string;
+  capital_feasible?: boolean;
+  suggested_lots?: number;
+  sizing_note?: string;
+  veto_reasons?: string[];
   proposed_entry_price: string;
   stop_loss_price: string;
   target_price: string;
   max_loss_per_lot_inr: string;
+  max_profit_per_lot_inr?: string | null;
   estimated_margin_per_lot_inr: string;
   reward_to_risk: string;
   breakevens: string[];
+  prob_of_profit_pct?: string | null;
+  return_on_margin_pct?: string | null;
+  net_greeks?: Record<string, string>;
+  legs?: Array<
+    PayoffLegInput & {
+      trading_symbol: string;
+      lot_size: number;
+    }
+  >;
   score_breakdown: Record<string, unknown>;
 }
 
 export default function StrategyLabPage() {
+  const { activeProvenance } = useTerminal();
   const [strategies, setStrategies] = useState<StrategyRow[]>([]);
   const [underlying, setUnderlying] = useState("NIFTY");
   const [generated, setGenerated] = useState<GeneratedCandidate[]>([]);
   const [regime, setRegime] = useState<string>("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+
+  async function executePaperCandidate(c: GeneratedCandidate) {
+    setActionNotice(null);
+    if (!c.legs || c.legs.length === 0) return;
+    try {
+      if (c.legs.length > 1) {
+        const res = await apiRequest<{ basket_id: string; reserved_margin_inr: string }>("/paper/baskets", {
+          method: "POST",
+          body: JSON.stringify({
+            legs: c.legs.map((l) => ({ trading_symbol: l.trading_symbol, side: l.side })),
+            lots: 1,
+            strategy_code: c.strategy_code,
+          }),
+        });
+        setActionNotice(`Paper basket submitted (${c.strategy_code}, margin ₹${res.reserved_margin_inr}).`);
+      } else {
+        const leg = c.legs[0];
+        const res = await apiRequest<{ status: string; trading_symbol: string }>("/paper/orders", {
+          method: "POST",
+          body: JSON.stringify({
+            trading_symbol: leg.trading_symbol,
+            side: leg.side,
+            order_type: "MARKET",
+            lots: 1,
+            stop_loss_price: c.stop_loss_price,
+            target_price: c.target_price,
+            strategy_code: c.strategy_code,
+          }),
+        });
+        setActionNotice(`Paper order ${res.status} for ${res.trading_symbol}.`);
+      }
+    } catch (e) {
+      setActionNotice(e instanceof Error ? e.message : "Failed to submit paper strategy");
+    }
+  }
+
+  async function stageProposalCandidate(c: GeneratedCandidate) {
+    setActionNotice(null);
+    if (!c.legs || c.legs.length === 0) return;
+    try {
+      const firstLeg = c.legs[0];
+      const res = await apiRequest<{ id: string; trading_symbol: string }>("/approvals/proposals", {
+        method: "POST",
+        body: JSON.stringify({
+          trading_symbol: firstLeg.trading_symbol,
+          strategy_code: c.strategy_code,
+          side: firstLeg.side,
+          order_type: "LIMIT",
+          stop_loss_price: c.stop_loss_price,
+          target_price: c.target_price,
+          ttl_seconds: 120,
+          legs: c.legs.length > 1 ? c.legs : undefined,
+          max_loss_per_lot_inr: c.legs.length > 1 ? c.max_loss_per_lot_inr : undefined,
+        }),
+      });
+      setActionNotice(`Proposal staged for ${res.trading_symbol} — review on /approvals.`);
+    } catch (e) {
+      setActionNotice(e instanceof Error ? e.message : "Failed to stage proposal");
+    }
+  }
+
+  async function runQuickBacktest(strategyCode: string) {
+    setActionNotice(null);
+    try {
+      const res = await apiRequest<{
+        id: string;
+        strategy_code: string;
+        metrics: { total_trades: number; net_pnl_inr: string; win_rate_pct: string };
+      }>(`/strategies/${strategyCode}/backtest`, {
+        method: "POST",
+        body: JSON.stringify({ underlying_name: underlying }),
+      });
+      setActionNotice(
+        `Backtested ${res.strategy_code} on ${underlying}: ${res.metrics.total_trades} trades, Net ₹${res.metrics.net_pnl_inr}, Win ${res.metrics.win_rate_pct}% (saved to /backtesting).`
+      );
+    } catch (e) {
+      setActionNotice(e instanceof Error ? e.message : "Backtest execution failed");
+    }
+  }
 
   useEffect(() => {
     if (!getStoredAccessToken()) {
@@ -80,111 +178,220 @@ export default function StrategyLabPage() {
   return (
     <AppShell>
       <div className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-terminal-border pb-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-lg font-semibold text-white">Strategy Lab</h1>
-              <ProvenanceBadge label="PAPER" />
+        <PageHeader
+          title="Strategy Lab"
+          subtitle="Versioned buying, scalping, and defined-risk credit strategies with transparent multi-factor scoring"
+          badge={<ProvenanceBadge label={activeProvenance} />}
+          actions={
+            <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+              <select
+                aria-label="Select underlying"
+                value={underlying}
+                onChange={(e) => setUnderlying(e.target.value)}
+                className="terminal-input"
+              >
+                {["NIFTY", "BANKNIFTY", "FINNIFTY"].map((u) => (
+                  <option key={u} value={u}>
+                    {u}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={handleGenerate}
+                disabled={loading}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-sky-700 hover:bg-sky-800 disabled:opacity-60 text-white font-sans font-semibold shadow-panel transition-colors"
+              >
+                <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{loading ? "Generating..." : "Evaluate & Score Candidates"}</span>
+              </button>
             </div>
-            <p className="text-xs text-terminal-muted">
-              Versioned buying, scalping, and defined-risk credit strategies with transparent multi-factor scoring
-            </p>
-          </div>
-          <div className="flex items-center gap-2 text-xs font-mono">
-            <select
-              value={underlying}
-              onChange={(e) => setUnderlying(e.target.value)}
-              className="rounded border border-terminal-border bg-terminal-panel px-2.5 py-1.5 text-white"
-            >
-              {["NIFTY", "BANKNIFTY", "FINNIFTY"].map((u) => (
-                <option key={u} value={u}>
-                  {u}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={handleGenerate}
-              disabled={loading}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white font-sans font-medium"
-            >
-              <FlaskConical className="w-3.5 h-3.5" />
-              <span>{loading ? "Generating..." : "Evaluate & Score Candidates"}</span>
-            </button>
-          </div>
-        </div>
+          }
+        />
 
-        {error && (
-          <div className="rounded border border-amber-500/40 bg-amber-500/10 text-amber-200 px-3 py-2 text-xs">
-            {error}
-          </div>
-        )}
+        {error && <NoticeBanner message={error} tone="warning" />}
+        {actionNotice && <NoticeBanner message={actionNotice} tone="info" />}
 
         {generated.length > 0 && (
-          <div className="space-y-2">
-            <div className="text-xs font-mono text-sky-300">
+          <div className="space-y-2.5">
+            <div className="text-xs font-mono font-semibold text-sky-800">
               Evaluated Regime: {regime} ({generated.length} strategies matched)
             </div>
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
               {generated.map((c) => (
-                <div
-                  key={c.candidate_id}
-                  className="rounded-lg border border-terminal-border bg-terminal-panel p-4 space-y-2"
-                >
-                  <div className="flex items-center justify-between">
+                <div key={c.candidate_id} className="terminal-card p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
                     <div>
-                      <div className="text-sm font-semibold text-white">{c.strategy_name}</div>
+                      <div className="text-sm font-semibold text-terminal-text">
+                        {c.strategy_name}
+                      </div>
                       <div className="text-[11px] font-mono text-terminal-muted">
                         {c.strategy_code} v{c.strategy_version} · {c.trading_style} · {c.direction}
                       </div>
                     </div>
                     <div className="text-right font-mono">
-                      <div className="text-sm font-bold text-sky-300">{c.quality_score}/100</div>
-                      <div className="text-[10px] text-emerald-300">{c.status}</div>
+                      <div className="text-sm font-bold text-sky-700">{c.quality_score}/100</div>
+                      <div
+                        className={`text-[10px] font-semibold ${
+                          c.status === "CANDIDATE" ? "text-emerald-700" : "text-amber-700"
+                        }`}
+                      >
+                        {c.status}
+                        {typeof c.capital_feasible === "boolean"
+                          ? c.capital_feasible
+                            ? ` · ${c.suggested_lots ?? 1}L FIT`
+                            : " · BUDGET CAP"
+                          : ""}
+                      </div>
                     </div>
                   </div>
-                  <div className="grid grid-cols-3 gap-2 text-[11px] font-mono tabular-nums pt-1">
-                    <div>Entry: {c.proposed_entry_price}</div>
-                    <div>SL: {c.stop_loss_price}</div>
-                    <div>Target: {c.target_price}</div>
+                  <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                    {c.score_breakdown?.quant_edge_pts !== undefined && (
+                      <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200">
+                        Quant Edge: {String(c.score_breakdown.quant_edge_pts)}/20
+                      </span>
+                    )}
+                    {Boolean(c.score_breakdown?.gex_regime) && (
+                      <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                        GEX: {String(c.score_breakdown.gex_regime)}
+                      </span>
+                    )}
+                    {c.score_breakdown?.vrp_pct !== undefined && c.score_breakdown?.vrp_pct !== null && (
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+                        VRP: {String(c.score_breakdown.vrp_pct)}%
+                      </span>
+                    )}
+                    {Boolean(c.score_breakdown?.oi_flow_bias) && (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                        OI Flow: {String(c.score_breakdown.oi_flow_bias)}
+                      </span>
+                    )}
+                  </div>
+                  {((c.veto_reasons && c.veto_reasons.length > 0) ||
+                    (Array.isArray(c.score_breakdown?.veto_reasons) &&
+                      (c.score_breakdown.veto_reasons as string[]).length > 0)) && (
+                    <div className="rounded border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-mono text-amber-900">
+                      Veto:{" "}
+                      {(
+                        c.veto_reasons ||
+                        (c.score_breakdown.veto_reasons as string[])
+                      ).join(" · ")}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-3 gap-2 text-[11px] font-mono tabular-nums pt-2 border-t border-terminal-border text-terminal-secondary">
+                    <div>
+                      <span className="text-terminal-muted">Entry: </span>
+                      <span className="text-terminal-text font-semibold">
+                        {c.proposed_entry_price}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-terminal-muted">SL: </span>
+                      <span className="text-rose-700 font-semibold">{c.stop_loss_price}</span>
+                    </div>
+                    <div>
+                      <span className="text-terminal-muted">Target: </span>
+                      <span className="text-emerald-700 font-semibold">{c.target_price}</span>
+                    </div>
                     <div>Max Loss/Lot: ₹{c.max_loss_per_lot_inr}</div>
                     <div>Margin/Lot: ₹{c.estimated_margin_per_lot_inr}</div>
                     <div>R:R: {c.reward_to_risk}</div>
+                    {c.prob_of_profit_pct && <div>POP: {c.prob_of_profit_pct}%</div>}
+                    {c.return_on_margin_pct && <div>ROM: {c.return_on_margin_pct}%</div>}
+                    {c.net_greeks && (
+                      <div>
+                        Δ {c.net_greeks.net_delta} · Θ {c.net_greeks.net_theta_per_day}
+                      </div>
+                    )}
                   </div>
+                  {c.legs && c.legs.length > 0 && (
+                    <>
+                      <PayoffChart legs={c.legs} breakevens={c.breakevens} height={115} />
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => executePaperCandidate(c)}
+                          className="px-2.5 py-1 rounded bg-sky-700 hover:bg-sky-800 text-white text-[11px] font-semibold"
+                        >
+                          Paper Trade {c.legs.length > 1 ? "Basket" : "Order"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => stageProposalCandidate(c)}
+                          className="px-2.5 py-1 rounded border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface text-terminal-text text-[11px] font-semibold"
+                        >
+                          Stage Approval Proposal
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
               ))}
             </div>
           </div>
         )}
 
-        <div className="rounded-lg border border-terminal-border bg-terminal-panel overflow-x-auto">
-          <div className="px-4 py-2.5 border-b border-terminal-border text-xs font-mono uppercase tracking-wider text-terminal-muted">
+        <div className="terminal-card overflow-x-auto">
+          <div className="px-4 py-2.5 border-b border-terminal-border text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted bg-terminal-bg/60">
             Versioned Strategy Registry ({strategies.length})
           </div>
           <table className="w-full text-left text-xs font-mono">
-            <thead className="bg-terminal-bg/60 text-terminal-muted border-b border-terminal-border">
+            <thead className="terminal-table-head">
               <tr>
-                <th className="px-3 py-2">Code</th>
-                <th className="px-3 py-2">Category</th>
-                <th className="px-3 py-2">Style</th>
-                <th className="px-3 py-2">Defined Risk</th>
-                <th className="px-3 py-2">Regimes</th>
-                <th className="px-3 py-2">Max Hold</th>
+                <th className="px-3 py-2.5">Code</th>
+                <th className="px-3 py-2.5">Category</th>
+                <th className="px-3 py-2.5">Style</th>
+                <th className="px-3 py-2.5">Defined Risk</th>
+                <th className="px-3 py-2.5">Regimes</th>
+                <th className="px-3 py-2.5">Max Hold</th>
+                <th className="px-3 py-2.5">Action</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-terminal-border/60">
-              {strategies.map((s) => (
-                <tr key={s.id} className="hover:bg-terminal-surface/50">
-                  <td className="px-3 py-2 text-white">
-                    {s.strategy_code} <span className="text-terminal-muted">v{s.active_version}</span>
+            <tbody className="divide-y divide-terminal-border">
+              {strategies.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-3 py-8 text-center text-terminal-muted font-sans">
+                    No strategies loaded.
                   </td>
-                  <td className="px-3 py-2 text-sky-300">{s.category}</td>
-                  <td className="px-3 py-2">{s.trading_style}</td>
-                  <td className="px-3 py-2 text-emerald-300">{s.is_defined_risk ? "YES" : "NO"}</td>
-                  <td className="px-3 py-2 text-terminal-muted">{s.eligible_regimes.join(", ")}</td>
-                  <td className="px-3 py-2">{s.max_holding_minutes}m</td>
                 </tr>
-              ))}
+              ) : (
+                strategies.map((s) => (
+                  <tr key={s.id} className="hover:bg-terminal-surface/60 transition-colors">
+                    <td className="px-3 py-2 font-semibold text-terminal-text">
+                      {s.strategy_code}{" "}
+                      <span className="text-terminal-muted font-normal">v{s.active_version}</span>
+                    </td>
+                    <td className="px-3 py-2 text-sky-700 font-medium">{s.category}</td>
+                    <td className="px-3 py-2 text-terminal-secondary">{s.trading_style}</td>
+                    <td className="px-3 py-2">
+                      <span
+                        className={`inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                          s.is_defined_risk
+                            ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                            : "bg-rose-50 border-rose-200 text-rose-800"
+                        }`}
+                      >
+                        {s.is_defined_risk ? "YES" : "NO"}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 text-terminal-muted">
+                      {s.eligible_regimes.join(", ")}
+                    </td>
+                    <td className="px-3 py-2 text-terminal-secondary">
+                      {s.max_holding_minutes}m
+                    </td>
+                    <td className="px-3 py-2">
+                      <button
+                        type="button"
+                        onClick={() => runQuickBacktest(s.strategy_code)}
+                        className="px-2 py-0.5 rounded border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface text-sky-700 text-[11px] font-sans font-semibold"
+                      >
+                        Run Backtest
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>

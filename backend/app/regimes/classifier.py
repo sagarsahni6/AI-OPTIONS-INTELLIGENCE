@@ -20,8 +20,11 @@ def classify_market_regime(
     indicators: IndicatorBundle,
     *,
     hv_20_pct: Decimal | None = None,
+    higher_tf_indicators: IndicatorBundle | None = None,
+    atm_iv_pct: Decimal | None = None,
+    dte_days: int | None = None,
 ) -> RegimeClassification:
-    """Classify market regime deterministically from price/EMA/VWAP/ADX/ATR structure."""
+    """Classify market regime deterministically from price/EMA/VWAP/ADX/ATR + optional MTF confluence."""
     if (
         indicators.candle_count < 20
         or indicators.latest_close is None
@@ -89,6 +92,21 @@ def classify_market_regime(
         bearish_score += 15
         evidence.append(f"RSI(14) bearish at {rsi}")
 
+    if indicators.supertrend_direction == "BULLISH":
+        bullish_score += 10
+        evidence.append(f"Supertrend bullish above {indicators.supertrend}")
+    elif indicators.supertrend_direction == "BEARISH":
+        bearish_score += 10
+        evidence.append(f"Supertrend bearish below {indicators.supertrend}")
+
+    orb_status = indicators.orb.get("status")
+    if orb_status == "ORB_BULLISH":
+        bullish_score += 10
+        evidence.append(f"ORB breakout above {indicators.orb.get('orb_high')}")
+    elif orb_status == "ORB_BEARISH":
+        bearish_score += 10
+        evidence.append(f"ORB breakdown below {indicators.orb.get('orb_low')}")
+
     if adx >= Decimal("22"):
         evidence.append(f"ADX(14) confirms directional momentum ({adx})")
         if bullish_score > bearish_score:
@@ -97,6 +115,42 @@ def classify_market_regime(
             bearish_score += 20
     else:
         evidence.append(f"ADX(14) indicates weak/rangebound momentum ({adx})")
+
+    # Multi-timeframe confluence check (e.g., 15m/60m higher timeframe alignment)
+    if (
+        higher_tf_indicators is not None
+        and higher_tf_indicators.candle_count >= 20
+        and higher_tf_indicators.ema_9 is not None
+        and higher_tf_indicators.ema_20 is not None
+        and higher_tf_indicators.latest_close is not None
+    ):
+        htf_bull = higher_tf_indicators.ema_9 > higher_tf_indicators.ema_20 and (
+            higher_tf_indicators.vwap is None or higher_tf_indicators.latest_close >= higher_tf_indicators.vwap
+        )
+        htf_bear = higher_tf_indicators.ema_9 < higher_tf_indicators.ema_20 and (
+            higher_tf_indicators.vwap is None or higher_tf_indicators.latest_close <= higher_tf_indicators.vwap
+        )
+        if htf_bull:
+            if bullish_score > bearish_score:
+                bullish_score += 15
+                evidence.append(f"MTF confluence aligned BULLISH ({higher_tf_indicators.timeframe})")
+            elif bearish_score > bullish_score:
+                bearish_score = max(0, bearish_score - 15)
+                invalidations.append(f"Counter-trend vs bullish {higher_tf_indicators.timeframe} structure")
+        elif htf_bear:
+            if bearish_score > bullish_score:
+                bearish_score += 15
+                evidence.append(f"MTF confluence aligned BEARISH ({higher_tf_indicators.timeframe})")
+            elif bullish_score > bearish_score:
+                bullish_score = max(0, bullish_score - 15)
+                invalidations.append(f"Counter-trend vs bearish {higher_tf_indicators.timeframe} structure")
+
+    if atm_iv_pct is not None and hv_20_pct is not None:
+        spread = atm_iv_pct - hv_20_pct
+        evidence.append(f"IV-HV spread at {spread:+.2f}% (IV={atm_iv_pct}%, HV20={hv_20_pct}%)")
+
+    if dte_days == 0:
+        invalidations.append("0-DTE expiry session: heightened gamma & pinning risk")
 
     net_strength = Decimal(str(max(bullish_score, bearish_score)))
 

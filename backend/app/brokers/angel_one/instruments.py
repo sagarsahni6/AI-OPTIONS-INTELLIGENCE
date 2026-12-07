@@ -7,6 +7,16 @@ from typing import Any
 from app.brokers.base import InstrumentSpec
 
 SUPPORTED_INDICES = {"NIFTY", "BANKNIFTY", "FINNIFTY"}
+SECTOR_INDICES = {
+    "NIFTY_IT",
+    "NIFTY_PHARMA",
+    "NIFTY_AUTO",
+    "NIFTY_METAL",
+    "NIFTY_FMCG",
+    "NIFTY_ENERGY",
+    "NIFTY_PSU_BANK",
+    "INDIA_VIX",
+}
 
 INDEX_ALIAS_MAP: dict[str, str] = {
     "NIFTY 50": "NIFTY",
@@ -15,6 +25,14 @@ INDEX_ALIAS_MAP: dict[str, str] = {
     "FINNIFTY": "FINNIFTY",
     "BANKNIFTY": "BANKNIFTY",
     "NIFTY": "NIFTY",
+    "NIFTY IT": "NIFTY_IT",
+    "NIFTY PHARMA": "NIFTY_PHARMA",
+    "NIFTY AUTO": "NIFTY_AUTO",
+    "NIFTY METAL": "NIFTY_METAL",
+    "NIFTY FMCG": "NIFTY_FMCG",
+    "NIFTY ENERGY": "NIFTY_ENERGY",
+    "NIFTY PSU BANK": "NIFTY_PSU_BANK",
+    "INDIA VIX": "INDIA_VIX",
 }
 
 # Configurable exchange freeze limits (units, updated dynamically when provided by master/settings)
@@ -78,7 +96,9 @@ def parse_scrip_master_records(
             and str(r.get("instrumenttype", "")).strip().upper() in {"OPTIDX", "OPTSTK", "FUTIDX", "FUTSTK"}
             and str(r.get("name", "")).strip()
         }
-        allowed_underlyings: set[str] | None = (discovered_fno | SUPPORTED_INDICES) if discovered_fno else None
+        allowed_underlyings: set[str] | None = (
+            (discovered_fno | SUPPORTED_INDICES | SECTOR_INDICES) if discovered_fno else None
+        )
     else:
         allowed_underlyings = eligible_underlyings
 
@@ -107,7 +127,7 @@ def parse_scrip_master_records(
         elif inst_type in {"OPTIDX", "OPTSTK", "FUTIDX", "FUTSTK"}:
             normalized_type = inst_type
         elif exchange == "NSE" and inst_type in {"AMXIDX", "INDEX"}:
-            if underlying_name not in SUPPORTED_INDICES:
+            if underlying_name not in (SUPPORTED_INDICES | SECTOR_INDICES):
                 continue
             normalized_type = "INDEX"
         else:
@@ -151,9 +171,15 @@ def parse_scrip_master_records(
                 lot_size=lot_size,
                 tick_size=tick_size,
                 freeze_quantity=freeze_qty,
-                is_eligible_fno=normalized_type in {"OPTIDX", "OPTSTK", "FUTIDX", "FUTSTK"}
-                or underlying_name in SUPPORTED_INDICES
-                or (allowed_underlyings is not None and underlying_name in allowed_underlyings),
+                is_eligible_fno=(
+                    normalized_type in {"OPTIDX", "OPTSTK", "FUTIDX", "FUTSTK"}
+                    or (
+                        normalized_type != "INDEX"
+                        and allowed_underlyings is not None
+                        and underlying_name in allowed_underlyings
+                    )
+                    or underlying_name in SUPPORTED_INDICES
+                ),
                 raw_spec={"source": "angel_one", "exch_seg": exchange, "token": token},
             )
         )

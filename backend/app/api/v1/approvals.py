@@ -29,6 +29,9 @@ class CreateProposalRequest(BaseModel):
     stop_loss_price: Decimal | None = None
     target_price: Decimal | None = None
     ttl_seconds: int = Field(default=90, ge=15, le=300)
+    legs: list[dict[str, Any]] | None = None
+    max_loss_per_lot_inr: Decimal | None = None
+    trailing_sl_pct: Decimal | None = Field(default=None, gt=Decimal("0"), le=Decimal("50"))
 
 
 class DecisionRequest(BaseModel):
@@ -65,6 +68,8 @@ def _serialize_proposal(p: TradeProposal) -> dict[str, Any]:
         "expires_at": p.expires_at.isoformat(),
         "binding_hash": p.binding_hash,
         "status": p.status,
+        "is_multi_leg": p.is_multi_leg,
+        "trailing_sl_pct": str(p.trailing_sl_pct) if p.trailing_sl_pct is not None else None,
     }
 
 
@@ -100,6 +105,9 @@ async def create_proposal_endpoint(
         stop_loss_price=payload.stop_loss_price,
         target_price=payload.target_price,
         ttl_seconds=payload.ttl_seconds,
+        legs_override=payload.legs,
+        max_loss_per_lot_override=payload.max_loss_per_lot_inr,
+        trailing_sl_pct=payload.trailing_sl_pct,
     )
     return _serialize_proposal(p)
 

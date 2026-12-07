@@ -1,10 +1,14 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import { Activity, RotateCcw } from "lucide-react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { Activity, Bot, ChevronDown, ChevronUp, Play, RotateCcw, Save, ShieldCheck } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
+import { NoticeBanner, PageHeader, pnlTone } from "@/components/common/TerminalUI";
+import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
+import { formatInr } from "@/lib/format";
 
 interface PaperAccount {
   initial_capital_inr: string;
@@ -12,6 +16,9 @@ interface PaperAccount {
   reserved_margin_inr: string;
   available_funds_inr: string;
   realized_pnl_inr: string;
+  unrealized_pnl_inr?: string;
+  net_pnl_inr?: string;
+  open_positions_count?: number;
   total_charges_inr: string;
 }
 
@@ -29,71 +36,260 @@ interface PaperOrderRow {
 
 interface PaperPositionRow {
   id: string;
+  basket_id?: string | null;
+  strategy_code?: string | null;
+  holding_mode?: string;
   trading_symbol: string;
   side: string;
   quantity: number;
+  initial_quantity?: number | null;
+  lot_size?: number;
+  partial_exit_taken?: boolean;
+  adjustment_count?: number;
   average_entry_price: string;
   current_price: string;
   stop_loss_price: string | null;
   target_price: string | null;
+  trailing_sl_pct?: string | null;
+  breakeven_triggered?: boolean;
   unrealized_pnl_inr: string;
   status: string;
 }
+
+interface AutoTradeActionItem {
+  instrument: string;
+  strategy_code: string;
+  source: string;
+  score_pct: number;
+  status: string;
+  reason: string;
+  ts_utc: string;
+  ts_ist: string;
+}
+
+type LotSizingMode = "FIXED_1_LOT" | "RISK_BUDGET" | "CONFIDENCE_SCALED";
+
+interface AutoTradeConfigPayload {
+  enabled: boolean;
+  min_confidence: number;
+  allow_ai_signals: boolean;
+  allow_strategy_signals: boolean;
+  holding_mode: "INTRADAY" | "SWING";
+  max_trades_per_scan: number;
+  require_ai_alignment: boolean;
+  min_reward_to_risk: number;
+  min_liquidity_score: number;
+  lot_sizing_mode: LotSizingMode;
+  max_lots_per_trade: number;
+  max_daily_auto_trades: number;
+  cooldown_minutes: number;
+  drawdown_pause_pct: number;
+  trailing_sl_pct: number;
+  auto_exit_on_time_stop: boolean;
+  auto_exit_on_ai_reversal: boolean;
+  avoid_opening_closing_window: boolean;
+  partial_scale_out_enabled?: boolean;
+  auto_roll_untested_wings?: boolean;
+  avoid_midday_chop_ist?: boolean;
+  max_correlated_positions?: number;
+  enable_vix_kelly_sizing?: boolean;
+  scan_watchlist: string[];
+}
+
+interface AutoTradeDiagnostics {
+  open_positions: number;
+  max_positions: number;
+  daily_auto_trades: number;
+  max_daily_auto_trades: number;
+  available_funds_inr: string;
+  reserved_margin_inr: string;
+  risk_budget_per_trade_inr: string;
+  drawdown_used_pct: number;
+  drawdown_pause_pct: number;
+  consecutive_losses: number;
+  active_cooldowns: Record<string, number>;
+  kill_switch_active: boolean;
+}
+
+interface AutoTradeStatus {
+  trading_mode: string;
+  live_execution_enabled: boolean;
+  broker_adapter: string;
+  paper_mode_active: boolean;
+  config: AutoTradeConfigPayload;
+  last_run_ist?: string | null;
+  last_summary?: string | null;
+  recent_actions: AutoTradeActionItem[];
+  diagnostics?: AutoTradeDiagnostics;
+}
+
+const OUTCOME_BADGE_STYLES: Record<string, string> = {
+  EXECUTED: "bg-emerald-50 border-emerald-200 text-emerald-800",
+  TIME_STOP_EXPIRED: "bg-sky-50 border-sky-200 text-sky-800",
+  AI_REVERSAL_EXIT: "bg-indigo-50 border-indigo-200 text-indigo-800",
+  PARTIAL_SCALE_OUT: "bg-emerald-50 border-emerald-200 text-emerald-800",
+  WING_ROLLED: "bg-sky-50 border-sky-200 text-sky-800",
+  SKIPPED_CORRELATION_CAP: "bg-amber-50 border-amber-200 text-amber-800",
+  SKIPPED_MIDDAY_CHOP: "bg-amber-50 border-amber-200 text-amber-800",
+  LIFECYCLE_EXIT: "bg-sky-50 border-sky-200 text-sky-800",
+  SKIPPED_AI_VETO: "bg-rose-50 border-rose-200 text-rose-800",
+  SKIPPED_BIAS_CONFLICT: "bg-rose-50 border-rose-200 text-rose-800",
+  SKIPPED_RISK: "bg-rose-50 border-rose-200 text-rose-800",
+  SKIPPED_DRAWDOWN_GUARD: "bg-rose-50 border-rose-200 text-rose-800",
+  SKIPPED_KILL_SWITCH: "bg-rose-50 border-rose-200 text-rose-800",
+};
 
 export default function PaperTradingPage() {
   const [account, setAccount] = useState<PaperAccount | null>(null);
   const [orders, setOrders] = useState<PaperOrderRow[]>([]);
   const [positions, setPositions] = useState<PaperPositionRow[]>([]);
+  const [autoStatus, setAutoStatus] = useState<AutoTradeStatus | null>(null);
+  const [autoEnabled, setAutoEnabled] = useState(false);
+  const [autoMinConf, setAutoMinConf] = useState("80");
+  const [autoAi, setAutoAi] = useState(true);
+  const [autoStrat, setAutoStrat] = useState(true);
+  const [autoHolding, setAutoHolding] = useState<"INTRADAY" | "SWING">("INTRADAY");
+  const [autoLotMode, setAutoLotMode] = useState<LotSizingMode>("CONFIDENCE_SCALED");
+  const [autoMaxLots, setAutoMaxLots] = useState("2");
+  const [autoMaxPerScan, setAutoMaxPerScan] = useState("2");
+  const [autoMaxDaily, setAutoMaxDaily] = useState("8");
+  const [autoMinRr, setAutoMinRr] = useState("1.2");
+  const [autoMinLiq, setAutoMinLiq] = useState("25");
+  const [autoTrailPct, setAutoTrailPct] = useState("15");
+  const [autoCooldownMin, setAutoCooldownMin] = useState("15");
+  const [autoDdPausePct, setAutoDdPausePct] = useState("60");
+  const [autoRequireAiAlign, setAutoRequireAiAlign] = useState(true);
+  const [autoTimeStop, setAutoTimeStop] = useState(true);
+  const [autoAiReversal, setAutoAiReversal] = useState(true);
+  const [autoSessionGuard, setAutoSessionGuard] = useState(true);
+  const [autoPartialScaleOut, setAutoPartialScaleOut] = useState(true);
+  const [autoRollWings, setAutoRollWings] = useState(false);
+  const [autoMiddayChop, setAutoMiddayChop] = useState(false);
+  const [autoVixKelly, setAutoVixKelly] = useState(true);
+  const [autoMaxCorr, setAutoMaxCorr] = useState("1");
+  const [autoWatchlistText, setAutoWatchlistText] = useState(
+    "NIFTY, BANKNIFTY, FINNIFTY, RELIANCE, TCS, HDFCBANK, INFY, ICICIBANK"
+  );
+  const [showAdvancedAuto, setShowAdvancedAuto] = useState(false);
+  const [autoBusy, setAutoBusy] = useState(false);
   const [symbol, setSymbol] = useState("");
+  const [holdingMode, setHoldingMode] = useState<"INTRADAY" | "SWING">("INTRADAY");
   const [stopLoss, setStopLoss] = useState("");
   const [target, setTarget] = useState("");
+  const [trailingSlPct, setTrailingSlPct] = useState("");
   const [ready, setReady] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [lastSyncedIst, setLastSyncedIst] = useState<string | null>(null);
+  const autoFormSyncedRef = useRef(false);
 
-  async function refresh() {
+  const syncAutoForm = useCallback((cfg: AutoTradeConfigPayload) => {
+    setAutoEnabled(cfg.enabled);
+    setAutoMinConf(String(cfg.min_confidence));
+    setAutoAi(cfg.allow_ai_signals);
+    setAutoStrat(cfg.allow_strategy_signals);
+    setAutoHolding(cfg.holding_mode);
+    setAutoLotMode(cfg.lot_sizing_mode || "CONFIDENCE_SCALED");
+    setAutoMaxLots(String(cfg.max_lots_per_trade ?? 2));
+    setAutoMaxPerScan(String(cfg.max_trades_per_scan ?? 2));
+    setAutoMaxDaily(String(cfg.max_daily_auto_trades ?? 8));
+    setAutoMinRr(String(cfg.min_reward_to_risk ?? 1.2));
+    setAutoMinLiq(String(cfg.min_liquidity_score ?? 25));
+    setAutoTrailPct(String(cfg.trailing_sl_pct ?? 15));
+    setAutoCooldownMin(String(cfg.cooldown_minutes ?? 15));
+    setAutoDdPausePct(String(cfg.drawdown_pause_pct ?? 60));
+    setAutoRequireAiAlign(cfg.require_ai_alignment ?? true);
+    setAutoTimeStop(cfg.auto_exit_on_time_stop ?? true);
+    setAutoAiReversal(cfg.auto_exit_on_ai_reversal ?? true);
+    setAutoSessionGuard(cfg.avoid_opening_closing_window ?? true);
+    setAutoPartialScaleOut(cfg.partial_scale_out_enabled ?? true);
+    setAutoRollWings(cfg.auto_roll_untested_wings ?? false);
+    setAutoMiddayChop(cfg.avoid_midday_chop_ist ?? false);
+    setAutoVixKelly(cfg.enable_vix_kelly_sizing ?? true);
+    setAutoMaxCorr(String(cfg.max_correlated_positions ?? 1));
+    if (Array.isArray(cfg.scan_watchlist) && cfg.scan_watchlist.length > 0) {
+      setAutoWatchlistText(cfg.scan_watchlist.join(", "));
+    }
+    autoFormSyncedRef.current = true;
+  }, []);
+
+  const refresh = useCallback(async (includeChain = false) => {
     if (!getStoredAccessToken()) {
       setNotice("Sign in on /login to simulate trades in the isolated Paper Trading engine.");
       return;
     }
     try {
-      const [acc, ords, poss, chain] = await Promise.all([
+      const [acc, ords, poss, autoSt, chain] = await Promise.all([
         apiRequest<PaperAccount>("/paper/account"),
         apiRequest<PaperOrderRow[]>("/paper/orders"),
         apiRequest<PaperPositionRow[]>("/paper/positions"),
-        apiRequest<{
-          strikes: Array<{
-            is_atm: boolean;
-            CE?: { trading_symbol: string; ltp: string; ask_price: string | null };
-          }>;
-        }>("/market/options/chain?underlying=NIFTY"),
+        apiRequest<AutoTradeStatus>("/paper/auto-trade/status"),
+        includeChain
+          ? apiRequest<{
+              strikes: Array<{
+                is_atm: boolean;
+                CE?: { trading_symbol: string; ltp: string; ask_price: string | null };
+              }>;
+            }>("/market/options/chain?underlying=NIFTY")
+          : Promise.resolve(null),
       ]);
       setAccount(acc);
       setOrders(ords);
       setPositions(poss);
-      const atm = chain.strikes.find((s) => s.is_atm);
+      setAutoStatus(autoSt);
+      setSyncError(null);
+      setLastSyncedIst(
+        new Date().toLocaleTimeString("en-IN", {
+          timeZone: "Asia/Kolkata",
+          hour12: false,
+        })
+      );
+      if (!autoFormSyncedRef.current) {
+        syncAutoForm(autoSt.config);
+      }
+      const atm = chain?.strikes.find((s) => s.is_atm);
       if (atm?.CE?.trading_symbol) {
-        setSymbol(atm.CE.trading_symbol);
+        setSymbol((prev) => prev || atm.CE!.trading_symbol);
         const entry = Number(atm.CE.ask_price || atm.CE.ltp);
         if (entry > 10) {
           const sl = Math.round((entry - 2.0) * 20) / 20;
           const tgt = Math.round((entry + 5.0) * 20) / 20;
-          setStopLoss(sl.toFixed(2));
-          setTarget(tgt.toFixed(2));
+          setStopLoss((prev) => prev || sl.toFixed(2));
+          setTarget((prev) => prev || tgt.toFixed(2));
         }
       }
       setReady(true);
     } catch (e) {
-      setNotice(e instanceof Error ? e.message : "Failed to load paper trading state");
+      setSyncError(e instanceof Error ? e.message : "Failed to load paper trading state");
     }
-  }
+  }, [syncAutoForm]);
+
+  useLiveStream(["positions:updates"], {
+    onMessage: useCallback(
+      (msg: LiveStreamMessage) => {
+        if (msg.channel === "positions:updates") {
+          void refresh(false);
+        }
+      },
+      [refresh]
+    ),
+  });
 
   useEffect(() => {
-    refresh();
-  }, []);
+    void refresh(true);
+    let ticks = 0;
+    const timer = window.setInterval(() => {
+      ticks += 1;
+      void refresh(ticks % 4 === 0);
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [refresh]);
 
   async function submitOrder(e: React.FormEvent) {
     e.preventDefault();
     setNotice(null);
+    setBusy(true);
     try {
       const res = await apiRequest<{ status: string; trading_symbol: string }>("/paper/orders", {
         method: "POST",
@@ -102,188 +298,925 @@ export default function PaperTradingPage() {
           side: "BUY",
           order_type: "MARKET",
           lots: 1,
+          holding_mode: holdingMode,
           stop_loss_price: stopLoss,
           target_price: target,
+          trailing_sl_pct: trailingSlPct ? trailingSlPct : null,
         }),
       });
-      setNotice(`Paper order ${res.status} for ${res.trading_symbol}.`);
+      setNotice(`Paper order ${res.status} (${holdingMode}) for ${res.trading_symbol}.`);
       await refresh();
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "Paper order blocked");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function exitBasket(basketId: string) {
+    setBusy(true);
+    try {
+      await apiRequest(`/paper/baskets/${basketId}/exit`, { method: "POST" });
+      await refresh();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Failed to exit basket");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runMonitorNow() {
+    setBusy(true);
+    try {
+      const res = await apiRequest<{ closed_count: number }>("/paper/monitor", { method: "POST" });
+      setNotice(`MTM / Trailing-SL check complete (${res.closed_count} position(s) closed).`);
+      await refresh();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Monitor check failed");
+    } finally {
+      setBusy(false);
     }
   }
 
   async function exitPos(id: string) {
-    await apiRequest(`/paper/positions/${id}/exit`, { method: "POST" });
-    await refresh();
+    setBusy(true);
+    try {
+      await apiRequest(`/paper/positions/${id}/exit`, { method: "POST" });
+      await refresh();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Failed to exit position");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function partialExitPos(id: string) {
+    setBusy(true);
+    try {
+      const res = await apiRequest<{ exited_quantity: number; net_pnl_inr: string }>(
+        `/paper/positions/${id}/partial-exit`,
+        { method: "POST", body: JSON.stringify({ fraction: "0.50" }) }
+      );
+      setNotice(`Scaled out ${res.exited_quantity} qty (Net ₹${res.net_pnl_inr}) & trailed runner to breakeven.`);
+      await refresh();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Partial scale-out failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rollBasketWing(basketId: string) {
+    setBusy(true);
+    try {
+      const res = await apiRequest<{ rolled_side: string; new_short_strike: string }>(
+        `/paper/baskets/${basketId}/roll-wing`,
+        { method: "POST", body: JSON.stringify({ shift_steps: 1 }) }
+      );
+      setNotice(`Rolled untested ${res.rolled_side} wing to strike ${res.new_short_strike}.`);
+      await refresh();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Wing roll failed");
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function resetAcc() {
-    await apiRequest("/paper/reset", { method: "POST" });
-    setNotice("Paper account reset to ₹50,000.00.");
-    await refresh();
+    setNotice(null);
+    setBusy(true);
+    try {
+      const res = await apiRequest<{ cash_balance_inr?: string }>("/paper/reset", {
+        method: "POST",
+      });
+      setNotice(`Paper account reset to ${formatInr(res.cash_balance_inr ?? 50000)}.`);
+      await refresh();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Failed to reset account");
+    } finally {
+      setBusy(false);
+    }
   }
+
+  async function saveAutoConfig(e: React.FormEvent) {
+    e.preventDefault();
+    setNotice(null);
+    setAutoBusy(true);
+    try {
+      const threshold = Math.max(50, Math.min(99, Number(autoMinConf) || 80));
+      const parsedWatchlist = autoWatchlistText
+        .split(",")
+        .map((s) => s.trim().toUpperCase())
+        .filter((s) => s.length > 0)
+        .slice(0, 12);
+      const res = await apiRequest<AutoTradeStatus>("/paper/auto-trade/config", {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: autoEnabled,
+          min_confidence: threshold,
+          allow_ai_signals: autoAi,
+          allow_strategy_signals: autoStrat,
+          holding_mode: autoHolding,
+          max_trades_per_scan: Math.max(1, Math.min(5, Number(autoMaxPerScan) || 2)),
+          require_ai_alignment: autoRequireAiAlign,
+          min_reward_to_risk: Math.max(0.5, Math.min(5, Number(autoMinRr) || 1.2)),
+          min_liquidity_score: Math.max(0, Math.min(95, Number(autoMinLiq) || 25)),
+          lot_sizing_mode: autoLotMode,
+          max_lots_per_trade: Math.max(1, Math.min(10, Number(autoMaxLots) || 2)),
+          max_daily_auto_trades: Math.max(1, Math.min(30, Number(autoMaxDaily) || 8)),
+          cooldown_minutes: Math.max(0, Math.min(120, Number(autoCooldownMin) || 0)),
+          drawdown_pause_pct: Math.max(10, Math.min(100, Number(autoDdPausePct) || 60)),
+          trailing_sl_pct: Math.max(3, Math.min(50, Number(autoTrailPct) || 15)),
+          auto_exit_on_time_stop: autoTimeStop,
+          auto_exit_on_ai_reversal: autoAiReversal,
+          avoid_opening_closing_window: autoSessionGuard,
+          partial_scale_out_enabled: autoPartialScaleOut,
+          auto_roll_untested_wings: autoRollWings,
+          avoid_midday_chop_ist: autoMiddayChop,
+          enable_vix_kelly_sizing: autoVixKelly,
+          max_correlated_positions: Math.max(1, Math.min(5, Number(autoMaxCorr) || 1)),
+          scan_watchlist: parsedWatchlist.length > 0 ? parsedWatchlist : undefined,
+        }),
+      });
+      setAutoStatus(res);
+      syncAutoForm(res.config);
+      setNotice(
+        res.config.enabled
+          ? `Paper Auto-Trade enabled (>${res.config.min_confidence}% · ${res.config.lot_sizing_mode} · R:R >= ${res.config.min_reward_to_risk}).`
+          : "Paper Auto-Trade paused."
+      );
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Failed to update auto-trade config");
+    } finally {
+      setAutoBusy(false);
+    }
+  }
+
+  async function runAutoTradeNow() {
+    setNotice(null);
+    setAutoBusy(true);
+    try {
+      const res = await apiRequest<
+        AutoTradeStatus & {
+          scan_summary?: { auto_traded_count?: number; scanned_instruments?: string[] };
+        }
+      >("/paper/auto-trade/run", {
+        method: "POST",
+        body: JSON.stringify({ force: true }),
+      });
+      setAutoStatus(res);
+      const count = res.scan_summary?.auto_traded_count ?? 0;
+      setNotice(
+        `Auto-trade scan complete (${count} new paper trade(s) placed${
+          res.last_summary ? ` · ${res.last_summary}` : ""
+        }).`
+      );
+      await refresh();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Auto-trade scan failed");
+    } finally {
+      setAutoBusy(false);
+    }
+  }
+
+  const openMtmSum = positions
+    .filter((p) => p.status === "OPEN")
+    .reduce((acc, p) => acc + (Number(p.unrealized_pnl_inr) || 0), 0);
+  const displayUnrealizedPnl = account?.unrealized_pnl_inr ?? openMtmSum.toFixed(2);
+  const displayNetPnl =
+    account?.net_pnl_inr ??
+    ((Number(account?.realized_pnl_inr) || 0) + (Number(displayUnrealizedPnl) || 0)).toFixed(2);
 
   return (
     <AppShell>
       <div className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-terminal-border pb-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-lg font-semibold text-white">Paper Trading Engine</h1>
-              <ProvenanceBadge label="PAPER" />
+        <PageHeader
+          title="Paper Trading Engine"
+          subtitle={`Isolated ${formatInr(account?.initial_capital_inr ?? 50000, 0)} simulated ledger with slippage, statutory Indian charges, and live risk enforcement`}
+          badge={<ProvenanceBadge label="PAPER" />}
+          actions={
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={runMonitorNow}
+                disabled={busy}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-sky-200 bg-sky-50 hover:bg-sky-100 disabled:opacity-50 text-xs font-medium text-sky-800 shadow-panel transition-colors"
+              >
+                <Activity className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Sync MTM &amp; Trailing SL</span>
+              </button>
+              <button
+                type="button"
+                onClick={resetAcc}
+                disabled={busy}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface disabled:opacity-50 text-xs font-medium text-terminal-secondary shadow-panel transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Reset Account</span>
+              </button>
             </div>
-            <p className="text-xs text-terminal-muted">
-              Isolated ₹50,000 simulated ledger with slippage, statutory Indian charges, and live risk enforcement
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={resetAcc}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-terminal-border bg-terminal-panel hover:bg-terminal-surface text-xs text-slate-200"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Reset Account</span>
-          </button>
-        </div>
+          }
+        />
 
-        {notice && (
-          <div className="rounded border border-sky-500/40 bg-sky-500/10 text-sky-200 px-3 py-2 text-xs">
-            {notice}
+        {syncError && <NoticeBanner message={syncError} tone="warning" />}
+        {notice && <NoticeBanner message={notice} tone="info" />}
+
+        {account && (
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 text-xs font-mono tabular-nums">
+            <div className="terminal-card p-3">
+              <div className="text-[11px] text-terminal-muted">CASH BALANCE</div>
+              <div className="text-terminal-text font-semibold mt-0.5">
+                {formatInr(account.cash_balance_inr)}
+              </div>
+            </div>
+            <div className="terminal-card p-3">
+              <div className="text-[11px] text-terminal-muted">AVAILABLE</div>
+              <div className="text-emerald-700 font-semibold mt-0.5">
+                {formatInr(account.available_funds_inr)}
+              </div>
+            </div>
+            <div className="terminal-card p-3">
+              <div className="text-[11px] text-terminal-muted">RESERVED MARGIN</div>
+              <div className="text-amber-700 font-semibold mt-0.5">
+                {formatInr(account.reserved_margin_inr)}
+              </div>
+            </div>
+            <div className="terminal-card p-3">
+              <div className="text-[11px] text-terminal-muted">UNREALIZED MTM</div>
+              <div className={`font-semibold mt-0.5 ${pnlTone(displayUnrealizedPnl)}`}>
+                {formatInr(displayUnrealizedPnl, 2, { signed: true })}
+              </div>
+            </div>
+            <div className="terminal-card p-3">
+              <div className="text-[11px] text-terminal-muted">REALIZED P&amp;L</div>
+              <div className={`font-semibold mt-0.5 ${pnlTone(account.realized_pnl_inr)}`}>
+                {formatInr(account.realized_pnl_inr, 2, { signed: true })}
+              </div>
+            </div>
+            <div className="terminal-card p-3">
+              <div className="text-[11px] text-terminal-muted">NET P&amp;L</div>
+              <div className={`font-semibold mt-0.5 ${pnlTone(displayNetPnl)}`}>
+                {formatInr(displayNetPnl, 2, { signed: true })}
+              </div>
+            </div>
+            <div className="terminal-card p-3">
+              <div className="text-[11px] text-terminal-muted">TOTAL CHARGES</div>
+              <div className="text-terminal-secondary font-semibold mt-0.5">
+                {formatInr(account.total_charges_inr)}
+              </div>
+            </div>
           </div>
         )}
 
-        {account && (
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono tabular-nums">
-            <div className="rounded border border-terminal-border bg-terminal-panel p-3">
-              <div className="text-terminal-muted">CASH BALANCE</div>
-              <div className="text-white font-semibold">₹{account.cash_balance_inr}</div>
+        {autoStatus && (
+          <div className="terminal-card p-4 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Bot className="w-4 h-4 text-sky-700" aria-hidden="true" />
+                <span className="font-semibold text-sm text-terminal-text">
+                  Autonomous Paper Signal Engine
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded border text-[10px] font-mono font-semibold ${
+                    !autoStatus.paper_mode_active
+                      ? "bg-amber-50 border-amber-200 text-amber-800"
+                      : autoStatus.config.enabled
+                        ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                        : "bg-slate-100 border-slate-300 text-slate-700"
+                  }`}
+                >
+                  {!autoStatus.paper_mode_active
+                    ? `MODE LOCKED (${autoStatus.trading_mode})`
+                    : autoStatus.config.enabled
+                      ? `ACTIVE (>${autoStatus.config.min_confidence}% · ${autoStatus.config.lot_sizing_mode})`
+                      : "PAUSED"}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {!autoStatus.paper_mode_active && (
+                  <Link
+                    href="/settings"
+                    className="text-[11px] font-semibold text-sky-700 hover:underline"
+                  >
+                    Switch to PAPER Mode →
+                  </Link>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedAuto((v) => !v)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-terminal-border bg-terminal-bg hover:bg-terminal-surface text-terminal-secondary font-medium transition-colors"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-sky-700" aria-hidden="true" />
+                  <span>Guardrails</span>
+                  {showAdvancedAuto ? (
+                    <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void runAutoTradeNow()}
+                  disabled={autoBusy || !autoStatus.paper_mode_active}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-semibold shadow-panel transition-colors"
+                >
+                  <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{autoBusy ? "Scanning Signals..." : "Scan & Auto-Trade Now"}</span>
+                </button>
+              </div>
             </div>
-            <div className="rounded border border-terminal-border bg-terminal-panel p-3">
-              <div className="text-terminal-muted">AVAILABLE</div>
-              <div className="text-emerald-300 font-semibold">₹{account.available_funds_inr}</div>
-            </div>
-            <div className="rounded border border-terminal-border bg-terminal-panel p-3">
-              <div className="text-terminal-muted">RESERVED MARGIN</div>
-              <div className="text-amber-300 font-semibold">₹{account.reserved_margin_inr}</div>
-            </div>
-            <div className="rounded border border-terminal-border bg-terminal-panel p-3">
-              <div className="text-terminal-muted">REALIZED P&amp;L</div>
-              <div className="text-sky-300 font-semibold">₹{account.realized_pnl_inr}</div>
-            </div>
-            <div className="rounded border border-terminal-border bg-terminal-panel p-3">
-              <div className="text-terminal-muted">TOTAL CHARGES</div>
-              <div className="text-slate-300 font-semibold">₹{account.total_charges_inr}</div>
-            </div>
+
+            {autoStatus.diagnostics && (
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 rounded-md border border-terminal-border bg-terminal-bg/60 px-3 py-2 text-[11px] font-mono tabular-nums">
+                <div>
+                  <span className="text-terminal-muted block font-sans text-[10px]">Open Slots</span>
+                  <span
+                    className={`font-semibold ${
+                      autoStatus.diagnostics.open_positions >= autoStatus.diagnostics.max_positions
+                        ? "text-amber-700"
+                        : "text-emerald-700"
+                    }`}
+                  >
+                    {autoStatus.diagnostics.open_positions}/{autoStatus.diagnostics.max_positions}
+                  </span>
+                  {autoStatus.diagnostics.open_positions >= autoStatus.diagnostics.max_positions && (
+                    <Link href="/risk" className="ml-1.5 text-[10px] font-sans text-sky-700 hover:underline">
+                      Raise
+                    </Link>
+                  )}
+                </div>
+                <div>
+                  <span className="text-terminal-muted block font-sans text-[10px]">Daily Auto Trades</span>
+                  <span className="font-semibold text-terminal-text">
+                    {autoStatus.diagnostics.daily_auto_trades}/{autoStatus.diagnostics.max_daily_auto_trades}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-terminal-muted block font-sans text-[10px]">Risk Budget / Trade</span>
+                  <span className="font-semibold text-terminal-text">
+                    {formatInr(autoStatus.diagnostics.risk_budget_per_trade_inr)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-terminal-muted block font-sans text-[10px]">Drawdown Pause</span>
+                  <span
+                    className={`font-semibold ${
+                      autoStatus.diagnostics.drawdown_used_pct >= autoStatus.diagnostics.drawdown_pause_pct
+                        ? "text-rose-700"
+                        : "text-terminal-text"
+                    }`}
+                  >
+                    {autoStatus.diagnostics.drawdown_used_pct.toFixed(1)}% /{" "}
+                    {autoStatus.diagnostics.drawdown_pause_pct.toFixed(0)}%
+                  </span>
+                </div>
+                <div>
+                  <span className="text-terminal-muted block font-sans text-[10px]">Cooldowns</span>
+                  <span className="font-semibold text-terminal-secondary truncate block">
+                    {Object.keys(autoStatus.diagnostics.active_cooldowns).length > 0
+                      ? Object.entries(autoStatus.diagnostics.active_cooldowns)
+                          .map(([sym, mins]) => `${sym} (${mins}m)`)
+                          .join(", ")
+                      : "None"}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <form
+              onSubmit={saveAutoConfig}
+              className="space-y-3 pt-2 border-t border-terminal-border"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-6 gap-2.5 items-end">
+                <label className="sm:col-span-2 flex items-center gap-2 text-terminal-secondary font-medium py-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoEnabled}
+                    onChange={(e) => setAutoEnabled(e.target.checked)}
+                  />
+                  <span>Auto-Trade Qualified CANDIDATE Signals</span>
+                </label>
+                <label className="space-y-1 font-mono">
+                  <span className="text-[11px] text-terminal-muted block font-sans">
+                    Min Confidence (%)
+                  </span>
+                  <input
+                    type="number"
+                    min={50}
+                    max={99}
+                    step="1"
+                    value={autoMinConf}
+                    onChange={(e) => setAutoMinConf(e.target.value)}
+                    className="terminal-input w-full tabular-nums"
+                  />
+                </label>
+                <label className="space-y-1 font-mono">
+                  <span className="text-[11px] text-terminal-muted block font-sans">
+                    Holding Style
+                  </span>
+                  <select
+                    aria-label="Auto-trade holding style"
+                    value={autoHolding}
+                    onChange={(e) => setAutoHolding(e.target.value as "INTRADAY" | "SWING")}
+                    className="terminal-input w-full"
+                  >
+                    <option value="INTRADAY">INTRADAY</option>
+                    <option value="SWING">SWING</option>
+                  </select>
+                </label>
+                <div className="flex flex-col gap-1 text-[11px] text-terminal-secondary py-1">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={autoAi}
+                      onChange={(e) => setAutoAi(e.target.checked)}
+                    />
+                    <span>AI Agents</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={autoStrat}
+                      onChange={(e) => setAutoStrat(e.target.checked)}
+                    />
+                    <span>Strategy Engine</span>
+                  </label>
+                </div>
+                <button
+                  type="submit"
+                  disabled={autoBusy}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface disabled:opacity-50 text-terminal-text font-semibold shadow-panel transition-colors"
+                >
+                  <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Save Auto Settings</span>
+                </button>
+              </div>
+
+              {showAdvancedAuto && (
+                <div className="rounded-md border border-terminal-border bg-terminal-bg/50 p-3 space-y-2.5">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5">
+                    <label className="space-y-1 sm:col-span-2">
+                      <span className="text-[11px] text-terminal-muted block">Lot Sizing Mode</span>
+                      <select
+                        aria-label="Lot sizing mode"
+                        value={autoLotMode}
+                        onChange={(e) => setAutoLotMode(e.target.value as LotSizingMode)}
+                        className="terminal-input w-full font-mono"
+                      >
+                        <option value="CONFIDENCE_SCALED">CONFIDENCE_SCALED</option>
+                        <option value="RISK_BUDGET">RISK_BUDGET</option>
+                        <option value="FIXED_1_LOT">FIXED_1_LOT</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1 font-mono">
+                      <span className="text-[11px] text-terminal-muted block font-sans">Max Lots</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10}
+                        value={autoMaxLots}
+                        onChange={(e) => setAutoMaxLots(e.target.value)}
+                        className="terminal-input w-full tabular-nums"
+                      />
+                    </label>
+                    <label className="space-y-1 font-mono">
+                      <span className="text-[11px] text-terminal-muted block font-sans">Trades/Scan</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={5}
+                        value={autoMaxPerScan}
+                        onChange={(e) => setAutoMaxPerScan(e.target.value)}
+                        className="terminal-input w-full tabular-nums"
+                      />
+                    </label>
+                    <label className="space-y-1 font-mono">
+                      <span className="text-[11px] text-terminal-muted block font-sans">Min R:R</span>
+                      <input
+                        type="number"
+                        min={0.5}
+                        max={5}
+                        step="0.1"
+                        value={autoMinRr}
+                        onChange={(e) => setAutoMinRr(e.target.value)}
+                        className="terminal-input w-full tabular-nums"
+                      />
+                    </label>
+                    <label className="space-y-1 font-mono">
+                      <span className="text-[11px] text-terminal-muted block font-sans">Min Liquidity</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={95}
+                        value={autoMinLiq}
+                        onChange={(e) => setAutoMinLiq(e.target.value)}
+                        className="terminal-input w-full tabular-nums"
+                      />
+                    </label>
+                    <label className="space-y-1 font-mono">
+                      <span className="text-[11px] text-terminal-muted block font-sans">Trail SL %</span>
+                      <input
+                        type="number"
+                        min={3}
+                        max={50}
+                        step="0.5"
+                        value={autoTrailPct}
+                        onChange={(e) => setAutoTrailPct(e.target.value)}
+                        className="terminal-input w-full tabular-nums"
+                      />
+                    </label>
+                    <label className="space-y-1 font-mono">
+                      <span className="text-[11px] text-terminal-muted block font-sans">Cooldown (m)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={120}
+                        value={autoCooldownMin}
+                        onChange={(e) => setAutoCooldownMin(e.target.value)}
+                        className="terminal-input w-full tabular-nums"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 items-end">
+                    <label className="space-y-1 font-mono">
+                      <span className="text-[11px] text-terminal-muted block font-sans">Daily Cap</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={30}
+                        value={autoMaxDaily}
+                        onChange={(e) => setAutoMaxDaily(e.target.value)}
+                        className="terminal-input w-full tabular-nums"
+                      />
+                    </label>
+                    <label className="space-y-1 font-mono">
+                      <span className="text-[11px] text-terminal-muted block font-sans">DD Pause %</span>
+                      <input
+                        type="number"
+                        min={10}
+                        max={100}
+                        value={autoDdPausePct}
+                        onChange={(e) => setAutoDdPausePct(e.target.value)}
+                        className="terminal-input w-full tabular-nums"
+                      />
+                    </label>
+                    <label className="sm:col-span-2 lg:col-span-4 space-y-1 font-mono">
+                      <span className="text-[11px] text-terminal-muted block font-sans">
+                        Auto-Scan Watchlist (comma-separated F&amp;O / EQ underlyings)
+                      </span>
+                      <input
+                        type="text"
+                        value={autoWatchlistText}
+                        onChange={(e) => setAutoWatchlistText(e.target.value)}
+                        className="terminal-input w-full uppercase"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex flex-wrap gap-4 pt-1 text-[11px] text-terminal-secondary">
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoRequireAiAlign}
+                        onChange={(e) => setAutoRequireAiAlign(e.target.checked)}
+                      />
+                      <span>Require AI Alignment / Veto</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoTimeStop}
+                        onChange={(e) => setAutoTimeStop(e.target.checked)}
+                      />
+                      <span>Auto-Exit Intraday Time-Stop</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoAiReversal}
+                        onChange={(e) => setAutoAiReversal(e.target.checked)}
+                      />
+                      <span>Auto-Exit on AI Reversal</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoSessionGuard}
+                        onChange={(e) => setAutoSessionGuard(e.target.checked)}
+                      />
+                      <span>Avoid Open/Close Spike Window</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoPartialScaleOut}
+                        onChange={(e) => setAutoPartialScaleOut(e.target.checked)}
+                      />
+                      <span>50% Scale-Out @ +1R</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoRollWings}
+                        onChange={(e) => setAutoRollWings(e.target.checked)}
+                      />
+                      <span>Auto-Roll Untested Wing</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoMiddayChop}
+                        onChange={(e) => setAutoMiddayChop(e.target.checked)}
+                      />
+                      <span>Skip Midday Chop (11:45-13:15)</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoVixKelly}
+                        onChange={(e) => setAutoVixKelly(e.target.checked)}
+                      />
+                      <span>VIX &amp; Quarter-Kelly Sizing</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 font-mono">
+                      <span>Max Correlated:</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={5}
+                        value={autoMaxCorr}
+                        onChange={(e) => setAutoMaxCorr(e.target.value)}
+                        className="terminal-input w-12 py-0.5 text-center"
+                      />
+                    </label>
+                  </div>
+                </div>
+              )}
+            </form>
+
+            {autoStatus.recent_actions.length > 0 && (
+              <div className="border-t border-terminal-border pt-2.5 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-terminal-muted">
+                  <span>RECENT AUTO-TRADE EVALUATIONS</span>
+                  {autoStatus.last_summary && <span>{autoStatus.last_summary}</span>}
+                </div>
+                <div className="overflow-x-auto rounded border border-terminal-border">
+                  <table className="w-full text-left text-[11px] font-mono tabular-nums">
+                    <thead className="terminal-table-head">
+                      <tr>
+                        <th className="px-2.5 py-1.5">Time IST</th>
+                        <th className="px-2.5 py-1.5">Setup</th>
+                        <th className="px-2.5 py-1.5">Source</th>
+                        <th className="px-2.5 py-1.5">Conf / Score</th>
+                        <th className="px-2.5 py-1.5">Outcome</th>
+                        <th className="px-2.5 py-1.5">Detail</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-terminal-border">
+                      {autoStatus.recent_actions.slice(0, 10).map((act, idx) => (
+                        <tr key={`${act.ts_utc}-${act.instrument}-${idx}`}>
+                          <td className="px-2.5 py-1.5 text-terminal-muted whitespace-nowrap">
+                            {act.ts_ist.slice(11, 19)}
+                          </td>
+                          <td className="px-2.5 py-1.5 font-semibold text-terminal-text">
+                            {act.instrument} · {act.strategy_code}
+                          </td>
+                          <td className="px-2.5 py-1.5 text-terminal-secondary">{act.source}</td>
+                          <td className="px-2.5 py-1.5 font-semibold text-sky-700">
+                            {act.score_pct > 0 ? `${act.score_pct.toFixed(1)}%` : "-"}
+                          </td>
+                          <td className="px-2.5 py-1.5">
+                            <span
+                              className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                                OUTCOME_BADGE_STYLES[act.status] ||
+                                "bg-amber-50 border-amber-200 text-amber-800"
+                              }`}
+                            >
+                              {act.status}
+                            </span>
+                          </td>
+                          <td className="px-2.5 py-1.5 font-sans text-terminal-secondary">
+                            {act.reason}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
         <form
           onSubmit={submitOrder}
-          className="rounded-lg border border-terminal-border bg-terminal-panel p-4 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end text-xs font-mono"
+          className="terminal-card p-4 grid grid-cols-1 sm:grid-cols-6 gap-3 items-end text-xs font-mono"
         >
-          <label className="space-y-1">
-            <span className="text-terminal-muted block">Option Contract</span>
+          <label className="space-y-1 sm:col-span-2">
+            <span className="text-terminal-muted font-medium block">Option / Equity / Future</span>
             <input
               type="text"
               value={symbol}
               onChange={(e) => setSymbol(e.target.value)}
-              className="w-full rounded border border-terminal-border bg-terminal-bg px-2.5 py-1.5 text-white"
+              className="terminal-input w-full"
             />
           </label>
           <label className="space-y-1">
-            <span className="text-terminal-muted block">Stop-Loss (₹)</span>
+            <span className="text-terminal-muted font-medium block">Holding Style</span>
+            <select
+              aria-label="Holding mode"
+              value={holdingMode}
+              onChange={(e) => setHoldingMode(e.target.value as "INTRADAY" | "SWING")}
+              className="terminal-input w-full"
+            >
+              <option value="INTRADAY">INTRADAY (MIS)</option>
+              <option value="SWING">SWING (NRML 1-5d)</option>
+            </select>
+          </label>
+          <label className="space-y-1">
+            <span className="text-terminal-muted font-medium block">Stop-Loss (₹)</span>
             <input
               type="text"
               value={stopLoss}
               onChange={(e) => setStopLoss(e.target.value)}
-              className="w-full rounded border border-terminal-border bg-terminal-bg px-2.5 py-1.5 text-white"
+              className="terminal-input w-full"
             />
           </label>
           <label className="space-y-1">
-            <span className="text-terminal-muted block">Target (₹)</span>
-            <input
-              type="text"
-              value={target}
-              onChange={(e) => setTarget(e.target.value)}
-              className="w-full rounded border border-terminal-border bg-terminal-bg px-2.5 py-1.5 text-white"
-            />
+            <span className="text-terminal-muted font-medium block">Target / Trail%</span>
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                aria-label="Target INR"
+                value={target}
+                onChange={(e) => setTarget(e.target.value)}
+                className="terminal-input w-1/2"
+              />
+              <input
+                type="text"
+                aria-label="Trail SL %"
+                value={trailingSlPct}
+                onChange={(e) => setTrailingSlPct(e.target.value)}
+                placeholder="Trail%"
+                className="terminal-input w-1/2"
+              />
+            </div>
           </label>
           <button
             type="submit"
-            disabled={!ready || !symbol}
-            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-sans font-medium"
+            disabled={!ready || !symbol || busy}
+            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white font-sans font-semibold shadow-panel transition-colors"
           >
-            <Activity className="w-3.5 h-3.5" />
+            <Activity className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Place 1-Lot Paper Buy</span>
           </button>
         </form>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="rounded-lg border border-terminal-border bg-terminal-panel overflow-x-auto">
-            <div className="px-4 py-2 border-b border-terminal-border text-xs font-mono uppercase text-terminal-muted">
-              Paper Positions
+          <div className="terminal-card overflow-x-auto">
+            <div className="px-4 py-2.5 border-b border-terminal-border flex items-center justify-between gap-2 text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted bg-terminal-bg/60">
+              <span>Paper Positions</span>
+              {lastSyncedIst && (
+                <span className="text-[10px] font-normal text-sky-700 normal-case">
+                  Live Sync · {lastSyncedIst} IST
+                </span>
+              )}
             </div>
             <table className="w-full text-left text-xs font-mono tabular-nums">
-              <thead className="bg-terminal-bg/60 text-terminal-muted border-b border-terminal-border">
+              <thead className="terminal-table-head">
                 <tr>
-                  <th className="px-3 py-2">Symbol</th>
-                  <th className="px-3 py-2">Qty</th>
-                  <th className="px-3 py-2">Entry</th>
-                  <th className="px-3 py-2">Status</th>
-                  <th className="px-3 py-2">Action</th>
+                  <th className="px-3 py-2.5">Symbol</th>
+                  <th className="px-3 py-2.5">Side / Qty</th>
+                  <th className="px-3 py-2.5">Entry / LTP / MTM</th>
+                  <th className="px-3 py-2.5">Status</th>
+                  <th className="px-3 py-2.5">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-terminal-border/60">
-                {positions.map((p) => (
-                  <tr key={p.id}>
-                    <td className="px-3 py-2 text-white">{p.trading_symbol}</td>
-                    <td className="px-3 py-2">{p.quantity}</td>
-                    <td className="px-3 py-2">₹{p.average_entry_price}</td>
-                    <td className="px-3 py-2 text-sky-300">{p.status}</td>
-                    <td className="px-3 py-2">
-                      {p.status === "OPEN" && (
-                        <button
-                          type="button"
-                          onClick={() => exitPos(p.id)}
-                          className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px]"
-                        >
-                          Exit
-                        </button>
-                      )}
+              <tbody className="divide-y divide-terminal-border">
+                {positions.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="px-3 py-6 text-center text-terminal-muted font-sans">
+                      No paper positions open.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  positions.map((p) => {
+                    const entryVal = Number(p.average_entry_price) * p.quantity;
+                    const mtmVal = Number(p.unrealized_pnl_inr) || 0;
+                    const mtmPct = entryVal > 0 ? (mtmVal / entryVal) * 100 : null;
+                    return (
+                      <tr key={p.id} className="hover:bg-terminal-surface/60 transition-colors">
+                        <td className="px-3 py-2 font-semibold text-terminal-text">
+                          <div>{p.trading_symbol}</div>
+                          {(p.basket_id || p.holding_mode) && (
+                            <div className="text-[10px] font-normal text-sky-700">
+                              {p.holding_mode || "INTRADAY"}
+                              {p.basket_id ? ` · Basket · ${p.strategy_code || "MULTI_LEG"}` : ""}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 text-terminal-secondary">
+                          {p.side} × {p.quantity}
+                        </td>
+                        <td className="px-3 py-2 text-terminal-secondary">
+                          <div>
+                            ₹{p.average_entry_price} · LTP ₹{p.current_price}
+                          </div>
+                          <div className={`text-[10px] font-semibold ${pnlTone(p.unrealized_pnl_inr)}`}>
+                            MTM {formatInr(p.unrealized_pnl_inr, 2, { signed: true })}
+                            {mtmPct !== null && p.status === "OPEN"
+                              ? ` (${mtmPct >= 0 ? "+" : ""}${mtmPct.toFixed(2)}%)`
+                              : ""}
+                          </div>
+                        </td>
+                      <td className="px-3 py-2 text-sky-700 font-semibold">
+                        {p.status}
+                        {p.breakeven_triggered && (
+                          <span className="ml-1 text-[10px] px-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            BE
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2">
+                        {p.status === "OPEN" && (
+                          <div className="flex flex-wrap gap-1">
+                            {!p.basket_id &&
+                              !p.partial_exit_taken &&
+                              p.quantity >= 2 * Math.max(1, p.lot_size ?? 1) && (
+                                <button
+                                  type="button"
+                                  onClick={() => partialExitPos(p.id)}
+                                  className="px-2 py-0.5 rounded bg-sky-700 hover:bg-sky-800 text-white text-[11px] font-sans font-medium"
+                                >
+                                  Scale 50%
+                                </button>
+                              )}
+                            {p.basket_id && (p.adjustment_count ?? 0) < 2 && (
+                              <button
+                                type="button"
+                                onClick={() => rollBasketWing(p.basket_id!)}
+                                className="px-2 py-0.5 rounded bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-sans font-medium"
+                              >
+                                Roll Wing
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => (p.basket_id ? exitBasket(p.basket_id) : exitPos(p.id))}
+                              className="px-2 py-0.5 rounded bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-sans font-medium"
+                            >
+                              {p.basket_id ? "Exit Basket" : "Exit"}
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                      </tr>
+                    );
+                  })
+                )}
               </tbody>
             </table>
           </div>
 
-          <div className="rounded-lg border border-terminal-border bg-terminal-panel overflow-x-auto">
-            <div className="px-4 py-2 border-b border-terminal-border text-xs font-mono uppercase text-terminal-muted">
+          <div className="terminal-card overflow-x-auto">
+            <div className="px-4 py-2.5 border-b border-terminal-border text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted bg-terminal-bg/60">
               Paper Orders
             </div>
             <table className="w-full text-left text-xs font-mono tabular-nums">
-              <thead className="bg-terminal-bg/60 text-terminal-muted border-b border-terminal-border">
+              <thead className="terminal-table-head">
                 <tr>
-                  <th className="px-3 py-2">Symbol</th>
-                  <th className="px-3 py-2">Side</th>
-                  <th className="px-3 py-2">Fill</th>
-                  <th className="px-3 py-2">Price</th>
-                  <th className="px-3 py-2">Status</th>
+                  <th className="px-3 py-2.5">Symbol</th>
+                  <th className="px-3 py-2.5">Side</th>
+                  <th className="px-3 py-2.5">Fill</th>
+                  <th className="px-3 py-2.5">Price</th>
+                  <th className="px-3 py-2.5">Status</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-terminal-border/60">
-                {orders.map((o) => (
-                  <tr key={o.id}>
-                    <td className="px-3 py-2 text-white">{o.trading_symbol}</td>
-                    <td className="px-3 py-2">{o.side}</td>
-                    <td className="px-3 py-2">
-                      {o.filled_quantity}/{o.quantity}
+              <tbody className="divide-y divide-terminal-border">
+                {orders.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="px-3 py-6 text-center text-terminal-muted font-sans">
+                      No paper orders placed.
                     </td>
-                    <td className="px-3 py-2">{o.average_fill_price ? `₹${o.average_fill_price}` : "-"}</td>
-                    <td className="px-3 py-2 text-emerald-300">{o.status}</td>
                   </tr>
-                ))}
+                ) : (
+                  orders.map((o) => (
+                    <tr key={o.id} className="hover:bg-terminal-surface/60 transition-colors">
+                      <td className="px-3 py-2 font-semibold text-terminal-text">
+                        {o.trading_symbol}
+                      </td>
+                      <td className="px-3 py-2 text-terminal-secondary">{o.side}</td>
+                      <td className="px-3 py-2 text-terminal-secondary">
+                        {o.filled_quantity}/{o.quantity}
+                      </td>
+                      <td className="px-3 py-2 text-terminal-secondary">
+                        {o.average_fill_price ? `₹${o.average_fill_price}` : "-"}
+                      </td>
+                      <td className="px-3 py-2 font-semibold text-emerald-700">{o.status}</td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>

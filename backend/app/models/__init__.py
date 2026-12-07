@@ -22,6 +22,7 @@ from app.models.backtest import (
     BacktestReport,
     BacktestRun,
     BacktestTrade,
+    HistoricalDatasetRecord,
 )
 from app.models.market import (
     Instrument,
@@ -33,6 +34,7 @@ from app.models.market import (
     OptionChainSnapshot,
     OptionContractHistory,
 )
+from app.models.market_intel import FiiDiiSnapshot, MarketEventEntry
 from app.models.paper import (
     PaperAccount,
     PaperExecution,
@@ -102,7 +104,9 @@ __all__ = [
     "DailyRiskSnapshot",
     "EncryptedBrokerCredential",
     "Execution",
+    "FiiDiiSnapshot",
     "GreeksSnapshot",
+    "HistoricalDatasetRecord",
     "IndicatorSnapshot",
     "Instrument",
     "InstrumentExpiry",
@@ -110,6 +114,7 @@ __all__ = [
     "KillSwitchEvent",
     "LiquiditySnapshot",
     "MarketCandle",
+    "MarketEventEntry",
     "MarketQuote",
     "MarketSession",
     "MarketTick",

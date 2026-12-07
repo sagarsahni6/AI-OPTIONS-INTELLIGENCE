@@ -1,0 +1,41 @@
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from app.analytics.service import AnalyticsService
+from app.brokers.factory import get_broker_adapter
+from app.core.logging import configure_logging, get_logger
+from app.database.session import get_session_factory
+from workers.celery_app import celery_app
+
+logger = get_logger(__name__)
+
+
+async def _refresh_analytics_cycle(instruments: list[str], timeframe: str) -> dict[str, Any]:
+    configure_logging()
+    broker = get_broker_adapter()
+    await broker.authenticate()
+    svc = AnalyticsService(broker)
+    session_factory = get_session_factory()
+    refreshed: list[dict[str, str]] = []
+
+    async with session_factory() as db:
+        for sym in instruments:
+            try:
+                regime, _ = await svc.get_market_regime(db, sym, timeframe=timeframe)
+                await svc.get_enriched_option_chain(db, sym)
+                refreshed.append({"symbol": sym, "regime": regime.regime, "bias": regime.bias})
+            except Exception as exc:
+                logger.warning("analytics_worker_symbol_failed", symbol=sym, error=str(exc))
+
+    return {"refreshed": refreshed}
+
+
+@celery_app.task(name="workers.analytics.refresh_snapshots")
+def refresh_analytics_snapshots_task(
+    instruments: list[str] | None = None,
+    timeframe: str = "5m",
+) -> dict[str, Any]:
+    targets = instruments or ["NIFTY", "BANKNIFTY", "FINNIFTY"]
+    return asyncio.run(_refresh_analytics_cycle(targets, timeframe))

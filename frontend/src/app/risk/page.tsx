@@ -3,7 +3,9 @@
 import React, { useEffect, useState } from "react";
 import { AlertOctagon, ShieldCheck } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
+import { NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
+import type { FiiDiiSnapshotItem, MarketEventsResponse } from "@/types/v2";
 
 interface RiskStatus {
   capital_inr: string;
@@ -22,6 +24,9 @@ interface RiskStatus {
 interface RiskLimits {
   capital_inr: string;
   risk_per_trade_pct: string;
+  scalping_risk_pct?: string;
+  intraday_risk_pct?: string;
+  swing_risk_pct?: string;
   max_risk_per_trade_pct: string;
   daily_loss_limit_pct: string;
   weekly_loss_limit_pct: string;
@@ -48,6 +53,15 @@ export default function RiskPage() {
   const [events, setEvents] = useState<RiskEventRow[]>([]);
   const [ksReason, setKsReason] = useState("Manual trader safety halt");
   const [confirmEdit, setConfirmEdit] = useState(false);
+  const [fiiList, setFiiList] = useState<FiiDiiSnapshotItem[]>([]);
+  const [marketEvents, setMarketEvents] = useState<MarketEventsResponse | null>(null);
+  const [fiiCash, setFiiCash] = useState("1250.00");
+  const [diiCash, setDiiCash] = useState("850.00");
+  const [fiiFut, setFiiFut] = useState("400.00");
+  const [eventTitle, setEventTitle] = useState("");
+  const [eventCategory, setEventCategory] = useState("MACRO");
+  const [eventImpact, setEventImpact] = useState<"HIGH" | "MEDIUM" | "LOW">("HIGH");
+  const [eventBlockTrades, setEventBlockTrades] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
 
   async function refreshAll() {
@@ -56,16 +70,75 @@ export default function RiskPage() {
       return;
     }
     try {
-      const [s, l, e] = await Promise.all([
+      const [s, l, e, fii, evs] = await Promise.all([
         apiRequest<RiskStatus>("/risk/status"),
         apiRequest<RiskLimits>("/risk/limits"),
         apiRequest<RiskEventRow[]>("/risk/events"),
+        apiRequest<FiiDiiSnapshotItem[]>("/intel/fii-dii").catch(() => []),
+        apiRequest<MarketEventsResponse>("/intel/events").catch(() => null),
       ]);
       setStatus(s);
       setLimits(l);
       setEvents(e);
+      setFiiList(fii);
+      setMarketEvents(evs);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "Failed to load risk status");
+    }
+  }
+
+  async function saveFiiDii(e: React.FormEvent) {
+    e.preventDefault();
+    setNotice(null);
+    const todayIst = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    try {
+      await apiRequest("/intel/fii-dii", {
+        method: "POST",
+        body: JSON.stringify({
+          trade_date: todayIst,
+          fii_net_cash_inr: fiiCash,
+          dii_net_cash_inr: diiCash,
+          fii_index_fut_net_inr: fiiFut,
+          fii_index_opt_net_inr: "0.00",
+        }),
+      });
+      await refreshAll();
+      setNotice("FII/DII flow snapshot recorded.");
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Failed to save FII/DII data");
+    }
+  }
+
+  async function createMarketEvent(e: React.FormEvent) {
+    e.preventDefault();
+    if (!eventTitle.trim()) return;
+    setNotice(null);
+    const todayIst = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    try {
+      await apiRequest("/intel/events", {
+        method: "POST",
+        body: JSON.stringify({
+          title: eventTitle.trim(),
+          category: eventCategory,
+          event_date: todayIst,
+          impact_level: eventImpact,
+          block_new_trades: eventBlockTrades,
+        }),
+      });
+      setEventTitle("");
+      await refreshAll();
+      setNotice("Macro/news event logged to risk & AI context.");
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Failed to log market event");
+    }
+  }
+
+  async function deleteMarketEvent(id: string) {
+    try {
+      await apiRequest(`/intel/events/${id}`, { method: "DELETE" });
+      await refreshAll();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Failed to remove event");
     }
   }
 
@@ -107,67 +180,71 @@ export default function RiskPage() {
   return (
     <AppShell>
       <div className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-terminal-border pb-3">
-          <div>
-            <h1 className="text-lg font-semibold text-white">Risk Center &amp; Kill Switch</h1>
-            <p className="text-xs text-terminal-muted">
-              Independent 15-point deterministic risk engine — AI models cannot override these limits
-            </p>
-          </div>
-          {status && (
-            <span
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-mono border ${
-                status.kill_switch_active
-                  ? "bg-rose-500/20 border-rose-500/50 text-rose-200"
-                  : "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
-              }`}
-            >
-              {status.kill_switch_active ? (
-                <>
-                  <AlertOctagon className="w-3.5 h-3.5" />
-                  KILL SWITCH ACTIVE
-                </>
-              ) : (
-                <>
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  RISK ENGINE NORMAL
-                </>
-              )}
-            </span>
-          )}
-        </div>
+        <PageHeader
+          title="Risk Center & Kill Switch"
+          subtitle="Independent 15-point deterministic risk engine — AI models cannot override these limits"
+          actions={
+            status && (
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-mono font-semibold border ${
+                  status.kill_switch_active
+                    ? "bg-rose-50 border-rose-300 text-rose-800"
+                    : "bg-emerald-50 border-emerald-200 text-emerald-800"
+                }`}
+              >
+                {status.kill_switch_active ? (
+                  <>
+                    <AlertOctagon className="w-3.5 h-3.5" aria-hidden="true" />
+                    KILL SWITCH ACTIVE
+                  </>
+                ) : (
+                  <>
+                    <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                    RISK ENGINE NORMAL
+                  </>
+                )}
+              </span>
+            )
+          }
+        />
 
-        {notice && (
-          <div className="rounded border border-sky-500/40 bg-sky-500/10 text-sky-200 px-3 py-2 text-xs">
-            {notice}
-          </div>
-        )}
+        {notice && <NoticeBanner message={notice} tone="info" />}
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="rounded-lg border border-rose-500/30 bg-terminal-panel p-4 space-y-3">
-            <h2 className="text-sm font-semibold text-rose-200">Emergency Global Kill Switch</h2>
+          <div
+            className={`rounded-lg border p-4 space-y-3 shadow-panel ${
+              status?.kill_switch_active
+                ? "border-rose-300 bg-rose-50/50"
+                : "border-rose-200 bg-terminal-panel"
+            }`}
+          >
+            <h2 className="text-sm font-semibold text-rose-800 flex items-center gap-2">
+              <AlertOctagon className="w-4 h-4 text-rose-700" aria-hidden="true" />
+              <span>Emergency Global Kill Switch</span>
+            </h2>
             <p className="text-xs text-terminal-muted">
               Immediately halts new proposals/orders and cancels open orders with broker confirmation.
             </p>
             <input
               type="text"
+              aria-label="Kill switch reason"
               value={ksReason}
               onChange={(e) => setKsReason(e.target.value)}
-              className="w-full rounded border border-terminal-border bg-terminal-bg px-2.5 py-1.5 text-xs text-white"
+              className="terminal-input w-full text-xs"
               placeholder="Reason for activation/deactivation"
             />
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <button
                 type="button"
                 onClick={() => toggleKillSwitch(true)}
-                className="px-3 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white"
+                className="px-3 py-1.5 rounded-md bg-rose-700 hover:bg-rose-800 text-xs font-semibold text-white shadow-panel transition-colors"
               >
                 Activate Kill Switch
               </button>
               <button
                 type="button"
                 onClick={() => toggleKillSwitch(false)}
-                className="px-3 py-1.5 rounded border border-terminal-border bg-terminal-surface hover:bg-terminal-bg text-xs text-slate-200"
+                className="px-3 py-1.5 rounded-md border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface text-xs font-medium text-terminal-secondary shadow-panel transition-colors"
               >
                 Deactivate
               </button>
@@ -175,62 +252,100 @@ export default function RiskPage() {
           </div>
 
           {limits && (
-            <form
-              onSubmit={saveLimits}
-              className="rounded-lg border border-terminal-border bg-terminal-panel p-4 space-y-3 text-xs"
-            >
-              <h2 className="text-sm font-semibold text-white">Configurable Capital &amp; Loss Limits</h2>
-              <div className="grid grid-cols-2 gap-2 font-mono">
+            <form onSubmit={saveLimits} className="terminal-card p-4 space-y-3 text-xs">
+              <h2 className="text-sm font-semibold text-terminal-text">
+                Configurable Capital &amp; Loss Limits
+              </h2>
+              <div className="grid grid-cols-2 gap-2.5 font-mono tabular-nums">
                 <label className="space-y-1">
-                  <span className="text-terminal-muted block">Capital (INR)</span>
+                  <span className="text-terminal-muted font-medium block">Capital (INR)</span>
                   <input
                     type="text"
                     value={limits.capital_inr}
                     onChange={(e) => setLimits({ ...limits, capital_inr: e.target.value })}
-                    className="w-full rounded border border-terminal-border bg-terminal-bg px-2 py-1 text-white"
+                    className="terminal-input w-full"
                   />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-terminal-muted block">Risk / Trade (%)</span>
+                  <span className="text-terminal-muted font-medium block">Risk / Trade (%)</span>
                   <input
                     type="text"
                     value={limits.risk_per_trade_pct}
-                    onChange={(e) => setLimits({ ...limits, risk_per_trade_pct: e.target.value })}
-                    className="w-full rounded border border-terminal-border bg-terminal-bg px-2 py-1 text-white"
+                    onChange={(e) =>
+                      setLimits({ ...limits, risk_per_trade_pct: e.target.value })
+                    }
+                    className="terminal-input w-full"
                   />
                 </label>
+                <label className="col-span-2 space-y-1">
+                  <span className="text-terminal-muted font-medium block">
+                    Style Risk Caps: Scalping / Intraday / Swing (%)
+                  </span>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <input
+                      type="text"
+                      aria-label="Scalping risk %"
+                      value={limits.scalping_risk_pct ?? "1.00"}
+                      onChange={(e) =>
+                        setLimits({ ...limits, scalping_risk_pct: e.target.value })
+                      }
+                      className="terminal-input w-full"
+                    />
+                    <input
+                      type="text"
+                      aria-label="Intraday risk %"
+                      value={limits.intraday_risk_pct ?? limits.risk_per_trade_pct}
+                      onChange={(e) =>
+                        setLimits({ ...limits, intraday_risk_pct: e.target.value })
+                      }
+                      className="terminal-input w-full"
+                    />
+                    <input
+                      type="text"
+                      aria-label="Swing risk %"
+                      value={limits.swing_risk_pct ?? "1.50"}
+                      onChange={(e) =>
+                        setLimits({ ...limits, swing_risk_pct: e.target.value })
+                      }
+                      className="terminal-input w-full"
+                    />
+                  </div>
+                </label>
                 <label className="space-y-1">
-                  <span className="text-terminal-muted block">Daily Loss Cap (%)</span>
+                  <span className="text-terminal-muted font-medium block">Daily Loss Cap (%)</span>
                   <input
                     type="text"
                     value={limits.daily_loss_limit_pct}
-                    onChange={(e) => setLimits({ ...limits, daily_loss_limit_pct: e.target.value })}
-                    className="w-full rounded border border-terminal-border bg-terminal-bg px-2 py-1 text-white"
+                    onChange={(e) =>
+                      setLimits({ ...limits, daily_loss_limit_pct: e.target.value })
+                    }
+                    className="terminal-input w-full"
                   />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-terminal-muted block">Max Open Positions</span>
+                  <span className="text-terminal-muted font-medium block">Max Open Positions</span>
                   <input
                     type="number"
                     value={limits.max_simultaneous_positions}
                     onChange={(e) =>
                       setLimits({ ...limits, max_simultaneous_positions: Number(e.target.value) })
                     }
-                    className="w-full rounded border border-terminal-border bg-terminal-bg px-2 py-1 text-white"
+                    className="terminal-input w-full"
                   />
                 </label>
               </div>
-              <label className="flex items-center gap-2 text-slate-300">
+              <label className="flex items-center gap-2 text-terminal-secondary cursor-pointer">
                 <input
                   type="checkbox"
                   checked={confirmEdit}
                   onChange={(e) => setConfirmEdit(e.target.checked)}
+                  className="rounded border-terminal-border-strong text-sky-700 focus:ring-sky-600"
                 />
                 <span>Confirm audit-logged modification of risk limits</span>
               </label>
               <button
                 type="submit"
-                className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white font-medium"
+                className="px-3 py-1.5 rounded-md bg-sky-700 hover:bg-sky-800 text-white font-semibold shadow-panel transition-colors"
               >
                 Update Risk Limits
               </button>
@@ -238,33 +353,193 @@ export default function RiskPage() {
           )}
         </div>
 
-        <div className="rounded-lg border border-terminal-border bg-terminal-panel overflow-x-auto">
-          <div className="px-4 py-2.5 border-b border-terminal-border text-xs font-mono uppercase tracking-wider text-terminal-muted">
+        {marketEvents?.event_risk_active && (
+          <NoticeBanner
+            tone="warning"
+            message={`EVENT RISK BLOCK ACTIVE: ${marketEvents.blocking_events
+              .map((b) => b.title)
+              .join(", ")}. New proposals & live orders are halted until dismissed.`}
+          />
+        )}
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="terminal-card p-4 space-y-3 text-xs">
+            <h2 className="text-sm font-semibold text-terminal-text">
+              Macro / News Event Calendar Guard
+            </h2>
+            <form onSubmit={createMarketEvent} className="grid grid-cols-1 sm:grid-cols-4 gap-2 font-mono">
+              <input
+                type="text"
+                aria-label="Event title"
+                placeholder="e.g. RBI MPC / CPI Print"
+                value={eventTitle}
+                onChange={(e) => setEventTitle(e.target.value)}
+                className="terminal-input sm:col-span-2"
+              />
+              <select
+                aria-label="Event category"
+                value={eventCategory}
+                onChange={(e) => setEventCategory(e.target.value)}
+                className="terminal-input"
+              >
+                <option value="MACRO">MACRO</option>
+                <option value="EXPIRY">EXPIRY</option>
+                <option value="EARNINGS">EARNINGS</option>
+                <option value="CUSTOM">CUSTOM</option>
+              </select>
+              <select
+                aria-label="Event impact"
+                value={eventImpact}
+                onChange={(e) => setEventImpact(e.target.value as "HIGH" | "MEDIUM" | "LOW")}
+                className="terminal-input"
+              >
+                <option value="HIGH">HIGH</option>
+                <option value="MEDIUM">MEDIUM</option>
+                <option value="LOW">LOW</option>
+              </select>
+              <label className="sm:col-span-2 flex items-center gap-2 text-terminal-secondary cursor-pointer font-sans">
+                <input
+                  type="checkbox"
+                  checked={eventBlockTrades}
+                  onChange={(e) => setEventBlockTrades(e.target.checked)}
+                />
+                <span>Block new proposals/orders during event</span>
+              </label>
+              <button
+                type="submit"
+                className="sm:col-span-2 px-3 py-1.5 rounded-md bg-sky-700 hover:bg-sky-800 text-white font-sans font-semibold"
+              >
+                Add Macro Event
+              </button>
+            </form>
+            <div className="space-y-1.5 font-mono">
+              {(marketEvents?.events ?? []).length === 0 ? (
+                <div className="text-terminal-muted font-sans">No active macro/news events logged.</div>
+              ) : (
+                (marketEvents?.events ?? []).map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="rounded-md border border-terminal-border bg-terminal-bg px-2.5 py-2 flex items-center justify-between gap-2"
+                  >
+                    <div>
+                      <div className="font-semibold text-terminal-text">
+                        {ev.title}{" "}
+                        <span className="text-[10px] text-amber-700">
+                          [{ev.category} · {ev.impact_level}]
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-terminal-muted">
+                        {ev.event_date} · {ev.block_new_trades ? "BLOCKS TRADES" : "ADVISORY"}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => deleteMarketEvent(ev.id)}
+                      className="px-2 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-700 text-[10px] font-semibold"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          <div className="terminal-card p-4 space-y-3 text-xs">
+            <h2 className="text-sm font-semibold text-terminal-text">
+              Manual FII / DII Institutional Flow (Cr INR)
+            </h2>
+            <form onSubmit={saveFiiDii} className="grid grid-cols-3 gap-2 font-mono">
+              <label className="space-y-1">
+                <span className="text-terminal-muted block">FII Cash</span>
+                <input
+                  type="text"
+                  aria-label="FII net cash"
+                  value={fiiCash}
+                  onChange={(e) => setFiiCash(e.target.value)}
+                  className="terminal-input w-full"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-terminal-muted block">DII Cash</span>
+                <input
+                  type="text"
+                  aria-label="DII net cash"
+                  value={diiCash}
+                  onChange={(e) => setDiiCash(e.target.value)}
+                  className="terminal-input w-full"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-terminal-muted block">FII Idx Fut</span>
+                <input
+                  type="text"
+                  aria-label="FII index futures"
+                  value={fiiFut}
+                  onChange={(e) => setFiiFut(e.target.value)}
+                  className="terminal-input w-full"
+                />
+              </label>
+              <button
+                type="submit"
+                className="col-span-3 px-3 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white font-sans font-semibold"
+              >
+                Save Today&apos;s FII/DII Flow
+              </button>
+            </form>
+            <div className="space-y-1.5 font-mono">
+              {fiiList.slice(0, 4).map((f) => (
+                <div
+                  key={f.id}
+                  className="rounded-md border border-terminal-border bg-terminal-bg px-2.5 py-1.5 flex items-center justify-between"
+                >
+                  <span className="text-terminal-secondary">
+                    {f.trade_date} · FII ₹{f.fii_net_cash_inr} · DII ₹{f.dii_net_cash_inr}
+                  </span>
+                  <span
+                    className={`font-semibold ${
+                      f.net_bias === "BULLISH"
+                        ? "text-emerald-700"
+                        : f.net_bias === "BEARISH"
+                          ? "text-rose-700"
+                          : "text-terminal-muted"
+                    }`}
+                  >
+                    {f.net_bias}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="terminal-card overflow-x-auto">
+          <div className="px-4 py-2.5 border-b border-terminal-border text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted bg-terminal-bg/60">
             Risk Events &amp; Rejections
           </div>
           <table className="w-full text-left text-xs font-mono">
-            <thead className="bg-terminal-bg/60 text-terminal-muted border-b border-terminal-border">
+            <thead className="terminal-table-head">
               <tr>
-                <th className="px-3 py-2">Timestamp</th>
-                <th className="px-3 py-2">Severity</th>
-                <th className="px-3 py-2">Event</th>
-                <th className="px-3 py-2">Message</th>
+                <th className="px-3 py-2.5">Timestamp</th>
+                <th className="px-3 py-2.5">Severity</th>
+                <th className="px-3 py-2.5">Event</th>
+                <th className="px-3 py-2.5">Message</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-terminal-border/60">
+            <tbody className="divide-y divide-terminal-border">
               {events.length === 0 ? (
                 <tr>
-                  <td colSpan={4} className="px-3 py-4 text-center text-terminal-muted">
+                  <td colSpan={4} className="px-3 py-6 text-center text-terminal-muted font-sans">
                     No risk events recorded.
                   </td>
                 </tr>
               ) : (
                 events.map((ev) => (
-                  <tr key={ev.id}>
-                    <td className="px-3 py-2">{ev.occurred_at}</td>
-                    <td className="px-3 py-2 text-amber-300">{ev.severity}</td>
-                    <td className="px-3 py-2 text-sky-300">{ev.event_type}</td>
-                    <td className="px-3 py-2">{ev.message}</td>
+                  <tr key={ev.id} className="hover:bg-terminal-surface/60 transition-colors">
+                    <td className="px-3 py-2 text-terminal-secondary">{ev.occurred_at}</td>
+                    <td className="px-3 py-2 text-amber-800 font-semibold">{ev.severity}</td>
+                    <td className="px-3 py-2 text-sky-700 font-semibold">{ev.event_type}</td>
+                    <td className="px-3 py-2 text-terminal-text font-sans">{ev.message}</td>
                   </tr>
                 ))
               )}

@@ -100,3 +100,23 @@ class BacktestReport(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     sensitivity_summary: Mapped[dict[str, Any]] = mapped_column(nullable=False, default=dict)
     benchmark_comparison: Mapped[dict[str, Any]] = mapped_column(nullable=False, default=dict)
     equity_curve: Mapped[list[Any]] = mapped_column(nullable=False, default=list)
+
+
+class HistoricalDatasetRecord(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """Persisted historical NSE CSV/Bhavcopy or recorded datasets for point-in-time backtesting."""
+
+    __tablename__ = "historical_datasets"
+
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    underlying_name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    data_source: Mapped[str] = mapped_column(String(64), nullable=False, default="NSE_CSV_UPLOAD")
+    dataset_version: Mapped[str] = mapped_column(String(64), nullable=False, default="v1.0")
+    start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    lot_size: Mapped[int] = mapped_column(Integer, nullable=False, default=75)
+    row_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    csv_payload: Mapped[str] = mapped_column(Text, nullable=False)
+    metadata_payload: Mapped[dict[str, Any]] = mapped_column(nullable=False, default=dict)

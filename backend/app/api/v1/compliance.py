@@ -9,8 +9,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
 from app.auth.dependencies import get_current_user, require_roles
+from app.brokers.angel_one.client import AngelOneAdapter
+from app.brokers.factory import prime_broker_credentials_from_db, reset_broker_adapter
 from app.compliance.service import attest_compliance_check, evaluate_live_compliance_gate
-from app.core.config import UserRole, get_settings
+from app.core.config import UserRole, clear_broker_runtime_overrides, get_settings
 from app.core.security import CryptoVault
 from app.database.session import get_db_session
 from app.models.user import EncryptedBrokerCredential, User
@@ -83,13 +85,19 @@ async def save_encrypted_broker_credentials(
 ) -> dict[str, Any]:
     """Encrypt Angel One credentials at rest using AES-256-GCM; never returns secrets."""
     settings = get_settings()
+    api_key = payload.api_key.strip()
+    client_id = payload.client_id.strip()
+    password_or_pin = payload.password_or_pin.strip()
+    totp_secret = payload.totp_secret.strip().replace(" ", "")
+    static_ip = payload.static_ip_registered.strip()
+
     vault = CryptoVault(settings.encryption_master_key)
     ciphertext = vault.encrypt_dict(
         {
-            "api_key": payload.api_key,
-            "client_id": payload.client_id,
-            "password": payload.password_or_pin,
-            "totp_secret": payload.totp_secret,
+            "api_key": api_key,
+            "client_id": client_id,
+            "password": password_or_pin,
+            "totp_secret": totp_secret,
         },
         aad=f"{current_user.id}:angel_one",
     )
@@ -104,13 +112,13 @@ async def save_encrypted_broker_credentials(
             user_id=current_user.id,
             broker_name="angel_one",
             encrypted_payload=ciphertext,
-            static_ip_registered=payload.static_ip_registered,
+            static_ip_registered=static_ip,
             is_active=True,
         )
         db.add(row)
     else:
         row.encrypted_payload = ciphertext
-        row.static_ip_registered = payload.static_ip_registered
+        row.static_ip_registered = static_ip
         row.is_active = True
 
     await record_audit_log(
@@ -118,14 +126,25 @@ async def save_encrypted_broker_credentials(
         action="BROKER_CREDENTIALS_STORED_ENCRYPTED",
         resource_type="encrypted_broker_credential",
         actor_user_id=current_user.id,
-        details={"broker": "angel_one", "static_ip": payload.static_ip_registered},
+        details={"broker": "angel_one", "static_ip": static_ip},
     )
     await db.commit()
+    primed = await prime_broker_credentials_from_db(db, user_id=current_user.id)
     return {
         "broker_name": "angel_one",
         "static_ip_registered": row.static_ip_registered,
         "stored_encrypted": True,
+        "vault_primed": primed,
     }
+
+
+def _mask_client_id(cid: str | None) -> str | None:
+    if not cid:
+        return None
+    s = cid.strip()
+    if len(s) <= 4:
+        return "*" * len(s)
+    return f"{s[:2]}***{s[-2:]}"
 
 
 @router.get("/broker-credentials")
@@ -139,9 +158,76 @@ async def get_broker_credentials_status(
             EncryptedBrokerCredential.broker_name == "angel_one",
         )
     )
+    settings = get_settings()
+    vault_client_masked: str | None = None
+    if row is not None and row.is_active:
+        try:
+            creds = CryptoVault(settings.encryption_master_key).decrypt_dict(
+                row.encrypted_payload, aad=f"{row.user_id}:angel_one"
+            )
+            vault_client_masked = _mask_client_id(str(creds.get("client_id") or ""))
+        except Exception:
+            vault_client_masked = "DECRYPT_ERR"
     return {
         "broker_name": "angel_one",
         "configured": row is not None and row.is_active,
         "static_ip_registered": row.static_ip_registered if row else None,
         "key_version": row.key_version if row else None,
+        "vault_client_id_masked": vault_client_masked,
+        "active_client_id_masked": _mask_client_id(settings.angel_client_id),
+    }
+
+
+@router.post("/broker-credentials/verify")
+async def verify_active_broker_credentials(
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Verify active Angel One SmartAPI login without exposing credentials."""
+    await prime_broker_credentials_from_db(db, user_id=current_user.id)
+    cfg = get_settings()
+    adapter = AngelOneAdapter(cfg)
+    try:
+        ok = await adapter.authenticate()
+        return {
+            "authenticated": bool(ok),
+            "client_id_masked": _mask_client_id(cfg.angel_client_id),
+            "detail": "SmartAPI session authenticated successfully.",
+        }
+    except Exception as exc:
+        return {
+            "authenticated": False,
+            "client_id_masked": _mask_client_id(cfg.angel_client_id),
+            "detail": str(exc),
+        }
+
+
+@router.delete("/broker-credentials")
+async def clear_broker_credentials_vault(
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Deactivate DB Vault credentials and fall back cleanly to environment .env values."""
+    row = await db.scalar(
+        select(EncryptedBrokerCredential).where(
+            EncryptedBrokerCredential.user_id == current_user.id,
+            EncryptedBrokerCredential.broker_name == "angel_one",
+        )
+    )
+    if row is not None:
+        row.is_active = False
+    clear_broker_runtime_overrides()
+    reset_broker_adapter()
+    await record_audit_log(
+        db,
+        action="BROKER_CREDENTIALS_VAULT_CLEARED",
+        resource_type="encrypted_broker_credential",
+        actor_user_id=current_user.id,
+        details={"broker": "angel_one"},
+    )
+    await db.commit()
+    cfg = get_settings()
+    return {
+        "cleared": True,
+        "active_client_id_masked": _mask_client_id(cfg.angel_client_id),
     }

@@ -1,0 +1,193 @@
+import type { DataProvenance } from "@/types/trading";
+
+export interface MtfTimeframeItem {
+  bias: string;
+  score: number;
+  rsi_14: string | null;
+  supertrend: string;
+  above_ema20: boolean;
+}
+
+export interface MtfConfluenceResponse {
+  symbol: string;
+  alignment_score: number;
+  bias: "BULLISH" | "BEARISH" | "NEUTRAL" | string;
+  timeframes: Record<string, MtfTimeframeItem>;
+}
+
+export interface SectorItem {
+  symbol: string;
+  ltp: string;
+  change_pct: string;
+  rsi_14: string;
+  supertrend: string;
+  relative_strength_vs_nifty: string;
+  quadrant: "LEADING" | "WEAKENING" | "IMPROVING" | "LAGGING" | string;
+}
+
+export interface SectorRotationResponse {
+  as_of_utc: string;
+  benchmark: string;
+  sectors: SectorItem[];
+  correlation_symbols: string[];
+  correlation_matrix: number[][];
+}
+
+export interface VolumeProfileData {
+  poc?: string | null;
+  vah?: string | null;
+  val?: string | null;
+  price_position?: string;
+}
+
+export interface OrderFlowData {
+  bid_qty_total?: number;
+  ask_qty_total?: number;
+  imbalance_ratio?: number;
+  pressure?: string;
+  bid_wall_price?: string | null;
+  ask_wall_price?: string | null;
+}
+
+export interface ScreenerItem {
+  underlying_name: string;
+  spot_price: string;
+  regime: string;
+  bias: string;
+  mtf_alignment_score: number;
+  mtf_bias: string;
+  pcr_oi: string | null;
+  atm_iv_pct: string | null;
+  hv_20_pct: string | null;
+  oi_dominant_positioning: string;
+  order_flow_pressure: string;
+  volume_profile: VolumeProfileData | null;
+  top_strategy: string | null;
+  top_asset_class: string;
+  top_holding_mode: string;
+  top_reward_to_risk: string | null;
+  top_max_loss_inr: string | null;
+  capital_feasible: boolean;
+  composite_score: number;
+  status: string;
+  provenance: DataProvenance;
+}
+
+export interface ScreenerResponse {
+  count: number;
+  asset_class: string;
+  timeframe: string;
+  items: ScreenerItem[];
+}
+
+export interface PortfolioHeatmapResponse {
+  execution_mode: string;
+  capital_inr: string;
+  reserved_margin_inr: string;
+  exposure_utilization_pct: string;
+  open_legs_count: number;
+  total_unrealized_pnl_inr: string;
+  total_risk_at_sl_inr: string;
+  net_greeks: {
+    delta: string;
+    gamma: string;
+    theta_per_day: string;
+    vega_per_1pct: string;
+  };
+  market_pulse?: {
+    vix_level: number | null;
+    vix_change_pct: number | null;
+    vix_regime: string;
+    constituent_breadth_score: number;
+    constituent_bias: string;
+  };
+  correlation_warnings?: Array<{
+    pair: string;
+    correlation: number;
+    warning: string;
+  }>;
+  by_underlying: Array<{
+    underlying_name: string;
+    positions: number;
+    net_delta: string;
+    net_theta_per_day: string;
+    net_vega_per_1pct: string;
+    unrealized_pnl_inr: string;
+    risk_at_sl_inr: string;
+  }>;
+  by_holding_mode: Array<{
+    holding_mode: string;
+    count: number;
+    mtm_inr: string;
+  }>;
+  stress_scenarios: Array<{
+    spot_shock_pct: number;
+    estimated_pnl_inr: string;
+  }>;
+  positions: Array<{
+    id: string;
+    basket_id: string | null;
+    underlying_name: string;
+    trading_symbol: string;
+    holding_mode: string;
+    side: string;
+    quantity: number;
+    average_entry_price: string;
+    current_price: string;
+    unrealized_pnl_inr: string;
+    risk_at_sl_inr: string;
+    delta: string;
+    gamma: string;
+    theta_per_day: string;
+    vega_per_1pct: string;
+  }>;
+}
+
+export interface FiiDiiSnapshotItem {
+  id: string;
+  trade_date: string;
+  fii_net_cash_inr: string;
+  dii_net_cash_inr: string;
+  fii_index_fut_net_inr: string;
+  fii_index_opt_net_inr: string;
+  combined_net_inr?: string;
+  net_bias: string;
+  notes: string | null;
+}
+
+export interface MarketEventItem {
+  id: string;
+  title: string;
+  category: string;
+  event_date: string;
+  start_time_ist: string | null;
+  end_time_ist: string | null;
+  impact_level: string;
+  block_new_trades: boolean;
+  notes: string | null;
+}
+
+export interface MarketEventsResponse {
+  event_risk_active: boolean;
+  blocking_events: Array<{ id?: string; title: string; impact_level?: string }>;
+  events: MarketEventItem[];
+}
+
+export interface BacktestCompareResponse {
+  underlying_name: string;
+  data_source: string;
+  count: number;
+  results: Array<{
+    strategy_code: string;
+    holding_mode: string;
+    asset_class: string;
+    total_trades: number;
+    net_pnl_inr: string;
+    win_rate_pct: string;
+    profit_factor: string;
+    expectancy_inr: string;
+    max_drawdown_pct: string;
+    sharpe_ratio: string;
+    sortino_ratio: string;
+  }>;
+}

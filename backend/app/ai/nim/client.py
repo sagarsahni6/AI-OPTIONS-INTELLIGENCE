@@ -121,6 +121,23 @@ class NvidiaNIMClient:
         data = payload.get("data") or []
         return [item for item in data if isinstance(item, dict) and item.get("id")]
 
+    @staticmethod
+    def pick_preferred_model(available_ids: list[str]) -> str | None:
+        if not available_ids:
+            return None
+        preferred_prefixes = (
+            "meta/llama-3.3-70b-instruct",
+            "meta/llama-3.1-70b-instruct",
+            "qwen/qwen2.5",
+            "mistralai/mistral-large",
+            "meta/llama-3.1-8b-instruct",
+        )
+        for pref in preferred_prefixes:
+            match = next((m for m in available_ids if m.startswith(pref)), None)
+            if match:
+                return match
+        return available_ids[0]
+
     async def chat_completion(
         self,
         *,
@@ -178,6 +195,14 @@ class NvidiaNIMClient:
                     self.circuit_breaker.record_failure()
                     nim_inference_errors_total.labels(profile.value, f"http_{response.status_code}").inc()
                     raise last_error
+
+                if response.status_code == 404:
+                    self.circuit_breaker.record_failure()
+                    nim_inference_errors_total.labels(profile.value, "http_404").inc()
+                    raise NIMUnavailableError(
+                        f"NIM model '{model_id}' not found (404)",
+                        code="MODEL_NOT_FOUND",
+                    )
 
                 if response.status_code >= 400:
                     self.circuit_breaker.record_failure()

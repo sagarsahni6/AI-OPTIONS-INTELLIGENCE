@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import secrets
+import socket
 from decimal import Decimal
 from enum import StrEnum
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -32,6 +33,14 @@ class UserRole(StrEnum):
     VIEWER = "VIEWER"
 
 
+def _host_resolves(hostname: str) -> bool:
+    try:
+        socket.getaddrinfo(hostname, None)
+        return True
+    except OSError:
+        return False
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),
@@ -42,7 +51,7 @@ class Settings(BaseSettings):
 
     # Application
     app_name: str = "AI Options Intelligence"
-    app_version: str = "0.1.0"
+    app_version: str = "0.2.0"
     environment: Literal["development", "test", "staging", "production"] = "development"
     debug: bool = False
     timezone: str = "Asia/Kolkata"
@@ -101,6 +110,14 @@ class Settings(BaseSettings):
     max_open_exposure_pct: Decimal = Decimal("40.00")
     market_data_stale_ms: int = 5000
 
+    # Telegram Notifications & Advanced Automation Controls
+    telegram_enabled: bool = False
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    telegram_webhook_secret: str = ""
+    smart_limit_chase_enabled: bool = True
+    adaptive_learning_enabled: bool = True
+
     @field_validator("cors_origins")
     @classmethod
     def _clean_cors(cls, value: str) -> str:
@@ -125,9 +142,61 @@ class Settings(BaseSettings):
                 object.__setattr__(self, "jwt_secret_key", secrets.token_urlsafe(48))
             if self.encryption_master_key in placeholders or len(self.encryption_master_key) < 32:
                 object.__setattr__(self, "encryption_master_key", secrets.token_urlsafe(48))
+
+        # Allow seamless local development outside Docker when compose hostnames ("postgres"/"redis") don't resolve
+        if self.environment == "development":
+            if "@postgres:" in self.database_url and not _host_resolves("postgres"):
+                object.__setattr__(self, "database_url", "sqlite+aiosqlite:///./ai_options_dev.db")
+                object.__setattr__(self, "sync_database_url", "sqlite:///./ai_options_dev.db")
+            if "redis://redis:" in self.redis_url and not _host_resolves("redis"):
+                object.__setattr__(self, "redis_url", self.redis_url.replace("redis://redis:", "redis://localhost:"))
+                object.__setattr__(
+                    self, "celery_broker_url", self.celery_broker_url.replace("redis://redis:", "redis://localhost:")
+                )
+                object.__setattr__(
+                    self,
+                    "celery_result_backend",
+                    self.celery_result_backend.replace("redis://redis:", "redis://localhost:"),
+                )
         return self
 
 
+_runtime_overrides: dict[str, Any] = {}
+
+
 @lru_cache
-def get_settings() -> Settings:
+def _base_settings() -> Settings:
     return Settings()
+
+
+def get_settings() -> Settings:
+    base = _base_settings()
+    if not _runtime_overrides:
+        return base
+    return base.model_copy(update=_runtime_overrides)
+
+
+def cache_clear() -> None:
+    _base_settings.cache_clear()
+    _runtime_overrides.clear()
+
+
+get_settings.cache_clear = cache_clear  # type: ignore[attr-defined]
+
+
+def apply_runtime_overrides(**updates: Any) -> Settings:
+    """Apply validated runtime overrides (e.g. mode/broker switcher or decrypted DB vault credentials)."""
+    for k, v in updates.items():
+        if v is not None:
+            _runtime_overrides[k] = v
+    return get_settings()
+
+
+def clear_broker_runtime_overrides() -> None:
+    """Clear runtime Angel One credential overrides so base environment configuration takes effect."""
+    for key in ("angel_api_key", "angel_client_id", "angel_password", "angel_totp_secret", "angel_static_ip"):
+        _runtime_overrides.pop(key, None)
+
+
+def clear_runtime_overrides() -> None:
+    _runtime_overrides.clear()

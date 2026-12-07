@@ -5,7 +5,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Date, DateTime, ForeignKey, Index, Integer, String, Text, Uuid
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, String, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.time_utils import utc_now
@@ -65,6 +65,10 @@ class TradeProposal(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
     binding_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="PROPOSED")
+    is_multi_leg: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    trailing_sl_pct: Mapped[Decimal | None] = mapped_column(MetricNumeric, nullable=True)
+    holding_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="INTRADAY")
+    product_type: Mapped[str] = mapped_column(String(24), nullable=False, default="INTRADAY")
 
 
 class TradeApproval(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -90,12 +94,14 @@ class BrokerOrder(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     user_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
-    proposal_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey("trade_proposals.id", ondelete="RESTRICT"), nullable=False
+    proposal_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("trade_proposals.id", ondelete="SET NULL"), nullable=True
     )
-    approval_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey("trade_approvals.id", ondelete="RESTRICT"), nullable=False
+    approval_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("trade_approvals.id", ondelete="SET NULL"), nullable=True
     )
+    basket_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True, index=True)
+    leg_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     idempotency_key: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
     broker_name: Mapped[str] = mapped_column(String(64), nullable=False, default="angel_one")
     broker_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
@@ -153,6 +159,12 @@ class Position(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     proposal_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("trade_proposals.id", ondelete="SET NULL"), nullable=True
     )
+    basket_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True, index=True)
+    underlying_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    strategy_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    exchange: Mapped[str] = mapped_column(String(16), nullable=False, default="NFO")
+    product_type: Mapped[str] = mapped_column(String(24), nullable=False, default="INTRADAY")
+    holding_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="INTRADAY")
     trading_symbol: Mapped[str] = mapped_column(String(128), nullable=False)
     symbol_token: Mapped[str] = mapped_column(String(64), nullable=False)
     side: Mapped[str] = mapped_column(String(8), nullable=False)
@@ -161,6 +173,9 @@ class Position(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     current_price: Mapped[Decimal] = mapped_column(PriceNumeric, nullable=False)
     stop_loss_price: Mapped[Decimal] = mapped_column(PriceNumeric, nullable=False)
     target_price: Mapped[Decimal] = mapped_column(PriceNumeric, nullable=False)
+    highest_favorable_price: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
+    trailing_sl_pct: Mapped[Decimal | None] = mapped_column(MetricNumeric, nullable=True)
+    breakeven_triggered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     realized_pnl_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
     unrealized_pnl_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="OPEN")

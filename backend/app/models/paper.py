@@ -5,11 +5,11 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Date, DateTime, ForeignKey, Index, Integer, String, Text, Uuid
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, String, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.time_utils import utc_now
-from app.database.base import Base, MoneyNumeric, PriceNumeric, TimestampMixin, UUIDPrimaryKeyMixin
+from app.database.base import Base, MetricNumeric, MoneyNumeric, PriceNumeric, TimestampMixin, UUIDPrimaryKeyMixin
 
 
 class PaperAccount(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -35,6 +35,10 @@ class PaperOrder(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     proposal_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("trade_proposals.id", ondelete="SET NULL"), nullable=True
     )
+    basket_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True, index=True)
+    leg_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    exchange: Mapped[str] = mapped_column(String(16), nullable=False, default="NFO")
+    holding_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="INTRADAY")
     trading_symbol: Mapped[str] = mapped_column(String(128), nullable=False)
     symbol_token: Mapped[str] = mapped_column(String(64), nullable=False)
     expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True)
@@ -73,16 +77,30 @@ class PaperPosition(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     paper_account_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("paper_accounts.id", ondelete="CASCADE"), nullable=False
     )
+    basket_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True, index=True)
+    underlying_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    strategy_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    exchange: Mapped[str] = mapped_column(String(16), nullable=False, default="NFO")
+    holding_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="INTRADAY")
     trading_symbol: Mapped[str] = mapped_column(String(128), nullable=False)
     symbol_token: Mapped[str] = mapped_column(String(64), nullable=False)
     expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     side: Mapped[str] = mapped_column(String(8), nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    initial_quantity: Mapped[int | None] = mapped_column(Integer, nullable=True)
     lot_size: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     average_entry_price: Mapped[Decimal] = mapped_column(PriceNumeric, nullable=False)
     current_price: Mapped[Decimal] = mapped_column(PriceNumeric, nullable=False)
     stop_loss_price: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
     target_price: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
+    highest_favorable_price: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
+    trailing_sl_pct: Mapped[Decimal | None] = mapped_column(MetricNumeric, nullable=True)
+    breakeven_triggered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    partial_exit_taken: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    adjustment_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    basket_stop_loss_inr: Mapped[Decimal | None] = mapped_column(MoneyNumeric, nullable=True)
+    basket_target_inr: Mapped[Decimal | None] = mapped_column(MoneyNumeric, nullable=True)
+    reserved_margin_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
     realized_pnl_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
     unrealized_pnl_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="OPEN")

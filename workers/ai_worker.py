@@ -19,3 +19,15 @@ async def _run_analysis_task(instrument: str, timeframe: str) -> dict[str, Any]:
 @celery_app.task(name="workers.ai.analyze_instrument", queue="ai")
 def analyze_instrument_task(instrument: str = "NIFTY", timeframe: str = "5m") -> dict[str, Any]:
     return asyncio.run(_run_analysis_task(instrument, timeframe))
+
+
+async def _run_performance_review_task() -> dict[str, Any]:
+    orch = MultiAgentOrchestrator(broker=get_broker_adapter())
+    session_factory = get_session_factory()
+    async with session_factory() as db:
+        return await orch.run_performance_review(db)
+
+
+@celery_app.task(name="workers.ai.performance_review", queue="ai")
+def performance_review_task() -> dict[str, Any]:
+    return asyncio.run(_run_performance_review_task())

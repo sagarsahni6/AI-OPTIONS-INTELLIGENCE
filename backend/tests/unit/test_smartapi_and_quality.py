@@ -81,6 +81,22 @@ def test_smartapi_websocket_tick_normalization_and_dedup() -> None:
     older = normalize_smartapi_tick({**raw, "exchange_timestamp": 1764309990000})
     assert flt.accept(older) is False
 
+    # Sentinel -1 / flag=65535 index depth entries must be ignored cleanly
+    idx_raw = {
+        "exchange_type": 1,
+        "token": "99926000",
+        "last_traded_price": 2588510,
+        "closed_price": 2615055,
+        "exchange_timestamp": 1796110435000,
+        "best_5_buy_data": [{"flag": 65535, "quantity": -1, "price": -1, "no of orders": 65535}],
+        "best_5_sell_data": [],
+    }
+    idx_tick = normalize_smartapi_tick(idx_raw)
+    assert idx_tick.ltp == Decimal("25885.10")
+    assert idx_tick.prev_close == Decimal("26150.55")
+    assert idx_tick.bid_price is None
+    assert idx_tick.ask_price is None
+
 
 def test_quote_quality_freshness_and_bid_ask_validation() -> None:
     now = datetime(2026, 11, 28, 6, 0, tzinfo=UTC)

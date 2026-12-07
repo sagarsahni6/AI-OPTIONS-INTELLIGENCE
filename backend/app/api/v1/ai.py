@@ -1,25 +1,38 @@
 from __future__ import annotations
 
+import contextlib
 import uuid
+from decimal import Decimal
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.agents.definitions import ModelProfile
+from app.ai.learning import compute_learning_scoreboard
 from app.ai.models.router import upsert_model_profile_config
 from app.ai.nim.client import NvidiaNIMClient
 from app.ai.orchestration.pipeline import MultiAgentOrchestrator
+from app.ai.schemas.analysis import AgentOutputEnvelope
 from app.audit.service import record_audit_log
 from app.auth.dependencies import get_current_user, require_roles
 from app.brokers.factory import get_broker_adapter
-from app.core.config import UserRole, get_settings
-from app.core.exceptions import NotFoundError
+from app.core.config import TradingMode, UserRole, get_settings
+from app.core.exceptions import NotFoundError, SafetyViolationError
+from app.core.time_utils import utc_now
 from app.database.session import get_db_session
+from app.execution.approval_service import ProposalApprovalService
 from app.models.ai import AIAgent, AIAgentOutput, AIAnalysis, AICostRecord, AIModelRegistry, AIModelRun
+from app.models.market import OptionChainSnapshot
+from app.models.risk import RiskProfile
+from app.models.trading import TradeSignal
 from app.models.user import AIModelConfig, User
+from app.notifications.scanner import notify_from_analysis
+from app.paper_trading.auto_trader import maybe_auto_trade_for_user
+from app.risk.kill_switch import get_or_create_risk_profile
+from app.strategies.engine import StrategyEngine, evaluate_budget_fit
 
 router = APIRouter(prefix="/ai", tags=["AI"])
 
@@ -33,6 +46,7 @@ class AnalyzeRequest(BaseModel):
 class ScanRequest(BaseModel):
     instruments: list[str] = Field(default_factory=lambda: ["NIFTY", "BANKNIFTY", "FINNIFTY"], max_length=10)
     timeframe: str = Field(default="5m")
+    force: bool = False
 
 
 class ModelConfigUpdateRequest(BaseModel):
@@ -47,32 +61,303 @@ def _orchestrator() -> MultiAgentOrchestrator:
     return MultiAgentOrchestrator(broker=get_broker_adapter())
 
 
+@router.get("/learning-scoreboard")
+async def get_ai_learning_scoreboard(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    lookback_days: int = Query(default=45, ge=1, le=365),
+) -> dict[str, Any]:
+    return await compute_learning_scoreboard(db, lookback_days=lookback_days)
+
+
 @router.post("/analyze")
 async def analyze_instrument(
     payload: AnalyzeRequest,
-    _user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    return await _orchestrator().analyze_instrument(
+    broker = get_broker_adapter()
+    profile = await get_or_create_risk_profile(db, current_user.id)
+    eff_risk_pct = min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct)
+    res = await MultiAgentOrchestrator(broker=broker).analyze_instrument(
         db,
         underlying=payload.instrument,
         timeframe=payload.timeframe,
         force=payload.force,
+        capital_inr=profile.capital_inr,
+        risk_pct=eff_risk_pct,
     )
+    await notify_from_analysis(
+        db,
+        result=res,
+        user_ids=[current_user.id],
+        dedup_bucket=utc_now().strftime("%Y%m%d%H%M"),
+    )
+    if get_settings().trading_mode == TradingMode.PAPER:
+        strat_res = await StrategyEngine(broker).generate_candidates(
+            db,
+            underlying=payload.instrument,
+            timeframe=payload.timeframe,
+            capital_inr=profile.capital_inr,
+            risk_pct=eff_risk_pct,
+        )
+        await maybe_auto_trade_for_user(
+            db,
+            broker=broker,
+            user=current_user,
+            candidates_by_symbol={payload.instrument.upper(): list(strat_res.get("candidates") or [])},
+            ai_results=[res],
+            trigger_source="AI_ANALYZE",
+        )
+    await db.commit()
+    return res
 
 
 @router.post("/scan")
 async def scan_instruments(
     payload: ScanRequest,
-    _user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    orch = _orchestrator()
+    broker = get_broker_adapter()
+    orch = MultiAgentOrchestrator(broker=broker)
+    profile = await get_or_create_risk_profile(db, current_user.id)
+    eff_risk_pct = min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct)
+    bucket = utc_now().strftime("%Y%m%d%H%M%S")
     results = []
     for inst in payload.instruments:
-        res = await orch.analyze_instrument(db, underlying=inst, timeframe=payload.timeframe, force=True)
+        res = await orch.analyze_instrument(
+            db,
+            underlying=inst,
+            timeframe=payload.timeframe,
+            force=payload.force,
+            capital_inr=profile.capital_inr,
+            risk_pct=eff_risk_pct,
+        )
         results.append(res)
+        await notify_from_analysis(
+            db,
+            result=res,
+            user_ids=[current_user.id],
+            dedup_bucket=bucket,
+        )
+    if get_settings().trading_mode == TradingMode.PAPER:
+        strat_engine = StrategyEngine(broker)
+        cands_map: dict[str, list[dict[str, Any]]] = {}
+        for inst in payload.instruments:
+            strat_res = await strat_engine.generate_candidates(
+                db,
+                underlying=inst,
+                timeframe=payload.timeframe,
+                capital_inr=profile.capital_inr,
+                risk_pct=eff_risk_pct,
+            )
+            cands_map[inst.upper()] = list(strat_res.get("candidates") or [])
+        await maybe_auto_trade_for_user(
+            db,
+            broker=broker,
+            user=current_user,
+            candidates_by_symbol=cands_map,
+            ai_results=results,
+            trigger_source="AI_SCAN",
+        )
+    await db.commit()
+    decision_rank = {"CANDIDATE": 2, "WAIT": 1, "REJECT": 0}
+    results.sort(
+        key=lambda item: (
+            decision_rank.get((item.get("analysis") or {}).get("decision", "WAIT"), 0),
+            float((item.get("opportunity") or {}).get("quality_score") or 0.0),
+        ),
+        reverse=True,
+    )
     return {"count": len(results), "results": results}
+
+
+async def _serialize_analysis_scan_item(
+    db: AsyncSession,
+    row: AIAnalysis,
+    *,
+    nim_configured: bool,
+    profile: RiskProfile | None = None,
+) -> dict[str, Any]:
+    """Reconstruct a ScanResultItem payload from persisted AIAnalysis, AIModelRun, and TradeSignal records."""
+    run = await db.scalar(select(AIModelRun).where(AIModelRun.id == row.run_id))
+    outputs = (await db.scalars(select(AIAgentOutput).where(AIAgentOutput.run_id == row.run_id))).all()
+    structured = dict(row.structured_payload or {})
+    cands = structured.get("strategy_candidates") or []
+    preferred_code = str(cands[0].get("strategy_code")) if cands and isinstance(cands[0], dict) else None
+    ttl_seconds = int(cands[0].get("ttl_seconds") or 120) if cands and isinstance(cands[0], dict) else 120
+
+    agent_envelopes: dict[str, AgentOutputEnvelope] = {}
+    val_verdict = (
+        "APPROVE_FOR_RISK_CHECK"
+        if row.decision == "CANDIDATE"
+        else ("REJECT" if row.decision == "REJECT" else "INSUFFICIENT_DATA")
+    )
+    for out in outputs:
+        if out.agent_key == "independent_validation":
+            v = (out.output_payload or {}).get("validation_verdict")
+            if v:
+                val_verdict = str(v)
+            continue
+        with contextlib.suppress(Exception):
+            agent_envelopes[out.agent_key] = AgentOutputEnvelope.model_validate(out.output_payload)
+
+    consensus_summary: dict[str, Any] | None = None
+    if agent_envelopes:
+        _, consensus_summary = MultiAgentOrchestrator._compute_agent_consensus(
+            agent_envelopes,
+            {"regime": {"bias": row.bias}},
+        )
+
+    signals = (
+        await db.scalars(
+            select(TradeSignal)
+            .where(TradeSignal.underlying_name == row.instrument)
+            .order_by(desc(TradeSignal.created_at))
+            .limit(12)
+        )
+    ).all()
+    if preferred_code:
+        matched_sig = next(
+            (s for s in signals if (s.signal_payload or {}).get("strategy_code") == preferred_code),
+            signals[0] if signals else None,
+        )
+    else:
+        matched_sig = max(
+            signals,
+            key=lambda s: (
+                1 if (s.signal_payload or {}).get("strategy_code") != "FUTURES_MOMENTUM" else 0,
+                1 if s.status == "NEW" else 0,
+                float(s.quality_score or 0),
+            ),
+            default=None,
+        )
+    sig_payload = dict(matched_sig.signal_payload or {}) if matched_sig is not None else {}
+    entry_raw = sig_payload.get("proposed_entry_price")
+    entry_range: str | None = None
+    if entry_raw is not None:
+        try:
+            entry_dec = Decimal(str(entry_raw))
+            entry_range = (
+                f"₹{(entry_dec * Decimal('0.99')).quantize(Decimal('0.05'))} – "
+                f"₹{(entry_dec * Decimal('1.01')).quantize(Decimal('0.05'))}"
+            )
+        except Exception:
+            entry_range = str(entry_raw)
+
+    chain_snap = await db.scalar(
+        select(OptionChainSnapshot)
+        .where(OptionChainSnapshot.underlying_name == row.instrument)
+        .order_by(desc(OptionChainSnapshot.snapshot_ts))
+        .limit(1)
+    )
+
+    max_loss_raw = sig_payload.get("max_loss_per_lot_inr")
+    margin_raw = sig_payload.get("estimated_margin_per_lot_inr")
+    cap_feasible = False
+    sizing_note: str | None = None
+    if profile is not None and (max_loss_raw is not None or margin_raw is not None):
+        risk_pct = min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct)
+        cap_feasible, sizing_note, _, _ = evaluate_budget_fit(
+            capital_inr=profile.capital_inr,
+            risk_pct=risk_pct,
+            max_open_exposure_pct=profile.max_open_exposure_pct,
+            max_loss_per_lot_inr=Decimal(str(max_loss_raw)) if max_loss_raw is not None else None,
+            estimated_margin_per_lot_inr=Decimal(str(margin_raw)) if margin_raw is not None else None,
+        )
+
+    opportunity_meta = {
+        "strategy_code": sig_payload.get("strategy_code") or preferred_code,
+        "trading_style": sig_payload.get("trading_style"),
+        "holding_mode": "SWING" if sig_payload.get("trading_style") == "SWING" else "INTRADAY",
+        "capital_feasible": cap_feasible,
+        "sizing_note": sizing_note,
+        "direction": matched_sig.direction if matched_sig is not None else row.bias,
+        "quality_score": float(matched_sig.quality_score) if matched_sig is not None else 0.0,
+        "entry_range": entry_range,
+        "stop_loss_price": sig_payload.get("stop_loss_price"),
+        "target_price": sig_payload.get("target_price"),
+        "max_loss_inr": max_loss_raw,
+        "reward_to_risk": sig_payload.get("reward_to_risk"),
+        "expiry_date": chain_snap.expiry_date.isoformat() if chain_snap is not None else None,
+        "liquidity_score": None,
+        "risk_validation": (
+            "PASSED_PRE_SCREEN"
+            if row.decision == "CANDIDATE" and matched_sig is not None
+            else ("BLOCKED" if row.decision == "REJECT" else "WAIT")
+        ),
+        "data_freshness": row.data_quality,
+        "data_timestamp_utc": row.input_data_ts.isoformat(),
+        "proposal_ttl_seconds": ttl_seconds,
+    }
+
+    if "analysis_id" not in structured:
+        structured["analysis_id"] = str(row.id)
+    if "instrument" not in structured:
+        structured["instrument"] = row.instrument
+
+    return {
+        "run_id": str(row.run_id),
+        "trigger_reason": run.trigger_reason if run is not None else "SAVED_ANALYSIS",
+        "validation_verdict": val_verdict,
+        "nim_configured": nim_configured,
+        "consensus": consensus_summary,
+        "opportunity": opportunity_meta,
+        "analysis": structured,
+        "cached": True,
+    }
+
+
+@router.get("/analyses/latest")
+async def get_latest_analyses(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    limit: int = Query(default=10, ge=1, le=25),
+    instrument: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Return latest persisted AI scanner analyses from DB without re-running live inference."""
+    stmt = select(AIAnalysis).order_by(desc(AIAnalysis.created_at))
+    if instrument:
+        stmt = stmt.where(AIAnalysis.instrument == instrument.strip().upper())
+    rows = (await db.scalars(stmt.limit(60))).all()
+    latest_by_inst: dict[str, AIAnalysis] = {}
+    for r in rows:
+        if r.instrument not in latest_by_inst:
+            latest_by_inst[r.instrument] = r
+            if len(latest_by_inst) >= limit:
+                break
+
+    profile = await get_or_create_risk_profile(db, current_user.id)
+    nim_configured = NvidiaNIMClient(get_settings()).is_configured()
+    items = [
+        await _serialize_analysis_scan_item(db, r, nim_configured=nim_configured, profile=profile)
+        for r in latest_by_inst.values()
+    ]
+    decision_rank = {"CANDIDATE": 2, "WAIT": 1, "REJECT": 0}
+    items.sort(
+        key=lambda item: (
+            decision_rank.get((item.get("analysis") or {}).get("decision", "WAIT"), 0),
+            float((item.get("opportunity") or {}).get("quality_score") or 0.0),
+        ),
+        reverse=True,
+    )
+    return {"count": len(items), "results": items}
+
+
+@router.get("/analyses/{analysis_id}")
+async def get_analysis_by_id(
+    analysis_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Retrieve a single persisted AI analysis card for notification deep-linking."""
+    row = await db.scalar(select(AIAnalysis).where(AIAnalysis.id == analysis_id))
+    if row is None:
+        raise NotFoundError("AIAnalysis", str(analysis_id))
+    profile = await get_or_create_risk_profile(db, current_user.id)
+    nim_configured = NvidiaNIMClient(get_settings()).is_configured()
+    return await _serialize_analysis_scan_item(db, row, nim_configured=nim_configured, profile=profile)
 
 
 @router.get("/agents")
@@ -88,6 +373,16 @@ async def list_agents(
         latest = await db.scalar(
             select(AIAgentOutput).where(AIAgentOutput.agent_key == a.agent_key).order_by(desc(AIAgentOutput.created_at))
         )
+        cost = None
+        analysis_ts = None
+        if latest is not None:
+            cost = await db.scalar(
+                select(AICostRecord).where(
+                    AICostRecord.run_id == latest.run_id,
+                    AICostRecord.agent_key == a.agent_key,
+                )
+            )
+            analysis_ts = await db.scalar(select(AIAnalysis.input_data_ts).where(AIAnalysis.run_id == latest.run_id))
         out.append(
             {
                 "id": str(a.id),
@@ -100,6 +395,12 @@ async def list_agents(
                 "latest_model_id": latest.model_id if latest else None,
                 "latest_latency_ms": latest.latency_ms if latest else None,
                 "latest_validation": latest.validation_status if latest else None,
+                "latest_error": latest.error_detail if latest else None,
+                "latest_tokens": cost.total_tokens if cost else 0,
+                "latest_cost_usd": str(cost.estimated_cost_usd) if cost else "0.0000",
+                "latest_input_data_ts": (
+                    analysis_ts.isoformat() if analysis_ts else (latest.created_at.isoformat() if latest else None)
+                ),
                 "latest_output": latest.output_payload if latest else None,
                 "latest_run_at": latest.created_at.isoformat() if latest else None,
             }
@@ -289,4 +590,118 @@ async def get_ai_health(
         "api_key_configured": client.is_configured(),
         "circuit_breaker_open": client.circuit_breaker.is_open(),
         "status": "CONFIGURED" if client.is_configured() else "UNCONFIGURED_SAFE_WAIT",
+    }
+
+
+@router.post("/performance-review")
+async def trigger_performance_review(
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Run Agent 9 (Performance Agent) over closed TradeJournal & BacktestMetric history."""
+    return await _orchestrator().run_performance_review(db, user_id=current_user.id)
+
+
+class StageProposalRequest(BaseModel):
+    strategy_code: str | None = Field(default=None, max_length=64)
+    holding_mode: str | None = Field(default=None, pattern=r"^(INTRADAY|SWING)$")
+    trailing_sl_pct: Decimal | None = Field(default=Decimal("20.00"), gt=Decimal("0"), le=Decimal("50"))
+
+
+@router.post("/analyses/{analysis_id}/stage-proposal")
+async def stage_proposal_from_ai_analysis(
+    analysis_id: uuid.UUID,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    payload: StageProposalRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    """Convert an approved AI CANDIDATE analysis into a risk-checked, hash-bound TradeProposal."""
+    analysis = await db.scalar(select(AIAnalysis).where(AIAnalysis.id == analysis_id))
+    if analysis is None:
+        raise NotFoundError("AIAnalysis", str(analysis_id))
+    if analysis.decision != "CANDIDATE":
+        raise SafetyViolationError(
+            f"Only CANDIDATE analyses can be staged (current decision={analysis.decision})",
+            code="AI_ANALYSIS_NOT_CANDIDATE",
+        )
+
+    broker = get_broker_adapter()
+    profile = await get_or_create_risk_profile(db, current_user.id)
+    eff_risk_pct = min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct)
+    strat_res = await StrategyEngine(broker).generate_candidates(
+        db,
+        underlying=analysis.instrument,
+        timeframe="5m",
+        capital_inr=profile.capital_inr,
+        risk_pct=eff_risk_pct,
+    )
+    candidates = strat_res.get("candidates") or []
+    structured = analysis.structured_payload or {}
+    ai_codes = [
+        str(c.get("strategy_code")) for c in (structured.get("strategy_candidates") or []) if c.get("strategy_code")
+    ]
+    requested_code = payload.strategy_code if (payload and payload.strategy_code) else None
+
+    chosen = None
+    if requested_code:
+        chosen = next((c for c in candidates if c["strategy_code"] == requested_code), None)
+    if chosen is None:
+        for ac in ai_codes:
+            chosen = next((c for c in candidates if c["strategy_code"] == ac and c["status"] == "CANDIDATE"), None)
+            if chosen is not None:
+                break
+    if chosen is None:
+        chosen = next((c for c in candidates if c["status"] == "CANDIDATE"), candidates[0] if candidates else None)
+    if chosen is None or not chosen.get("legs"):
+        raise SafetyViolationError("No eligible defined-risk legs available to stage", code="NO_ELIGIBLE_LEGS")
+
+    first_leg = chosen["legs"][0]
+    chosen_style = str(chosen.get("trading_style") or "INTRADAY").upper()
+    holding_mode = (
+        payload.holding_mode
+        if (payload and payload.holding_mode)
+        else ("SWING" if chosen_style == "SWING" else "INTRADAY")
+    )
+    trailing_sl = payload.trailing_sl_pct if payload else Decimal("20.00")
+
+    prop = await ProposalApprovalService(broker).create_proposal(
+        db,
+        user_id=current_user.id,
+        trading_symbol=str(first_leg["trading_symbol"]),
+        strategy_code=str(chosen["strategy_code"]),
+        side=str(first_leg["side"]),
+        order_type="LIMIT",
+        stop_loss_price=Decimal(str(chosen["stop_loss_price"])),
+        target_price=Decimal(str(chosen["target_price"])),
+        ttl_seconds=900 if holding_mode == "SWING" else 120,
+        holding_mode=holding_mode,
+        trading_style=chosen_style,
+        trailing_sl_pct=trailing_sl,
+        analysis_snapshot={
+            "analysis_id": str(analysis.id),
+            "strategy_code": chosen["strategy_code"],
+            "trading_style": chosen_style,
+            "holding_mode": holding_mode,
+            "market_regime": analysis.market_regime,
+            "explanation": analysis.explanation,
+            "supporting_evidence": structured.get("supporting_evidence", []),
+            "contradictory_evidence": structured.get("contradictory_evidence", []),
+            "validation_status": structured.get("decision", analysis.decision),
+            "net_greeks": chosen.get("net_greeks"),
+            "prob_of_profit_pct": chosen.get("prob_of_profit_pct"),
+            "legs": chosen["legs"],
+        },
+        legs_override=chosen["legs"] if len(chosen["legs"]) > 1 else None,
+        max_loss_per_lot_override=(Decimal(str(chosen["max_loss_per_lot_inr"])) if len(chosen["legs"]) > 1 else None),
+    )
+    return {
+        "proposal_id": str(prop.id),
+        "trading_symbol": prop.trading_symbol,
+        "strategy_code": chosen["strategy_code"],
+        "holding_mode": prop.holding_mode,
+        "product_type": prop.product_type,
+        "reward_to_risk": str(prop.reward_to_risk),
+        "is_multi_leg": prop.is_multi_leg,
+        "binding_hash": prop.binding_hash,
+        "expires_at": prop.expires_at.isoformat(),
     }

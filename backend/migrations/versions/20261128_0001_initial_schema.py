@@ -10,8 +10,8 @@ from __future__ import annotations
 from alembic import op
 from sqlalchemy import text
 
-from app.database.base import Base
 import app.models  # noqa: F401
+from app.database.base import Base
 
 revision = "20261128_0001"
 down_revision = None

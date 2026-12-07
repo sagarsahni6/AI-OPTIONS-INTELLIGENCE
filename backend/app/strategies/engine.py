@@ -1,20 +1,57 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.learning import compute_learning_scoreboard
 from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
+from app.analytics.sector import compute_sector_rotation_and_correlation
 from app.analytics.service import AnalyticsService
 from app.brokers.base import BrokerAdapter, BrokerOrderRequest, MarginLegRequest
-from app.core.time_utils import utc_now
+from app.core.cache import shared_cache
+from app.core.config import get_settings
+from app.core.logging import get_logger
+from app.core.time_utils import IST, utc_now
+from app.intel.market_pulse import get_market_pulse
+from app.models.backtest import BacktestMetric, BacktestParameter, BacktestRun
+from app.models.market import Instrument
+from app.models.risk import RiskProfile
 from app.models.strategy import StrategyCandidate, StrategyEvaluation, StrategyVersion
-from app.models.trading import TradeSignal
+from app.models.trading import TradeJournal, TradeSignal
+from app.option_chain.analyzer import score_contract_liquidity
+from app.risk.sizing import calculate_multi_leg_size
 from app.strategies.base import GeneratedStrategyCandidate, StrategyLegBlueprint, StrategySpec
 from app.strategies.registry import STRATEGY_CATALOG, sync_strategy_catalog
-from app.strategies.scoring import score_strategy_candidate
+from app.strategies.scoring import QuantEdgeContext, score_strategy_candidate
+
+logger = get_logger(__name__)
+
+
+def evaluate_budget_fit(
+    *,
+    capital_inr: Decimal,
+    risk_pct: Decimal,
+    max_open_exposure_pct: Decimal,
+    max_loss_per_lot_inr: Decimal | None,
+    estimated_margin_per_lot_inr: Decimal | None,
+) -> tuple[bool, str, Decimal, Decimal]:
+    """Evaluate 1-lot risk & exposure feasibility against the user's RiskProfile budgets."""
+    risk_budget = (capital_inr * risk_pct / Decimal("100")).quantize(Decimal("0.01"))
+    max_exposure = (capital_inr * max_open_exposure_pct / Decimal("100")).quantize(Decimal("0.01"))
+    reasons: list[str] = []
+    if max_loss_per_lot_inr is not None and max_loss_per_lot_inr > risk_budget:
+        reasons.append(f"1-lot max loss ₹{max_loss_per_lot_inr:.2f} > ₹{risk_budget} risk budget")
+    if estimated_margin_per_lot_inr is not None and (
+        estimated_margin_per_lot_inr > max_exposure or estimated_margin_per_lot_inr > capital_inr
+    ):
+        reasons.append(f"Margin ₹{estimated_margin_per_lot_inr:.2f} > ₹{max_exposure} exposure cap")
+    if reasons:
+        return False, " · ".join(reasons), risk_budget, max_exposure
+    return True, f"Fits ₹{risk_budget} risk budget & ₹{max_exposure} exposure cap", risk_budget, max_exposure
 
 
 class StrategyEngine:
@@ -23,6 +60,31 @@ class StrategyEngine:
     def __init__(self, broker: BrokerAdapter) -> None:
         self.broker = broker
         self.analytics = AnalyticsService(broker)
+
+    async def _cached_total_charges(self, order: BrokerOrderRequest) -> Decimal:
+        px_bucket = str(order.price.quantize(Decimal("1")))
+        adapter = getattr(self.broker, "adapter_name", "mock")
+        key = f"strat:chg:{adapter}:{order.exchange}:{order.symbol_token}:{order.side}:{order.quantity}:{px_bucket}"
+        cached = await shared_cache.get_json(key)
+        if isinstance(cached, dict) and cached.get("total_charges_inr") is not None:
+            return Decimal(str(cached["total_charges_inr"]))
+        est = await self.broker.estimate_charges(order)
+        await shared_cache.set_json(key, {"total_charges_inr": str(est.total_charges_inr)}, ttl_seconds=20)
+        return est.total_charges_inr
+
+    async def _cached_total_margin(self, legs: list[MarginLegRequest]) -> Decimal:
+        adapter = getattr(self.broker, "adapter_name", "mock")
+        sig = "|".join(
+            f"{leg.exchange}:{leg.token}:{leg.side}:{leg.quantity}:{leg.price.quantize(Decimal('1'))}"
+            for leg in legs[:10]
+        )
+        key = f"strat:mgn:{adapter}:{sig}"
+        cached = await shared_cache.get_json(key)
+        if isinstance(cached, dict) and cached.get("total_margin_inr") is not None:
+            return Decimal(str(cached["total_margin_inr"]))
+        est = await self.broker.get_margin(legs)
+        await shared_cache.set_json(key, {"total_margin_inr": str(est.total_margin_inr)}, ttl_seconds=20)
+        return est.total_margin_inr
 
     @staticmethod
     def _pick_strike_row(strikes: list[dict[str, Any]], offset: int) -> dict[str, Any] | None:
@@ -33,6 +95,37 @@ class StrategyEngine:
         if 0 <= target < len(strikes):
             return strikes[target]
         return None
+
+    @staticmethod
+    def _pick_strike_by_delta(
+        strikes: list[dict[str, Any]],
+        option_type: str,
+        target_abs_delta: float,
+        fallback_offset: int,
+        *,
+        min_strike: Decimal | None = None,
+        max_strike: Decimal | None = None,
+    ) -> dict[str, Any] | None:
+        """Select strike closest to target |delta| (respecting liquidity & wing bounds), falling back to offset."""
+        candidates: list[tuple[float, dict[str, Any]]] = []
+        for row in strikes:
+            leg = row.get(option_type)
+            if not leg or leg.get("delta") is None:
+                continue
+            k = Decimal(str(row["strike_price"]))
+            if min_strike is not None and k <= min_strike:
+                continue
+            if max_strike is not None and k >= max_strike:
+                continue
+            liq = float(leg.get("liquidity_score") or 0)
+            if liq < 25.0:
+                continue
+            delta_dist = abs(abs(float(leg["delta"])) - target_abs_delta)
+            candidates.append((delta_dist, row))
+        if candidates:
+            candidates.sort(key=lambda pair: pair[0])
+            return candidates[0][1]
+        return StrategyEngine._pick_strike_row(strikes, fallback_offset)
 
     @staticmethod
     def _build_leg(
@@ -65,7 +158,110 @@ class StrategyEngine:
             ask_price=ask,
             liquidity_score=Decimal(str(leg.get("liquidity_score") or "50.0")),
             delta=Decimal(str(leg["delta"])) if leg.get("delta") is not None else None,
+            gamma=Decimal(str(leg["gamma"])) if leg.get("gamma") is not None else None,
+            theta=Decimal(str(leg["theta"])) if leg.get("theta") is not None else None,
+            vega=Decimal(str(leg["vega"])) if leg.get("vega") is not None else None,
+            prob_itm=Decimal(str(leg["prob_itm"])) if leg.get("prob_itm") is not None else None,
         )
+
+    @staticmethod
+    def _pick_strike_near_level(
+        strikes: list[dict[str, Any]],
+        target_level: Decimal,
+        option_type: str,
+        *,
+        min_strike: Decimal | None = None,
+        max_strike: Decimal | None = None,
+    ) -> dict[str, Any] | None:
+        """Select closest liquid strike near a structural target level (OI wall or Max Pain)."""
+        candidates: list[tuple[Decimal, dict[str, Any]]] = []
+        for row in strikes:
+            leg = row.get(option_type)
+            if not leg or float(leg.get("liquidity_score") or 0) < 25.0:
+                continue
+            k = Decimal(str(row["strike_price"]))
+            if min_strike is not None and k <= min_strike:
+                continue
+            if max_strike is not None and k >= max_strike:
+                continue
+            candidates.append((abs(k - target_level), row))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda pair: pair[0])
+        return candidates[0][1]
+
+    def _fit_credit_spread_to_budget(
+        self,
+        strikes: list[dict[str, Any]],
+        short_row: dict[str, Any],
+        option_type: str,
+        expiry_dt: date,
+        direction: int,
+        risk_budget_inr: Decimal | None,
+    ) -> tuple[StrategyLegBlueprint, StrategyLegBlueprint] | None:
+        """Select the widest protective wing that fits inside per-trade risk budget."""
+        if short_row not in strikes:
+            return None
+        short_idx = strikes.index(short_row)
+        short_leg = self._build_leg(short_row, option_type, "SELL", expiry_dt)
+        if short_leg is None:
+            return None
+
+        lot_dec = Decimal(max(1, short_leg.lot_size))
+        fallback_pair: tuple[StrategyLegBlueprint, StrategyLegBlueprint] | None = None
+        for step in (3, 2, 1):
+            wing_idx = short_idx + (direction * step)
+            if not (0 <= wing_idx < len(strikes)):
+                continue
+            long_leg = self._build_leg(strikes[wing_idx], option_type, "BUY", expiry_dt)
+            if long_leg is None:
+                continue
+            if fallback_pair is None:
+                fallback_pair = (short_leg, long_leg)
+            width = abs(short_leg.strike_price - long_leg.strike_price)
+            net_credit = max(Decimal("0.00"), short_leg.entry_price - long_leg.entry_price)
+            est_max_loss = max(Decimal("0.00"), (width - net_credit) * lot_dec)
+            if risk_budget_inr is None or est_max_loss <= risk_budget_inr:
+                return short_leg, long_leg
+        return fallback_pair
+
+    def _fit_iron_fly_to_budget(
+        self,
+        strikes: list[dict[str, Any]],
+        center_row: dict[str, Any],
+        expiry_dt: date,
+        risk_budget_inr: Decimal | None,
+    ) -> list[StrategyLegBlueprint]:
+        """Center a 4-leg butterfly/fly and tighten wings to fit risk budget if wider wings exceed budget."""
+        if center_row not in strikes:
+            return []
+        c_idx = strikes.index(center_row)
+        sp = self._build_leg(center_row, "PE", "SELL", expiry_dt)
+        sc = self._build_leg(center_row, "CE", "SELL", expiry_dt)
+        if sp is None or sc is None:
+            return []
+
+        lot_dec = Decimal(max(1, sp.lot_size))
+        fallback: list[StrategyLegBlueprint] = []
+        for step in (3, 2, 1):
+            if c_idx - step < 0 or c_idx + step >= len(strikes):
+                continue
+            lp = self._build_leg(strikes[c_idx - step], "PE", "BUY", expiry_dt)
+            lc = self._build_leg(strikes[c_idx + step], "CE", "BUY", expiry_dt)
+            if lp is None or lc is None:
+                continue
+            legs = [sp, sc, lp, lc]
+            if not fallback:
+                fallback = legs
+            max_wing_w = max(
+                abs(sp.strike_price - lp.strike_price),
+                abs(lc.strike_price - sc.strike_price),
+            )
+            net_credit = max(Decimal("0.00"), (sp.entry_price + sc.entry_price) - (lp.entry_price + lc.entry_price))
+            est_max_loss = max(Decimal("0.00"), (max_wing_w - net_credit) * lot_dec)
+            if risk_budget_inr is None or est_max_loss <= risk_budget_inr:
+                return legs
+        return fallback
 
     def _assemble_legs(
         self,
@@ -73,80 +269,221 @@ class StrategyEngine:
         strikes: list[dict[str, Any]],
         expiry_dt: date,
         regime_name: str,
+        bias_name: str = "NEUTRAL",
+        *,
+        chain_meta: dict[str, Any] | None = None,
+        risk_budget_inr: Decimal | None = None,
     ) -> tuple[str, list[StrategyLegBlueprint]]:
         code = spec.strategy_code
+        meta = chain_meta or {}
         if code == "LONG_CALL_MOMENTUM":
-            r = self._pick_strike_row(strikes, 0)
+            r = self._pick_strike_by_delta(strikes, "CE", 0.52, 0)
             leg = self._build_leg(r, "CE", "BUY", expiry_dt) if r else None
             return "BULLISH", [leg] if leg else []
 
         if code == "LONG_PUT_MOMENTUM":
-            r = self._pick_strike_row(strikes, 0)
+            r = self._pick_strike_by_delta(strikes, "PE", 0.52, 0)
             leg = self._build_leg(r, "PE", "BUY", expiry_dt) if r else None
             return "BEARISH", [leg] if leg else []
 
-        if code == "VWAP_BREAKOUT_SCALP":
-            opt = "CE" if regime_name == "BULLISH_TREND" else "PE"
+        if code == "VWAP_CPR_PULLBACK":
+            opt = "PE" if (regime_name == "BEARISH_TREND" or bias_name == "BEARISH") else "CE"
             direction = "BULLISH" if opt == "CE" else "BEARISH"
-            r = self._pick_strike_row(strikes, 0)
+            r = self._pick_strike_by_delta(strikes, opt, 0.56, 0)
             leg = self._build_leg(r, opt, "BUY", expiry_dt) if r else None
             return direction, [leg] if leg else []
 
-        if code == "BULL_CALL_SPREAD":
-            r_long = self._pick_strike_row(strikes, 0)
-            r_short = self._pick_strike_row(strikes, 2)
+        if code in {"VWAP_BREAKOUT_SCALP", "ORB_GAMMA_SCALP", "GAMMA_SQUEEZE_MOMENTUM"}:
+            opt = "PE" if (regime_name == "BEARISH_TREND" or bias_name == "BEARISH") else "CE"
+            direction = "BULLISH" if opt == "CE" else "BEARISH"
+            r = self._pick_strike_by_delta(strikes, opt, 0.50, 0)
+            leg = self._build_leg(r, opt, "BUY", expiry_dt) if r else None
+            return direction, [leg] if leg else []
+
+        if code == "LOW_IV_BB_SQUEEZE_STRADDLE":
+            center = self._pick_strike_row(strikes, 0)
+            l1 = self._build_leg(center, "CE", "BUY", expiry_dt) if center else None
+            l2 = self._build_leg(center, "PE", "BUY", expiry_dt) if center else None
+            return "NEUTRAL", [l1, l2] if (l1 and l2) else []
+
+        if code in {"BULL_CALL_SPREAD", "SWING_BULL_CALL_SPREAD"}:
+            r_long = self._pick_strike_by_delta(strikes, "CE", 0.55, 0)
+            long_k = Decimal(str(r_long["strike_price"])) if r_long else None
+            r_short = self._pick_strike_by_delta(strikes, "CE", 0.30, 2, min_strike=long_k)
             l1 = self._build_leg(r_long, "CE", "BUY", expiry_dt) if r_long else None
             l2 = self._build_leg(r_short, "CE", "SELL", expiry_dt) if r_short else None
             return "BULLISH", [l1, l2] if (l1 and l2) else []
 
-        if code == "BEAR_PUT_SPREAD":
-            r_long = self._pick_strike_row(strikes, 0)
-            r_short = self._pick_strike_row(strikes, -2)
+        if code in {"BEAR_PUT_SPREAD", "SWING_BEAR_PUT_SPREAD"}:
+            r_long = self._pick_strike_by_delta(strikes, "PE", 0.55, 0)
+            long_k = Decimal(str(r_long["strike_price"])) if r_long else None
+            r_short = self._pick_strike_by_delta(strikes, "PE", 0.30, -2, max_strike=long_k)
             l1 = self._build_leg(r_long, "PE", "BUY", expiry_dt) if r_long else None
             l2 = self._build_leg(r_short, "PE", "SELL", expiry_dt) if r_short else None
             return "BEARISH", [l1, l2] if (l1 and l2) else []
 
         if code == "BULL_PUT_SPREAD":
-            r_short = self._pick_strike_row(strikes, -1)
-            r_long = self._pick_strike_row(strikes, -3)
-            l1 = self._build_leg(r_short, "PE", "SELL", expiry_dt) if r_short else None
-            l2 = self._build_leg(r_long, "PE", "BUY", expiry_dt) if r_long else None
-            return "BULLISH", [l1, l2] if (l1 and l2) else []
+            r_short = self._pick_strike_by_delta(strikes, "PE", 0.25, -1)
+            pair = (
+                self._fit_credit_spread_to_budget(strikes, r_short, "PE", expiry_dt, -1, risk_budget_inr)
+                if r_short
+                else None
+            )
+            return "BULLISH", [pair[0], pair[1]] if pair else []
 
         if code == "BEAR_CALL_SPREAD":
-            r_short = self._pick_strike_row(strikes, 1)
-            r_long = self._pick_strike_row(strikes, 3)
-            l1 = self._build_leg(r_short, "CE", "SELL", expiry_dt) if r_short else None
-            l2 = self._build_leg(r_long, "CE", "BUY", expiry_dt) if r_long else None
-            return "BEARISH", [l1, l2] if (l1 and l2) else []
+            r_short = self._pick_strike_by_delta(strikes, "CE", 0.25, 1)
+            pair = (
+                self._fit_credit_spread_to_budget(strikes, r_short, "CE", expiry_dt, 1, risk_budget_inr)
+                if r_short
+                else None
+            )
+            return "BEARISH", [pair[0], pair[1]] if pair else []
 
-        if code == "IRON_CONDOR":
-            sp = self._pick_strike_row(strikes, -2)
-            lp = self._pick_strike_row(strikes, -4)
-            sc = self._pick_strike_row(strikes, 2)
-            lc = self._pick_strike_row(strikes, 4)
-            legs = [
-                self._build_leg(sp, "PE", "SELL", expiry_dt) if sp else None,
-                self._build_leg(lp, "PE", "BUY", expiry_dt) if lp else None,
-                self._build_leg(sc, "CE", "SELL", expiry_dt) if sc else None,
-                self._build_leg(lc, "CE", "BUY", expiry_dt) if lc else None,
-            ]
-            return "NEUTRAL", [x for x in legs if x is not None] if all(legs) else []
+        if code == "OI_WALL_CREDIT_SPREAD":
+            spot_dec = Decimal(str(meta.get("spot_price") or "0"))
+            if regime_name == "BEARISH_TREND" or bias_name == "BEARISH":
+                wall_k = Decimal(str(meta["oi_resistance_strike"])) if meta.get("oi_resistance_strike") else None
+                r_short = (
+                    self._pick_strike_near_level(strikes, wall_k, "CE", min_strike=spot_dec if spot_dec > 0 else None)
+                    if wall_k is not None
+                    else None
+                ) or self._pick_strike_by_delta(strikes, "CE", 0.25, 1)
+                pair = (
+                    self._fit_credit_spread_to_budget(strikes, r_short, "CE", expiry_dt, 1, risk_budget_inr)
+                    if r_short
+                    else None
+                )
+                return "BEARISH", [pair[0], pair[1]] if pair else []
+            wall_k = Decimal(str(meta["oi_support_strike"])) if meta.get("oi_support_strike") else None
+            r_short = (
+                self._pick_strike_near_level(strikes, wall_k, "PE", max_strike=spot_dec if spot_dec > 0 else None)
+                if wall_k is not None
+                else None
+            ) or self._pick_strike_by_delta(strikes, "PE", 0.25, -1)
+            pair = (
+                self._fit_credit_spread_to_budget(strikes, r_short, "PE", expiry_dt, -1, risk_budget_inr)
+                if r_short
+                else None
+            )
+            return "BULLISH", [pair[0], pair[1]] if pair else []
+
+        if code in {"IRON_CONDOR", "SWING_THETA_CONDOR"}:
+            sp = self._pick_strike_by_delta(strikes, "PE", 0.20, -2)
+            sc = self._pick_strike_by_delta(strikes, "CE", 0.20, 2)
+            put_pair = (
+                self._fit_credit_spread_to_budget(strikes, sp, "PE", expiry_dt, -1, risk_budget_inr) if sp else None
+            )
+            call_pair = (
+                self._fit_credit_spread_to_budget(strikes, sc, "CE", expiry_dt, 1, risk_budget_inr) if sc else None
+            )
+            return "NEUTRAL", [*put_pair, *call_pair] if (put_pair and call_pair) else []
+
+        if code == "DEFINED_RISK_STRANGLE":
+            sp = self._pick_strike_by_delta(strikes, "PE", 0.25, -1)
+            sc = self._pick_strike_by_delta(strikes, "CE", 0.25, 1)
+            put_pair = (
+                self._fit_credit_spread_to_budget(strikes, sp, "PE", expiry_dt, -1, risk_budget_inr) if sp else None
+            )
+            call_pair = (
+                self._fit_credit_spread_to_budget(strikes, sc, "CE", expiry_dt, 1, risk_budget_inr) if sc else None
+            )
+            return "NEUTRAL", [*put_pair, *call_pair] if (put_pair and call_pair) else []
 
         if code == "IRON_BUTTERFLY":
-            sp = self._pick_strike_row(strikes, 0)
-            sc = self._pick_strike_row(strikes, 0)
-            lp = self._pick_strike_row(strikes, -2)
-            lc = self._pick_strike_row(strikes, 2)
-            legs = [
-                self._build_leg(sp, "PE", "SELL", expiry_dt) if sp else None,
-                self._build_leg(sc, "CE", "SELL", expiry_dt) if sc else None,
-                self._build_leg(lp, "PE", "BUY", expiry_dt) if lp else None,
-                self._build_leg(lc, "CE", "BUY", expiry_dt) if lc else None,
-            ]
-            return "NEUTRAL", [x for x in legs if x is not None] if all(legs) else []
+            center = self._pick_strike_row(strikes, 0)
+            legs = self._fit_iron_fly_to_budget(strikes, center, expiry_dt, risk_budget_inr) if center else []
+            return "NEUTRAL", legs
+
+        if code == "MAX_PAIN_IRON_FLY" or code == "EXPIRY_ZERO_DTE_DECAY":
+            mp = Decimal(str(meta["max_pain_strike"])) if meta.get("max_pain_strike") else None
+            center = (
+                self._pick_strike_near_level(strikes, mp, "CE") if mp is not None else None
+            ) or self._pick_strike_row(strikes, 0)
+            legs = self._fit_iron_fly_to_budget(strikes, center, expiry_dt, risk_budget_inr) if center else []
+            return "NEUTRAL", legs
 
         return "NEUTRAL", []
+
+    async def _lookup_historical_performance(
+        self,
+        db: AsyncSession,
+        strategy_code: str,
+        underlying_name: str,
+    ) -> tuple[Decimal | None, Decimal | None]:
+        """Lookup real closed journal or latest backtest expectancy & profit factor for strategy scoring."""
+        journal_rows = (
+            await db.scalars(
+                select(TradeJournal)
+                .where(
+                    TradeJournal.strategy_code == strategy_code,
+                    TradeJournal.underlying_name == underlying_name,
+                    TradeJournal.outcome_status.in_(["WIN", "LOSS", "BREAKEVEN"]),
+                )
+                .order_by(desc(TradeJournal.exit_ts))
+                .limit(50)
+            )
+        ).all()
+        if len(journal_rows) >= 5:
+            pnls = [r.net_pnl_inr for r in journal_rows]
+            wins = sum((p for p in pnls if p > Decimal("0")), Decimal("0.00"))
+            losses = abs(sum((p for p in pnls if p < Decimal("0")), Decimal("0.00")))
+            exp = (sum(pnls, Decimal("0.00")) / Decimal(len(pnls))).quantize(Decimal("0.01"))
+            pf = (wins / losses).quantize(Decimal("0.01")) if losses > Decimal("0") else Decimal("2.50")
+            return exp, pf
+
+        # Fallback to latest completed backtest metric matching strategy_code
+        bt_runs = (
+            await db.scalars(
+                select(BacktestRun)
+                .where(BacktestRun.underlying_name == underlying_name, BacktestRun.status == "COMPLETED")
+                .order_by(desc(BacktestRun.completed_at))
+                .limit(10)
+            )
+        ).all()
+        for run in bt_runs:
+            param = await db.scalar(select(BacktestParameter).where(BacktestParameter.backtest_run_id == run.id))
+            if param and (param.strategy_params or {}).get("strategy_code") == strategy_code:
+                metric = await db.scalar(select(BacktestMetric).where(BacktestMetric.backtest_run_id == run.id))
+                if metric and metric.total_trades >= 3:
+                    return metric.expectancy_inr, metric.profit_factor
+        return None, None
+
+    @staticmethod
+    def _compute_portfolio_greeks_and_pop(
+        legs: list[StrategyLegBlueprint],
+        strategy_code: str,
+    ) -> tuple[dict[str, str], Decimal | None]:
+        net_delta = sum(((leg.delta or Decimal("0")) * (1 if leg.side == "BUY" else -1) for leg in legs), Decimal("0"))
+        net_gamma = sum(((leg.gamma or Decimal("0")) * (1 if leg.side == "BUY" else -1) for leg in legs), Decimal("0"))
+        net_theta = sum(((leg.theta or Decimal("0")) * (1 if leg.side == "BUY" else -1) for leg in legs), Decimal("0"))
+        net_vega = sum(((leg.vega or Decimal("0")) * (1 if leg.side == "BUY" else -1) for leg in legs), Decimal("0"))
+
+        pop_pct: Decimal | None = None
+        if len(legs) == 1 and legs[0].prob_itm is not None:
+            p = legs[0].prob_itm if legs[0].side == "BUY" else (Decimal("1") - legs[0].prob_itm)
+            pop_pct = (p * Decimal("100")).quantize(Decimal("0.01"))
+        elif strategy_code in {"BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"} and legs[0].prob_itm is not None:
+            pop_pct = ((Decimal("1") - legs[0].prob_itm) * Decimal("100")).quantize(Decimal("0.01"))
+        elif (
+            strategy_code in {"BULL_CALL_SPREAD", "BEAR_PUT_SPREAD", "SWING_BULL_CALL_SPREAD", "SWING_BEAR_PUT_SPREAD"}
+            and legs[0].prob_itm is not None
+        ):
+            pop_pct = (legs[0].prob_itm * Decimal("100")).quantize(Decimal("0.01"))
+        elif strategy_code in {"IRON_CONDOR", "DEFINED_RISK_STRANGLE", "SWING_THETA_CONDOR"} and len(legs) >= 3:
+            short_pe_itm = legs[0].prob_itm or Decimal("0.20")
+            short_ce_itm = legs[2].prob_itm or Decimal("0.20")
+            pop_val = max(Decimal("0.05"), Decimal("1") - short_pe_itm - short_ce_itm)
+            pop_pct = (pop_val * Decimal("100")).quantize(Decimal("0.01"))
+        elif len(legs) == 1 and legs[0].option_type in {"FUT", "EQ"}:
+            pop_pct = Decimal("52.00")
+
+        return {
+            "net_delta": str(net_delta.quantize(Decimal("0.0001"))),
+            "net_gamma": str(net_gamma.quantize(Decimal("0.000001"))),
+            "net_theta_per_day": str(net_theta.quantize(Decimal("0.01"))),
+            "net_vega_per_1pct": str(net_vega.quantize(Decimal("0.01"))),
+        }, pop_pct
 
     async def generate_candidates(
         self,
@@ -154,95 +491,416 @@ class StrategyEngine:
         *,
         underlying: str = "NIFTY",
         timeframe: str = "5m",
+        capital_inr: Decimal | None = None,
+        risk_pct: Decimal | None = None,
+        asset_filter: str | None = None,
     ) -> dict[str, Any]:
         versions_by_code = await sync_strategy_catalog(db)
         u_name = underlying.strip().upper()
-        regime, _ = await self.analytics.get_market_regime(db, u_name, timeframe=timeframe)
+        regime, indicators = await self.analytics.get_market_regime(db, u_name, timeframe=timeframe)
         chain = await self.analytics.get_enriched_option_chain(db, u_name)
         vol = await self.analytics.get_volatility(db, u_name)
+        mtf = await self.analytics.get_mtf_confluence(db, u_name)
+
+        spot_inst = await self.analytics.market_svc.get_instrument(db, u_name)
+        spot_quote = await self.analytics.market_svc.get_quote_for_symbol(db, spot_inst.trading_symbol)
+        of_ratio = float((spot_quote.get("order_flow") or {}).get("imbalance_ratio") or 0.0)
+
+        profile = await db.scalar(select(RiskProfile).limit(1))
+        eff_capital = capital_inr or (profile.capital_inr if profile else Decimal("50000.00"))
+        eff_risk_pct = risk_pct or (
+            min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct) if profile else Decimal("0.50")
+        )
+        eff_max_exposure_pct = profile.max_open_exposure_pct if profile else Decimal("40.00")
+        risk_budget_inr = (eff_capital * eff_risk_pct / Decimal("100")).quantize(Decimal("0.01"))
+        max_exposure_inr = (eff_capital * eff_max_exposure_pct / Decimal("100")).quantize(Decimal("0.01"))
+
+        def _dec_or_none(val: Any) -> Decimal | None:
+            if val is None or val == "":
+                return None
+            try:
+                return Decimal(str(val))
+            except Exception:
+                return None
+
+        greeks_flow = chain.get("greeks_flow") or {}
+        pulse: dict[str, Any] = {}
+        try:
+            pulse = await get_market_pulse(db, self.broker)
+        except Exception:
+            pulse = {}
+        cal_map: dict[str, float] = {}
+        if get_settings().adaptive_learning_enabled:
+            try:
+                sb = await compute_learning_scoreboard(db, lookback_days=45)
+                if sb.get("adaptive_ready"):
+                    cal_map = dict(sb.get("calibration_by_strategy") or {})
+            except Exception:
+                cal_map = {}
 
         strikes = chain.get("strikes") or []
         expiry_dt = date.fromisoformat(chain["expiry_date"])
+        today_ist = utc_now().astimezone(IST).date()
+        expiry_dte_days = max(0, (expiry_dt - today_ist).days)
+
+        quant_ctx = QuantEdgeContext(
+            spot_price=_dec_or_none(chain.get("spot_price")) or indicators.latest_close,
+            total_net_gex=_dec_or_none(chain.get("total_net_gex")),
+            gamma_flip_strike=_dec_or_none(chain.get("gamma_flip_strike")),
+            max_pain_strike=_dec_or_none(chain.get("max_pain_strike")),
+            oi_resistance_strike=_dec_or_none(chain.get("oi_resistance_strike")),
+            oi_support_strike=_dec_or_none(chain.get("oi_support_strike")),
+            pcr_oi=_dec_or_none(chain.get("pcr_oi")),
+            iv_skew_25d=_dec_or_none(chain.get("iv_skew_25d")),
+            iv_term_spread=_dec_or_none(chain.get("iv_term_spread")),
+            net_call_oi_change=greeks_flow.get("net_call_oi_change"),
+            net_put_oi_change=greeks_flow.get("net_put_oi_change"),
+            dominant_positioning=str(greeks_flow.get("dominant_positioning") or ""),
+            iv_percentile=_dec_or_none(vol.get("iv_percentile")),
+            iv_history_status=str(vol.get("iv_history_status") or ""),
+            parkinson_hv_pct=_dec_or_none(vol.get("parkinson_hv_pct")),
+            adx_14=indicators.adx_14,
+            supertrend_direction=indicators.supertrend_direction,
+            vwap=indicators.vwap,
+            cpr=dict(indicators.cpr or {}),
+            volume_profile=dict(indicators.volume_profile or {}),
+            orb_status=str((indicators.orb or {}).get("status") or ""),
+            vix_level=_dec_or_none(pulse.get("vix_level")),
+            vix_change_pct=_dec_or_none(pulse.get("vix_change_pct")),
+            constituent_breadth_score=(
+                float(pulse["constituent_breadth_score"])
+                if pulse.get("constituent_breadth_score") is not None
+                else None
+            ),
+            expiry_dte_days=expiry_dte_days,
+        )
+
+        avail_expiries = [date.fromisoformat(str(e)) for e in (chain.get("available_expiries") or [])]
+        swing_expiry_dt = next(
+            (e for e in avail_expiries if (e - today_ist).days >= 2),
+            avail_expiries[1] if len(avail_expiries) > 1 else expiry_dt,
+        )
+        swing_chain = (
+            await self.analytics.get_enriched_option_chain(
+                db, u_name, expiry_date=swing_expiry_dt, include_term_structure=False
+            )
+            if swing_expiry_dt != expiry_dt
+            else chain
+        )
+        swing_strikes = swing_chain.get("strikes") or strikes
+
         atm_iv = Decimal(vol["atm_iv_pct"]) if vol.get("atm_iv_pct") else None
         hv_20 = Decimal(vol["hv_20_pct"]) if vol.get("hv_20_pct") else None
+        atr_val = indicators.atr_14 or Decimal("30.00")
+        spot_dec = Decimal(str(chain.get("spot_price") or indicators.latest_close or "24500.00"))
+        atr_pct = (atr_val / spot_dec) if spot_dec > Decimal("0") else Decimal("0.005")
+
+        # Lookup active non-option instruments (FUT & EQ) for multi-asset strategies
+        fut_inst = await db.scalar(
+            select(Instrument)
+            .where(
+                Instrument.underlying_name == u_name,
+                Instrument.instrument_type.in_(["FUTIDX", "FUTSTK"]),
+                Instrument.is_active.is_(True),
+            )
+            .order_by(Instrument.expiry_date.asc())
+            .limit(1)
+        )
+        eq_inst = await db.scalar(
+            select(Instrument)
+            .where(
+                Instrument.underlying_name == u_name,
+                Instrument.instrument_type == "EQ",
+                Instrument.is_active.is_(True),
+            )
+            .limit(1)
+        )
 
         generated: list[GeneratedStrategyCandidate] = []
         persisted_records: list[dict[str, Any]] = []
+        pending_persist: list[dict[str, Any]] = []
+        normalized_filter = (asset_filter or "ALL").upper()
 
         for spec in STRATEGY_CATALOG:
             if not spec.is_defined_risk:
                 continue
+            if normalized_filter != "ALL" and spec.asset_class != normalized_filter:
+                continue
             if regime.regime not in spec.eligible_regimes:
                 continue
 
-            direction, legs = self._assemble_legs(spec, strikes, expiry_dt, regime.regime)
-            if not legs:
-                continue
+            legs: list[StrategyLegBlueprint] = []
+            direction = regime.bias if regime.bias in {"BULLISH", "BEARISH"} else "NEUTRAL"
+            payoff_breakevens: list[Decimal] = []
+            margin_total = Decimal("0.00")
+            total_charges = Decimal("40.00")
+            max_loss_lot = Decimal("0.00")
+            max_profit_lot: Decimal | None = None
+            sl_px = Decimal("0.05")
+            tgt_px = Decimal("0.05")
+            net_entry = Decimal("0.00")
+            rr = Decimal("1.00")
 
-            # Estimate charges & margin per 1 lot
-            first_leg = legs[0]
-            charge_est = await self.broker.estimate_charges(
-                BrokerOrderRequest(
-                    exchange="NFO",
-                    trading_symbol=first_leg.trading_symbol,
-                    symbol_token=first_leg.token,
-                    side=first_leg.side,
-                    order_type="LIMIT",
-                    quantity=first_leg.lot_size,
-                    price=first_leg.entry_price,
-                    order_tag="STRAT_EST",
-                    idempotency_key=f"est-{spec.strategy_code}-{first_leg.token}",
+            if spec.asset_class in {"FUTURES", "EQUITY"}:
+                asset_inst = fut_inst if spec.asset_class == "FUTURES" else eq_inst
+                if asset_inst is None:
+                    continue
+                aq = await self.broker.get_quote(asset_inst.exchange, asset_inst.token, asset_inst.trading_symbol)
+                side = "SELL" if (spec.asset_class == "FUTURES" and direction == "BEARISH") else "BUY"
+                entry_px = (aq.ask_price if side == "BUY" else aq.bid_price) or aq.ltp
+                if entry_px <= Decimal("0"):
+                    continue
+                liq_score, _ = score_contract_liquidity(
+                    bid_price=aq.bid_price,
+                    ask_price=aq.ask_price,
+                    volume=aq.volume or 0,
+                    open_interest=aq.open_interest or 0,
                 )
-            )
-            total_charges = charge_est.total_charges_inr * Decimal(len(legs))
-
-            payoff_legs = [
-                OptionLegSpec(
-                    option_type=leg.option_type,
-                    side=leg.side,
-                    strike=leg.strike_price,
-                    premium=leg.entry_price,
-                    quantity=leg.lot_size,
+                stop_dist = max(Decimal("1.00"), (atr_val * Decimal("1.5")).quantize(Decimal("0.05")))
+                tgt_dist = max(Decimal("1.50"), (atr_val * Decimal("2.6")).quantize(Decimal("0.05")))
+                sl_px = max(
+                    Decimal("0.05"),
+                    (entry_px - stop_dist if side == "BUY" else entry_px + stop_dist).quantize(Decimal("0.05")),
                 )
-                for leg in legs
-            ]
-            payoff = analyze_strategy_payoff(payoff_legs, estimated_charges_inr=total_charges)
-            if not payoff.is_defined_risk:
-                continue
+                tgt_px = max(
+                    Decimal("0.05"),
+                    (entry_px + tgt_dist if side == "BUY" else entry_px - tgt_dist).quantize(Decimal("0.05")),
+                )
+                exp_dt = asset_inst.expiry_date or (today_ist + timedelta(days=30))
+                legs = [
+                    StrategyLegBlueprint(
+                        token=asset_inst.token,
+                        trading_symbol=asset_inst.trading_symbol,
+                        option_type="FUT" if spec.asset_class == "FUTURES" else "EQ",
+                        side=side,
+                        strike_price=entry_px,
+                        expiry_date=exp_dt,
+                        lot_size=max(1, asset_inst.lot_size),
+                        lots=1,
+                        entry_price=entry_px,
+                        bid_price=aq.bid_price,
+                        ask_price=aq.ask_price,
+                        liquidity_score=liq_score,
+                        exchange=asset_inst.exchange,
+                        instrument_type=asset_inst.instrument_type,
+                    )
+                ]
+                total_charges = await self._cached_total_charges(
+                    BrokerOrderRequest(
+                        exchange=asset_inst.exchange,
+                        trading_symbol=asset_inst.trading_symbol,
+                        symbol_token=asset_inst.token,
+                        side=side,
+                        order_type="LIMIT",
+                        quantity=legs[0].lot_size,
+                        price=entry_px,
+                        order_tag="STRAT_EST",
+                        idempotency_key=f"est-{spec.strategy_code}-{asset_inst.token}",
+                    )
+                )
+                margin_total = await self._cached_total_margin(
+                    [
+                        MarginLegRequest(
+                            exchange=asset_inst.exchange,
+                            token=asset_inst.token,
+                            trading_symbol=asset_inst.trading_symbol,
+                            side=side,
+                            quantity=legs[0].lot_size,
+                            price=entry_px,
+                        )
+                    ]
+                )
+                net_entry = entry_px
+                max_loss_lot = (stop_dist * Decimal(legs[0].lot_size)) + total_charges
+                max_profit_lot = (tgt_dist * Decimal(legs[0].lot_size)) - total_charges
+                rr = (max_profit_lot / max_loss_lot).quantize(Decimal("0.01")) if max_loss_lot > 0 else Decimal("1.00")
+                payoff_breakevens = [entry_px]
+            elif spec.strategy_code == "CALENDAR_IV_TERM_SPREAD":
+                if swing_expiry_dt == expiry_dt or not strikes or not swing_strikes:
+                    continue
+                opt_t = "PE" if direction == "BEARISH" else "CE"
+                front_row = self._pick_strike_row(strikes, 0)
+                far_row = self._pick_strike_row(swing_strikes, 0)
+                if not (front_row and far_row):
+                    continue
+                short_leg = self._build_leg(front_row, opt_t, "SELL", expiry_dt)
+                long_leg = self._build_leg(far_row, opt_t, "BUY", swing_expiry_dt)
+                if not (short_leg and long_leg):
+                    continue
+                legs = [short_leg, long_leg]
+                direction = "NEUTRAL"
+                total_charges = Decimal("50.00")
+                margin_total = await self._cached_total_margin(
+                    [
+                        MarginLegRequest(
+                            token=leg.token,
+                            trading_symbol=leg.trading_symbol,
+                            side=leg.side,
+                            quantity=leg.lot_size,
+                            price=leg.entry_price,
+                        )
+                        for leg in legs
+                    ]
+                )
+                net_debit = max(Decimal("1.00"), long_leg.entry_price - short_leg.entry_price)
+                net_entry = net_debit
+                sl_px = max(Decimal("0.05"), (net_debit * Decimal("0.65")).quantize(Decimal("0.05")))
+                tgt_px = (net_debit * Decimal("1.45")).quantize(Decimal("0.05"))
+                max_loss_lot = ((net_debit - sl_px) * Decimal(long_leg.lot_size)) + total_charges
+                max_profit_lot = ((tgt_px - net_debit) * Decimal(long_leg.lot_size)) - total_charges
+                rr = (max_profit_lot / max_loss_lot).quantize(Decimal("0.01")) if max_loss_lot > 0 else Decimal("1.10")
+                payoff_breakevens = [short_leg.strike_price]
+            elif spec.strategy_code == "PAIR_RELATIVE_STRENGTH_SPREAD":
+                peer_sym = (
+                    "NIFTY"
+                    if u_name == "BANKNIFTY"
+                    else ("BANKNIFTY" if u_name == "NIFTY" else ("INFY" if u_name == "TCS" else "NIFTY"))
+                )
+                lead_opt = "PE" if direction == "BEARISH" else "CE"
+                lag_opt = "CE" if lead_opt == "PE" else "PE"
+                peer_has_inst = await db.scalar(
+                    select(Instrument.id).where(
+                        Instrument.underlying_name == peer_sym,
+                        Instrument.is_active.is_(True),
+                    ).limit(1)
+                )
+                if peer_has_inst is None:
+                    continue
+                try:
+                    peer_chain = await self.analytics.get_enriched_option_chain(
+                        db, peer_sym, include_term_structure=False
+                    )
+                except Exception as exc:
+                    logger.debug("pair_peer_chain_skip", peer=peer_sym, error=str(exc))
+                    continue
+                peer_strikes = peer_chain.get("strikes") or []
+                r1 = self._pick_strike_row(strikes, 0)
+                r2 = self._pick_strike_row(peer_strikes, 0)
+                if not (r1 and r2):
+                    continue
+                peer_exp = date.fromisoformat(peer_chain["expiry_date"])
+                l1 = self._build_leg(r1, lead_opt, "BUY", expiry_dt)
+                l2 = self._build_leg(r2, lag_opt, "BUY", peer_exp)
+                if not (l1 and l2):
+                    continue
+                # Verify real relative-strength divergence or sector availability safely
+                try:
+                    sec = await compute_sector_rotation_and_correlation(db, self.broker)
+                    rs_map = {
+                        s["symbol"]: float(s.get("relative_strength_vs_nifty") or 0)
+                        for s in sec.get("sectors") or []
+                    }
+                    if u_name in rs_map and abs(rs_map[u_name]) >= 0.25:
+                        direction = "BULLISH" if rs_map[u_name] > 0 else "BEARISH"
+                except Exception:
+                    pass
+                legs = [l1, l2]
+                total_charges = Decimal("50.00")
+                margin_total = (l1.entry_price * Decimal(l1.lot_size)) + (l2.entry_price * Decimal(l2.lot_size))
+                net_entry = l1.entry_price + l2.entry_price
+                sl_px = max(Decimal("0.05"), (net_entry * Decimal("0.70")).quantize(Decimal("0.05")))
+                tgt_px = (net_entry * Decimal("1.45")).quantize(Decimal("0.05"))
+                avg_lot = (l1.lot_size + l2.lot_size) // 2
+                max_loss_lot = ((net_entry - sl_px) * Decimal(avg_lot)) + total_charges
+                max_profit_lot = ((tgt_px - net_entry) * Decimal(avg_lot)) - total_charges
+                rr = (max_profit_lot / max_loss_lot).quantize(Decimal("0.01")) if max_loss_lot > 0 else Decimal("1.40")
+                payoff_breakevens = [l1.strike_price]
+            else:
+                use_swing_chain = spec.trading_style == "SWING"
+                strat_strikes = swing_strikes if use_swing_chain else strikes
+                strat_exp = swing_expiry_dt if use_swing_chain else expiry_dt
+                strat_meta = swing_chain if use_swing_chain else chain
+                direction, legs = self._assemble_legs(
+                    spec,
+                    strat_strikes,
+                    strat_exp,
+                    regime.regime,
+                    regime.bias,
+                    chain_meta=strat_meta,
+                    risk_budget_inr=risk_budget_inr,
+                )
+                if not legs:
+                    continue
 
-            margin_est = await self.broker.get_margin(
-                [
-                    MarginLegRequest(
-                        token=leg.token,
-                        trading_symbol=leg.trading_symbol,
+                first_leg = legs[0]
+                per_leg_charges = await self._cached_total_charges(
+                    BrokerOrderRequest(
+                        exchange="NFO",
+                        trading_symbol=first_leg.trading_symbol,
+                        symbol_token=first_leg.token,
+                        side=first_leg.side,
+                        order_type="LIMIT",
+                        quantity=first_leg.lot_size,
+                        price=first_leg.entry_price,
+                        order_tag="STRAT_EST",
+                        idempotency_key=f"est-{spec.strategy_code}-{first_leg.token}",
+                    )
+                )
+                total_charges = per_leg_charges * Decimal(len(legs))
+
+                payoff_legs = [
+                    OptionLegSpec(
+                        option_type=leg.option_type,
                         side=leg.side,
+                        strike=leg.strike_price,
+                        premium=leg.entry_price,
                         quantity=leg.lot_size,
-                        price=leg.entry_price,
                     )
                     for leg in legs
                 ]
-            )
+                payoff = analyze_strategy_payoff(payoff_legs, estimated_charges_inr=total_charges)
+                if not payoff.is_defined_risk:
+                    continue
 
-            net_entry: Decimal = sum(
-                ((leg.entry_price if leg.side == "BUY" else -leg.entry_price) for leg in legs),
-                Decimal("0.00"),
-            )
-            max_profit_lot: Decimal | None
-            if len(legs) == 1:
-                sl_mult = Decimal("0.80") if spec.trading_style == "SCALPING" else Decimal("0.70")
-                tgt_mult = Decimal("1.35") if spec.trading_style == "SCALPING" else Decimal("1.60")
-                sl_px = (first_leg.entry_price * sl_mult).quantize(Decimal("0.05"))
-                tgt_px = (first_leg.entry_price * tgt_mult).quantize(Decimal("0.05"))
-                max_loss_lot = ((first_leg.entry_price - sl_px) * Decimal(first_leg.lot_size)) + total_charges
-                max_profit_lot = ((tgt_px - first_leg.entry_price) * Decimal(first_leg.lot_size)) - total_charges
-                rr = (max_profit_lot / max_loss_lot).quantize(Decimal("0.01")) if max_loss_lot > 0 else Decimal("0")
-            else:
-                sl_px = (abs(net_entry) * Decimal("0.55")).quantize(Decimal("0.05"))
-                tgt_px = (abs(net_entry) * Decimal("1.60")).quantize(Decimal("0.05"))
-                max_loss_lot = payoff.max_loss_inr or margin_est.total_margin_inr
-                max_profit_lot = payoff.max_profit_inr
-                rr = payoff.reward_to_risk or Decimal("0.50")
+                margin_total = await self._cached_total_margin(
+                    [
+                        MarginLegRequest(
+                            token=leg.token,
+                            trading_symbol=leg.trading_symbol,
+                            side=leg.side,
+                            quantity=leg.lot_size,
+                            price=leg.entry_price,
+                        )
+                        for leg in legs
+                    ]
+                )
+                net_entry = sum(
+                    ((leg.entry_price if leg.side == "BUY" else -leg.entry_price) for leg in legs),
+                    Decimal("0.00"),
+                )
+                payoff_breakevens = payoff.breakevens
+                if len(legs) == 1:
+                    vol_stop_frac = min(Decimal("0.35"), max(Decimal("0.18"), atr_pct * Decimal("22")))
+                    if spec.trading_style == "SCALPING":
+                        vol_stop_frac = min(Decimal("0.22"), vol_stop_frac)
+                    tgt_mult = Decimal("1.00") + (vol_stop_frac * Decimal("1.95"))
+                    sl_px = max(
+                        Decimal("0.05"),
+                        (first_leg.entry_price * (Decimal("1") - vol_stop_frac)).quantize(Decimal("0.05")),
+                    )
+                    tgt_px = (first_leg.entry_price * tgt_mult).quantize(Decimal("0.05"))
+                    max_loss_lot = ((first_leg.entry_price - sl_px) * Decimal(first_leg.lot_size)) + total_charges
+                    max_profit_lot = ((tgt_px - first_leg.entry_price) * Decimal(first_leg.lot_size)) - total_charges
+                    rr = (max_profit_lot / max_loss_lot).quantize(Decimal("0.01")) if max_loss_lot > 0 else Decimal("0")
+                elif spec.strategy_code == "LOW_IV_BB_SQUEEZE_STRADDLE" and net_entry > Decimal("0"):
+                    sl_px = max(Decimal("0.05"), (net_entry * Decimal("0.65")).quantize(Decimal("0.05")))
+                    tgt_px = (net_entry * Decimal("1.75")).quantize(Decimal("0.05"))
+                    max_loss_lot = ((net_entry - sl_px) * Decimal(first_leg.lot_size)) + total_charges
+                    max_profit_lot = ((tgt_px - net_entry) * Decimal(first_leg.lot_size)) - total_charges
+                    rr = (
+                        (max_profit_lot / max_loss_lot).quantize(Decimal("0.01"))
+                        if max_loss_lot > 0
+                        else Decimal("1.50")
+                    )
+                else:
+                    sl_px = max(Decimal("0.05"), (abs(net_entry) * Decimal("0.55")).quantize(Decimal("0.05")))
+                    tgt_px = max(Decimal("0.05"), (abs(net_entry) * Decimal("1.60")).quantize(Decimal("0.05")))
+                    max_loss_lot = payoff.max_loss_inr or margin_total
+                    max_profit_lot = payoff.max_profit_inr
+                    rr = payoff.reward_to_risk or Decimal("0.50")
 
+            hist_exp, hist_pf = await self._lookup_historical_performance(db, spec.strategy_code, u_name)
+            quant_ctx.learning_calibration_pts = float(cal_map.get(spec.strategy_code, 0.0))
             score_res = score_strategy_candidate(
                 spec=spec,
                 market_regime=regime.regime,
@@ -250,7 +908,30 @@ class StrategyEngine:
                 reward_to_risk=rr,
                 atm_iv_pct=atm_iv,
                 hv_20_pct=hv_20,
+                historical_expectancy_inr=hist_exp,
+                historical_profit_factor=hist_pf,
+                mtf_alignment_score=int(mtf.get("alignment_score") or 0),
+                order_flow_ratio=of_ratio,
+                direction=direction,
+                quant_context=quant_ctx,
             )
+            net_greeks, pop_pct = self._compute_portfolio_greeks_and_pop(legs, spec.strategy_code)
+            rom_pct = (
+                (max_profit_lot / margin_total * Decimal("100")).quantize(Decimal("0.01"))
+                if (max_profit_lot is not None and margin_total > Decimal("0"))
+                else None
+            )
+            sizing_eval = calculate_multi_leg_size(
+                capital_inr=eff_capital,
+                risk_pct=eff_risk_pct,
+                max_loss_per_lot_inr=max_loss_lot,
+                lot_size=legs[0].lot_size,
+            )
+            exposure_ok = margin_total <= max_exposure_inr and margin_total <= eff_capital
+            capital_feasible = sizing_eval.lots >= 1 and exposure_ok
+            sizing_reason = sizing_eval.reason
+            if sizing_eval.lots >= 1 and not exposure_ok:
+                sizing_reason = f"MARGIN_{margin_total}_EXCEEDS_EXPOSURE_{max_exposure_inr}"
 
             candidate_obj = GeneratedStrategyCandidate(
                 strategy_code=spec.strategy_code,
@@ -265,13 +946,21 @@ class StrategyEngine:
                 target_price=tgt_px,
                 max_loss_per_lot_inr=max_loss_lot.quantize(Decimal("0.01")),
                 max_profit_per_lot_inr=max_profit_lot.quantize(Decimal("0.01")) if max_profit_lot else None,
-                estimated_margin_per_lot_inr=margin_est.total_margin_inr,
+                estimated_margin_per_lot_inr=margin_total,
                 reward_to_risk=rr,
-                breakevens=payoff.breakevens,
+                breakevens=payoff_breakevens,
                 quality_score=score_res.total_score,
-                score_breakdown=score_res.breakdown,
+                score_breakdown={
+                    **score_res.breakdown,
+                    "capital_feasible": capital_feasible,
+                    "suggested_lots": sizing_eval.lots,
+                    "sizing_reason": sizing_reason,
+                },
                 invalidation_rules=list(spec.invalidation_rules),
                 status=score_res.status,
+                net_greeks=net_greeks,
+                prob_of_profit_pct=pop_pct,
+                return_on_margin_pct=rom_pct,
             )
             generated.append(candidate_obj)
 
@@ -300,23 +989,23 @@ class StrategyEngine:
                     "max_loss_per_lot_inr": str(candidate_obj.max_loss_per_lot_inr),
                     "estimated_margin_per_lot_inr": str(candidate_obj.estimated_margin_per_lot_inr),
                     "reward_to_risk": str(rr),
+                    "capital_feasible": capital_feasible,
+                    "suggested_lots": sizing_eval.lots,
+                    "sizing_reason": sizing_reason,
+                    "risk_budget_inr": str(sizing_eval.max_permitted_loss_inr),
+                    "max_exposure_inr": str(max_exposure_inr),
                 },
             )
-            db.add(db_cand)
-            await db.flush()
-
-            db.add(
-                StrategyEvaluation(
-                    candidate_id=db_cand.id,
-                    validation_status=score_res.status,
-                    reward_to_risk=rr,
-                    expected_value=(rr * Decimal("0.5") - Decimal("0.5")).quantize(Decimal("0.0001")),
-                    evaluation_notes=score_res.breakdown,
-                )
+            eval_obj = StrategyEvaluation(
+                candidate_id=None,
+                validation_status=score_res.status,
+                reward_to_risk=rr,
+                expected_value=(rr * Decimal("0.5") - Decimal("0.5")).quantize(Decimal("0.0001")),
+                evaluation_notes=score_res.breakdown,
             )
             sig = TradeSignal(
                 strategy_version_id=ver_row.id,
-                candidate_id=db_cand.id,
+                candidate_id=None,
                 underlying_name=u_name,
                 direction=direction,
                 status="NEW" if score_res.status == "CANDIDATE" else "WAIT",
@@ -335,38 +1024,84 @@ class StrategyEngine:
                     "invalidation_rules": candidate_obj.invalidation_rules,
                 },
             )
-            db.add(sig)
-            await db.flush()
-
-            persisted_records.append(
+            record = {
+                "candidate_id": "",
+                "signal_id": "",
+                "strategy_code": spec.strategy_code,
+                "strategy_name": spec.name,
+                "strategy_version": spec.version,
+                "asset_class": spec.asset_class,
+                "trading_style": spec.trading_style,
+                "holding_mode": "SWING" if spec.trading_style == "SWING" else "INTRADAY",
+                "underlying_name": u_name,
+                "direction": direction,
+                "quality_score": str(score_res.total_score),
+                "status": score_res.status,
+                "capital_feasible": capital_feasible,
+                "suggested_lots": sizing_eval.lots,
+                "sizing_note": sizing_reason,
+                "proposed_entry_price": str(candidate_obj.proposed_entry_price),
+                "stop_loss_price": str(candidate_obj.stop_loss_price),
+                "target_price": str(candidate_obj.target_price),
+                "max_loss_per_lot_inr": str(candidate_obj.max_loss_per_lot_inr),
+                "max_profit_per_lot_inr": str(candidate_obj.max_profit_per_lot_inr)
+                if candidate_obj.max_profit_per_lot_inr is not None
+                else None,
+                "estimated_margin_per_lot_inr": str(candidate_obj.estimated_margin_per_lot_inr),
+                "reward_to_risk": str(rr),
+                "breakevens": [str(b) for b in candidate_obj.breakevens],
+                "net_greeks": candidate_obj.net_greeks,
+                "prob_of_profit_pct": str(candidate_obj.prob_of_profit_pct)
+                if candidate_obj.prob_of_profit_pct is not None
+                else None,
+                "return_on_margin_pct": str(candidate_obj.return_on_margin_pct)
+                if candidate_obj.return_on_margin_pct is not None
+                else None,
+                "legs": db_cand.legs_spec,
+                "score_breakdown": score_res.breakdown,
+                "veto_reasons": score_res.breakdown.get("veto_reasons", []),
+                "invalidation_rules": candidate_obj.invalidation_rules,
+            }
+            pending_persist.append(
                 {
-                    "candidate_id": str(db_cand.id),
-                    "signal_id": str(sig.id),
-                    "strategy_code": spec.strategy_code,
-                    "strategy_name": spec.name,
-                    "strategy_version": spec.version,
-                    "trading_style": spec.trading_style,
-                    "underlying_name": u_name,
-                    "direction": direction,
-                    "quality_score": str(score_res.total_score),
-                    "status": score_res.status,
-                    "proposed_entry_price": str(candidate_obj.proposed_entry_price),
-                    "stop_loss_price": str(candidate_obj.stop_loss_price),
-                    "target_price": str(candidate_obj.target_price),
-                    "max_loss_per_lot_inr": str(candidate_obj.max_loss_per_lot_inr),
-                    "estimated_margin_per_lot_inr": str(candidate_obj.estimated_margin_per_lot_inr),
-                    "reward_to_risk": str(rr),
-                    "breakevens": [str(b) for b in candidate_obj.breakevens],
-                    "legs": db_cand.legs_spec,
-                    "score_breakdown": score_res.breakdown,
-                    "invalidation_rules": candidate_obj.invalidation_rules,
+                    "cand": db_cand,
+                    "eval": eval_obj,
+                    "sig": sig,
+                    "record": record,
                 }
             )
 
+        # Persist all strategy candidates, evaluations, and signals in one short transaction
+        # after external broker quote/margin requests have completed.
+        if pending_persist:
+            db.add_all([item["cand"] for item in pending_persist])
+            await db.flush()
+            for item in pending_persist:
+                cand_id = item["cand"].id
+                item["eval"].candidate_id = cand_id
+                item["sig"].candidate_id = cand_id
+            db.add_all([item["eval"] for item in pending_persist])
+            db.add_all([item["sig"] for item in pending_persist])
+            await db.flush()
+            for item in pending_persist:
+                item["record"]["candidate_id"] = str(item["cand"].id)
+                item["record"]["signal_id"] = str(item["sig"].id)
+                persisted_records.append(item["record"])
+
         await db.commit()
-        persisted_records.sort(key=lambda x: float(x["quality_score"]), reverse=True)
+        persisted_records.sort(
+            key=lambda x: (
+                1 if x.get("capital_feasible") else 0,
+                1 if x.get("status") == "CANDIDATE" else 0,
+                1 if x.get("asset_class") != "FUTURES" else 0,
+                float(x["quality_score"]),
+            ),
+            reverse=True,
+        )
         return {
             "underlying_name": u_name,
+            "spot_price": str(spot_dec),
+            "expiry_date": expiry_dt.isoformat(),
             "market_regime": regime.regime,
             "bias": regime.bias,
             "decision": "CANDIDATES_FOUND" if any(c["status"] == "CANDIDATE" for c in persisted_records) else "WAIT",

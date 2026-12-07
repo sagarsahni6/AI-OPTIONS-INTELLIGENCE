@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import math
 import uuid
+from collections.abc import Sequence
 from datetime import time
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
 from app.audit.service import record_audit_log
 from app.backtesting.charges import calculate_option_trade_charges
-from app.brokers.base import BrokerAdapter
+from app.brokers.base import BrokerAdapter, MarginLegRequest
 from app.core.config import get_settings
 from app.core.exceptions import NotFoundError, SafetyViolationError
 from app.core.time_utils import IST, to_ist, utc_now
@@ -29,7 +32,8 @@ from app.models.risk import DailyRiskSnapshot, RiskProfile
 from app.monitoring.metrics import order_submissions_total
 from app.notifications.service import NotificationService, NotificationType
 from app.risk.engine import DeterministicRiskEngine, RiskEvaluationInput
-from app.risk.kill_switch import get_or_create_risk_profile
+from app.risk.kill_switch import count_open_baskets, get_or_create_risk_profile, record_daily_realized_pnl
+from app.websocket.hub import ws_hub
 
 
 class PaperTradingEngine:
@@ -48,10 +52,16 @@ class PaperTradingEngine:
         acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == user_id))
         if acc is None:
             settings = get_settings()
+            profile = await get_or_create_risk_profile(db, user_id)
+            cap = (
+                profile.capital_inr.quantize(Decimal("0.01"))
+                if profile.capital_inr > Decimal("0")
+                else settings.initial_capital_inr.quantize(Decimal("0.01"))
+            )
             acc = PaperAccount(
                 user_id=user_id,
-                initial_capital_inr=settings.initial_capital_inr,
-                cash_balance_inr=settings.initial_capital_inr,
+                initial_capital_inr=cap,
+                cash_balance_inr=cap,
                 reserved_margin_inr=Decimal("0.00"),
                 realized_pnl_inr=Decimal("0.00"),
                 total_charges_inr=Decimal("0.00"),
@@ -68,43 +78,13 @@ class PaperTradingEngine:
         profile: RiskProfile,
         realized_delta: Decimal,
     ) -> None:
-        today_ist = utc_now().astimezone(IST).date()
-        snap = await db.scalar(
-            select(DailyRiskSnapshot).where(
-                DailyRiskSnapshot.user_id == user_id,
-                DailyRiskSnapshot.trading_date == today_ist,
-                DailyRiskSnapshot.execution_mode == "PAPER",
-            )
+        await record_daily_realized_pnl(
+            db,
+            user_id=user_id,
+            profile=profile,
+            execution_mode="PAPER",
+            realized_delta=realized_delta,
         )
-        if snap is None:
-            snap = DailyRiskSnapshot(
-                user_id=user_id,
-                trading_date=today_ist,
-                execution_mode="PAPER",
-                realized_pnl_inr=Decimal("0.00"),
-                unrealized_pnl_inr=Decimal("0.00"),
-                consecutive_losses=0,
-            )
-            db.add(snap)
-
-        snap.realized_pnl_inr = (snap.realized_pnl_inr + realized_delta).quantize(Decimal("0.01"))
-        if realized_delta < Decimal("0.00"):
-            snap.consecutive_losses += 1
-        elif realized_delta > Decimal("0.00"):
-            snap.consecutive_losses = 0
-
-        daily_limit = (profile.capital_inr * profile.daily_loss_limit_pct / Decimal("100")).quantize(Decimal("0.01"))
-        if snap.realized_pnl_inr <= -daily_limit:
-            snap.daily_lockout_triggered = True
-            await self.notifier.emit(
-                db,
-                user_id=user_id,
-                event_type=NotificationType.DAILY_RISK_LOCKOUT,
-                severity="CRITICAL",
-                title="Daily Loss Limit Reached (Paper)",
-                message=f"Paper realized P&L {snap.realized_pnl_inr} breached -{daily_limit}.",
-                dedup_key=f"paper-daily-lockout-{today_ist.isoformat()}",
-            )
 
     async def submit_order(
         self,
@@ -118,7 +98,9 @@ class PaperTradingEngine:
         limit_price: Decimal | None = None,
         stop_loss_price: Decimal | None = None,
         target_price: Decimal | None = None,
+        trailing_sl_pct: Decimal | None = None,
         strategy_code: str = "MANUAL_PAPER",
+        holding_mode: str = "INTRADAY",
     ) -> dict[str, Any]:
         settings = get_settings()
         acc = await self.get_or_create_account(db, user_id)
@@ -143,9 +125,17 @@ class PaperTradingEngine:
             )
         ).all()
 
-        entry_px = limit_price if (order_type == "LIMIT" and limit_price) else (quote.ask_price or quote.ltp)
-        sl_px = stop_loss_price or (entry_px * Decimal("0.97")).quantize(Decimal("0.05"))
-        tgt_px = target_price or (entry_px * Decimal("1.10")).quantize(Decimal("0.05"))
+        entry_px = (
+            limit_price
+            if (order_type == "LIMIT" and limit_price)
+            else ((quote.ask_price or quote.ltp) if side.upper() == "BUY" else (quote.bid_price or quote.ltp))
+        )
+        if side.upper() == "BUY":
+            sl_px = stop_loss_price or (entry_px * Decimal("0.97")).quantize(Decimal("0.05"))
+            tgt_px = target_price or (entry_px * Decimal("1.10")).quantize(Decimal("0.05"))
+        else:
+            sl_px = stop_loss_price or (entry_px * Decimal("1.03")).quantize(Decimal("0.05"))
+            tgt_px = target_price or max(Decimal("0.05"), (entry_px * Decimal("0.90")).quantize(Decimal("0.05")))
 
         today_ist = utc_now().astimezone(IST).date()
         daily_snap = await db.scalar(
@@ -154,6 +144,10 @@ class PaperTradingEngine:
                 DailyRiskSnapshot.trading_date == today_ist,
                 DailyRiskSnapshot.execution_mode == "PAPER",
             )
+        )
+
+        open_baskets_count = await count_open_baskets(
+            db, user_id=user_id, execution_mode="PAPER", paper_account_id=acc.id
         )
 
         # Deterministic pre-trade risk check
@@ -165,7 +159,8 @@ class PaperTradingEngine:
                 underlying_name=inst.underlying_name,
                 trading_symbol=inst.trading_symbol,
                 instrument_active=inst.is_active,
-                is_eligible_fno=inst.is_eligible_fno,
+                is_eligible_fno=inst.is_eligible_fno or inst.instrument_type == "EQ",
+                is_equity_cash=(inst.instrument_type == "EQ"),
                 expiry_date=inst.expiry_date or today_ist,
                 lot_size=inst.lot_size,
                 freeze_quantity=inst.freeze_quantity,
@@ -185,7 +180,7 @@ class PaperTradingEngine:
                 margin_is_estimated=True,
                 estimated_charges_per_lot_inr=Decimal("25.00"),
                 today_realized_pnl_inr=daily_snap.realized_pnl_inr if daily_snap else Decimal("0.00"),
-                open_positions_count=len(open_positions),
+                open_positions_count=open_baskets_count,
                 open_exposure_inr=acc.reserved_margin_inr,
                 open_symbols=[p.trading_symbol for p in open_positions],
                 consecutive_losses=daily_snap.consecutive_losses if daily_snap else 0,
@@ -211,8 +206,11 @@ class PaperTradingEngine:
             )
 
         requested_qty = min(lots * inst.lot_size, risk_out.computed_quantity)
+        normalized_holding = holding_mode.upper() if holding_mode.upper() in {"INTRADAY", "SWING"} else "INTRADAY"
         order = PaperOrder(
             paper_account_id=acc.id,
+            exchange=inst.exchange,
+            holding_mode=normalized_holding,
             trading_symbol=inst.trading_symbol,
             symbol_token=inst.token,
             expiry_date=inst.expiry_date,
@@ -224,7 +222,11 @@ class PaperTradingEngine:
             stop_loss_price=sl_px,
             target_price=tgt_px,
             status="OPEN",
-            metadata_payload={"strategy_code": strategy_code, "lot_size": inst.lot_size},
+            metadata_payload={
+                "strategy_code": strategy_code,
+                "lot_size": inst.lot_size,
+                "holding_mode": normalized_holding,
+            },
         )
         db.add(order)
         await db.flush()
@@ -264,22 +266,36 @@ class PaperTradingEngine:
             )
 
             notional = (fill_px * Decimal(fill_qty)).quantize(Decimal("0.01"))
+            lots_cnt = max(1, fill_qty // max(1, inst.lot_size))
+            reserved_amt = (
+                notional
+                if side.upper() == "BUY"
+                else max(Decimal("18000.00") * Decimal(lots_cnt), notional * Decimal("3.5")).quantize(Decimal("0.01"))
+            )
             acc.cash_balance_inr = (acc.cash_balance_inr - charges).quantize(Decimal("0.01"))
-            acc.reserved_margin_inr = (acc.reserved_margin_inr + notional).quantize(Decimal("0.01"))
+            acc.reserved_margin_inr = (acc.reserved_margin_inr + reserved_amt).quantize(Decimal("0.01"))
             acc.total_charges_inr = (acc.total_charges_inr + charges).quantize(Decimal("0.01"))
 
             pos = PaperPosition(
                 paper_account_id=acc.id,
+                underlying_name=inst.underlying_name,
+                strategy_code=strategy_code,
+                exchange=inst.exchange,
+                holding_mode=normalized_holding,
                 trading_symbol=inst.trading_symbol,
                 symbol_token=inst.token,
                 expiry_date=inst.expiry_date,
                 side=side.upper(),
                 quantity=fill_qty,
+                initial_quantity=fill_qty,
                 lot_size=inst.lot_size,
                 average_entry_price=fill_px,
                 current_price=fill_px,
                 stop_loss_price=sl_px,
                 target_price=tgt_px,
+                highest_favorable_price=fill_px,
+                trailing_sl_pct=trailing_sl_pct,
+                reserved_margin_inr=reserved_amt,
                 realized_pnl_inr=Decimal("0.00"),
                 unrealized_pnl_inr=Decimal("0.00"),
                 status="OPEN",
@@ -338,6 +354,7 @@ class PaperTradingEngine:
         position_id: uuid.UUID,
         exit_price_override: Decimal | None = None,
         exit_reason: str = "MANUAL_EXIT",
+        update_daily_risk: bool = True,
     ) -> dict[str, Any]:
         acc = await self.get_or_create_account(db, user_id)
         profile = await get_or_create_risk_profile(db, user_id)
@@ -355,10 +372,11 @@ class PaperTradingEngine:
         if exit_price_override is not None:
             exit_px = exit_price_override
         else:
-            quote = await self.broker.get_quote("NFO", pos.symbol_token, pos.trading_symbol)
+            exchange = pos.exchange or "NFO"
+            quote = await self.broker.get_quote(exchange, pos.symbol_token, pos.trading_symbol)
             base_px = (quote.bid_price or quote.ltp) if pos.side == "BUY" else (quote.ask_price or quote.ltp)
             slip_pts = (base_px * (self.slippage_bps / Decimal("10000"))).quantize(Decimal("0.05"))
-            exit_px = max(Decimal("0.05"), base_px - slip_pts)
+            exit_px = max(Decimal("0.05"), base_px - slip_pts) if pos.side.upper() == "BUY" else (base_px + slip_pts)
 
         exit_charges = calculate_option_trade_charges(
             side="SELL" if pos.side == "BUY" else "BUY",
@@ -374,7 +392,8 @@ class PaperTradingEngine:
         net_pnl = (gross_pnl - exit_charges).quantize(Decimal("0.01"))
 
         entry_notional = (pos.average_entry_price * Decimal(pos.quantity)).quantize(Decimal("0.01"))
-        acc.reserved_margin_inr = max(Decimal("0.00"), acc.reserved_margin_inr - entry_notional)
+        margin_to_release = pos.reserved_margin_inr if pos.reserved_margin_inr > Decimal("0.00") else entry_notional
+        acc.reserved_margin_inr = max(Decimal("0.00"), acc.reserved_margin_inr - margin_to_release)
         acc.cash_balance_inr = (acc.cash_balance_inr + net_pnl).quantize(Decimal("0.01"))
         acc.realized_pnl_inr = (acc.realized_pnl_inr + net_pnl).quantize(Decimal("0.01"))
         acc.total_charges_inr = (acc.total_charges_inr + exit_charges).quantize(Decimal("0.01"))
@@ -395,14 +414,19 @@ class PaperTradingEngine:
             )
         )
 
+        resolved_underlying = pos.underlying_name
+        if not resolved_underlying:
+            inst_row = await db.scalar(select(Instrument).where(Instrument.trading_symbol == pos.trading_symbol))
+            resolved_underlying = inst_row.underlying_name if inst_row else pos.trading_symbol[:5]
+
         outcome = "WIN" if net_pnl > Decimal("0") else ("LOSS" if net_pnl < Decimal("0") else "BREAKEVEN")
         await record_journal_entry(
             db,
             user_id=user_id,
             execution_mode="PAPER",
-            underlying_name=pos.trading_symbol[:5],
+            underlying_name=resolved_underlying,
             trading_symbol=pos.trading_symbol,
-            strategy_code="PAPER_EXECUTION",
+            strategy_code=pos.strategy_code or "PAPER_EXECUTION",
             market_regime="PAPER_SESSION",
             outcome_status=outcome,
             net_pnl_inr=net_pnl,
@@ -411,7 +435,8 @@ class PaperTradingEngine:
             exit_ts=pos.closed_at,
             notes=exit_reason,
         )
-        await self._update_daily_risk_after_close(db, user_id=user_id, profile=profile, realized_delta=net_pnl)
+        if update_daily_risk:
+            await self._update_daily_risk_after_close(db, user_id=user_id, profile=profile, realized_delta=net_pnl)
         await db.commit()
         return {
             "position_id": str(pos.id),
@@ -421,7 +446,129 @@ class PaperTradingEngine:
             "exit_reason": exit_reason,
         }
 
-    async def monitor_open_positions(self, db: AsyncSession, *, user_id: uuid.UUID) -> list[dict[str, Any]]:
+    @staticmethod
+    def compute_position_mtm(
+        *,
+        side: str,
+        quantity: int,
+        average_entry_price: Decimal,
+        current_price: Decimal,
+    ) -> Decimal:
+        """Compute quantized unrealized MTM in INR for an open option/futures/equity leg."""
+        is_buy = side.upper() == "BUY"
+        diff = (current_price - average_entry_price) if is_buy else (average_entry_price - current_price)
+        return (diff * Decimal(quantity)).quantize(Decimal("0.01"))
+
+    async def _resolve_open_position_ltps(
+        self,
+        db: AsyncSession,
+        positions: Sequence[PaperPosition],
+        *,
+        sync_metadata: bool = False,
+    ) -> dict[uuid.UUID, Decimal]:
+        """Resolve latest LTP per open paper position without writing quotes to SQLite."""
+        if not positions:
+            return {}
+
+        tokens = [p.symbol_token for p in positions if p.symbol_token]
+        symbols = [p.trading_symbol.upper() for p in positions]
+        insts = (
+            await db.scalars(
+                select(Instrument).where(
+                    Instrument.is_active.is_(True),
+                    (Instrument.token.in_(tokens) | func.upper(Instrument.trading_symbol).in_(symbols)),
+                )
+            )
+        ).all()
+        by_tok = {i.token: i for i in insts}
+        by_sym = {i.trading_symbol.upper(): i for i in insts}
+
+        pos_inst_map: dict[uuid.UUID, Instrument] = {}
+        for p in positions:
+            inst = by_tok.get(p.symbol_token) or by_sym.get(p.trading_symbol.upper())
+            if inst is not None:
+                pos_inst_map[p.id] = inst
+                if sync_metadata:
+                    p.symbol_token = inst.token
+                    p.exchange = inst.exchange
+
+        unique_insts = list({(inst.exchange, inst.token): inst for inst in pos_inst_map.values()}.values())
+        quotes_map = await self.market_svc._fetch_quotes_map(unique_insts) if unique_insts else {}
+
+        live_ltps: dict[uuid.UUID, Decimal] = {}
+        for pos in positions:
+            matched_inst = pos_inst_map.get(pos.id)
+            exchange = (matched_inst.exchange if matched_inst else pos.exchange) or "NFO"
+            token = matched_inst.token if matched_inst else pos.symbol_token
+            quote = quotes_map.get((exchange, token))
+            if quote is None:
+                try:
+                    quote = await self.broker.get_quote(exchange, token, pos.trading_symbol)
+                except Exception:
+                    quote = None
+            if quote is not None and quote.ltp > Decimal("0"):
+                live_ltps[pos.id] = quote.ltp
+        return live_ltps
+
+    async def get_open_positions_live_overlay(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        *,
+        acc: PaperAccount | None = None,
+        positions: Sequence[PaperPosition] | None = None,
+    ) -> dict[uuid.UUID, tuple[Decimal, Decimal]]:
+        """Read-only live (ltp, unrealized_pnl_inr) map for open paper positions."""
+        if positions is not None:
+            open_rows = [p for p in positions if getattr(p, "status", "OPEN") == "OPEN"]
+        else:
+            target_acc = acc or await db.scalar(select(PaperAccount).where(PaperAccount.user_id == user_id))
+            if target_acc is None:
+                return {}
+            open_rows = list(
+                (
+                    await db.scalars(
+                        select(PaperPosition).where(
+                            PaperPosition.paper_account_id == target_acc.id,
+                            PaperPosition.status == "OPEN",
+                        )
+                    )
+                ).all()
+            )
+        if not open_rows:
+            return {}
+
+        # Snapshot scalar position fields before async market calls so detached/expired ORM state cannot fail.
+        snapshots = [
+            (
+                p.id,
+                p.side,
+                p.quantity,
+                p.average_entry_price,
+                p.current_price,
+            )
+            for p in open_rows
+        ]
+        live_ltps = await self._resolve_open_position_ltps(db, open_rows, sync_metadata=False)
+        overlay: dict[uuid.UUID, tuple[Decimal, Decimal]] = {}
+        for pos_id, side, qty, avg_entry, stored_price in snapshots:
+            ltp = live_ltps.get(pos_id, stored_price)
+            mtm = self.compute_position_mtm(
+                side=side,
+                quantity=qty,
+                average_entry_price=avg_entry,
+                current_price=ltp,
+            )
+            overlay[pos_id] = (ltp, mtm)
+        return overlay
+
+    async def monitor_open_positions(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        now_override_utc=None,
+    ) -> list[dict[str, Any]]:
         acc = await self.get_or_create_account(db, user_id)
         positions = (
             await db.scalars(
@@ -431,17 +578,104 @@ class PaperTradingEngine:
                 )
             )
         ).all()
-        now = utc_now()
+        now = now_override_utc or utc_now()
         now_ist = to_ist(now)
         actions: list[dict[str, Any]] = []
 
+        baskets_to_exit_reasons: dict[uuid.UUID, str] = {}
+        basket_legs_map: dict[uuid.UUID, list[PaperPosition]] = {}
+        live_ltps = await self._resolve_open_position_ltps(db, positions, sync_metadata=True)
+
         for pos in positions:
-            quote = await self.broker.get_quote("NFO", pos.symbol_token, pos.trading_symbol)
-            ltp = quote.ltp
+            ltp = live_ltps.get(pos.id)
+            if ltp is None:
+                continue
             pos.current_price = ltp
-            pos.unrealized_pnl_inr = ((ltp - pos.average_entry_price) * Decimal(pos.quantity)).quantize(Decimal("0.01"))
+            is_buy = pos.side.upper() == "BUY"
+            pos.unrealized_pnl_inr = self.compute_position_mtm(
+                side=pos.side,
+                quantity=pos.quantity,
+                average_entry_price=pos.average_entry_price,
+                current_price=ltp,
+            )
+
+            if pos.basket_id is not None:
+                basket_legs_map.setdefault(pos.basket_id, []).append(pos)
+                if pos.expiry_date and pos.expiry_date < now_ist.date():
+                    baskets_to_exit_reasons.setdefault(pos.basket_id, "BASKET_EXPIRY_SETTLEMENT")
+                elif pos.expiry_date == now_ist.date() and now_ist.time() >= time(15, 25):
+                    baskets_to_exit_reasons.setdefault(pos.basket_id, "BASKET_EXPIRY_EOD")
+                elif pos.holding_mode.upper() != "SWING" and now_ist.time() >= time(15, 25):
+                    baskets_to_exit_reasons.setdefault(pos.basket_id, "BASKET_EOD_SQUAREOFF")
+                continue
+
+            # Update trailing stop-loss & breakeven lock when single-leg price moves favorably
+            fav = pos.highest_favorable_price or pos.average_entry_price
+            if is_buy and ltp > fav:
+                pos.highest_favorable_price = ltp
+                fav = ltp
+            elif (not is_buy) and ltp < fav:
+                pos.highest_favorable_price = ltp
+                fav = ltp
+
+            if pos.trailing_sl_pct is not None and pos.trailing_sl_pct > Decimal("0"):
+                trail_frac = pos.trailing_sl_pct / Decimal("100")
+                if is_buy:
+                    new_sl = (fav * (Decimal("1") - trail_frac)).quantize(Decimal("0.05"))
+                    if pos.stop_loss_price is None or new_sl > pos.stop_loss_price:
+                        pos.stop_loss_price = new_sl
+                else:
+                    new_sl = (fav * (Decimal("1") + trail_frac)).quantize(Decimal("0.05"))
+                    if pos.stop_loss_price is None or new_sl < pos.stop_loss_price:
+                        pos.stop_loss_price = new_sl
+
+            # Auto-shift SL to breakeven once +1R favorable move is reached
+            if not pos.breakeven_triggered and pos.stop_loss_price is not None:
+                init_risk = abs(pos.average_entry_price - pos.stop_loss_price)
+                if init_risk > Decimal("0"):
+                    if (
+                        is_buy
+                        and ltp >= pos.average_entry_price + init_risk
+                        and pos.stop_loss_price < pos.average_entry_price
+                    ):
+                        pos.stop_loss_price = pos.average_entry_price
+                        pos.breakeven_triggered = True
+                    elif (
+                        (not is_buy)
+                        and ltp <= pos.average_entry_price - init_risk
+                        and pos.stop_loss_price > pos.average_entry_price
+                    ):
+                        pos.stop_loss_price = pos.average_entry_price
+                        pos.breakeven_triggered = True
+
+            # Stage 2 profit lock: once price reaches 65% of target distance, lock a +25% target floor
+            if pos.target_price is not None:
+                tgt_dist = abs(pos.target_price - pos.average_entry_price)
+                if tgt_dist > Decimal("0"):
+                    if is_buy and ltp >= pos.average_entry_price + (tgt_dist * Decimal("0.65")):
+                        profit_floor = (
+                            pos.average_entry_price + (tgt_dist * Decimal("0.25"))
+                        ).quantize(Decimal("0.05"))
+                        if pos.stop_loss_price is None or profit_floor > pos.stop_loss_price:
+                            pos.stop_loss_price = profit_floor
+                            pos.breakeven_triggered = True
+                    elif (not is_buy) and ltp <= pos.average_entry_price - (tgt_dist * Decimal("0.65")):
+                        profit_floor = max(
+                            Decimal("0.05"),
+                            (pos.average_entry_price - (tgt_dist * Decimal("0.25"))).quantize(Decimal("0.05")),
+                        )
+                        if pos.stop_loss_price is None or profit_floor < pos.stop_loss_price:
+                            pos.stop_loss_price = profit_floor
+                            pos.breakeven_triggered = True
+
             reason: str | None = None
-            if pos.stop_loss_price and ltp <= pos.stop_loss_price:
+            sl_hit = pos.stop_loss_price is not None and (
+                (is_buy and ltp <= pos.stop_loss_price) or ((not is_buy) and ltp >= pos.stop_loss_price)
+            )
+            tgt_hit = pos.target_price is not None and (
+                (is_buy and ltp >= pos.target_price) or ((not is_buy) and ltp <= pos.target_price)
+            )
+            if sl_hit:
                 reason = "STOP_LOSS_TRIGGERED"
                 await self.notifier.emit(
                     db,
@@ -452,7 +686,7 @@ class PaperTradingEngine:
                     message=f"{pos.trading_symbol} hit SL @ ₹{ltp}",
                     dedup_key=f"sl-{pos.id}",
                 )
-            elif pos.target_price and ltp >= pos.target_price:
+            elif tgt_hit:
                 reason = "TARGET_REACHED"
                 await self.notifier.emit(
                     db,
@@ -464,14 +698,689 @@ class PaperTradingEngine:
                 )
             elif pos.expiry_date and pos.expiry_date < now_ist.date():
                 reason = "EXPIRY_SETTLEMENT"
-            elif now_ist.time() >= time(15, 25):
+            elif pos.expiry_date == now_ist.date() and now_ist.time() >= time(15, 25):
+                reason = "EXPIRY_DAY_SQUAREOFF"
+            elif pos.holding_mode.upper() != "SWING" and now_ist.time() >= time(15, 25):
                 reason = "SESSION_EOD_SQUAREOFF"
 
             if reason:
                 closed = await self.exit_position(db, user_id=user_id, position_id=pos.id, exit_reason=reason)
                 actions.append(closed)
+
+        for b_id, legs in basket_legs_map.items():
+            if b_id in baskets_to_exit_reasons:
+                continue
+            net_mtm = sum((leg.unrealized_pnl_inr for leg in legs), Decimal("0.00"))
+            b_sl = next((leg.basket_stop_loss_inr for leg in legs if leg.basket_stop_loss_inr is not None), None)
+            b_tgt = next((leg.basket_target_inr for leg in legs if leg.basket_target_inr is not None), None)
+            if b_tgt is not None and b_tgt > Decimal("0") and net_mtm >= (b_tgt * Decimal("0.65")):
+                basket_profit_floor = (b_tgt * Decimal("0.10")).quantize(Decimal("0.01"))
+                if b_sl is None or b_sl < basket_profit_floor:
+                    b_sl = basket_profit_floor
+                    for leg in legs:
+                        leg.basket_stop_loss_inr = basket_profit_floor
+            if b_sl is not None and net_mtm <= b_sl:
+                baskets_to_exit_reasons[b_id] = "BASKET_STOP_LOSS_TRIGGERED"
+                await self.notifier.emit(
+                    db,
+                    user_id=user_id,
+                    event_type=NotificationType.STOP_LOSS_TRIGGERED,
+                    severity="WARNING",
+                    title="Paper Basket Stop-Loss Triggered",
+                    message=f"Basket {str(b_id)[:8]} MTM ₹{net_mtm} hit SL ₹{b_sl}",
+                    dedup_key=f"bsl-{b_id}",
+                )
+            elif b_tgt is not None and net_mtm >= b_tgt:
+                baskets_to_exit_reasons[b_id] = "BASKET_TARGET_REACHED"
+                await self.notifier.emit(
+                    db,
+                    user_id=user_id,
+                    event_type=NotificationType.TARGET_REACHED,
+                    title="Paper Basket Target Reached",
+                    message=f"Basket {str(b_id)[:8]} MTM ₹{net_mtm} reached ₹{b_tgt}",
+                    dedup_key=f"btgt-{b_id}",
+                )
+
+        for b_id, b_reason in baskets_to_exit_reasons.items():
+            actions.append(await self.exit_basket(db, user_id=user_id, basket_id=b_id, exit_reason=b_reason))
         await db.commit()
+        if positions:
+            payload = {"updated": len(positions), "closed": len(actions)}
+            await ws_hub.broadcast(
+                f"user:{user_id}:positions",
+                "PAPER_POSITION_MTM",
+                payload,
+            )
+            await ws_hub.broadcast(
+                "positions:updates",
+                "PAPER_POSITION_MTM",
+                payload,
+            )
         return actions
+
+    async def submit_basket(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        legs: list[dict[str, Any]],
+        lots: int = 1,
+        strategy_code: str = "MULTI_LEG_PAPER",
+        holding_mode: str = "INTRADAY",
+        basket_stop_loss_inr: Decimal | None = None,
+        basket_target_inr: Decimal | None = None,
+    ) -> dict[str, Any]:
+        """Submit a hedged multi-leg option basket in Paper mode (buy wings first, single hedged margin)."""
+        if not legs:
+            raise SafetyViolationError("Basket requires at least one option leg", code="EMPTY_BASKET")
+        settings = get_settings()
+        acc = await self.get_or_create_account(db, user_id)
+        profile = await get_or_create_risk_profile(db, user_id)
+        today_ist = utc_now().astimezone(IST).date()
+
+        resolved: list[tuple[Instrument, Any, str, Decimal]] = []
+        payoff_specs: list[OptionLegSpec] = []
+        margin_reqs: list[MarginLegRequest] = []
+        for raw_leg in legs:
+            inst = await self.market_svc.get_instrument(db, str(raw_leg["trading_symbol"]))
+            quote = await self.broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
+            qual = validate_quote_quality(quote, max_stale_ms=settings.market_data_stale_ms)
+            if not qual.is_valid:
+                raise SafetyViolationError(
+                    f"Stale/invalid quote for basket leg {inst.trading_symbol}",
+                    code="MARKET_DATA_INVALID",
+                )
+            side = str(raw_leg["side"]).upper()
+            px = (quote.ask_price or quote.ltp) if side == "BUY" else (quote.bid_price or quote.ltp)
+            resolved.append((inst, quote, side, px))
+            payoff_specs.append(
+                OptionLegSpec(
+                    option_type=inst.option_type or "CE",
+                    side=side,
+                    strike=inst.strike_price or Decimal("0"),
+                    premium=px,
+                    quantity=inst.lot_size,
+                )
+            )
+            margin_reqs.append(
+                MarginLegRequest(
+                    exchange=inst.exchange,
+                    token=inst.token,
+                    trading_symbol=inst.trading_symbol,
+                    side=side,
+                    quantity=inst.lot_size,
+                    price=px,
+                )
+            )
+
+        total_charges_est = Decimal("25.00") * Decimal(len(resolved))
+        payoff = analyze_strategy_payoff(payoff_specs, estimated_charges_inr=total_charges_est)
+        margin_est = await self.broker.get_margin(margin_reqs)
+        first_inst, first_quote, first_side, first_px = resolved[0]
+        per_lot_loss = payoff.max_loss_inr or margin_est.total_margin_inr
+
+        open_positions = (
+            await db.scalars(
+                select(PaperPosition).where(
+                    PaperPosition.paper_account_id == acc.id,
+                    PaperPosition.status == "OPEN",
+                )
+            )
+        ).all()
+        daily_snap = await db.scalar(
+            select(DailyRiskSnapshot).where(
+                DailyRiskSnapshot.user_id == user_id,
+                DailyRiskSnapshot.trading_date == today_ist,
+                DailyRiskSnapshot.execution_mode == "PAPER",
+            )
+        )
+        open_baskets_count = await count_open_baskets(
+            db, user_id=user_id, execution_mode="PAPER", paper_account_id=acc.id
+        )
+        risk_out = DeterministicRiskEngine().evaluate(
+            profile,
+            RiskEvaluationInput(
+                user_id=user_id,
+                execution_mode="PAPER",
+                underlying_name=first_inst.underlying_name,
+                trading_symbol=first_inst.trading_symbol,
+                instrument_active=first_inst.is_active,
+                is_eligible_fno=first_inst.is_eligible_fno,
+                expiry_date=first_inst.expiry_date or today_ist,
+                lot_size=first_inst.lot_size,
+                freeze_quantity=first_inst.freeze_quantity,
+                side=first_side,
+                is_defined_risk=payoff.is_defined_risk,
+                is_multi_leg=True,
+                entry_price=abs(payoff.net_debit_or_credit_inr / Decimal(max(1, first_inst.lot_size))),
+                stop_loss_price=Decimal("1.00"),
+                target_price=Decimal("2.00"),
+                bid_price=first_quote.bid_price,
+                ask_price=first_quote.ask_price,
+                live_ltp=first_quote.ltp,
+                quote_ts_utc=first_quote.quote_ts_utc,
+                quote_provenance="PAPER",
+                available_funds_inr=acc.cash_balance_inr - acc.reserved_margin_inr,
+                required_margin_per_lot_inr=margin_est.total_margin_inr,
+                margin_is_estimated=True,
+                max_loss_per_lot_override_inr=per_lot_loss,
+                today_realized_pnl_inr=daily_snap.realized_pnl_inr if daily_snap else Decimal("0.00"),
+                open_positions_count=open_baskets_count,
+                open_exposure_inr=acc.reserved_margin_inr,
+                open_symbols=[p.trading_symbol for p in open_positions],
+                consecutive_losses=daily_snap.consecutive_losses if daily_snap else 0,
+                daily_lockout=bool(daily_snap.daily_lockout_triggered) if daily_snap else False,
+            ),
+        )
+        if not risk_out.passed:
+            raise SafetyViolationError(
+                f"Basket risk check failed: {', '.join(risk_out.failed_rules)}",
+                code="RISK_REJECTED",
+                details={"failed_rules": risk_out.failed_rules},
+            )
+
+        avail_after_res = acc.cash_balance_inr - acc.reserved_margin_inr
+        affordable_lots = (
+            max(1, int(avail_after_res // margin_est.total_margin_inr))
+            if margin_est.total_margin_inr > Decimal("0")
+            else lots
+        )
+        exec_lots = min(lots, max(1, risk_out.computed_lots), affordable_lots)
+        normalized_holding = holding_mode.upper() if holding_mode.upper() in {"INTRADAY", "SWING"} else "INTRADAY"
+        resolved_b_sl = (
+            -abs(basket_stop_loss_inr).quantize(Decimal("0.01"))
+            if basket_stop_loss_inr is not None
+            else -(abs(per_lot_loss) * Decimal(exec_lots)).quantize(Decimal("0.01"))
+        )
+        resolved_b_tgt = (
+            abs(basket_target_inr).quantize(Decimal("0.01"))
+            if basket_target_inr is not None
+            else (
+                (payoff.max_profit_inr * Decimal(exec_lots)).quantize(Decimal("0.01"))
+                if payoff.max_profit_inr is not None and payoff.max_profit_inr > Decimal("0")
+                else (abs(resolved_b_sl) * Decimal("1.5")).quantize(Decimal("0.01"))
+            )
+        )
+        basket_id = uuid.uuid4()
+        ordered = sorted(resolved, key=lambda item: 0 if item[2] == "BUY" else 1)
+        total_margin_reserved = (margin_est.total_margin_inr * Decimal(exec_lots)).quantize(Decimal("0.01"))
+        acc.reserved_margin_inr = (acc.reserved_margin_inr + total_margin_reserved).quantize(Decimal("0.01"))
+
+        leg_summaries: list[dict[str, Any]] = []
+        for idx, (inst, _quote, side, base_px) in enumerate(ordered):
+            qty = exec_lots * inst.lot_size
+            slip_pts = (base_px * (self.slippage_bps / Decimal("10000"))).quantize(Decimal("0.05"))
+            fill_px = (base_px + slip_pts) if side == "BUY" else max(Decimal("0.05"), base_px - slip_pts)
+            charges = calculate_option_trade_charges(side=side, price=fill_px, quantity=qty).total_charges_inr
+            acc.cash_balance_inr = (acc.cash_balance_inr - charges).quantize(Decimal("0.01"))
+            acc.total_charges_inr = (acc.total_charges_inr + charges).quantize(Decimal("0.01"))
+
+            order = PaperOrder(
+                paper_account_id=acc.id,
+                basket_id=basket_id,
+                leg_index=idx,
+                exchange=inst.exchange,
+                holding_mode=normalized_holding,
+                trading_symbol=inst.trading_symbol,
+                symbol_token=inst.token,
+                expiry_date=inst.expiry_date,
+                side=side,
+                order_type="MARKET",
+                quantity=qty,
+                filled_quantity=qty,
+                average_fill_price=fill_px,
+                status="FILLED",
+                metadata_payload={
+                    "strategy_code": strategy_code,
+                    "basket_id": str(basket_id),
+                    "holding_mode": normalized_holding,
+                },
+            )
+            db.add(order)
+            await db.flush()
+            db.add(
+                PaperExecution(
+                    paper_order_id=order.id,
+                    trading_symbol=inst.trading_symbol,
+                    side=side,
+                    quantity=qty,
+                    fill_price=fill_px,
+                    slippage_points=slip_pts,
+                    charges_inr=charges,
+                    executed_at=utc_now(),
+                )
+            )
+            pos = PaperPosition(
+                paper_account_id=acc.id,
+                basket_id=basket_id,
+                underlying_name=inst.underlying_name,
+                strategy_code=strategy_code,
+                exchange=inst.exchange,
+                holding_mode=normalized_holding,
+                trading_symbol=inst.trading_symbol,
+                symbol_token=inst.token,
+                expiry_date=inst.expiry_date,
+                side=side,
+                quantity=qty,
+                initial_quantity=qty,
+                lot_size=inst.lot_size,
+                average_entry_price=fill_px,
+                current_price=fill_px,
+                highest_favorable_price=fill_px,
+                basket_stop_loss_inr=resolved_b_sl,
+                basket_target_inr=resolved_b_tgt,
+                reserved_margin_inr=total_margin_reserved if idx == 0 else Decimal("0.00"),
+                status="OPEN",
+            )
+            db.add(pos)
+            leg_summaries.append(
+                {
+                    "trading_symbol": inst.trading_symbol,
+                    "side": side,
+                    "quantity": qty,
+                    "fill_price": str(fill_px),
+                }
+            )
+
+        await record_audit_log(
+            db,
+            action="PAPER_BASKET_SUBMITTED",
+            resource_type="paper_basket",
+            actor_user_id=user_id,
+            resource_id=str(basket_id),
+            details={"strategy_code": strategy_code, "legs": leg_summaries},
+        )
+        await db.commit()
+        return {
+            "basket_id": str(basket_id),
+            "strategy_code": strategy_code,
+            "lots": exec_lots,
+            "reserved_margin_inr": str(total_margin_reserved),
+            "legs": leg_summaries,
+            "provenance": "PAPER",
+        }
+
+    async def exit_basket(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        basket_id: uuid.UUID,
+        exit_reason: str = "MANUAL_BASKET_EXIT",
+    ) -> dict[str, Any]:
+        acc = await self.get_or_create_account(db, user_id)
+        legs = (
+            await db.scalars(
+                select(PaperPosition).where(
+                    PaperPosition.paper_account_id == acc.id,
+                    PaperPosition.basket_id == basket_id,
+                    PaperPosition.status == "OPEN",
+                )
+            )
+        ).all()
+        if not legs:
+            raise NotFoundError("PaperBasket", str(basket_id))
+
+        # Close short legs first, then protective wings; record daily risk once on net basket P&L
+        ordered = sorted(legs, key=lambda p: 0 if p.side.upper() == "SELL" else 1)
+        total_net = Decimal("0.00")
+        closed_legs = []
+        for pos in ordered:
+            res = await self.exit_position(
+                db,
+                user_id=user_id,
+                position_id=pos.id,
+                exit_reason=exit_reason,
+                update_daily_risk=False,
+            )
+            total_net += Decimal(res["net_pnl_inr"])
+            closed_legs.append(res)
+        profile = await get_or_create_risk_profile(db, user_id)
+        await self._update_daily_risk_after_close(
+            db,
+            user_id=user_id,
+            profile=profile,
+            realized_delta=total_net.quantize(Decimal("0.01")),
+        )
+        await db.commit()
+        return {
+            "basket_id": str(basket_id),
+            "closed_legs": len(closed_legs),
+            "net_pnl_inr": str(total_net.quantize(Decimal("0.01"))),
+            "exit_reason": exit_reason,
+        }
+
+    async def partial_exit_position(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        position_id: uuid.UUID,
+        exit_fraction: Decimal = Decimal("0.50"),
+        exit_reason: str = "PARTIAL_SCALE_OUT",
+    ) -> dict[str, Any]:
+        """Close a whole-lot fraction (e.g., 50% at +1R) and lock remaining runner SL at breakeven."""
+        acc = await self.get_or_create_account(db, user_id)
+        profile = await get_or_create_risk_profile(db, user_id)
+        pos = await db.scalar(
+            select(PaperPosition).where(
+                PaperPosition.id == position_id,
+                PaperPosition.paper_account_id == acc.id,
+            )
+        )
+        if pos is None:
+            raise NotFoundError("PaperPosition", str(position_id))
+        if pos.status != "OPEN":
+            raise SafetyViolationError("Paper position is already closed", code="POSITION_CLOSED")
+
+        lot_sz = max(1, pos.lot_size)
+        total_lots = max(1, pos.quantity // lot_sz)
+        if total_lots < 2:
+            raise SafetyViolationError(
+                "Partial scale-out requires at least 2 open lots",
+                code="PARTIAL_EXIT_INELIGIBLE",
+            )
+
+        frac = min(Decimal("0.90"), max(Decimal("0.10"), exit_fraction))
+        exit_lots = max(1, min(total_lots - 1, math.floor(total_lots * float(frac))))
+        exit_qty = exit_lots * lot_sz
+        rem_qty = pos.quantity - exit_qty
+
+        exchange = pos.exchange or "NFO"
+        quote = await self.broker.get_quote(exchange, pos.symbol_token, pos.trading_symbol)
+        base_px = (quote.bid_price or quote.ltp) if pos.side.upper() == "BUY" else (quote.ask_price or quote.ltp)
+        slip_pts = (base_px * (self.slippage_bps / Decimal("10000"))).quantize(Decimal("0.05"))
+        exit_px = max(Decimal("0.05"), base_px - slip_pts) if pos.side.upper() == "BUY" else (base_px + slip_pts)
+
+        exit_charges = calculate_option_trade_charges(
+            side="SELL" if pos.side.upper() == "BUY" else "BUY",
+            price=exit_px,
+            quantity=exit_qty,
+        ).total_charges_inr
+        gross_pnl = (
+            (exit_px - pos.average_entry_price) * Decimal(exit_qty)
+            if pos.side.upper() == "BUY"
+            else (pos.average_entry_price - exit_px) * Decimal(exit_qty)
+        )
+        net_pnl = (gross_pnl - exit_charges).quantize(Decimal("0.01"))
+
+        margin_rel = (
+            (pos.reserved_margin_inr * Decimal(exit_qty) / Decimal(pos.quantity)).quantize(Decimal("0.01"))
+            if pos.reserved_margin_inr > Decimal("0")
+            else (pos.average_entry_price * Decimal(exit_qty)).quantize(Decimal("0.01"))
+        )
+        acc.reserved_margin_inr = max(Decimal("0.00"), acc.reserved_margin_inr - margin_rel)
+        acc.cash_balance_inr = (acc.cash_balance_inr + net_pnl).quantize(Decimal("0.01"))
+        acc.realized_pnl_inr = (acc.realized_pnl_inr + net_pnl).quantize(Decimal("0.01"))
+        acc.total_charges_inr = (acc.total_charges_inr + exit_charges).quantize(Decimal("0.01"))
+
+        if pos.initial_quantity is None:
+            pos.initial_quantity = pos.quantity
+        pos.quantity = rem_qty
+        pos.reserved_margin_inr = max(Decimal("0.00"), pos.reserved_margin_inr - margin_rel)
+        pos.realized_pnl_inr = (pos.realized_pnl_inr + net_pnl).quantize(Decimal("0.01"))
+        pos.current_price = exit_px
+        pos.unrealized_pnl_inr = self.compute_position_mtm(
+            side=pos.side,
+            quantity=rem_qty,
+            average_entry_price=pos.average_entry_price,
+            current_price=exit_px,
+        )
+        pos.partial_exit_taken = True
+        pos.stop_loss_price = pos.average_entry_price
+        pos.breakeven_triggered = True
+
+        db.add(
+            PaperPositionEvent(
+                paper_position_id=pos.id,
+                event_type=exit_reason,
+                trigger_price=exit_px,
+                pnl_inr=net_pnl,
+                details=(
+                    f"Scaled out {exit_qty} qty @ ₹{exit_px}; {rem_qty} qty runner trailed to "
+                    f"breakeven ₹{pos.average_entry_price}"
+                ),
+            )
+        )
+        resolved_underlying = pos.underlying_name or pos.trading_symbol[:5]
+        outcome = "WIN" if net_pnl > Decimal("0") else ("LOSS" if net_pnl < Decimal("0") else "BREAKEVEN")
+        await record_journal_entry(
+            db,
+            user_id=user_id,
+            execution_mode="PAPER",
+            underlying_name=resolved_underlying,
+            trading_symbol=pos.trading_symbol,
+            strategy_code=pos.strategy_code or "PAPER_EXECUTION",
+            market_regime="PAPER_SESSION",
+            outcome_status=outcome,
+            net_pnl_inr=net_pnl,
+            charges_inr=exit_charges,
+            entry_ts=pos.opened_at,
+            exit_ts=utc_now(),
+            notes=f"{exit_reason}:{exit_qty}/{rem_qty}",
+        )
+        await self._update_daily_risk_after_close(db, user_id=user_id, profile=profile, realized_delta=net_pnl)
+        await record_audit_log(
+            db,
+            action="PAPER_PARTIAL_SCALE_OUT",
+            resource_type="paper_position",
+            actor_user_id=user_id,
+            resource_id=str(pos.id),
+            details={"exited_qty": exit_qty, "remaining_qty": rem_qty, "net_pnl_inr": str(net_pnl)},
+        )
+        await db.commit()
+        return {
+            "position_id": str(pos.id),
+            "exited_quantity": exit_qty,
+            "remaining_quantity": rem_qty,
+            "exit_price": str(exit_px),
+            "net_pnl_inr": str(net_pnl),
+            "new_stop_loss_price": str(pos.stop_loss_price),
+            "partial_exit_taken": True,
+        }
+
+    async def roll_untested_wing(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        basket_id: uuid.UUID,
+        shift_steps: int = 1,
+    ) -> dict[str, Any]:
+        """Roll the profitable untested spread inside a 4-leg condor/strangle closer to spot."""
+        acc = await self.get_or_create_account(db, user_id)
+        profile = await get_or_create_risk_profile(db, user_id)
+        legs = list(
+            (
+                await db.scalars(
+                    select(PaperPosition).where(
+                        PaperPosition.paper_account_id == acc.id,
+                        PaperPosition.basket_id == basket_id,
+                        PaperPosition.status == "OPEN",
+                    )
+                )
+            ).all()
+        )
+        if len(legs) != 4:
+            raise SafetyViolationError(
+                "Wing rolling requires an open 4-leg defined-risk basket",
+                code="ROLL_REQUIRES_4LEG_BASKET",
+            )
+
+        leg_meta: list[tuple[PaperPosition, Instrument]] = []
+        for pos in legs:
+            inst = await self.market_svc.get_instrument(db, pos.trading_symbol)
+            leg_meta.append((pos, inst))
+
+        u_name = (leg_meta[0][1].underlying_name or "NIFTY").upper()
+        exp_dt = leg_meta[0][1].expiry_date
+        if exp_dt is None:
+            raise SafetyViolationError("Basket missing option expiry date", code="MISSING_EXPIRY")
+
+        spot_inst = await self.market_svc.get_instrument(db, u_name)
+        spot_q = await self.broker.get_quote(spot_inst.exchange, spot_inst.token, spot_inst.trading_symbol)
+        spot_px = spot_q.ltp
+
+        ce_short = next((item for item in leg_meta if item[1].option_type == "CE" and item[0].side == "SELL"), None)
+        ce_long = next((item for item in leg_meta if item[1].option_type == "CE" and item[0].side == "BUY"), None)
+        pe_short = next((item for item in leg_meta if item[1].option_type == "PE" and item[0].side == "SELL"), None)
+        pe_long = next((item for item in leg_meta if item[1].option_type == "PE" and item[0].side == "BUY"), None)
+        if not (ce_short and ce_long and pe_short and pe_long):
+            raise SafetyViolationError(
+                "Basket must have short & long legs on both CE and PE sides",
+                code="INVALID_CONDOR_STRUCTURE",
+            )
+
+        ce_k = ce_short[1].strike_price or Decimal("0")
+        pe_k = pe_short[1].strike_price or Decimal("0")
+        tested_side = "CE" if abs(spot_px - ce_k) <= abs(spot_px - pe_k) else "PE"
+        untested_opt = "PE" if tested_side == "CE" else "CE"
+        old_short_pos, old_short_inst = pe_short if untested_opt == "PE" else ce_short
+        old_long_pos, old_long_inst = pe_long if untested_opt == "PE" else ce_long
+        opposite_short_k = ce_k if untested_opt == "PE" else pe_k
+
+        chain_insts = list(
+            (
+                await db.scalars(
+                    select(Instrument)
+                    .where(
+                        Instrument.underlying_name == u_name,
+                        Instrument.expiry_date == exp_dt,
+                        Instrument.option_type == untested_opt,
+                        Instrument.is_active.is_(True),
+                        Instrument.strike_price.is_not(None),
+                    )
+                    .order_by(Instrument.strike_price.asc())
+                )
+            ).all()
+        )
+        strikes = [i for i in chain_insts if i.strike_price is not None]
+        short_idx = next((idx for idx, row in enumerate(strikes) if row.id == old_short_inst.id), None)
+        long_idx = next((idx for idx, row in enumerate(strikes) if row.id == old_long_inst.id), None)
+        if short_idx is None or long_idx is None:
+            raise SafetyViolationError("Could not locate option strike ladder for roll", code="STRIKE_LADDER_MISSING")
+
+        step = max(1, min(2, shift_steps))
+        direction = 1 if untested_opt == "PE" else -1
+        new_short_idx = short_idx + (direction * step)
+        new_long_idx = long_idx + (direction * step)
+        if not (0 <= new_short_idx < len(strikes) and 0 <= new_long_idx < len(strikes)):
+            raise SafetyViolationError("No inner strikes left to roll wing safely", code="ROLL_BOUND_REACHED")
+
+        new_short_inst = strikes[new_short_idx]
+        new_long_inst = strikes[new_long_idx]
+        if untested_opt == "PE" and (new_short_inst.strike_price or Decimal("0")) >= opposite_short_k:
+            raise SafetyViolationError("Cannot roll PE short across CE short strike", code="ROLL_WOULD_INVERT")
+        if untested_opt == "CE" and (new_short_inst.strike_price or Decimal("0")) <= opposite_short_k:
+            raise SafetyViolationError("Cannot roll CE short across PE short strike", code="ROLL_WOULD_INVERT")
+
+        # Close existing untested spread (preserving basket_id margin continuity safely)
+        close_short = await self.exit_position(
+            db, user_id=user_id, position_id=old_short_pos.id, exit_reason="WING_ROLL_CLOSE", update_daily_risk=False
+        )
+        close_long = await self.exit_position(
+            db, user_id=user_id, position_id=old_long_pos.id, exit_reason="WING_ROLL_CLOSE", update_daily_risk=False
+        )
+        roll_realized = (Decimal(close_short["net_pnl_inr"]) + Decimal(close_long["net_pnl_inr"])).quantize(
+            Decimal("0.01")
+        )
+        await self._update_daily_risk_after_close(db, user_id=user_id, profile=profile, realized_delta=roll_realized)
+
+        qty = old_short_pos.quantity
+        new_legs_created: list[dict[str, Any]] = []
+        for idx, (inst_row, side) in enumerate(((new_long_inst, "BUY"), (new_short_inst, "SELL"))):
+            q = await self.broker.get_quote(inst_row.exchange, inst_row.token, inst_row.trading_symbol)
+            base_px = (q.ask_price or q.ltp) if side == "BUY" else (q.bid_price or q.ltp)
+            slip = (base_px * (self.slippage_bps / Decimal("10000"))).quantize(Decimal("0.05"))
+            fill_px = (base_px + slip) if side == "BUY" else max(Decimal("0.05"), base_px - slip)
+            charges = calculate_option_trade_charges(side=side, price=fill_px, quantity=qty).total_charges_inr
+            acc.cash_balance_inr = (acc.cash_balance_inr - charges).quantize(Decimal("0.01"))
+            acc.total_charges_inr = (acc.total_charges_inr + charges).quantize(Decimal("0.01"))
+            order = PaperOrder(
+                paper_account_id=acc.id,
+                basket_id=basket_id,
+                leg_index=4 + idx,
+                exchange=inst_row.exchange,
+                holding_mode=old_short_pos.holding_mode,
+                trading_symbol=inst_row.trading_symbol,
+                symbol_token=inst_row.token,
+                expiry_date=inst_row.expiry_date,
+                side=side,
+                order_type="MARKET",
+                quantity=qty,
+                filled_quantity=qty,
+                average_fill_price=fill_px,
+                status="FILLED",
+                metadata_payload={"strategy_code": old_short_pos.strategy_code, "roll": True},
+            )
+            db.add(order)
+            await db.flush()
+            db.add(
+                PaperExecution(
+                    paper_order_id=order.id,
+                    trading_symbol=inst_row.trading_symbol,
+                    side=side,
+                    quantity=qty,
+                    fill_price=fill_px,
+                    slippage_points=slip,
+                    charges_inr=charges,
+                    executed_at=utc_now(),
+                )
+            )
+            new_pos = PaperPosition(
+                paper_account_id=acc.id,
+                basket_id=basket_id,
+                underlying_name=inst_row.underlying_name,
+                strategy_code=old_short_pos.strategy_code,
+                exchange=inst_row.exchange,
+                holding_mode=old_short_pos.holding_mode,
+                trading_symbol=inst_row.trading_symbol,
+                symbol_token=inst_row.token,
+                expiry_date=inst_row.expiry_date,
+                side=side,
+                quantity=qty,
+                initial_quantity=qty,
+                lot_size=inst_row.lot_size,
+                average_entry_price=fill_px,
+                current_price=fill_px,
+                highest_favorable_price=fill_px,
+                basket_stop_loss_inr=old_short_pos.basket_stop_loss_inr,
+                basket_target_inr=old_short_pos.basket_target_inr,
+                adjustment_count=old_short_pos.adjustment_count + 1,
+                status="OPEN",
+            )
+            db.add(new_pos)
+            new_legs_created.append(
+                {
+                    "trading_symbol": inst_row.trading_symbol,
+                    "side": side,
+                    "strike_price": str(inst_row.strike_price),
+                    "fill_price": str(fill_px),
+                }
+            )
+
+        for rem_pos in (ce_short[0], ce_long[0]) if untested_opt == "PE" else (pe_short[0], pe_long[0]):
+            rem_pos.adjustment_count += 1
+
+        await record_audit_log(
+            db,
+            action="PAPER_WING_ROLLED",
+            resource_type="paper_basket",
+            actor_user_id=user_id,
+            resource_id=str(basket_id),
+            details={"untested_side": untested_opt, "new_legs": new_legs_created, "realized_inr": str(roll_realized)},
+        )
+        await db.commit()
+        return {
+            "basket_id": str(basket_id),
+            "rolled_side": untested_opt,
+            "old_short_strike": str(old_short_inst.strike_price),
+            "new_short_strike": str(new_short_inst.strike_price),
+            "new_long_strike": str(new_long_inst.strike_price),
+            "net_roll_realized_inr": str(roll_realized),
+            "adjustment_count": old_short_pos.adjustment_count + 1,
+            "new_legs": new_legs_created,
+        }
 
     async def reset_account(self, db: AsyncSession, *, user_id: uuid.UUID) -> dict[str, Any]:
         settings = get_settings()
@@ -500,8 +1409,14 @@ class PaperTradingEngine:
         for o in open_orders:
             o.status = "CANCELLED"
 
-        acc.initial_capital_inr = settings.initial_capital_inr
-        acc.cash_balance_inr = settings.initial_capital_inr
+        profile = await get_or_create_risk_profile(db, user_id)
+        cap = (
+            profile.capital_inr.quantize(Decimal("0.01"))
+            if profile.capital_inr > Decimal("0")
+            else settings.initial_capital_inr.quantize(Decimal("0.01"))
+        )
+        acc.initial_capital_inr = cap
+        acc.cash_balance_inr = cap
         acc.reserved_margin_inr = Decimal("0.00")
         acc.realized_pnl_inr = Decimal("0.00")
         acc.total_charges_inr = Decimal("0.00")
@@ -513,4 +1428,4 @@ class PaperTradingEngine:
             resource_id=str(acc.id),
         )
         await db.commit()
-        return {"status": "reset", "cash_balance_inr": str(acc.cash_balance_inr)}
+        return {"status": "reset", "cash_balance_inr": str(acc.cash_balance_inr.quantize(Decimal("0.01")))}

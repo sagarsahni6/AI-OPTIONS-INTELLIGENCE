@@ -14,9 +14,9 @@ from app.brokers.base import MarginLegRequest
 from app.brokers.factory import get_broker_adapter
 from app.core.config import UserRole
 from app.core.exceptions import NotFoundError
-from app.core.time_utils import utc_now
 from app.database.session import get_db_session
 from app.execution.live_executor import LiveOrderExecutor
+from app.execution.live_exit import submit_live_position_exit
 from app.execution.reconciler import reconcile_orders_and_trades
 from app.models.trading import BrokerOrder, Execution, Position
 from app.models.user import User
@@ -46,13 +46,16 @@ async def list_live_orders(
     return [
         {
             "id": str(r.id),
-            "proposal_id": str(r.proposal_id),
+            "proposal_id": str(r.proposal_id) if r.proposal_id else None,
             "broker_order_id": r.broker_order_id,
             "order_tag": r.order_tag,
+            "exchange": r.exchange,
+            "product_type": r.product_type,
             "trading_symbol": r.trading_symbol,
             "side": r.side,
             "quantity": r.quantity,
             "filled_quantity": r.filled_quantity,
+            "average_fill_price": str(r.average_fill_price) if r.average_fill_price is not None else None,
             "status": r.status,
             "created_at": r.created_at.isoformat(),
         }
@@ -95,14 +98,25 @@ async def list_live_positions(
     return [
         {
             "id": str(r.id),
+            "basket_id": str(r.basket_id) if r.basket_id else None,
+            "underlying_name": r.underlying_name,
+            "strategy_code": r.strategy_code,
+            "exchange": r.exchange,
+            "product_type": r.product_type,
+            "holding_mode": r.holding_mode,
             "trading_symbol": r.trading_symbol,
             "side": r.side,
             "quantity": r.quantity,
             "average_entry_price": str(r.average_entry_price),
             "current_price": str(r.current_price),
+            "stop_loss_price": str(r.stop_loss_price),
+            "target_price": str(r.target_price),
+            "trailing_sl_pct": str(r.trailing_sl_pct) if r.trailing_sl_pct is not None else None,
             "realized_pnl_inr": str(r.realized_pnl_inr),
             "unrealized_pnl_inr": str(r.unrealized_pnl_inr),
             "status": r.status,
+            "opened_at": r.opened_at.isoformat(),
+            "closed_at": r.closed_at.isoformat() if r.closed_at else None,
         }
         for r in rows
     ]
@@ -209,13 +223,18 @@ async def exit_live_position(
     current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
+    """Submit an emergency/manual closing broker order for an open live position and audit-log it."""
     pos = await db.scalar(select(Position).where(Position.id == position_id, Position.user_id == current_user.id))
     if pos is None:
         raise NotFoundError("Position", str(position_id))
-    pos.status = "EXIT_PENDING"
-    pos.closed_at = utc_now()
-    await db.commit()
-    return {"position_id": str(pos.id), "status": pos.status}
+    return await submit_live_position_exit(
+        db,
+        broker=get_broker_adapter(),
+        pos=pos,
+        user_id=current_user.id,
+        actor_user_id=current_user.id,
+        reason="MANUAL_EXIT",
+    )
 
 
 @router.post("/reconcile")

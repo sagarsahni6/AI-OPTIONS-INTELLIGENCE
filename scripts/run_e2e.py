@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND_DIR = ROOT / "backend"
 FRONTEND_DIR = ROOT / "frontend"
+
+
+def _is_port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.2)
+        return sock.connect_ex(("127.0.0.1", port)) != 0
+
+
+def _pick_port(preferred: int) -> int:
+    if _is_port_free(preferred):
+        return preferred
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
 def wait_for_http(url: str, timeout_s: float = 45.0) -> None:
@@ -49,8 +64,12 @@ def _kill_proc_tree(proc: subprocess.Popen[bytes] | subprocess.Popen[str]) -> No
 
 
 def main() -> int:
+    backend_port = _pick_port(8000)
+    frontend_port = _pick_port(3000)
+
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
         db_file = Path(tmpdir) / "e2e_test.db"
+        e2e_dist_dir = ".next-e2e"
         env = os.environ.copy()
         env["ENVIRONMENT"] = "test"
         env["TRADING_MODE"] = "PAPER"
@@ -65,17 +84,20 @@ def main() -> int:
         env["SYNC_DATABASE_URL"] = f"sqlite:///{db_file.as_posix()}"
         env["JWT_SECRET_KEY"] = "e2e_test_jwt_secret_key_with_at_least_32_characters"  # noqa: S105
         env["ENCRYPTION_MASTER_KEY"] = "e2e_test_encryption_master_key_32_bytes_min"
-        env["NEXT_PUBLIC_API_URL"] = "http://127.0.0.1:8000/api/v1"
-        env["NEXT_PUBLIC_WS_URL"] = "ws://127.0.0.1:8000/ws/v1/stream"
-        env["PLAYWRIGHT_BASE_URL"] = "http://127.0.0.1:3000"
-        env["E2E_API_URL"] = "http://127.0.0.1:8000/api/v1"
+        env["CORS_ORIGINS"] = f"http://127.0.0.1:{frontend_port},http://localhost:{frontend_port}"
+        env["NEXT_PUBLIC_API_URL"] = f"http://127.0.0.1:{backend_port}/api/v1"
+        env["NEXT_PUBLIC_WS_URL"] = f"ws://127.0.0.1:{backend_port}/ws/v1/stream"
+        env["PLAYWRIGHT_BASE_URL"] = f"http://127.0.0.1:{frontend_port}"
+        env["E2E_API_URL"] = f"http://127.0.0.1:{backend_port}/api/v1"
+        env["NEXT_DIST_DIR"] = e2e_dist_dir
 
         uv_python = BACKEND_DIR / ".venv" / "Scripts" / "python.exe"
         if not uv_python.exists():
             uv_python = Path(sys.executable)
         npx_exe = shutil.which("npx")
-        if npx_exe is None:
-            raise FileNotFoundError("npx executable not found on PATH")
+        npm_exe = shutil.which("npm")
+        if npx_exe is None or npm_exe is None:
+            raise FileNotFoundError("npm/npx executables not found on PATH")
 
         subprocess.run(  # noqa: S603
             [str(uv_python), "-m", "alembic", "upgrade", "head"],
@@ -84,37 +106,62 @@ def main() -> int:
             check=True,
         )
 
-        backend_proc = subprocess.Popen(  # noqa: S603
-            [str(uv_python), "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"],
-            cwd=BACKEND_DIR,
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        frontend_proc = subprocess.Popen(  # noqa: S603
-            [npx_exe, "next", "start", "-H", "127.0.0.1", "-p", "3000"],
-            cwd=FRONTEND_DIR,
-            env=env,
-            shell=(os.name == "nt"),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
+        tsconfig_path = FRONTEND_DIR / "tsconfig.json"
+        orig_tsconfig = tsconfig_path.read_text(encoding="utf-8") if tsconfig_path.exists() else None
         try:
-            wait_for_http("http://127.0.0.1:8000/api/v1/system/health")
-            wait_for_http("http://127.0.0.1:3000/login")
-
-            res = subprocess.run(  # noqa: S603
-                [npx_exe, "playwright", "test"],
+            # Build an isolated E2E Next.js bundle in .next-e2e so running dev servers/ports are untouched
+            subprocess.run(  # noqa: S603
+                [npm_exe, "run", "build"],
                 cwd=FRONTEND_DIR,
                 env=env,
                 shell=(os.name == "nt"),
-                check=False,
+                check=True,
             )
-            return res.returncode
+
+            backend_proc = subprocess.Popen(  # noqa: S603
+                [
+                    str(uv_python),
+                    "-m",
+                    "uvicorn",
+                    "app.main:app",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(backend_port),
+                ],
+                cwd=BACKEND_DIR,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            frontend_proc = subprocess.Popen(  # noqa: S603
+                [npx_exe, "next", "start", "-H", "127.0.0.1", "-p", str(frontend_port)],
+                cwd=FRONTEND_DIR,
+                env=env,
+                shell=(os.name == "nt"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+            try:
+                wait_for_http(f"http://127.0.0.1:{backend_port}/api/v1/system/health")
+                wait_for_http(f"http://127.0.0.1:{frontend_port}/login")
+
+                res = subprocess.run(  # noqa: S603
+                    [npx_exe, "playwright", "test"],
+                    cwd=FRONTEND_DIR,
+                    env=env,
+                    shell=(os.name == "nt"),
+                    check=False,
+                )
+                return res.returncode
+            finally:
+                _kill_proc_tree(frontend_proc)
+                _kill_proc_tree(backend_proc)
         finally:
-            _kill_proc_tree(frontend_proc)
-            _kill_proc_tree(backend_proc)
+            if orig_tsconfig is not None:
+                tsconfig_path.write_text(orig_tsconfig, encoding="utf-8")
+            shutil.rmtree(FRONTEND_DIR / e2e_dist_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

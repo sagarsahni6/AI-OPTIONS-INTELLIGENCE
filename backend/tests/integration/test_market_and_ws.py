@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime
+from decimal import Decimal
+
 from httpx import AsyncClient
 from starlette.testclient import TestClient
 
 from app.core.security import JWTManager
+from app.core.time_utils import UTC
 from app.main import create_app
+from app.websocket.hub import ws_hub
 
 
 async def _auth_headers(client: AsyncClient) -> dict[str, str]:
@@ -94,3 +100,26 @@ def test_authenticated_websocket_isolation() -> None:
             ws.send_json({"action": "ping"})
             pong = ws.receive_json()
             assert pong["event_type"] == "pong"
+
+            ws.send_json({"action": "subscribe_options", "underlying": "NIFTY", "expiry_date": "2026-12-08"})
+            opt_ack = ws.receive_json()
+            assert opt_ack["event_type"] == "OPTIONS_SUBSCRIBED"
+            assert opt_ack["underlying"] == "NIFTY"
+            assert ("NIFTY", "2026-12-08") in ws_hub.get_subscribed_option_targets()
+
+            # Decimal + datetime payloads must serialize cleanly without stalling writer_loop
+            asyncio.run(
+                ws_hub.broadcast(
+                    "market:quotes",
+                    "INDEX_QUOTE",
+                    {
+                        "underlying_name": "NIFTY",
+                        "ltp": Decimal("25890.25"),
+                        "quote_ts_utc": datetime(2026, 12, 1, 7, 30, tzinfo=UTC),
+                    },
+                )
+            )
+            pushed = ws.receive_json()
+            assert pushed["channel"] == "market:quotes"
+            assert pushed["event_type"] == "INDEX_QUOTE"
+            assert pushed["payload"]["ltp"] == "25890.25"

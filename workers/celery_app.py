@@ -11,6 +11,13 @@ celery_app = Celery(
     "ai_options_intelligence",
     broker=BROKER_URL,
     backend=RESULT_BACKEND,
+    include=[
+        "workers.ai_worker",
+        "workers.analytics_worker",
+        "workers.live_monitor_worker",
+        "workers.paper_execution_worker",
+        "workers.scanner_worker",
+    ],
 )
 
 celery_app.conf.update(
@@ -21,6 +28,24 @@ celery_app.conf.update(
     result_serializer="json",
     task_acks_late=True,
     worker_prefetch_multiplier=1,
+    beat_schedule={
+        "monitor-live-positions-5s": {
+            "task": "workers.live.monitor_positions",
+            "schedule": 5.0,
+        },
+        "monitor-paper-positions-5s": {
+            "task": "workers.paper.monitor_positions",
+            "schedule": 5.0,
+        },
+        "refresh-analytics-snapshots-60s": {
+            "task": "workers.analytics.refresh_snapshots",
+            "schedule": 60.0,
+        },
+        "scan-watchlist-5m": {
+            "task": "workers.scanner.scan_watchlist",
+            "schedule": 300.0,
+        },
+    },
 )
 
 

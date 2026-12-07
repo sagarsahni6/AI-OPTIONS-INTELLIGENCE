@@ -12,7 +12,7 @@ class StrategySpec:
     name: str
     version: str
     category: str  # BUYING, DEFINED_RISK_SELLING, SCALPING
-    trading_style: str  # SCALPING, INTRADAY
+    trading_style: str  # SCALPING, INTRADAY, SWING
     description: str
     is_defined_risk: bool
     eligible_regimes: tuple[str, ...]
@@ -29,13 +29,14 @@ class StrategySpec:
     min_dte_days: int
     invalidation_rules: tuple[str, ...]
     backtest_config: dict[str, Any] = field(default_factory=dict)
+    asset_class: str = "OPTIONS"  # OPTIONS, FUTURES, EQUITY
 
 
 @dataclass(slots=True)
 class StrategyLegBlueprint:
     token: str
     trading_symbol: str
-    option_type: str  # CE or PE
+    option_type: str  # CE, PE, FUT, EQ
     side: str  # BUY or SELL
     strike_price: Decimal
     expiry_date: date
@@ -46,6 +47,12 @@ class StrategyLegBlueprint:
     ask_price: Decimal | None
     liquidity_score: Decimal
     delta: Decimal | None = None
+    gamma: Decimal | None = None
+    theta: Decimal | None = None
+    vega: Decimal | None = None
+    prob_itm: Decimal | None = None
+    exchange: str = "NFO"
+    instrument_type: str = "OPT"
 
 
 @dataclass(slots=True)
@@ -69,3 +76,6 @@ class GeneratedStrategyCandidate:
     score_breakdown: dict[str, Any]
     invalidation_rules: list[str]
     status: str  # CANDIDATE or WAIT
+    net_greeks: dict[str, str] = field(default_factory=dict)
+    prob_of_profit_pct: Decimal | None = None
+    return_on_margin_pct: Decimal | None = None

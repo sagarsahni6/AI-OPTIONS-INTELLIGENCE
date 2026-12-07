@@ -1,5 +1,23 @@
+function alignLoopbackHost(rawUrl: string): string {
+  if (typeof window === "undefined") return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    const pageHost = window.location.hostname;
+    const isLoopback = (h: string) => h === "localhost" || h === "127.0.0.1";
+    if (isLoopback(parsed.hostname) && isLoopback(pageHost) && parsed.hostname !== pageHost) {
+      parsed.hostname = pageHost;
+      return parsed.toString().replace(/\/$/, "");
+    }
+  } catch {
+    // ignore malformed URL overrides
+  }
+  return rawUrl;
+}
+
 function getApiBase(): string {
-  if (process.env.NEXT_PUBLIC_API_URL) return process.env.NEXT_PUBLIC_API_URL;
+  if (process.env.NEXT_PUBLIC_API_URL) {
+    return alignLoopbackHost(process.env.NEXT_PUBLIC_API_URL);
+  }
   if (typeof window !== "undefined") {
     return `${window.location.protocol}//${window.location.hostname}:8000/api/v1`;
   }
@@ -37,23 +55,53 @@ export class ApiError extends Error {
   }
 }
 
-async function tryRefresh(): Promise<string | null> {
-  if (typeof window === "undefined") return null;
-  const refreshToken = window.localStorage.getItem(REFRESH_KEY);
-  if (!refreshToken) return null;
+let refreshInFlight: Promise<string | null> | null = null;
 
-  const res = await fetch(`${getApiBase()}/auth/refresh`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ refresh_token: refreshToken }),
-  });
-  if (!res.ok) {
-    clearStoredTokens();
-    return null;
+export async function refreshAccessToken(): Promise<string | null> {
+  if (typeof window === "undefined") return null;
+  if (refreshInFlight) return refreshInFlight;
+
+  const runRefresh = async (): Promise<string | null> => {
+    const refreshToken = window.localStorage.getItem(REFRESH_KEY);
+    if (!refreshToken) return null;
+
+    const doFetch = async (): Promise<string | null> => {
+      // Re-check inside cross-tab lock in case another tab already rotated tokens
+      const latestRefresh = window.localStorage.getItem(REFRESH_KEY);
+      if (!latestRefresh) return null;
+      if (latestRefresh !== refreshToken) {
+        return window.localStorage.getItem(ACCESS_KEY);
+      }
+
+      const res = await fetch(`${getApiBase()}/auth/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: latestRefresh }),
+      });
+      if (!res.ok) {
+        if (window.localStorage.getItem(REFRESH_KEY) === latestRefresh) {
+          clearStoredTokens();
+        }
+        return null;
+      }
+      const data = await res.json();
+      setStoredTokens(data.access_token, data.refresh_token);
+      return data.access_token as string;
+    };
+
+    if (typeof navigator !== "undefined" && navigator.locks?.request) {
+      return navigator.locks.request("aioi_token_refresh", doFetch);
+    }
+    return doFetch();
+  };
+
+  refreshInFlight = runRefresh();
+
+  try {
+    return await refreshInFlight;
+  } finally {
+    refreshInFlight = null;
   }
-  const data = await res.json();
-  setStoredTokens(data.access_token, data.refresh_token);
-  return data.access_token as string;
 }
 
 export async function apiRequest<T>(
@@ -70,14 +118,29 @@ export async function apiRequest<T>(
     headers.set("Authorization", `Bearer ${token}`);
   }
 
-  const res = await fetch(`${getApiBase()}${path}`, {
-    ...options,
-    headers,
-    cache: "no-store",
-  });
+  const apiBase = getApiBase();
+  let res: Response;
+  try {
+    res = await fetch(`${apiBase}${path}`, {
+      ...options,
+      headers,
+      cache: "no-store",
+    });
+  } catch (err) {
+    const reason = err instanceof Error && err.message ? err.message : "Network error";
+    throw new ApiError(
+      `Unable to reach API at ${apiBase}${path} (${reason}). Ensure the backend server is running.`,
+      0,
+      "NETWORK_ERROR"
+    );
+  }
 
   if (res.status === 401 && retryOnAuth && path !== "/auth/login" && path !== "/auth/refresh") {
-    const newAccess = await tryRefresh();
+    const latestToken = getStoredAccessToken();
+    if (latestToken && latestToken !== token) {
+      return apiRequest<T>(path, options, false);
+    }
+    const newAccess = await refreshAccessToken();
     if (newAccess) {
       return apiRequest<T>(path, options, false);
     }

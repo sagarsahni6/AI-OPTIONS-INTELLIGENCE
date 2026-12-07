@@ -1,15 +1,19 @@
 from __future__ import annotations
 
-from datetime import date
+import json
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.analytics.sector import compute_sector_rotation_and_correlation
 from app.brokers.base import BrokerAdapter
-from app.core.time_utils import utc_now
+from app.core.cache import shared_cache
+from app.core.time_utils import IST, UTC, to_ist, to_utc, utc_now
 from app.greeks.bsm import compute_option_greeks, time_to_expiry_years
-from app.indicators.engine import IndicatorBundle, calculate_indicators
+from app.indicators.engine import IndicatorBundle, calculate_indicators, compute_mtf_confluence
 from app.market_data.ingestion.service import MarketDataService
 from app.models.analytics import (
     IndicatorSnapshot,
@@ -17,6 +21,7 @@ from app.models.analytics import (
     RegimeSnapshot,
     VolatilitySnapshot,
 )
+from app.models.market import OptionChainSnapshot
 from app.option_chain.analyzer import enrich_option_chain, score_contract_liquidity
 from app.regimes.classifier import RegimeClassification, classify_market_regime
 from app.volatility.metrics import (
@@ -43,29 +48,41 @@ class AnalyticsService:
         inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=timeframe, limit=limit)
         bundle = calculate_indicators(candles, timeframe=timeframe)
         if bundle.latest_ts_utc is not None:
-            db.add(
-                IndicatorSnapshot(
-                    snapshot_ts=bundle.latest_ts_utc,
-                    instrument_id=inst.id,
-                    timeframe=timeframe,
-                    ema_9=bundle.ema_9,
-                    ema_20=bundle.ema_20,
-                    ema_50=bundle.ema_50,
-                    vwap=bundle.vwap,
-                    rsi_14=bundle.rsi_14,
-                    macd=bundle.macd,
-                    macd_signal=bundle.macd_signal,
-                    atr_14=bundle.atr_14,
-                    bb_upper=bundle.bb_upper,
-                    bb_middle=bundle.bb_middle,
-                    bb_lower=bundle.bb_lower,
-                    extra_indicators={
-                        "adx_14": str(bundle.adx_14) if bundle.adx_14 is not None else None,
-                        "breakout_signal": bundle.breakout_signal,
-                    },
-                )
+            latest_ind = await db.scalar(
+                select(IndicatorSnapshot)
+                .where(IndicatorSnapshot.instrument_id == inst.id, IndicatorSnapshot.timeframe == timeframe)
+                .order_by(desc(IndicatorSnapshot.snapshot_ts))
+                .limit(1)
             )
-            await db.commit()
+            if latest_ind is None or (utc_now() - to_utc(latest_ind.snapshot_ts)) >= timedelta(seconds=60):
+                db.add(
+                    IndicatorSnapshot(
+                        snapshot_ts=bundle.latest_ts_utc,
+                        instrument_id=inst.id,
+                        timeframe=timeframe,
+                        ema_9=bundle.ema_9,
+                        ema_20=bundle.ema_20,
+                        ema_50=bundle.ema_50,
+                        vwap=bundle.vwap,
+                        rsi_14=bundle.rsi_14,
+                        macd=bundle.macd,
+                        macd_signal=bundle.macd_signal,
+                        atr_14=bundle.atr_14,
+                        bb_upper=bundle.bb_upper,
+                        bb_middle=bundle.bb_middle,
+                        bb_lower=bundle.bb_lower,
+                        extra_indicators={
+                            "adx_14": str(bundle.adx_14) if bundle.adx_14 is not None else None,
+                            "breakout_signal": bundle.breakout_signal,
+                            "supertrend": str(bundle.supertrend) if bundle.supertrend is not None else None,
+                            "supertrend_direction": bundle.supertrend_direction,
+                            "cpr": bundle.cpr,
+                            "orb": bundle.orb,
+                            "volume_profile": bundle.volume_profile,
+                        },
+                    )
+                )
+                await db.commit()
         return inst.trading_symbol, bundle
 
     async def get_enriched_option_chain(
@@ -73,9 +90,99 @@ class AnalyticsService:
         db: AsyncSession,
         underlying: str,
         expiry_date: date | None = None,
+        *,
+        include_term_structure: bool = True,
     ) -> dict[str, Any]:
+        u_key = underlying.strip().upper()
+        exp_key = expiry_date.isoformat() if expiry_date else "nearest"
+        cache_key = f"chain:{u_key}:{exp_key}:{int(include_term_structure)}"
+        cached = await shared_cache.get_json(cache_key)
+        if isinstance(cached, dict) and cached.get("strikes"):
+            return cached
+
         raw = await self.market_svc.get_option_chain_raw(db, underlying, expiry_date=expiry_date)
-        return enrich_option_chain(raw)
+        u_name = raw["underlying_name"]
+        target_exp: date = raw["expiry_date"]
+
+        # Load today's session-opening snapshot (fallback to earliest recorded) to compute ΔOI
+        session_start_utc = datetime.combine(to_ist(utc_now()).date(), time(9, 0), tzinfo=IST).astimezone(UTC)
+        prev_snap = await db.scalar(
+            select(OptionChainSnapshot)
+            .where(
+                OptionChainSnapshot.underlying_name == u_name,
+                OptionChainSnapshot.expiry_date == target_exp,
+                OptionChainSnapshot.snapshot_ts >= session_start_utc,
+            )
+            .order_by(OptionChainSnapshot.snapshot_ts.asc())
+            .limit(1)
+        )
+        if prev_snap is None:
+            prev_snap = await db.scalar(
+                select(OptionChainSnapshot)
+                .where(
+                    OptionChainSnapshot.underlying_name == u_name,
+                    OptionChainSnapshot.expiry_date == target_exp,
+                )
+                .order_by(OptionChainSnapshot.snapshot_ts.asc())
+                .limit(1)
+            )
+        prev_oi_map: dict[str, int] = {}
+        if prev_snap and isinstance(prev_snap.chain_payload, dict):
+            for row in prev_snap.chain_payload.get("strikes") or []:
+                for opt_type in ("CE", "PE"):
+                    leg = row.get(opt_type)
+                    if isinstance(leg, dict) and leg.get("trading_symbol") and leg.get("open_interest") is not None:
+                        prev_oi_map[str(leg["trading_symbol"])] = int(leg["open_interest"])
+
+        next_atm_iv: Decimal | None = None
+        avail_expiries = raw.get("available_expiries") or []
+        if include_term_structure and len(avail_expiries) > 1 and target_exp in avail_expiries:
+            idx = avail_expiries.index(target_exp)
+            if idx + 1 < len(avail_expiries):
+                next_raw = await self.market_svc.get_option_chain_raw(
+                    db, underlying, expiry_date=avail_expiries[idx + 1]
+                )
+                next_enriched = enrich_option_chain(next_raw)
+                if next_enriched.get("atm_iv") is not None:
+                    next_atm_iv = Decimal(str(next_enriched["atm_iv"]))
+
+        enriched = enrich_option_chain(
+            raw,
+            prev_oi_map=prev_oi_map or None,
+            next_expiry_atm_iv=next_atm_iv,
+        )
+
+        # Persist throttled OptionChainSnapshot (max once per 60s) so session ΔOI history builds organically
+        latest_snap = await db.scalar(
+            select(OptionChainSnapshot)
+            .where(
+                OptionChainSnapshot.underlying_name == u_name,
+                OptionChainSnapshot.expiry_date == target_exp,
+            )
+            .order_by(desc(OptionChainSnapshot.snapshot_ts))
+            .limit(1)
+        )
+        now = utc_now()
+        if latest_snap is None or (now - to_utc(latest_snap.snapshot_ts)) >= timedelta(seconds=60):
+            spot_inst = await self.market_svc.get_instrument(db, u_name)
+            db.add(
+                OptionChainSnapshot(
+                    snapshot_ts=now,
+                    underlying_instrument_id=spot_inst.id,
+                    underlying_name=u_name,
+                    expiry_date=target_exp,
+                    spot_price=Decimal(enriched["spot_price"]),
+                    atm_strike=Decimal(enriched["atm_strike"]),
+                    pcr_oi=Decimal(enriched["pcr_oi"]) if enriched.get("pcr_oi") else None,
+                    pcr_volume=Decimal(enriched["pcr_volume"]) if enriched.get("pcr_volume") else None,
+                    chain_payload={"strikes": json.loads(json.dumps(enriched["strikes"], default=str))},
+                    provenance=enriched["provenance"],
+                )
+            )
+            await db.commit()
+
+        await shared_cache.set_json(cache_key, enriched, ttl_seconds=12)
+        return enriched
 
     async def get_greeks(
         self,
@@ -115,9 +222,25 @@ class AnalyticsService:
             atm_iv_pct=atm_iv,
             time_to_expiry_years=t_years,
         )
+        # Query persisted historical ATM IV observations (oldest -> newest) for real IV Percentile & IV Rank
+        hist_rows = (
+            await db.scalars(
+                select(VolatilitySnapshot.atm_iv)
+                .where(
+                    VolatilitySnapshot.instrument_id == inst.id,
+                    VolatilitySnapshot.atm_iv.is_not(None),
+                )
+                .order_by(desc(VolatilitySnapshot.snapshot_ts))
+                .limit(252)
+            )
+        ).all()
+        historical_ivs = [float(v) for v in reversed(hist_rows) if v is not None]
         ivp, ivr, iv_hist_status = compute_iv_percentile_and_rank(
             float(atm_iv) if atm_iv is not None else 0.0,
-            [],
+            historical_ivs,
+        )
+        iv_hv_spread = (
+            (atm_iv - hv_20).quantize(Decimal("0.01")) if (atm_iv is not None and hv_20 is not None) else None
         )
 
         db.add(
@@ -129,7 +252,7 @@ class AnalyticsService:
                 hv_20=hv_20,
                 expected_move_points=exp_pts,
                 expected_move_pct=exp_pct,
-                payload={"iv_history_status": iv_hist_status},
+                payload={"iv_history_status": iv_hist_status, "history_samples": len(historical_ivs)},
             )
         )
         await db.commit()
@@ -141,9 +264,11 @@ class AnalyticsService:
             "atm_iv_pct": str(atm_iv) if atm_iv is not None else None,
             "hv_20_pct": str(hv_20) if hv_20 is not None else None,
             "parkinson_hv_pct": str(parkinson_hv) if parkinson_hv is not None else None,
+            "iv_hv_spread": str(iv_hv_spread) if iv_hv_spread is not None else None,
             "iv_percentile": str(ivp) if ivp is not None else None,
             "iv_rank": str(ivr) if ivr is not None else None,
             "iv_history_status": iv_hist_status,
+            "iv_history_samples": len(historical_ivs),
             "expected_move_points": str(exp_pts) if exp_pts is not None else None,
             "expected_move_pct": str(exp_pct) if exp_pct is not None else None,
             "provenance": chain["provenance"],
@@ -158,23 +283,40 @@ class AnalyticsService:
         inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=timeframe, limit=100)
         indicators = calculate_indicators(candles, timeframe=timeframe)
         hv_20 = compute_historical_volatility(candles, window=20)
-        regime = classify_market_regime(indicators, hv_20_pct=hv_20)
-        db.add(
-            RegimeSnapshot(
-                instrument_id=inst.id,
-                snapshot_ts=utc_now(),
-                timeframe=timeframe,
-                regime=regime.regime,
-                bias=regime.bias,
-                trend_strength=regime.trend_strength,
-                volatility_regime=regime.volatility_regime,
-                evidence={
-                    "supporting": regime.supporting_evidence,
-                    "invalidating": regime.invalidating_conditions,
-                },
-            )
+
+        higher_tf_ind: IndicatorBundle | None = None
+        if timeframe in {"1m", "3m", "5m"}:
+            _, htf_candles = await self.market_svc.get_candles(db, symbol, timeframe="15m", limit=80)
+            higher_tf_ind = calculate_indicators(htf_candles, timeframe="15m")
+
+        regime = classify_market_regime(
+            indicators,
+            hv_20_pct=hv_20,
+            higher_tf_indicators=higher_tf_ind,
         )
-        await db.commit()
+        latest_reg = await db.scalar(
+            select(RegimeSnapshot)
+            .where(RegimeSnapshot.instrument_id == inst.id, RegimeSnapshot.timeframe == timeframe)
+            .order_by(desc(RegimeSnapshot.snapshot_ts))
+            .limit(1)
+        )
+        if latest_reg is None or (utc_now() - to_utc(latest_reg.snapshot_ts)) >= timedelta(seconds=60):
+            db.add(
+                RegimeSnapshot(
+                    instrument_id=inst.id,
+                    snapshot_ts=utc_now(),
+                    timeframe=timeframe,
+                    regime=regime.regime,
+                    bias=regime.bias,
+                    trend_strength=regime.trend_strength,
+                    volatility_regime=regime.volatility_regime,
+                    evidence={
+                        "supporting": regime.supporting_evidence,
+                        "invalidating": regime.invalidating_conditions,
+                    },
+                )
+            )
+            await db.commit()
         return regime, indicators
 
     async def get_liquidity(self, db: AsyncSession, symbol: str) -> dict[str, Any]:
@@ -189,18 +331,25 @@ class AnalyticsService:
             open_interest=int(quote.get("open_interest") or 0),
         )
         is_liquid = score >= Decimal("50.0") and not any("CROSS" in w or "ZERO" in w for w in warnings)
-        db.add(
-            LiquiditySnapshot(
-                instrument_id=inst.id,
-                snapshot_ts=utc_now(),
-                spread_points=Decimal(str(quote["spread_points"])) if quote.get("spread_points") else None,
-                spread_pct=Decimal(str(quote["spread_pct"])) if quote.get("spread_pct") else None,
-                liquidity_score=score,
-                is_liquid=is_liquid,
-                metrics_payload={"warnings": warnings},
-            )
+        latest_liq = await db.scalar(
+            select(LiquiditySnapshot)
+            .where(LiquiditySnapshot.instrument_id == inst.id)
+            .order_by(desc(LiquiditySnapshot.snapshot_ts))
+            .limit(1)
         )
-        await db.commit()
+        if latest_liq is None or (utc_now() - to_utc(latest_liq.snapshot_ts)) >= timedelta(seconds=60):
+            db.add(
+                LiquiditySnapshot(
+                    instrument_id=inst.id,
+                    snapshot_ts=utc_now(),
+                    spread_points=Decimal(str(quote["spread_points"])) if quote.get("spread_points") else None,
+                    spread_pct=Decimal(str(quote["spread_pct"])) if quote.get("spread_pct") else None,
+                    liquidity_score=score,
+                    is_liquid=is_liquid,
+                    metrics_payload={"warnings": warnings},
+                )
+            )
+            await db.commit()
         return {
             "trading_symbol": inst.trading_symbol,
             "liquidity_score": str(score),
@@ -209,9 +358,32 @@ class AnalyticsService:
             "spread_pct": str(quote["spread_pct"]) if quote.get("spread_pct") is not None else None,
             "volume": quote.get("volume", 0),
             "open_interest": quote.get("open_interest"),
+            "order_flow": quote.get("order_flow"),
             "warnings": warnings,
             "provenance": quote["provenance"],
         }
+
+    async def get_mtf_confluence(self, db: AsyncSession, symbol: str) -> dict[str, Any]:
+        bundles: dict[str, IndicatorBundle] = {}
+        inst_sym = symbol.upper()
+        for tf in ("5m", "15m", "60m", "1D"):
+            inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=tf, limit=80)
+            inst_sym = inst.trading_symbol
+            bundles[tf] = calculate_indicators(candles, timeframe=tf)
+        confluence = compute_mtf_confluence(bundles)
+        return {
+            "symbol": inst_sym,
+            **confluence,
+        }
+
+    async def get_sector_correlation(self, db: AsyncSession) -> dict[str, Any]:
+        cache_key = "analytics:sector_correlation"
+        cached = await shared_cache.get_json(cache_key)
+        if isinstance(cached, dict) and cached.get("sectors"):
+            return cached
+        res = await compute_sector_rotation_and_correlation(db, self.market_svc.broker)
+        await shared_cache.set_json(cache_key, res, ttl_seconds=45)
+        return res
 
     @staticmethod
     def calculate_single_contract_greeks(

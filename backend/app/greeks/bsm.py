@@ -30,9 +30,65 @@ class GreeksResult:
     rho_per_1pct: Decimal
     implied_volatility: Decimal | None
     time_to_expiry_years: Decimal
+    prob_itm: Decimal = Decimal("0.0000")
     pricing_model: str = "BSM_EUROPEAN"
     iv_status: str = "VALID"
     assumptions_note: str = BSM_LIMITATIONS_NOTE
+
+
+def compute_synthetic_forward(
+    *,
+    spot: float,
+    strike: float,
+    call_price: float,
+    put_price: float,
+    t_years: float,
+    rate: float = DEFAULT_RISK_FREE_RATE,
+) -> float:
+    """Compute put-call parity implied forward price F = K + exp(rT) * (C - P)."""
+    if t_years <= 1e-8 or call_price <= 0 or put_price <= 0:
+        return spot
+    forward = strike + math.exp(rate * t_years) * (call_price - put_price)
+    if forward <= 0 or abs(forward - spot) / max(spot, 1.0) > 0.15:
+        return spot
+    return forward
+
+
+def implied_carry_yield(
+    *,
+    spot: float,
+    forward: float,
+    t_years: float,
+    rate: float = DEFAULT_RISK_FREE_RATE,
+) -> float:
+    """Convert synthetic forward F into continuous dividend/basis yield q = r - ln(F/S)/T."""
+    if t_years <= 1e-6 or spot <= 0 or forward <= 0:
+        return DEFAULT_DIVIDEND_YIELD
+    q = rate - math.log(forward / spot) / t_years
+    return max(-0.25, min(0.25, q))
+
+
+def compute_prob_itm(
+    *,
+    spot: float,
+    strike: float,
+    t_years: float,
+    volatility: float,
+    option_type: str,
+    rate: float = DEFAULT_RISK_FREE_RATE,
+    dividend_yield: float = DEFAULT_DIVIDEND_YIELD,
+) -> float:
+    """Compute risk-neutral probability of expiring ITM: N(d2) for CE, N(-d2) for PE."""
+    is_call = option_type.upper() in {"CE", "CALL"}
+    if t_years <= 1e-8 or volatility <= 1e-8:
+        if is_call:
+            return 1.0 if spot > strike else 0.0
+        return 1.0 if strike > spot else 0.0
+    sqrt_t = math.sqrt(t_years)
+    d2 = (
+        math.log(spot / strike) + (rate - dividend_yield - 0.5 * volatility * volatility) * t_years
+    ) / (volatility * sqrt_t)
+    return float(norm.cdf(d2)) if is_call else float(norm.cdf(-d2))
 
 
 def time_to_expiry_years(expiry_date: date, as_of_utc: datetime | None = None) -> float:
@@ -159,11 +215,17 @@ def compute_option_greeks(
     fallback_iv: float = 0.16,
     as_of_utc: datetime | None = None,
     rate: float = DEFAULT_RISK_FREE_RATE,
+    forward_price: Decimal | None = None,
 ) -> GreeksResult:
-    """Compute validated Greeks and IV from market option price (or fallback IV)."""
+    """Compute validated Greeks, IV, and ITM probability from market price (forward-adjusted when available)."""
     spot_f = float(spot_price)
     strike_f = float(strike_price)
     t_years = time_to_expiry_years(expiry_date, as_of_utc=as_of_utc)
+    div_yield = (
+        implied_carry_yield(spot=spot_f, forward=float(forward_price), t_years=t_years, rate=rate)
+        if forward_price is not None and forward_price > Decimal("0")
+        else DEFAULT_DIVIDEND_YIELD
+    )
 
     solved_iv: float | None = None
     iv_status = "FALLBACK_IV_USED"
@@ -175,6 +237,7 @@ def compute_option_greeks(
             t_years=t_years,
             option_type=option_type,
             rate=rate,
+            dividend_yield=div_yield,
         )
 
     vol_used = solved_iv if solved_iv is not None else fallback_iv
@@ -185,6 +248,16 @@ def compute_option_greeks(
         volatility=vol_used,
         option_type=option_type,
         rate=rate,
+        dividend_yield=div_yield,
+    )
+    p_itm = compute_prob_itm(
+        spot=spot_f,
+        strike=strike_f,
+        t_years=t_years,
+        volatility=vol_used,
+        option_type=option_type,
+        rate=rate,
+        dividend_yield=div_yield,
     )
 
     return GreeksResult(
@@ -196,5 +269,7 @@ def compute_option_greeks(
         rho_per_1pct=Decimal(str(round(rho, 6))),
         implied_volatility=Decimal(str(round(solved_iv * 100.0, 4))) if solved_iv is not None else None,
         time_to_expiry_years=Decimal(str(round(t_years, 6))),
+        prob_itm=Decimal(str(round(p_itm, 4))),
+        pricing_model="BSM_FORWARD_ADJUSTED" if forward_price is not None else "BSM_EUROPEAN",
         iv_status=iv_status,
     )

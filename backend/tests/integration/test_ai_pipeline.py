@@ -54,6 +54,45 @@ async def test_ai_endpoints_and_nine_agents_integration(client: AsyncClient) -> 
     assert runs_res.status_code == 200
     assert len(runs_res.json()) >= 1
 
+    agents_after = await client.get("/api/v1/ai/agents", headers=headers)
+    assert agents_after.status_code == 200
+    sample_agent = next(a for a in agents_after.json() if a["agent_key"] == "market_regime")
+    assert "latest_tokens" in sample_agent
+    assert "latest_cost_usd" in sample_agent
+    assert sample_agent["latest_input_data_ts"] is not None
+
+    scan_res = await client.post(
+        "/api/v1/ai/scan",
+        headers=headers,
+        json={"instruments": ["NIFTY", "BANKNIFTY"], "timeframe": "5m"},
+    )
+    assert scan_res.status_code == 200
+    scan_items = scan_res.json()["results"]
+    assert len(scan_items) == 2
+    assert "opportunity" in scan_items[0]
+    assert "data_freshness" in scan_items[0]["opportunity"]
+
+    latest_res = await client.get("/api/v1/ai/analyses/latest?limit=5", headers=headers)
+    assert latest_res.status_code == 200
+    latest_items = latest_res.json()["results"]
+    assert len(latest_items) >= 2
+    target_aid = latest_items[0]["analysis"]["analysis_id"]
+
+    by_id_res = await client.get(f"/api/v1/ai/analyses/{target_aid}", headers=headers)
+    assert by_id_res.status_code == 200
+    assert by_id_res.json()["analysis"]["analysis_id"] == target_aid
+    assert "opportunity" in by_id_res.json()
+
+    notifs_res = await client.get("/api/v1/notifications?limit=10", headers=headers)
+    assert notifs_res.status_code == 200
+    assert all("payload" in row for row in notifs_res.json())
+
+    cands_res = await client.get("/api/v1/strategies/candidates?underlying=NIFTY&limit=5", headers=headers)
+    assert cands_res.status_code == 200
+    if cands_res.json():
+        assert "strategy_code" in cands_res.json()[0]
+        assert "legs_spec" in cands_res.json()[0]
+
 
 async def test_independent_reviewer_rejection_blocks_candidate(db_session) -> None:
     await upsert_model_profile_config(db_session, profile=ModelProfile.FAST_ANALYTICAL, model_id="mock/fast-model")

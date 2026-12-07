@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
@@ -154,6 +155,266 @@ def compute_adx(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, period:
     return float(round(val, 4)) if np.isfinite(val) else None
 
 
+def compute_supertrend(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    period: int = 10,
+    multiplier: float = 3.0,
+) -> tuple[Decimal | None, str]:
+    """Compute Supertrend (ATR-based trend trailing stop) value and direction."""
+    n = len(closes)
+    if n < period + 2:
+        return None, "UNAVAILABLE"
+    atr = compute_atr_wilder(highs, lows, closes, period=period)
+    hl2 = (highs + lows) / 2.0
+
+    final_upper = np.zeros(n, dtype=float)
+    final_lower = np.zeros(n, dtype=float)
+    trend_up = np.ones(n, dtype=bool)
+
+    for i in range(period - 1, n):
+        a = atr[i] if np.isfinite(atr[i]) else 0.0
+        basic_upper = hl2[i] + multiplier * a
+        basic_lower = hl2[i] - multiplier * a
+        if i == period - 1:
+            final_upper[i] = basic_upper
+            final_lower[i] = basic_lower
+            trend_up[i] = closes[i] >= hl2[i]
+            continue
+
+        final_upper[i] = (
+            basic_upper
+            if (basic_upper < final_upper[i - 1] or closes[i - 1] > final_upper[i - 1])
+            else final_upper[i - 1]
+        )
+        final_lower[i] = (
+            basic_lower
+            if (basic_lower > final_lower[i - 1] or closes[i - 1] < final_lower[i - 1])
+            else final_lower[i - 1]
+        )
+        if trend_up[i - 1]:
+            trend_up[i] = closes[i] >= final_lower[i]
+        else:
+            trend_up[i] = closes[i] > final_upper[i]
+
+    val = final_lower[-1] if trend_up[-1] else final_upper[-1]
+    return _to_dec(float(val), "0.01"), ("BULLISH" if trend_up[-1] else "BEARISH")
+
+
+def compute_cpr_and_pivots(bars: list[BrokerCandle]) -> dict[str, str]:
+    """Compute Central Pivot Range (PP, BC, TC) & R1/S1 from prior session (or available range)."""
+    if not bars:
+        return {}
+    latest_date = to_ist(bars[-1].candle_ts_utc).date()
+    prior_bars = [b for b in bars if to_ist(b.candle_ts_utc).date() < latest_date]
+    if prior_bars:
+        prev_day = to_ist(prior_bars[-1].candle_ts_utc).date()
+        ref = [b for b in prior_bars if to_ist(b.candle_ts_utc).date() == prev_day]
+    else:
+        ref = bars[:-1] if len(bars) > 1 else bars
+    high_v = max(float(b.high_price) for b in ref)
+    low_v = min(float(b.low_price) for b in ref)
+    close_v = float(ref[-1].close_price)
+    pp = (high_v + low_v + close_v) / 3.0
+    bc_raw = (high_v + low_v) / 2.0
+    tc_raw = (pp - bc_raw) + pp
+    bc = min(bc_raw, tc_raw)
+    tc = max(bc_raw, tc_raw)
+    r1 = 2.0 * pp - low_v
+    s1 = 2.0 * pp - high_v
+    width_pct = ((tc - bc) / pp * 100.0) if pp > 0 else 0.0
+    return {
+        "pp": f"{pp:.2f}",
+        "bc": f"{bc:.2f}",
+        "tc": f"{tc:.2f}",
+        "r1": f"{r1:.2f}",
+        "s1": f"{s1:.2f}",
+        "pdh": f"{high_v:.2f}",
+        "pdl": f"{low_v:.2f}",
+        "pdc": f"{close_v:.2f}",
+        "cpr_width_pct": f"{width_pct:.4f}",
+    }
+
+
+def compute_orb_levels(bars: list[BrokerCandle], orb_minutes: int = 15) -> dict[str, str]:
+    """Compute Opening Range Breakout (ORB) high/low for the latest IST trading session."""
+    if not bars:
+        return {"status": "UNAVAILABLE"}
+    latest_date = to_ist(bars[-1].candle_ts_utc).date()
+    session_open = datetime.combine(latest_date, time(9, 15), tzinfo=IST)
+    orb_cutoff = session_open + timedelta(minutes=orb_minutes)
+    orb_bars = [
+        b
+        for b in bars
+        if to_ist(b.candle_ts_utc).date() == latest_date and session_open <= to_ist(b.candle_ts_utc) < orb_cutoff
+    ]
+    if not orb_bars:
+        return {"status": "UNAVAILABLE"}
+    orb_h = max(float(b.high_price) for b in orb_bars)
+    orb_l = min(float(b.low_price) for b in orb_bars)
+    latest_close = float(bars[-1].close_price)
+    if latest_close > orb_h:
+        sig = "ORB_BULLISH"
+    elif latest_close < orb_l:
+        sig = "ORB_BEARISH"
+    else:
+        sig = "INSIDE_ORB"
+    return {
+        "status": sig,
+        "orb_high": f"{orb_h:.2f}",
+        "orb_low": f"{orb_l:.2f}",
+        "window_minutes": str(orb_minutes),
+    }
+
+
+def compute_volume_profile(bars: list[BrokerCandle], bins: int = 24) -> dict[str, Any]:
+    """Compute Volume-at-Price POC, VAH, VAL (70% Value Area) across available candles."""
+    if not bars:
+        return {"poc": None, "vah": None, "val": None, "price_position": "UNAVAILABLE"}
+    lows = [float(b.low_price) for b in bars]
+    highs = [float(b.high_price) for b in bars]
+    min_p = min(lows)
+    max_p = max(highs)
+    if max_p <= min_p:
+        p = f"{min_p:.2f}"
+        return {"poc": p, "vah": p, "val": p, "price_position": "INSIDE_VA"}
+
+    bucket_count = max(8, min(bins, 48))
+    step = (max_p - min_p) / bucket_count
+    vol_bins = np.zeros(bucket_count, dtype=float)
+    for b in bars:
+        typical = (float(b.high_price) + float(b.low_price) + float(b.close_price)) / 3.0
+        idx = min(bucket_count - 1, max(0, int((typical - min_p) / step)))
+        vol_bins[idx] += max(1.0, float(b.volume))
+
+    poc_idx = int(np.argmax(vol_bins))
+    total_vol = float(np.sum(vol_bins))
+    target_vol = total_vol * 0.70
+    acc_vol = float(vol_bins[poc_idx])
+    lo_idx = poc_idx
+    hi_idx = poc_idx
+    while acc_vol < target_vol and (lo_idx > 0 or hi_idx < bucket_count - 1):
+        left_vol = float(vol_bins[lo_idx - 1]) if lo_idx > 0 else -1.0
+        right_vol = float(vol_bins[hi_idx + 1]) if hi_idx < bucket_count - 1 else -1.0
+        if right_vol >= left_vol and hi_idx < bucket_count - 1:
+            hi_idx += 1
+            acc_vol += float(vol_bins[hi_idx])
+        elif lo_idx > 0:
+            lo_idx -= 1
+            acc_vol += float(vol_bins[lo_idx])
+        else:
+            break
+
+    poc = min_p + (poc_idx + 0.5) * step
+    val = min_p + lo_idx * step
+    vah = min_p + (hi_idx + 1) * step
+    latest = float(bars[-1].close_price)
+    if latest > vah:
+        pos = "ABOVE_VA"
+    elif latest < val:
+        pos = "BELOW_VA"
+    else:
+        pos = "INSIDE_VA"
+
+    return {
+        "poc": f"{poc:.2f}",
+        "vah": f"{vah:.2f}",
+        "val": f"{val:.2f}",
+        "price_position": pos,
+    }
+
+
+def compute_order_flow_imbalance(bids: list[Any], asks: list[Any]) -> dict[str, Any]:
+    """Compute 5-level Order Book Imbalance ratio (-1.0 to +1.0) and pressure label."""
+    bid_qty = 0
+    ask_qty = 0
+    best_bid_wall: str | None = None
+    best_ask_wall: str | None = None
+    max_bid_lvl = -1
+    max_ask_lvl = -1
+
+    for b in bids[:5]:
+        qty = int(getattr(b, "quantity", b.get("quantity", 0) if isinstance(b, dict) else 0) or 0)
+        px = getattr(b, "price", b.get("price") if isinstance(b, dict) else None)
+        bid_qty += qty
+        if qty > max_bid_lvl and px is not None:
+            max_bid_lvl = qty
+            best_bid_wall = str(px)
+
+    for a in asks[:5]:
+        qty = int(getattr(a, "quantity", a.get("quantity", 0) if isinstance(a, dict) else 0) or 0)
+        px = getattr(a, "price", a.get("price") if isinstance(a, dict) else None)
+        ask_qty += qty
+        if qty > max_ask_lvl and px is not None:
+            max_ask_lvl = qty
+            best_ask_wall = str(px)
+
+    total = bid_qty + ask_qty
+    ratio = ((bid_qty - ask_qty) / total) if total > 0 else 0.0
+    if ratio >= 0.35:
+        pressure = "STRONG_BUY"
+    elif ratio >= 0.12:
+        pressure = "BUY_BIAS"
+    elif ratio <= -0.35:
+        pressure = "STRONG_SELL"
+    elif ratio <= -0.12:
+        pressure = "SELL_BIAS"
+    else:
+        pressure = "NEUTRAL"
+
+    return {
+        "bid_qty_total": bid_qty,
+        "ask_qty_total": ask_qty,
+        "imbalance_ratio": round(ratio, 4),
+        "pressure": pressure,
+        "bid_wall_price": best_bid_wall,
+        "ask_wall_price": best_ask_wall,
+    }
+
+
+def compute_mtf_confluence(bundles_by_tf: dict[str, IndicatorBundle]) -> dict[str, Any]:
+    """Compute multi-timeframe alignment score (-100 to +100) across 5m/15m/60m/1D."""
+    score = 0
+    max_score = 0
+    per_tf: dict[str, dict[str, Any]] = {}
+    weights = {"5m": 25, "15m": 30, "60m": 25, "1D": 20}
+
+    for tf, b in bundles_by_tf.items():
+        w = weights.get(tf, 20)
+        if b.latest_close is None or b.ema_20 is None:
+            per_tf[tf] = {"bias": "UNAVAILABLE", "score": 0}
+            continue
+        max_score += w
+        tf_pts: float = 0.0
+        if b.latest_close > b.ema_20:
+            tf_pts += w * 0.4
+        elif b.latest_close < b.ema_20:
+            tf_pts -= w * 0.4
+        if b.supertrend_direction == "BULLISH":
+            tf_pts += w * 0.35
+        elif b.supertrend_direction == "BEARISH":
+            tf_pts -= w * 0.35
+        if b.rsi_14 is not None:
+            if b.rsi_14 >= Decimal("55"):
+                tf_pts += w * 0.25
+            elif b.rsi_14 <= Decimal("45"):
+                tf_pts -= w * 0.25
+        score += round(tf_pts)
+        tf_bias = "BULLISH" if tf_pts > w * 0.2 else ("BEARISH" if tf_pts < -w * 0.2 else "NEUTRAL")
+        per_tf[tf] = {
+            "bias": tf_bias,
+            "score": round(tf_pts),
+            "rsi_14": str(b.rsi_14) if b.rsi_14 is not None else None,
+            "supertrend": b.supertrend_direction,
+            "above_ema20": bool(b.latest_close > b.ema_20),
+        }
+
+    norm_score = round((score / max_score) * 100) if max_score > 0 else 0
+    overall = "BULLISH" if norm_score >= 25 else ("BEARISH" if norm_score <= -25 else "MIXED")
+    return {"alignment_score": norm_score, "bias": overall, "timeframes": per_tf}
+
+
 @dataclass(slots=True)
 class IndicatorBundle:
     timeframe: str
@@ -180,6 +441,13 @@ class IndicatorBundle:
     resistance_levels: list[Decimal]
     breakout_signal: str
     series: dict[str, list[dict[str, Any]]]
+    supertrend: Decimal | None = None
+    supertrend_direction: str = "UNAVAILABLE"
+    vwap_upper_1sd: Decimal | None = None
+    vwap_lower_1sd: Decimal | None = None
+    cpr: dict[str, str] = field(default_factory=dict)
+    orb: dict[str, str] = field(default_factory=dict)
+    volume_profile: dict[str, Any] = field(default_factory=dict)
 
 
 def _to_dec(val: float, places: str = "0.0001") -> Decimal | None:
@@ -229,21 +497,36 @@ def calculate_indicators(candles: list[BrokerCandle], timeframe: str = "5m") -> 
     ema20_arr = compute_ema_series(closes, 20)
     ema50_arr = compute_ema_series(closes, 50)
 
-    # Session-anchored VWAP (resets per IST date)
+    # Session-anchored VWAP + standard deviation bands (resets per IST date)
     typical = (highs + lows + closes) / 3.0
     vwap_arr = np.full(len(bars), np.nan, dtype=float)
+    vwap_upper_1sd: Decimal | None = None
+    vwap_lower_1sd: Decimal | None = None
     cum_pv = 0.0
     cum_v = 0.0
+    cum_pv2 = 0.0
     last_ist_date = None
     for idx, bar in enumerate(bars):
         ist_date = to_ist(bar.candle_ts_utc).date()
         if ist_date != last_ist_date:
             cum_pv = 0.0
             cum_v = 0.0
+            cum_pv2 = 0.0
             last_ist_date = ist_date
         cum_pv += typical[idx] * volumes[idx]
+        cum_pv2 += (typical[idx] ** 2) * volumes[idx]
         cum_v += volumes[idx]
         vwap_arr[idx] = (cum_pv / cum_v) if cum_v > 0 else closes[idx]
+
+    if cum_v > 0 and np.isfinite(vwap_arr[-1]):
+        var = max(0.0, (cum_pv2 / cum_v) - (vwap_arr[-1] ** 2))
+        sd = math.sqrt(var)
+        vwap_upper_1sd = _to_dec(vwap_arr[-1] + sd, "0.01")
+        vwap_lower_1sd = _to_dec(vwap_arr[-1] - sd, "0.01")
+
+    supertrend_val, supertrend_dir = compute_supertrend(highs, lows, closes)
+    cpr_levels = compute_cpr_and_pivots(bars)
+    orb_levels = compute_orb_levels(bars, orb_minutes=15)
 
     rsi_arr = compute_rsi_wilder(closes, 14)
     atr_arr = compute_atr_wilder(highs, lows, closes, 14)
@@ -331,4 +614,11 @@ def calculate_indicators(candles: list[BrokerCandle], timeframe: str = "5m") -> 
         resistance_levels=resistance_levels,
         breakout_signal=breakout_signal,
         series={"ema9": series_ema9, "ema20": series_ema20, "vwap": series_vwap},
+        supertrend=supertrend_val,
+        supertrend_direction=supertrend_dir,
+        vwap_upper_1sd=vwap_upper_1sd,
+        vwap_lower_1sd=vwap_lower_1sd,
+        cpr=cpr_levels,
+        orb=orb_levels,
+        volume_profile=compute_volume_profile(bars),
     )

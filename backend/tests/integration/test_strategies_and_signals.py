@@ -21,7 +21,7 @@ async def test_strategy_catalog_generation_and_signals_lifecycle(client: AsyncCl
 
     list_res = await client.get("/api/v1/strategies", headers=headers)
     assert list_res.status_code == 200
-    assert len(list_res.json()) == 9
+    assert len(list_res.json()) == 24
 
     gen_res = await client.post(
         "/api/v1/strategies/generate",
@@ -47,3 +47,14 @@ async def test_strategy_catalog_generation_and_signals_lifecycle(client: AsyncCl
     dis_res = await client.post(f"/api/v1/signals/{sig_id}/dismiss", headers=headers)
     assert dis_res.status_code == 200
     assert dis_res.json()["status"] == "DISMISSED"
+
+    bt_res = await client.post(
+        "/api/v1/strategies/LONG_CALL_MOMENTUM/backtest",
+        headers=headers,
+        json={"underlying_name": "NIFTY"},
+    )
+    assert bt_res.status_code == 200
+    bt_body = bt_res.json()
+    assert bt_body["strategy_code"] == "LONG_CALL_MOMENTUM"
+    assert bt_body["status"] == "COMPLETED"
+    assert "metrics" in bt_body

@@ -22,6 +22,7 @@ from app.brokers.base import (
     BrokerPositionItem,
     BrokerQuote,
     BrokerTradeItem,
+    DepthLevel,
     InstrumentSpec,
     MarginEstimate,
     MarginLegRequest,
@@ -56,9 +57,11 @@ class AngelOneAdapter(BrokerAdapter):
         self._refresh_token: str | None = None
         self._feed_token: str | None = None
         self._auth_lock = asyncio.Lock()
+        self._hist_lock = asyncio.Lock()
+        self._quote_lock = asyncio.Lock()
 
-        self._hist_limiter = AsyncTokenBucketLimiter(rate_per_second=2.0, capacity=1)
-        self._quote_limiter = AsyncTokenBucketLimiter(rate_per_second=5.0, capacity=2)
+        self._hist_limiter = AsyncTokenBucketLimiter(rate_per_second=1.0, capacity=1)
+        self._quote_limiter = AsyncTokenBucketLimiter(rate_per_second=3.0, capacity=2)
         self._order_limiter = AsyncTokenBucketLimiter(rate_per_second=8.0, capacity=8)
 
     async def _ensure_authenticated(self) -> None:
@@ -69,17 +72,19 @@ class AngelOneAdapter(BrokerAdapter):
                 await self.authenticate()
 
     def _headers(self) -> dict[str, str]:
-        if not self.settings.angel_api_key:
+        api_key = self.settings.angel_api_key.strip()
+        static_ip = (self.settings.angel_static_ip or "127.0.0.1").strip()
+        if not api_key:
             raise BrokerError("Angel One API key is not configured", code="BROKER_NOT_CONFIGURED")
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
             "X-UserType": "USER",
             "X-SourceID": "WEB",
-            "X-ClientLocalIP": self.settings.angel_static_ip or "127.0.0.1",
-            "X-ClientPublicIP": self.settings.angel_static_ip or "127.0.0.1",
+            "X-ClientLocalIP": static_ip,
+            "X-ClientPublicIP": static_ip,
             "X-MACAddress": "00:00:00:00:00:00",
-            "X-PrivateKey": self.settings.angel_api_key,
+            "X-PrivateKey": api_key,
         }
         if self._jwt_token:
             headers["Authorization"] = f"Bearer {self._jwt_token}"
@@ -112,7 +117,8 @@ class AngelOneAdapter(BrokerAdapter):
                     continue
                 if response.status_code in {403, 429, 500, 502, 503, 504}:
                     if retry_safe and attempt < attempts - 1:
-                        await asyncio.sleep(0.6 * (2**attempt))
+                        wait_s = (1.0 if response.status_code in {403, 429} else 0.6) * (2**attempt)
+                        await asyncio.sleep(wait_s)
                         continue
                     raise BrokerError(f"SmartAPI HTTP {response.status_code}", code=f"HTTP_{response.status_code}")
                 try:
@@ -136,6 +142,9 @@ class AngelOneAdapter(BrokerAdapter):
                         refreshed_auth = True
                         await self.authenticate()
                         continue
+                    if err_code in {"AB1021", "AB1004"} and retry_safe and attempt < attempts - 1:
+                        await asyncio.sleep(1.2 * (2**attempt))
+                        continue
                     raise BrokerError(f"SmartAPI {err_code}: {err_msg}", code=err_code)
                 return payload
             except BrokerError:
@@ -149,28 +158,26 @@ class AngelOneAdapter(BrokerAdapter):
         raise BrokerError(f"SmartAPI request exhausted retries: {last_exc}")
 
     async def authenticate(self) -> bool:
-        if not all(
-            [
-                self.settings.angel_api_key,
-                self.settings.angel_client_id,
-                self.settings.angel_password,
-                self.settings.angel_totp_secret,
-            ]
-        ):
+        api_key = self.settings.angel_api_key.strip()
+        client_id = self.settings.angel_client_id.strip()
+        password = self.settings.angel_password.strip()
+        totp_secret = self.settings.angel_totp_secret.strip().replace(" ", "")
+
+        if not all([api_key, client_id, password, totp_secret]):
             raise BrokerError(
                 "Angel One credentials incomplete "
                 "(ensure ANGEL_API_KEY, ANGEL_CLIENT_ID, ANGEL_PASSWORD, ANGEL_TOTP_SECRET are set)",
                 code="BROKER_CREDS_MISSING",
             )
 
-        totp_code = pyotp.TOTP(self.settings.angel_totp_secret).now()
+        totp_code = pyotp.TOTP(totp_secret).now()
         payload = await self._request(
             "POST",
             "/rest/auth/angelbroking/user/v1/loginByPassword",
             limiter=self._quote_limiter,
             json_body={
-                "clientcode": self.settings.angel_client_id,
-                "password": self.settings.angel_password,
+                "clientcode": client_id,
+                "password": password,
                 "totp": totp_code,
             },
             retry_safe=False,
@@ -217,7 +224,39 @@ class AngelOneAdapter(BrokerAdapter):
         return parse_scrip_master_records(records)
 
     @staticmethod
-    def _parse_quote_item(exchange: str, token: str, trading_symbol: str, q: dict[str, Any]) -> BrokerQuote:
+    def _parse_exchange_timestamp(q: dict[str, Any]) -> datetime:
+        """Parse SmartAPI exchange timestamp (IST string or epoch) into UTC for accurate staleness detection."""
+        for key in ("exchFeedTime", "exchTradeTime", "lastTradeTime", "exchange_timestamp"):
+            raw = q.get(key)
+            if raw is None or raw == "":
+                continue
+            if isinstance(raw, (int, float)):
+                epoch = float(raw)
+                if epoch > 1e12:
+                    epoch /= 1000.0
+                return datetime.fromtimestamp(epoch, tz=utc_now().tzinfo)
+            text = str(raw).strip()
+            if text.isdigit():
+                epoch = float(text)
+                if epoch > 1e12:
+                    epoch /= 1000.0
+                return datetime.fromtimestamp(epoch, tz=utc_now().tzinfo)
+            try:
+                parsed = datetime.fromisoformat(text)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=IST)
+                return to_utc(parsed)
+            except ValueError:
+                pass
+            for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%b-%Y %H:%M", "%Y-%m-%d %H:%M:%S"):
+                try:
+                    return to_utc(datetime.strptime(text, fmt).replace(tzinfo=IST))
+                except ValueError:
+                    continue
+        return utc_now()
+
+    @classmethod
+    def _parse_quote_item(cls, exchange: str, token: str, trading_symbol: str, q: dict[str, Any]) -> BrokerQuote:
         depth = q.get("depth") or {}
         buy_levels = depth.get("buy") or []
         sell_levels = depth.get("sell") or []
@@ -227,6 +266,24 @@ class AngelOneAdapter(BrokerAdapter):
         ask_p = Decimal(str(sell_top["price"])) if sell_top.get("price") is not None else None
         bid_q = int(bid_top["quantity"]) if bid_top.get("quantity") is not None else None
         ask_q = int(sell_top["quantity"]) if sell_top.get("quantity") is not None else None
+        bids = [
+            DepthLevel(
+                price=Decimal(str(lvl["price"])),
+                quantity=int(lvl.get("quantity") or 0),
+                orders=int(lvl.get("orders") or 1),
+            )
+            for lvl in buy_levels[:5]
+            if isinstance(lvl, dict) and lvl.get("price") is not None
+        ]
+        asks = [
+            DepthLevel(
+                price=Decimal(str(lvl["price"])),
+                quantity=int(lvl.get("quantity") or 0),
+                orders=int(lvl.get("orders") or 1),
+            )
+            for lvl in sell_levels[:5]
+            if isinstance(lvl, dict) and lvl.get("price") is not None
+        ]
 
         return BrokerQuote(
             exchange=exchange,
@@ -243,8 +300,10 @@ class AngelOneAdapter(BrokerAdapter):
             ask_qty=ask_q,
             volume=int(q.get("tradeVolume", 0) or 0),
             open_interest=int(q["opnInterest"]) if q.get("opnInterest") is not None else None,
-            quote_ts_utc=utc_now(),
+            quote_ts_utc=cls._parse_exchange_timestamp(q),
             provenance=DataProvenance.LIVE,
+            bids=bids,
+            asks=asks,
         )
 
     async def get_quotes_batch(self, items: list[tuple[str, str, str]]) -> dict[tuple[str, str], BrokerQuote]:
@@ -260,12 +319,13 @@ class AngelOneAdapter(BrokerAdapter):
         for ex, tokens in by_exchange.items():
             for i in range(0, len(tokens), 50):
                 chunk = tokens[i : i + 50]
-                payload = await self._request(
-                    "POST",
-                    "/rest/secure/angelbroking/market/v1/quote/",
-                    limiter=self._quote_limiter,
-                    json_body={"mode": "FULL", "exchangeTokens": {ex: chunk}},
-                )
+                async with self._quote_lock:
+                    payload = await self._request(
+                        "POST",
+                        "/rest/secure/angelbroking/market/v1/quote/",
+                        limiter=self._quote_limiter,
+                        json_body={"mode": "FULL", "exchangeTokens": {ex: chunk}},
+                    )
                 for q in (payload.get("data") or {}).get("fetched") or []:
                     tok = str(q.get("symbolToken") or "")
                     if not tok:
@@ -301,18 +361,19 @@ class AngelOneAdapter(BrokerAdapter):
 
         from_ist = to_utc(from_dt_utc).astimezone(IST).strftime("%Y-%m-%d %H:%M")
         to_ist = to_utc(to_dt_utc).astimezone(IST).strftime("%Y-%m-%d %H:%M")
-        payload = await self._request(
-            "POST",
-            "/rest/secure/angelbroking/historical/v1/getCandleData",
-            limiter=self._hist_limiter,
-            json_body={
-                "exchange": exchange,
-                "symboltoken": token,
-                "interval": interval,
-                "fromdate": from_ist,
-                "todate": to_ist,
-            },
-        )
+        async with self._hist_lock:
+            payload = await self._request(
+                "POST",
+                "/rest/secure/angelbroking/historical/v1/getCandleData",
+                limiter=self._hist_limiter,
+                json_body={
+                    "exchange": exchange,
+                    "symboltoken": token,
+                    "interval": interval,
+                    "fromdate": from_ist,
+                    "todate": to_ist,
+                },
+            )
         rows = payload.get("data") or []
         candles: list[BrokerCandle] = []
         for row in rows:
@@ -431,16 +492,36 @@ class AngelOneAdapter(BrokerAdapter):
                 ]
             },
         )
-        summary = (payload.get("data") or {}).get("summary") or {}
-        total = Decimal(str(summary.get("total_charges", "0")))
+        data = payload.get("data") or {}
+        summary = data.get("summary") or {}
+        charges_list = data.get("charges") or []
+        first_charge = charges_list[0] if isinstance(charges_list, list) and charges_list else {}
+        breakup_items = first_charge.get("breakup") or summary.get("breakup") or []
+        by_name: dict[str, Decimal] = {}
+        if isinstance(breakup_items, list):
+            for entry in breakup_items:
+                if isinstance(entry, dict) and entry.get("name"):
+                    by_name[str(entry["name"]).strip().lower()] = Decimal(str(entry.get("amount", "0")))
+
+        def _pick(*keys: str) -> Decimal:
+            for k in keys:
+                if k.lower() in by_name:
+                    return by_name[k.lower()]
+                if first_charge.get(k) is not None:
+                    return Decimal(str(first_charge[k]))
+                if summary.get(k) is not None:
+                    return Decimal(str(summary[k]))
+            return Decimal("0.00")
+
+        total = Decimal(str(summary.get("total_charges", first_charge.get("total_charges", "0"))))
         return BrokerChargeEstimate(
             total_charges_inr=total,
-            brokerage_inr=Decimal(str(summary.get("trade_value", "0"))),
-            stt_inr=Decimal("0.00"),
-            exchange_txn_inr=Decimal("0.00"),
-            sebi_fee_inr=Decimal("0.00"),
-            stamp_duty_inr=Decimal("0.00"),
-            gst_inr=Decimal("0.00"),
+            brokerage_inr=_pick("brokerage", "Brokerage"),
+            stt_inr=_pick("stt", "STT"),
+            exchange_txn_inr=_pick("exchange_txn_charge", "Exchange Transaction Charges"),
+            sebi_fee_inr=_pick("sebi_turnover_fee", "SEBI Turnover Fees"),
+            stamp_duty_inr=_pick("stamp_duty", "Stamp Duty"),
+            gst_inr=_pick("gst", "GST", "Taxes"),
             is_estimated=False,
         )
 

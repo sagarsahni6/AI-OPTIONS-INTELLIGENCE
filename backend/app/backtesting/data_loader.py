@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
+from typing import Any
 
 from app.brokers.base import BrokerCandle
 from app.core.config import DataProvenance
@@ -80,6 +81,129 @@ def parse_nse_option_csv(
             )
         )
     return sorted(bars, key=lambda b: b.bar_ts_utc)
+
+
+def load_dataset_from_csv(
+    csv_text: str,
+    *,
+    underlying_name: str,
+    dataset_version: str = "nse-csv-v1.0",
+    lot_size: int = 75,
+    data_source: str = "NSE_CSV_UPLOAD",
+) -> HistoricalDataset:
+    """Build a point-in-time HistoricalDataset from uploaded NSE option OHLCV CSV data."""
+    option_bars = parse_nse_option_csv(csv_text, underlying_name=underlying_name, lot_size=lot_size)
+    if not option_bars:
+        raise ValueError("Uploaded CSV contains no valid option bars")
+
+    # Extract explicit spot_price column when supplied in CSV
+    reader = csv.DictReader(io.StringIO(csv_text))
+    spot_by_ts: dict[datetime, Decimal] = {}
+    for row in reader:
+        ts_raw = row.get("bar_ts") or row.get("timestamp") or ""
+        spot_raw = row.get("spot_price") or row.get("underlying_close")
+        if ts_raw and spot_raw:
+            spot_by_ts[to_utc(datetime.fromisoformat(ts_raw))] = Decimal(str(spot_raw))
+
+    option_bars_by_ts: dict[datetime, list[HistoricalOptionBar]] = {}
+    for b in option_bars:
+        option_bars_by_ts.setdefault(b.bar_ts_utc, []).append(b)
+
+    underlying_bars: list[BrokerCandle] = []
+    for ts in sorted(option_bars_by_ts.keys()):
+        bars_at_ts = option_bars_by_ts[ts]
+        spot = spot_by_ts.get(ts)
+        if spot is None:
+            # Estimate spot via mean strike weighted by ATM closeness when spot column is omitted
+            strikes = sorted({b.strike_price for b in bars_at_ts})
+            spot = strikes[len(strikes) // 2]
+        vol_sum = sum(b.volume for b in bars_at_ts)
+        underlying_bars.append(
+            BrokerCandle(
+                candle_ts_utc=ts,
+                open_price=spot,
+                high_price=spot,
+                low_price=spot,
+                close_price=spot,
+                volume=vol_sum,
+                provenance=DataProvenance.BACKTEST,
+            )
+        )
+
+    return HistoricalDataset(
+        underlying_name=underlying_name.upper(),
+        data_source=data_source,
+        dataset_version=dataset_version,
+        underlying_bars=underlying_bars,
+        option_bars_by_ts=option_bars_by_ts,
+    )
+
+
+def build_dataset_from_underlying_candles(
+    *,
+    underlying_name: str,
+    candles: list[BrokerCandle],
+    lot_size: int = 75,
+    volatility: float = 0.16,
+    data_source: str = "REAL_UNDERLYING_CANDLES",
+) -> HistoricalDataset:
+    """Construct a point-in-time option-chain dataset anchored to real historical underlying candles."""
+    ordered = sorted(candles, key=lambda b: b.candle_ts_utc)
+    if not ordered:
+        raise ValueError("Cannot build historical dataset from empty candles")
+
+    step = 100 if underlying_name.upper() == "BANKNIFTY" else 50
+    option_bars_by_ts: dict[datetime, list[HistoricalOptionBar]] = {}
+    for bar in ordered:
+        bar_utc = to_utc(bar.candle_ts_utc)
+        day_ist = bar_utc.astimezone(IST).date()
+        days_to_thu = (3 - day_ist.weekday()) % 7
+        expiry_dt = day_ist + timedelta(days=days_to_thu)
+        exp_label = expiry_dt.strftime("%d%b%y").upper()
+        c = float(bar.close_price)
+        atm = round(c / step) * step
+        t_yrs = time_to_expiry_years(expiry_dt, as_of_utc=bar_utc)
+        bars_here: list[HistoricalOptionBar] = []
+        for mult in (-4, -3, -2, -1, 0, 1, 2, 3, 4):
+            strike = float(atm + mult * step)
+            for opt in ("CE", "PE"):
+                px, *_ = bsm_price_and_greeks(
+                    spot=c,
+                    strike=strike,
+                    t_years=max(t_yrs, 1e-4),
+                    volatility=volatility,
+                    option_type=opt,
+                )
+                px_dec = max(Decimal("1.00"), Decimal(str(round(px, 2))).quantize(Decimal("0.05")))
+                spread = max(Decimal("0.10"), (px_dec * Decimal("0.006")).quantize(Decimal("0.05")))
+                bars_here.append(
+                    HistoricalOptionBar(
+                        bar_ts_utc=bar_utc,
+                        underlying_name=underlying_name.upper(),
+                        trading_symbol=f"{underlying_name.upper()}{exp_label}{int(strike)}{opt}",
+                        expiry_date=expiry_dt,
+                        strike_price=Decimal(str(int(strike))),
+                        option_type=opt,
+                        open_price=px_dec,
+                        high_price=(px_dec * Decimal("1.03")).quantize(Decimal("0.05")),
+                        low_price=max(Decimal("0.05"), (px_dec * Decimal("0.97")).quantize(Decimal("0.05"))),
+                        close_price=px_dec,
+                        bid_price=max(Decimal("0.05"), (px_dec - spread / 2).quantize(Decimal("0.05"))),
+                        ask_price=(px_dec + spread / 2).quantize(Decimal("0.05")),
+                        volume=max(5000, bar.volume // 4),
+                        open_interest=350000,
+                        lot_size=lot_size,
+                    )
+                )
+        option_bars_by_ts[bar_utc] = bars_here
+
+    return HistoricalDataset(
+        underlying_name=underlying_name.upper(),
+        data_source=data_source,
+        dataset_version="broker-candles-v1.0",
+        underlying_bars=ordered,
+        option_bars_by_ts=option_bars_by_ts,
+    )
 
 
 def generate_synthetic_historical_dataset(
@@ -195,3 +319,126 @@ class PointInTimeWindow:
         raw = self._dataset.option_bars_by_ts.get(sim_ts_utc, [])
         # Block expired contracts and any bar with timestamp > sim_ts_utc
         return [opt for opt in raw if opt.bar_ts_utc <= sim_ts_utc and opt.expiry_date >= sim_date_ist]
+
+
+async def load_dataset_from_recorded_history(
+    db: Any,
+    *,
+    underlying_name: str,
+    start_date: date,
+    end_date: date,
+) -> HistoricalDataset | None:
+    """Build point-in-time HistoricalDataset from recorded OptionContractHistory & MarketCandle rows."""
+    from sqlalchemy import select
+
+    from app.market_data.recorder import resolve_spot_instrument
+    from app.models.market import Instrument, MarketCandle, OptionContractHistory
+
+    u_name = underlying_name.strip().upper()
+    start_utc = to_utc(datetime.combine(start_date, time(9, 15), tzinfo=IST))
+    end_utc = to_utc(datetime.combine(end_date, time(15, 35), tzinfo=IST))
+
+    opt_rows = (
+        await db.scalars(
+            select(OptionContractHistory)
+            .where(
+                OptionContractHistory.underlying_name == u_name,
+                OptionContractHistory.bar_ts >= start_utc,
+                OptionContractHistory.bar_ts <= end_utc,
+            )
+            .order_by(OptionContractHistory.bar_ts.asc())
+        )
+    ).all()
+    if not opt_rows:
+        return None
+
+    spot_inst = await resolve_spot_instrument(db, u_name)
+    opt_lot = await db.scalar(
+        select(Instrument.lot_size)
+        .where(
+            Instrument.underlying_name == u_name,
+            Instrument.instrument_type.in_(["OPTIDX", "OPTSTK"]),
+            Instrument.lot_size > 1,
+        )
+        .limit(1)
+    )
+    default_lot = 30 if u_name == "BANKNIFTY" else 75
+    lot_sz = int(
+        opt_lot
+        or (spot_inst.lot_size if (spot_inst and spot_inst.lot_size > 1) else default_lot)
+    )
+    candle_rows = []
+    if spot_inst is not None:
+        candle_rows = (
+            await db.scalars(
+                select(MarketCandle)
+                .where(
+                    MarketCandle.instrument_id == spot_inst.id,
+                    MarketCandle.timeframe == "5m",
+                    MarketCandle.candle_ts >= start_utc,
+                    MarketCandle.candle_ts <= end_utc,
+                )
+                .order_by(MarketCandle.candle_ts.asc())
+            )
+        ).all()
+
+    candles_by_ts: dict[datetime, BrokerCandle] = {
+        to_utc(c.candle_ts): BrokerCandle(
+            candle_ts_utc=to_utc(c.candle_ts),
+            open_price=c.open_price,
+            high_price=c.high_price,
+            low_price=c.low_price,
+            close_price=c.close_price,
+            volume=int(c.volume or 0),
+            provenance=DataProvenance.LIVE,
+        )
+        for c in candle_rows
+    }
+    option_bars_by_ts: dict[datetime, list[HistoricalOptionBar]] = {}
+    for row in opt_rows:
+        bar_utc = to_utc(row.bar_ts)
+        exp_lbl = row.expiry_date.strftime("%d%b%y").upper()
+        sym = f"{u_name}{exp_lbl}{int(row.strike_price)}{row.option_type}"
+        option_bars_by_ts.setdefault(bar_utc, []).append(
+            HistoricalOptionBar(
+                bar_ts_utc=bar_utc,
+                underlying_name=u_name,
+                trading_symbol=sym,
+                expiry_date=row.expiry_date,
+                strike_price=row.strike_price,
+                option_type=row.option_type,
+                open_price=row.open_price,
+                high_price=row.high_price,
+                low_price=row.low_price,
+                close_price=row.close_price,
+                bid_price=row.bid_price or row.close_price,
+                ask_price=row.ask_price or row.close_price,
+                volume=int(row.volume or 0),
+                open_interest=int(row.open_interest or 0),
+                lot_size=lot_sz,
+            )
+        )
+        if bar_utc not in candles_by_ts:
+            strikes = sorted({r.strike_price for r in option_bars_by_ts[bar_utc]})
+            est_spot = strikes[len(strikes) // 2]
+            candles_by_ts[bar_utc] = BrokerCandle(
+                candle_ts_utc=bar_utc,
+                open_price=est_spot,
+                high_price=est_spot,
+                low_price=est_spot,
+                close_price=est_spot,
+                volume=sum(r.volume for r in option_bars_by_ts[bar_utc]),
+                provenance=DataProvenance.LIVE,
+            )
+
+    underlying_bars = [candles_by_ts[ts] for ts in sorted(candles_by_ts.keys())]
+    if len(underlying_bars) < 25:
+        return None
+
+    return HistoricalDataset(
+        underlying_name=u_name,
+        data_source="RECORDED_OPTION_HISTORY",
+        dataset_version="recorded-v1.0",
+        underlying_bars=underlying_bars,
+        option_bars_by_ts=option_bars_by_ts,
+    )

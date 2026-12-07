@@ -1,26 +1,49 @@
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import desc, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.audit.service import record_audit_log
 from app.auth.dependencies import get_current_user, require_roles
-from app.core.config import UserRole, get_settings
+from app.brokers.factory import prime_broker_credentials_from_db, reset_broker_adapter
+from app.compliance.service import evaluate_live_compliance_gate
+from app.core.config import TradingMode, UserRole, apply_runtime_overrides, get_settings
+from app.core.exceptions import SafetyViolationError
 from app.core.time_utils import format_ist_iso, utc_now
 from app.database.redis_client import get_redis
 from app.database.session import get_db_session
 from app.models.system import AuditLog, IntegrationHealth
-from app.models.user import User
+from app.models.user import SystemSetting, User
 from app.schemas.system import (
     AuditLogItem,
     HealthResponse,
     IntegrationStatusItem,
     ReadinessResponse,
 )
+from app.websocket.hub import ws_hub
 
 router = APIRouter(prefix="/system", tags=["System"])
+
+
+class ModeSwitchRequest(BaseModel):
+    trading_mode: TradingMode
+    broker_adapter: Literal["mock", "angel_one"]
+    live_execution_enabled: bool = False
+    confirmed: bool = False
+    reason: str = Field(default="Operator mode switch", min_length=3, max_length=200)
+
+
+class AdvancedIntegrationsSettingsRequest(BaseModel):
+    telegram_enabled: bool | None = None
+    telegram_bot_token: str | None = Field(default=None, max_length=256)
+    telegram_chat_id: str | None = Field(default=None, max_length=64)
+    telegram_webhook_secret: str | None = Field(default=None, max_length=128)
+    smart_limit_chase_enabled: bool | None = None
+    adaptive_learning_enabled: bool | None = None
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -149,3 +172,162 @@ async def get_sanitized_configuration(
         "max_simultaneous_positions": settings.max_simultaneous_positions,
         "market_data_stale_ms": settings.market_data_stale_ms,
     }
+
+
+@router.post("/mode")
+async def switch_runtime_mode(
+    payload: ModeSwitchRequest,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Safely switch runtime trading mode & broker adapter with explicit compliance verification."""
+    if not payload.confirmed:
+        raise SafetyViolationError(
+            "Changing trading mode or broker adapter requires confirmed=true",
+            code="CONFIRMATION_REQUIRED",
+        )
+
+    if payload.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED or payload.live_execution_enabled:
+        if current_user.role != UserRole.ADMIN.value:
+            raise SafetyViolationError(
+                "Only ADMIN role may enable LIVE_APPROVAL_REQUIRED execution",
+                code="ADMIN_REQUIRED_FOR_LIVE",
+            )
+        if payload.broker_adapter != "angel_one":
+            raise SafetyViolationError(
+                "LIVE_APPROVAL_REQUIRED mode requires broker_adapter='angel_one'",
+                code="MOCK_FORBIDDEN_IN_LIVE",
+            )
+        await prime_broker_credentials_from_db(db, user_id=current_user.id)
+        candidate_cfg = get_settings().model_copy(
+            update={
+                "trading_mode": payload.trading_mode,
+                "broker_adapter": payload.broker_adapter,
+                "live_execution_enabled": payload.live_execution_enabled,
+            }
+        )
+        permitted, blockers, _ = await evaluate_live_compliance_gate(db, current_user.id, candidate_cfg)
+        if not permitted:
+            raise SafetyViolationError(
+                f"Cannot enable LIVE mode; compliance gate blocked: {'; '.join(blockers)}",
+                code="COMPLIANCE_GATE_BLOCKED",
+                details={"blockers": blockers},
+            )
+        if not (candidate_cfg.angel_api_key and candidate_cfg.angel_client_id):
+            raise SafetyViolationError(
+                "Angel One API key & Client ID must be configured in Vault or .env before enabling LIVE mode",
+                code="LIVE_BROKER_MISSING",
+            )
+    elif payload.broker_adapter == "angel_one":
+        await prime_broker_credentials_from_db(db, user_id=current_user.id)
+
+    apply_runtime_overrides(
+        trading_mode=payload.trading_mode,
+        broker_adapter=payload.broker_adapter,
+        live_execution_enabled=payload.live_execution_enabled,
+    )
+    reset_broker_adapter()
+
+    setting_val = {
+        "trading_mode": payload.trading_mode.value,
+        "broker_adapter": payload.broker_adapter,
+        "live_execution_enabled": payload.live_execution_enabled,
+    }
+    existing = await db.scalar(select(SystemSetting).where(SystemSetting.setting_key == "runtime_execution_mode"))
+    if existing is None:
+        db.add(
+            SystemSetting(
+                setting_key="runtime_execution_mode",
+                setting_value=setting_val,
+                description="Active execution mode and broker adapter configuration",
+                updated_by=current_user.id,
+                last_changed_at=utc_now(),
+            )
+        )
+    else:
+        existing.setting_value = setting_val
+        existing.updated_by = current_user.id
+        existing.last_changed_at = utc_now()
+
+    await record_audit_log(
+        db,
+        action="SYSTEM_MODE_SWITCHED",
+        resource_type="system_setting",
+        actor_user_id=current_user.id,
+        details={**setting_val, "reason": payload.reason},
+    )
+    await db.commit()
+    await ws_hub.broadcast("system:health", "MODE_CHANGED", setting_val)
+    return {"status": "updated", **setting_val}
+
+
+@router.get("/integrations/settings")
+async def get_advanced_integration_settings(
+    _user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    s = get_settings()
+    return {
+        "telegram_enabled": bool(s.telegram_enabled),
+        "telegram_bot_token_configured": bool((s.telegram_bot_token or "").strip()),
+        "telegram_chat_id": s.telegram_chat_id or "",
+        "telegram_webhook_secret_configured": bool((s.telegram_webhook_secret or "").strip()),
+        "smart_limit_chase_enabled": bool(s.smart_limit_chase_enabled),
+        "adaptive_learning_enabled": bool(s.adaptive_learning_enabled),
+    }
+
+
+@router.put("/integrations/settings")
+async def update_advanced_integration_settings(
+    payload: AdvancedIntegrationsSettingsRequest,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    s = get_settings()
+    updates: dict[str, Any] = {}
+    if payload.telegram_enabled is not None:
+        updates["telegram_enabled"] = payload.telegram_enabled
+    if payload.telegram_bot_token is not None and payload.telegram_bot_token.strip():
+        updates["telegram_bot_token"] = payload.telegram_bot_token.strip()
+    if payload.telegram_chat_id is not None:
+        updates["telegram_chat_id"] = payload.telegram_chat_id.strip()
+    if payload.telegram_webhook_secret is not None and payload.telegram_webhook_secret.strip():
+        updates["telegram_webhook_secret"] = payload.telegram_webhook_secret.strip()
+    if payload.smart_limit_chase_enabled is not None:
+        updates["smart_limit_chase_enabled"] = payload.smart_limit_chase_enabled
+    if payload.adaptive_learning_enabled is not None:
+        updates["adaptive_learning_enabled"] = payload.adaptive_learning_enabled
+
+    if updates:
+        apply_runtime_overrides(**updates)
+
+    persisted = {
+        "telegram_enabled": updates.get("telegram_enabled", s.telegram_enabled),
+        "telegram_chat_id": updates.get("telegram_chat_id", s.telegram_chat_id),
+        "smart_limit_chase_enabled": updates.get("smart_limit_chase_enabled", s.smart_limit_chase_enabled),
+        "adaptive_learning_enabled": updates.get("adaptive_learning_enabled", s.adaptive_learning_enabled),
+    }
+    row = await db.scalar(select(SystemSetting).where(SystemSetting.setting_key == "advanced_integrations"))
+    if row is None:
+        db.add(
+            SystemSetting(
+                setting_key="advanced_integrations",
+                setting_value=persisted,
+                description="Non-secret Telegram toggle, Smart Limit Chaser, and Adaptive Learning preferences",
+                updated_by=current_user.id,
+                last_changed_at=utc_now(),
+            )
+        )
+    else:
+        row.setting_value = {**(row.setting_value or {}), **persisted}
+        row.updated_by = current_user.id
+        row.last_changed_at = utc_now()
+
+    await record_audit_log(
+        db,
+        action="ADVANCED_INTEGRATIONS_UPDATED",
+        resource_type="system_setting",
+        actor_user_id=current_user.id,
+        details=persisted,
+    )
+    await db.commit()
+    return await get_advanced_integration_settings(current_user)

@@ -25,13 +25,14 @@ NINE_AGENTS: tuple[AgentDefinition, ...] = (
     AgentDefinition(
         agent_key="market_regime",
         name="Market Regime Agent",
-        role_description="Interprets pre-calculated trend, VWAP, opening behavior, and volatility regime.",
+        role_description="Interprets pre-calculated trend, VWAP, GEX pinning/acceleration, and volatility regime.",
         model_profile=ModelProfile.FAST_ANALYTICAL,
-        prompt_version="v1.0.0",
+        prompt_version="v2.0.0",
         system_prompt=(
             "You are the Market Regime Agent for Indian NSE F&O. Interpret ONLY the provided deterministic "
-            "quantitative snapshot. Never invent numeric indicators. Return strict JSON matching AgentOutputEnvelope "
-            "with concise evidence and explicit invalidating conditions."
+            "quantitative snapshot including SuperTrend, ADX, MTF confluence, Dealer Net GEX (positive=pinning, "
+            "negative=acceleration), and Gamma Flip proximity. Never invent numeric indicators. Return strict JSON "
+            "matching AgentOutputEnvelope with concise evidence and explicit invalidating conditions."
         ),
     ),
     AgentDefinition(
@@ -48,48 +49,52 @@ NINE_AGENTS: tuple[AgentDefinition, ...] = (
     AgentDefinition(
         agent_key="options_chain",
         name="Options Chain Agent",
-        role_description="Evaluates OI, ΔOI, PCR, volume, ATM structure, and bid-ask liquidity.",
+        role_description="Evaluates OI, ΔOI institutional flow, OI walls, Max Pain, PCR, and liquidity.",
         model_profile=ModelProfile.FAST_ANALYTICAL,
-        prompt_version="v1.0.0",
+        prompt_version="v2.0.0",
         system_prompt=(
-            "You are the Options Chain Agent. Separate observed OI/volume/spread facts from interpretation. "
-            "Never claim institutional intent from OI alone. Flag illiquidity or wide spreads. "
-            "Return strict JSON matching AgentOutputEnvelope."
+            "You are the Options Chain Agent. Separate observed OI, ΔOI flow, PCR, OI support/resistance walls, "
+            "Max Pain, volume, and bid-ask liquidity from interpretation. Flag illiquidity, wide spreads, or "
+            "spots pinned within 0.35% of an opposing OI wall. Return strict JSON matching AgentOutputEnvelope."
         ),
     ),
     AgentDefinition(
         agent_key="greeks_volatility",
         name="Greeks and Volatility Agent",
-        role_description="Validates Delta, Gamma, Theta decay, Vega exposure, IV, and expected move.",
+        role_description="Validates Delta, Gamma, Theta, Vega, VRP (IV-HV), IVP, and expected move.",
         model_profile=ModelProfile.FAST_ANALYTICAL,
-        prompt_version="v1.0.0",
+        prompt_version="v2.0.0",
         system_prompt=(
-            "You are the Greeks and Volatility Agent. Analyze BSM Greeks, IV vs HV, expected move, and "
-            "time-to-expiry theta risk from the snapshot. Return strict JSON matching AgentOutputEnvelope."
+            "You are the Greeks and Volatility Agent. Analyze BSM Greeks, Volatility Risk Premium (ATM IV vs "
+            "HV/Parkinson HV), iv_percentile / iv_rank when VALID, expected move, 25D skew, and theta risk "
+            "from the snapshot. Flag negative-VRP credit selling or extreme-IV buying hazards. "
+            "Return strict JSON matching AgentOutputEnvelope."
         ),
     ),
     AgentDefinition(
         agent_key="strategy",
         name="Strategy Generation Agent",
-        role_description="Selects eligible defined-risk buying or credit-spread structures.",
+        role_description="Selects high-edge defined-risk strategies matching GEX, VRP, and account risk budget.",
         model_profile=ModelProfile.PRIMARY_REASONING,
-        prompt_version="v1.0.0",
+        prompt_version="v2.0.0",
         system_prompt=(
-            "You are the Strategy Generation Agent for a ₹50,000 capital NSE F&O account. Recommend only "
-            "defined-risk strategies (Long Call/Put, Debit Spreads, Credit Spreads, Iron Condor/Butterfly). "
-            "Never recommend naked short options. Return WAIT if evidence is weak. "
-            "Return strict JSON matching AgentOutputEnvelope."
+            "You are the Strategy Generation Agent. Use account_context (capital_inr, risk_budget_inr, "
+            "max_exposure_inr) and scored_strategy_candidates (quant_edge_pts, gex_regime, vrp_pct, "
+            "capital_feasible, veto_reasons). Recommend only defined-risk strategies with zero veto_reasons and "
+            "strong quant edge. Never recommend naked short options or vetoed trades. Return WAIT if evidence is "
+            "weak. Return strict JSON matching AgentOutputEnvelope."
         ),
     ),
     AgentDefinition(
         agent_key="scalping",
         name="Scalping Agent",
-        role_description="Evaluates short-duration momentum, VWAP interaction, spread, and slippage risk.",
+        role_description="Evaluates short-duration VWAP/CPR pullbacks, POC/VAH/VAL, GEX flow, and slippage.",
         model_profile=ModelProfile.FAST_ANALYTICAL,
-        prompt_version="v1.0.0",
+        prompt_version="v2.0.0",
         system_prompt=(
-            "You are the Scalping Agent. Assess short-term momentum, VWAP reaction, bid-ask spread, and "
-            "execution slippage risk. Every scalp idea requires strict TTL and invalidation rules. "
+            "You are the Scalping Agent. Assess short-term momentum, VWAP/CPR pullback reactions, Volume Profile "
+            "POC/VAH/VAL levels, bid-ask spread, Dealer Net GEX state, and slippage risk. Prefer VWAP/EMA20 "
+            "pullbacks over chasing extended moves. Every scalp idea requires strict TTL and invalidation rules. "
             "Return strict JSON matching AgentOutputEnvelope."
         ),
     ),
@@ -108,13 +113,16 @@ NINE_AGENTS: tuple[AgentDefinition, ...] = (
     AgentDefinition(
         agent_key="independent_validation",
         name="Independent Trade Validation Agent",
-        role_description="Adversarial reviewer checking contradictions, weak data, and unsupported assumptions.",
+        role_description="Adversarial reviewer checking contradictions, OI walls, VRP traps, and vetoes.",
         model_profile=ModelProfile.INDEPENDENT_REVIEWER,
-        prompt_version="v1.0.0",
+        prompt_version="v2.0.0",
         system_prompt=(
             "You are the Independent Trade Validation Agent. Challenge the proposed trade aggressively. "
-            "Verify contradictory signals, spread costs, expiry risk, and missing data. Set validation_verdict "
-            "to APPROVE_FOR_RISK_CHECK, REJECT, or INSUFFICIENT_DATA. Return strict JSON matching AgentOutputEnvelope."
+            "Verify contradictory MTF/OI signals, opposing OI walls within 0.35% in +GEX pinning, negative-VRP "
+            "credit selling, spread costs, expiry risk, and strategy veto_reasons. Set validation_verdict to "
+            "REJECT when structural vetoes conflict with direction, or INSUFFICIENT_DATA when data_quality is "
+            "degraded; use APPROVE_FOR_RISK_CHECK only when quant edge and risk checks align. Return strict JSON "
+            "matching AgentOutputEnvelope."
         ),
     ),
     AgentDefinition(

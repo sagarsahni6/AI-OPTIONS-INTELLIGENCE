@@ -4,7 +4,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from app.greeks.bsm import compute_option_greeks, time_to_expiry_years
+from app.greeks.bsm import compute_option_greeks, compute_synthetic_forward, time_to_expiry_years
 from app.volatility.metrics import compute_expected_move
 
 
@@ -70,26 +70,81 @@ def calculate_max_pain_strike(strikes_data: list[dict[str, Any]]) -> Decimal | N
     return best_strike
 
 
-def enrich_option_chain(raw_chain: dict[str, Any]) -> dict[str, Any]:
-    """Attach BSM Greeks, IV, liquidity scores, max pain, and 1-SD expected move to raw option chain."""
+def _classify_oi_buildup(
+    *,
+    ltp: Decimal,
+    prev_close: Decimal | None,
+    oi_change: int | None,
+) -> str:
+    if oi_change is None or oi_change == 0 or prev_close is None or prev_close <= Decimal("0"):
+        return "NEUTRAL"
+    px_chg_pct = ((ltp - prev_close) / prev_close) * Decimal("100")
+    if px_chg_pct > Decimal("0.20") and oi_change > 0:
+        return "LONG_BUILDUP"
+    if px_chg_pct < Decimal("-0.20") and oi_change > 0:
+        return "SHORT_BUILDUP"
+    if px_chg_pct > Decimal("0.20") and oi_change < 0:
+        return "SHORT_COVERING"
+    if px_chg_pct < Decimal("-0.20") and oi_change < 0:
+        return "LONG_UNWINDING"
+    return "NEUTRAL"
+
+
+def enrich_option_chain(
+    raw_chain: dict[str, Any],
+    *,
+    prev_oi_map: dict[str, int] | None = None,
+    next_expiry_atm_iv: Decimal | None = None,
+) -> dict[str, Any]:
+    """Attach forward-adjusted BSM Greeks, IV skew, GEX, ΔOI, liquidity scores, max pain, and 1-SD move."""
     spot = Decimal(str(raw_chain["spot_price"]))
     expiry_dt: date = raw_chain["expiry_date"]
     strikes = raw_chain.get("strikes") or []
     atm_strike = Decimal(str(raw_chain["atm_strike"]))
+    t_years = time_to_expiry_years(expiry_dt)
+
+    # Estimate put-call parity synthetic forward from ATM CE/PE mids for basis-accurate Greeks
+    synthetic_forward: Decimal | None = None
+    atm_raw = next((r for r in strikes if Decimal(str(r["strike_price"])) == atm_strike), None)
+    if atm_raw and atm_raw.get("CE") and atm_raw.get("PE"):
+        ce_mid = _leg_mid_price(atm_raw["CE"])
+        pe_mid = _leg_mid_price(atm_raw["PE"])
+        if ce_mid > 0 and pe_mid > 0:
+            fwd_f = compute_synthetic_forward(
+                spot=float(spot),
+                strike=float(atm_strike),
+                call_price=ce_mid,
+                put_price=pe_mid,
+                t_years=t_years,
+            )
+            synthetic_forward = Decimal(str(round(fwd_f, 2)))
 
     atm_ivs: list[Decimal] = []
     highest_call_oi: tuple[int, str | None] = (-1, None)
     highest_put_oi: tuple[int, str | None] = (-1, None)
+    call_25d_candidates: list[tuple[float, Decimal]] = []
+    put_25d_candidates: list[tuple[float, Decimal]] = []
+    total_net_gex = Decimal("0.00")
+    strike_gex_pairs: list[tuple[Decimal, Decimal]] = []
+    any_atm_stale = False
     enriched_strikes: list[dict[str, Any]] = []
+    net_call_oi_chg = 0
+    net_put_oi_chg = 0
+    call_delta_flow = Decimal("0.00")
+    put_delta_flow = Decimal("0.00")
+    buildup_counts: dict[str, dict[str, int]] = {"CE": {}, "PE": {}}
 
     for row in strikes:
         strike = Decimal(str(row["strike_price"]))
+        is_atm = strike == atm_strike
         new_row: dict[str, Any] = {
             "strike_price": str(strike),
-            "is_atm": strike == atm_strike,
+            "is_atm": is_atm,
             "CE": None,
             "PE": None,
+            "net_gex": "0.00",
         }
+        strike_gex = Decimal("0.00")
         for opt_type in ("CE", "PE"):
             leg = row.get(opt_type)
             if not leg:
@@ -99,12 +154,16 @@ def enrich_option_chain(raw_chain: dict[str, Any]) -> dict[str, Any]:
             ask = Decimal(str(leg["ask_price"])) if leg.get("ask_price") is not None else None
             mid = ((bid + ask) / Decimal("2")) if (bid is not None and ask is not None) else ltp
 
+            if is_atm and leg.get("provenance") == "STALE":
+                any_atm_stale = True
+
             greeks = compute_option_greeks(
                 spot_price=spot,
                 strike_price=strike,
                 expiry_date=expiry_dt,
                 option_type=opt_type,
                 market_price=mid,
+                forward_price=synthetic_forward,
             )
             liq_score, liq_warnings = score_contract_liquidity(
                 bid_price=bid,
@@ -114,52 +173,152 @@ def enrich_option_chain(raw_chain: dict[str, Any]) -> dict[str, Any]:
             )
             combined_warnings = list(dict.fromkeys([*(leg.get("warnings") or []), *liq_warnings]))
 
-            if strike == atm_strike and greeks.implied_volatility is not None:
+            if is_atm and greeks.implied_volatility is not None:
                 atm_ivs.append(greeks.implied_volatility)
+            if greeks.implied_volatility is not None:
+                delta_f = float(greeks.delta)
+                if opt_type == "CE" and 0.05 < delta_f < 0.90:
+                    call_25d_candidates.append((abs(delta_f - 0.25), greeks.implied_volatility))
+                elif opt_type == "PE" and -0.90 < delta_f < -0.05:
+                    put_25d_candidates.append((abs(abs(delta_f) - 0.25), greeks.implied_volatility))
 
             oi = int(leg.get("open_interest") or 0)
+            lot_sz = int(leg.get("lot_size") or 1)
             if opt_type == "CE" and oi > highest_call_oi[0]:
                 highest_call_oi = (oi, str(strike))
             if opt_type == "PE" and oi > highest_put_oi[0]:
                 highest_put_oi = (oi, str(strike))
 
+            # Dealer Gamma Exposure (GEX): positive for long dealer calls, negative for puts
+            gex_val = (greeks.gamma * Decimal(oi) * Decimal(lot_sz) * spot * spot * Decimal("0.01")).quantize(
+                Decimal("0.01")
+            )
+            if opt_type == "PE":
+                gex_val = -gex_val
+            strike_gex += gex_val
+
+            prev_oi = (prev_oi_map or {}).get(str(leg.get("trading_symbol")))
+            oi_change = (oi - prev_oi) if prev_oi is not None else leg.get("oi_change")
+            prev_close = Decimal(str(leg["prev_close"])) if leg.get("prev_close") is not None else None
+            oi_buildup = _classify_oi_buildup(ltp=ltp, prev_close=prev_close, oi_change=oi_change)
+            buildup_counts[opt_type][oi_buildup] = buildup_counts[opt_type].get(oi_buildup, 0) + 1
+            if oi_change is not None:
+                if opt_type == "CE":
+                    net_call_oi_chg += int(oi_change)
+                    call_delta_flow += greeks.delta * Decimal(int(oi_change))
+                else:
+                    net_put_oi_chg += int(oi_change)
+                    put_delta_flow += greeks.delta * Decimal(int(oi_change))
+
             new_row[opt_type] = {
                 **leg,
+                "quote_ts_utc": (
+                    leg["quote_ts_utc"].isoformat()
+                    if hasattr(leg.get("quote_ts_utc"), "isoformat")
+                    else leg.get("quote_ts_utc")
+                ),
                 "ltp": str(ltp),
+                "prev_close": str(prev_close) if prev_close is not None else None,
                 "bid_price": str(bid) if bid is not None else None,
                 "ask_price": str(ask) if ask is not None else None,
                 "spread_pct": str(leg["spread_pct"]) if leg.get("spread_pct") is not None else None,
+                "oi_change": oi_change,
+                "oi_buildup": oi_buildup,
+                "theoretical_price": str(greeks.theoretical_price),
                 "iv": str(greeks.implied_volatility) if greeks.implied_volatility is not None else None,
                 "iv_status": greeks.iv_status,
                 "delta": str(greeks.delta),
                 "gamma": str(greeks.gamma),
                 "theta": str(greeks.theta_per_day),
                 "vega": str(greeks.vega_per_1pct),
+                "prob_itm": str(greeks.prob_itm),
+                "gex": str(gex_val),
                 "liquidity_score": str(liq_score),
                 "warnings": combined_warnings,
             }
+        new_row["net_gex"] = str(strike_gex.quantize(Decimal("0.01")))
+        total_net_gex += strike_gex
+        strike_gex_pairs.append((strike, strike_gex))
         enriched_strikes.append(new_row)
 
     atm_iv = (sum(atm_ivs) / Decimal(len(atm_ivs))).quantize(Decimal("0.01")) if atm_ivs else None
-    t_years = time_to_expiry_years(expiry_dt)
     exp_move_pts, exp_move_pct = compute_expected_move(spot_price=spot, atm_iv_pct=atm_iv, time_to_expiry_years=t_years)
     max_pain = calculate_max_pain_strike(strikes)
+
+    call_25d_iv = min(call_25d_candidates, key=lambda x: x[0])[1] if call_25d_candidates else None
+    put_25d_iv = min(put_25d_candidates, key=lambda x: x[0])[1] if put_25d_candidates else None
+    iv_skew_25d = (put_25d_iv - call_25d_iv).quantize(Decimal("0.01")) if (put_25d_iv and call_25d_iv) else None
+    iv_term_spread = (
+        (atm_iv - next_expiry_atm_iv).quantize(Decimal("0.01"))
+        if (atm_iv is not None and next_expiry_atm_iv is not None)
+        else None
+    )
+
+    # Estimate nearest zero-crossing GEX strike around spot
+    gamma_flip_strike: str | None = None
+    best_flip_dist: Decimal | None = None
+    for idx in range(len(strike_gex_pairs) - 1):
+        k1, g1 = strike_gex_pairs[idx]
+        k2, g2 = strike_gex_pairs[idx + 1]
+        if (g1 <= 0 <= g2) or (g1 >= 0 >= g2):
+            mid_k = ((k1 + k2) / Decimal("2")).quantize(Decimal("0.01"))
+            dist = abs(mid_k - spot)
+            if best_flip_dist is None or dist < best_flip_dist:
+                best_flip_dist = dist
+                gamma_flip_strike = str(mid_k)
+
+    provenance = "STALE" if (raw_chain["provenance"] == "STALE" or any_atm_stale) else raw_chain["provenance"]
+
+    if net_put_oi_chg > net_call_oi_chg and buildup_counts["PE"].get("SHORT_BUILDUP", 0) >= buildup_counts["CE"].get(
+        "SHORT_BUILDUP", 0
+    ):
+        dominant_pos = "PUT_WRITING_SUPPORT"
+    elif net_call_oi_chg > net_put_oi_chg and buildup_counts["CE"].get("SHORT_BUILDUP", 0) > 0:
+        dominant_pos = "CALL_WRITING_RESISTANCE"
+    elif buildup_counts["CE"].get("LONG_BUILDUP", 0) > buildup_counts["PE"].get("LONG_BUILDUP", 0):
+        dominant_pos = "LONG_CALL_ACCUMULATION"
+    elif buildup_counts["PE"].get("LONG_BUILDUP", 0) > buildup_counts["CE"].get("LONG_BUILDUP", 0):
+        dominant_pos = "LONG_PUT_HEDGING"
+    else:
+        dominant_pos = "BALANCED"
 
     return {
         "underlying_name": raw_chain["underlying_name"],
         "expiry_date": expiry_dt.isoformat(),
         "available_expiries": [e.isoformat() for e in raw_chain.get("available_expiries", [])],
         "spot_price": str(spot),
+        "synthetic_forward_price": str(synthetic_forward) if synthetic_forward is not None else str(spot),
         "atm_strike": str(atm_strike),
         "pcr_oi": str(raw_chain["pcr_oi"]) if raw_chain.get("pcr_oi") is not None else None,
         "pcr_volume": str(raw_chain["pcr_volume"]) if raw_chain.get("pcr_volume") is not None else None,
         "atm_iv": str(atm_iv) if atm_iv is not None else None,
+        "next_expiry_atm_iv": str(next_expiry_atm_iv) if next_expiry_atm_iv is not None else None,
+        "iv_term_spread": str(iv_term_spread) if iv_term_spread is not None else None,
+        "iv_skew_25d": str(iv_skew_25d) if iv_skew_25d is not None else None,
+        "total_net_gex": str(total_net_gex.quantize(Decimal("0.01"))),
+        "gamma_flip_strike": gamma_flip_strike,
         "expected_move_points": str(exp_move_pts) if exp_move_pts is not None else None,
         "expected_move_pct": str(exp_move_pct) if exp_move_pct is not None else None,
         "max_pain_strike": str(max_pain) if max_pain is not None else None,
         "oi_resistance_strike": highest_call_oi[1],
         "oi_support_strike": highest_put_oi[1],
+        "greeks_flow": {
+            "net_call_oi_change": net_call_oi_chg,
+            "net_put_oi_change": net_put_oi_chg,
+            "call_delta_flow": str(call_delta_flow.quantize(Decimal("0.01"))),
+            "put_delta_flow": str(put_delta_flow.quantize(Decimal("0.01"))),
+            "buildup_counts": buildup_counts,
+            "dominant_positioning": dominant_pos,
+        },
         "snapshot_ts_utc": raw_chain["snapshot_ts_utc"].isoformat(),
-        "provenance": raw_chain["provenance"],
+        "provenance": provenance,
         "strikes": enriched_strikes,
     }
+
+
+def _leg_mid_price(leg: dict[str, Any]) -> float:
+    bid = leg.get("bid_price")
+    ask = leg.get("ask_price")
+    if bid is not None and ask is not None and float(bid) > 0 and float(ask) > 0:
+        return (float(bid) + float(ask)) / 2.0
+    return float(leg.get("ltp") or 0.0)

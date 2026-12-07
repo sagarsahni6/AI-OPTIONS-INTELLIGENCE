@@ -1,10 +1,20 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { CheckCircle2, XCircle } from "lucide-react";
+import Link from "next/link";
+import { CheckCircle2, CheckSquare, XCircle } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
+import { EmptyState, NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
+import { useTerminal } from "@/components/common/TerminalProvider";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
+
+interface ProposalLeg {
+  trading_symbol: string;
+  side: string;
+  quantity: number;
+  price: string;
+}
 
 interface ProposalRow {
   id: string;
@@ -25,15 +35,40 @@ interface ProposalRow {
   margin_is_estimated: boolean;
   estimated_charges_inr: string;
   reward_to_risk: string;
+  legs_payload?: ProposalLeg[];
+  is_multi_leg?: boolean;
   expires_at: string;
   binding_hash: string;
   status: string;
-  analysis_snapshot: Record<string, unknown>;
+  analysis_snapshot: {
+    strategy_code?: string;
+    holding_mode?: string;
+    product_type?: string;
+    explanation?: string;
+    contradictory_evidence?: string[];
+    validation_status?: string;
+  };
+}
+
+const STATUS_BADGE: Record<string, string> = {
+  PROPOSED: "bg-sky-50 border-sky-200 text-sky-800",
+  APPROVED: "bg-emerald-50 border-emerald-200 text-emerald-800",
+  REJECTED: "bg-rose-50 border-rose-200 text-rose-800",
+  EXPIRED: "bg-slate-100 border-slate-300 text-slate-700",
+};
+
+interface RiskStatusSummary {
+  kill_switch_active: boolean;
+  daily_lockout_triggered: boolean;
+  weekly_lockout_triggered: boolean;
 }
 
 export default function ApprovalsPage() {
+  const { activeProvenance } = useTerminal();
   const [proposals, setProposals] = useState<ProposalRow[]>([]);
+  const [riskStatus, setRiskStatus] = useState<RiskStatusSummary | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   async function refresh() {
     if (!getStoredAccessToken()) {
@@ -41,8 +76,12 @@ export default function ApprovalsPage() {
       return;
     }
     try {
-      const list = await apiRequest<ProposalRow[]>("/approvals");
+      const [list, rStatus] = await Promise.all([
+        apiRequest<ProposalRow[]>("/approvals"),
+        apiRequest<RiskStatusSummary>("/risk/status").catch(() => null),
+      ]);
       setProposals(list);
+      if (rStatus) setRiskStatus(rStatus);
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Failed to load proposals");
     }
@@ -50,6 +89,8 @@ export default function ApprovalsPage() {
 
   useEffect(() => {
     refresh();
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
   }, []);
 
   async function createSampleProposal() {
@@ -65,6 +106,9 @@ export default function ApprovalsPage() {
       const sym = atm?.CE?.trading_symbol;
       const entry = Number(atm?.CE?.ask_price || atm?.CE?.ltp || 140);
       if (!sym) throw new Error("No option contract found");
+      const stopOffset = entry > 3 ? 2.0 : Math.max(0.15, entry * 0.4);
+      const slPrice = Math.max(0.05, Math.round((entry - stopOffset) * 20) / 20);
+      const tgtPrice = Math.round((entry + Math.max(5.0, stopOffset * 2.5)) * 20) / 20;
       await apiRequest("/approvals/proposals", {
         method: "POST",
         body: JSON.stringify({
@@ -72,14 +116,15 @@ export default function ApprovalsPage() {
           strategy_code: "LONG_CALL_MOMENTUM",
           side: "BUY",
           order_type: "LIMIT",
-          stop_loss_price: (Math.round((entry - 2.0) * 20) / 20).toFixed(2),
-          target_price: (Math.round((entry + 5.0) * 20) / 20).toFixed(2),
+          stop_loss_price: slPrice.toFixed(2),
+          target_price: tgtPrice.toFixed(2),
           ttl_seconds: 120,
         }),
       });
       await refresh();
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Could not generate proposal");
+      void refresh();
     }
   }
 
@@ -97,99 +142,267 @@ export default function ApprovalsPage() {
     }
   }
 
+  async function approveAndExecuteLive(proposalId: string) {
+    setNotice(null);
+    try {
+      const approval = await apiRequest<{ approval_id: string; proposal_id: string }>(
+        `/approvals/${proposalId}/approve`,
+        {
+          method: "POST",
+          body: JSON.stringify({ reason: "Approved + 1-click Live Execute via Terminal UI" }),
+        }
+      );
+      try {
+        const order = await apiRequest<{ status: string; broker_order_id?: string | null }>(
+          "/trading/orders",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              proposal_id: approval.proposal_id,
+              approval_id: approval.approval_id,
+              idempotency_key: `ui-live-${proposalId}-${Date.now()}`,
+            }),
+          }
+        );
+        setNotice(
+          `Approved & live order submitted (status=${order.status}${
+            order.broker_order_id ? `, broker=${order.broker_order_id}` : ""
+          }).`
+        );
+      } catch (liveErr) {
+        setNotice(
+          `Proposal approved, live order not placed: ${
+            liveErr instanceof Error ? liveErr.message : "Live execution unavailable"
+          }`
+        );
+      }
+      await refresh();
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : "Approval failed");
+    }
+  }
+
   return (
     <AppShell>
       <div className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-terminal-border pb-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-lg font-semibold text-white">Trade Approvals</h1>
-              <ProvenanceBadge label="PAPER" />
-            </div>
-            <p className="text-xs text-terminal-muted">
-              Every live/semi-automated trade requires explicit hash-bound confirmation before expiry
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={createSampleProposal}
-            className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-xs font-medium text-white"
-          >
-            Generate Risk-Checked Proposal
-          </button>
-        </div>
+        <PageHeader
+          title="Trade Approvals"
+          subtitle="Every live/semi-automated trade requires explicit hash-bound confirmation before expiry"
+          badge={<ProvenanceBadge label={activeProvenance} />}
+          actions={
+            <button
+              type="button"
+              onClick={createSampleProposal}
+              className="px-3 py-1.5 rounded-md bg-sky-700 hover:bg-sky-800 text-xs font-semibold text-white shadow-panel transition-colors"
+            >
+              Generate Risk-Checked Proposal
+            </button>
+          }
+        />
 
-        {notice && (
-          <div className="rounded border border-sky-500/40 bg-sky-500/10 text-sky-200 px-3 py-2 text-xs">
-            {notice}
+        {riskStatus?.kill_switch_active && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800">
+            <span>
+              <strong>Kill Switch is ACTIVE:</strong> New trade proposals and order submissions are blocked until deactivated.
+            </span>
+            <Link href="/risk" className="font-semibold underline hover:text-rose-950">
+              Open Risk Center →
+            </Link>
           </div>
         )}
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {proposals.length === 0 ? (
-            <div className="col-span-full rounded-lg border border-terminal-border bg-terminal-panel p-6 text-center text-xs text-terminal-muted">
-              No trade proposals awaiting confirmation.
-            </div>
-          ) : (
-            proposals.map((p) => (
-              <div
-                key={p.id}
-                className="rounded-lg border border-terminal-border bg-terminal-panel p-4 space-y-3"
-              >
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="text-sm font-mono font-semibold text-white">
-                      {p.side} {p.quantity} × {p.trading_symbol}
+        {notice && (
+          <NoticeBanner
+            message={notice}
+            tone={
+              notice.toLowerCase().includes("failed") ||
+              notice.toLowerCase().includes("blocked") ||
+              notice.toLowerCase().includes("kill switch")
+                ? "warning"
+                : "info"
+            }
+          />
+        )}
+
+        {proposals.length === 0 ? (
+          <EmptyState
+            icon={CheckSquare}
+            title="No trade proposals awaiting confirmation"
+            description="Generate a risk-checked proposal or run the AI Market Scanner to queue hash-bound trades for approval."
+          />
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {proposals.map((p) => {
+              const contra = p.analysis_snapshot?.contradictory_evidence ?? [];
+              const validationStatus =
+                p.analysis_snapshot?.validation_status || "DETERMINISTIC_RISK_VERIFIED";
+              return (
+                <div key={p.id} className="terminal-card p-4 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-mono font-semibold text-terminal-text flex items-center gap-2">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                            p.side === "BUY"
+                              ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                              : "bg-rose-50 border-rose-200 text-rose-800"
+                          }`}
+                        >
+                          {p.side}
+                        </span>
+                        <span>
+                          {p.quantity} × {p.trading_symbol}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono text-terminal-muted mt-1 flex flex-wrap items-center gap-1.5">
+                        <span>
+                          {p.underlying_name} · Exp {p.expiry_date} · {p.order_type} · Mode{" "}
+                          {p.execution_mode}
+                        </span>
+                        {p.analysis_snapshot?.holding_mode && (
+                          <span className="px-1.5 py-0.2 rounded border border-sky-200 bg-sky-50 text-sky-800 text-[10px] font-semibold">
+                            {p.analysis_snapshot.holding_mode}
+                            {p.analysis_snapshot.product_type
+                              ? ` · ${p.analysis_snapshot.product_type}`
+                              : ""}
+                          </span>
+                        )}
+                        {p.status === "PROPOSED" && (
+                          <span
+                            className={`px-1.5 py-0.2 rounded border text-[10px] font-semibold ${
+                              Math.max(
+                                0,
+                                Math.floor((new Date(p.expires_at).getTime() - nowMs) / 1000)
+                              ) <= 15
+                                ? "border-rose-200 bg-rose-50 text-rose-700"
+                                : "border-amber-200 bg-amber-50 text-amber-800"
+                            }`}
+                          >
+                            TTL{" "}
+                            {Math.max(
+                              0,
+                              Math.floor((new Date(p.expires_at).getTime() - nowMs) / 1000)
+                            )}
+                            s
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <div className="text-[11px] font-mono text-terminal-muted">
-                      Exp {p.expiry_date} · {p.order_type} · Mode {p.execution_mode}
+                    <span
+                      className={`text-[11px] font-mono font-semibold px-2 py-0.5 rounded border ${
+                        STATUS_BADGE[p.status] ||
+                        "bg-terminal-surface border-terminal-border text-terminal-secondary"
+                      }`}
+                    >
+                      {p.status}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-md bg-terminal-bg border border-terminal-border p-2.5 text-xs font-mono tabular-nums text-terminal-secondary">
+                    <div>
+                      <span className="text-terminal-muted">Entry: </span>
+                      <span className="font-semibold text-terminal-text">
+                        ₹{p.proposed_entry_price}
+                      </span>
                     </div>
+                    <div>
+                      <span className="text-terminal-muted">SL: </span>
+                      <span className="font-semibold text-rose-700">₹{p.stop_loss_price}</span>
+                    </div>
+                    <div>
+                      <span className="text-terminal-muted">Target: </span>
+                      <span className="font-semibold text-emerald-700">₹{p.target_price}</span>
+                    </div>
+                    <div>R:R: {p.reward_to_risk}</div>
+                    <div>Max Loss: ₹{p.max_loss_inr}</div>
+                    <div>
+                      Margin: ₹{p.estimated_margin_inr}{" "}
+                      {p.margin_is_estimated && (
+                        <span className="text-amber-800 font-semibold">(EST)</span>
+                      )}
+                    </div>
+                    <div>Charges: ₹{p.estimated_charges_inr}</div>
+                    <div>Validation: {validationStatus}</div>
                   </div>
-                  <span className="text-[11px] font-mono px-2 py-0.5 rounded border border-terminal-border bg-terminal-bg text-sky-300">
-                    {p.status}
-                  </span>
-                </div>
 
-                <div className="grid grid-cols-3 gap-2 text-xs font-mono tabular-nums">
-                  <div>Entry: ₹{p.proposed_entry_price}</div>
-                  <div>SL: ₹{p.stop_loss_price}</div>
-                  <div>Target: ₹{p.target_price}</div>
-                  <div>Max Loss: ₹{p.max_loss_inr}</div>
-                  <div>
-                    Margin: ₹{p.estimated_margin_inr}{" "}
-                    {p.margin_is_estimated && <span className="text-amber-300">(EST)</span>}
+                  {p.legs_payload && p.legs_payload.length > 0 && (
+                    <div className="space-y-1 text-[11px] font-mono">
+                      <div className="text-terminal-muted uppercase font-semibold">
+                        Order Legs ({p.legs_payload.length})
+                      </div>
+                      <div className="grid gap-1">
+                        {p.legs_payload.map((leg, i) => (
+                          <div
+                            key={`${leg.trading_symbol}-${i}`}
+                            className="flex justify-between rounded border border-terminal-border bg-terminal-bg px-2 py-1"
+                          >
+                            <span>
+                              <strong
+                                className={
+                                  leg.side === "BUY" ? "text-emerald-700" : "text-rose-700"
+                                }
+                              >
+                                {leg.side}
+                              </strong>{" "}
+                              {leg.quantity} × {leg.trading_symbol}
+                            </span>
+                            <span>₹{leg.price}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {p.analysis_snapshot?.explanation && (
+                    <div className="text-xs text-terminal-secondary bg-terminal-bg border border-terminal-border rounded-md p-2.5">
+                      <span className="font-semibold text-terminal-text">AI Explanation: </span>
+                      {p.analysis_snapshot.explanation}
+                    </div>
+                  )}
+
+                  {contra.length > 0 && (
+                    <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-md p-2">
+                      <span className="font-semibold">Contradictory Evidence: </span>
+                      {contra.join(" | ")}
+                    </div>
+                  )}
+
+                  <div className="text-[11px] font-mono text-terminal-muted truncate">
+                    Hash: {p.binding_hash} · Expires: {p.expires_at}
                   </div>
-                  <div>R:R: {p.reward_to_risk}</div>
-                </div>
 
-                <div className="text-[11px] font-mono text-terminal-muted truncate">
-                  Hash: {p.binding_hash} · Expires: {p.expires_at}
+                  {p.status === "PROPOSED" && (
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleDecision(p.id, "approve")}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 text-xs font-semibold text-white shadow-panel transition-colors"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Approve Proposal</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => approveAndExecuteLive(p.id)}
+                        className="px-3 py-1.5 rounded-md bg-sky-700 hover:bg-sky-800 text-xs font-semibold text-white shadow-panel transition-colors"
+                      >
+                        Approve &amp; Execute Live
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDecision(p.id, "reject")}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-rose-700 hover:bg-rose-800 text-xs font-semibold text-white shadow-panel transition-colors"
+                      >
+                        <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Reject</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
-
-                {p.status === "PROPOSED" && (
-                  <div className="flex gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => handleDecision(p.id, "approve")}
-                      className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>Approve Proposal</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDecision(p.id, "reject")}
-                      className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white"
-                    >
-                      <XCircle className="w-3.5 h-3.5" />
-                      <span>Reject</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))
-          )}
-        </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </AppShell>
   );

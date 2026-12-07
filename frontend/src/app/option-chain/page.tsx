@@ -1,8 +1,12 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { AppShell } from "@/components/common/AppShell";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
+import { NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
+import { useTerminal } from "@/components/common/TerminalProvider";
+import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
 import type { DataProvenance } from "@/types/trading";
 
@@ -14,11 +18,14 @@ interface OptionLegCell {
   ask_price: string | null;
   volume: number;
   open_interest: number;
+  oi_change?: number | null;
+  oi_buildup?: string | null;
   iv: string | null;
   delta: string;
   gamma: string;
   theta: string;
   vega: string;
+  prob_itm?: string;
   liquidity_score: string;
   warnings: string[];
 }
@@ -35,190 +42,481 @@ interface OptionChainData {
   expiry_date: string;
   available_expiries: string[];
   spot_price: string;
+  synthetic_forward_price?: string;
   atm_strike: string;
   pcr_oi: string | null;
   pcr_volume: string | null;
   atm_iv: string | null;
+  iv_skew_25d?: string | null;
+  iv_term_spread?: string | null;
+  total_net_gex?: string | null;
+  gamma_flip_strike?: string | null;
+  oi_resistance_strike?: string | null;
+  oi_support_strike?: string | null;
   expected_move_points: string | null;
   expected_move_pct: string | null;
   max_pain_strike: string | null;
+  greeks_flow?: {
+    net_call_oi_change: number;
+    net_put_oi_change: number;
+    call_delta_flow: string;
+    put_delta_flow: string;
+    dominant_positioning: string;
+  };
   snapshot_ts_utc: string;
   provenance: DataProvenance;
   strikes: OptionStrikeRow[];
 }
 
+function buildupShortLabel(tag?: string | null): { code: string; tone: string } | null {
+  switch (tag) {
+    case "LONG_BUILDUP":
+      return { code: "LB", tone: "border-emerald-200 bg-emerald-50 text-emerald-800" };
+    case "SHORT_BUILDUP":
+      return { code: "SB", tone: "border-rose-200 bg-rose-50 text-rose-800" };
+    case "SHORT_COVERING":
+      return { code: "SC", tone: "border-sky-200 bg-sky-50 text-sky-800" };
+    case "LONG_UNWINDING":
+      return { code: "LU", tone: "border-amber-200 bg-amber-50 text-amber-800" };
+    default:
+      return null;
+  }
+}
+
 const UNDERLYINGS = ["NIFTY", "BANKNIFTY", "FINNIFTY", "RELIANCE", "TCS"];
 
 export default function OptionChainPage() {
+  const { activeProvenance } = useTerminal();
   const [underlying, setUnderlying] = useState("NIFTY");
   const [expiry, setExpiry] = useState<string>("");
   const [chain, setChain] = useState<OptionChainData | null>(null);
+  const [nearAtmOnly, setNearAtmOnly] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const underlyingRef = useRef(underlying);
+  const expiryRef = useRef(expiry);
+  underlyingRef.current = underlying;
+  expiryRef.current = expiry;
+
+  const handleOptionStream = useCallback((msg: LiveStreamMessage) => {
+    if (msg.channel !== "market:options") return;
+    const p = msg.payload;
+    if (p.underlying_name !== underlyingRef.current) return;
+    if (Array.isArray(p.strikes)) {
+      if (expiryRef.current && typeof p.expiry_date === "string" && p.expiry_date !== expiryRef.current) {
+        return;
+      }
+      setChain(p as unknown as OptionChainData);
+      setNotice(null);
+      return;
+    }
+    setChain((prev) =>
+      prev
+        ? {
+            ...prev,
+            spot_price: String(p.spot_price ?? prev.spot_price),
+            pcr_oi: p.pcr_oi != null ? String(p.pcr_oi) : prev.pcr_oi,
+            snapshot_ts_utc: String(p.snapshot_ts_utc ?? msg.ts_utc),
+          }
+        : prev
+    );
+  }, []);
+
+  const { connected: wsConnected, sendJson } = useLiveStream(["market:options"], {
+    onMessage: handleOptionStream,
+  });
+
+  useEffect(() => {
+    if (!wsConnected || !getStoredAccessToken()) return;
+    sendJson({
+      action: "subscribe_options",
+      underlying,
+      expiry_date: expiry || null,
+    });
+  }, [wsConnected, underlying, expiry, sendJson]);
 
   useEffect(() => {
     if (!getStoredAccessToken()) {
       setNotice("Sign in on /login to load live/simulated option chain and Greeks.");
       return;
     }
-    const qs = new URLSearchParams({ underlying });
-    if (expiry) qs.set("expiry_date", expiry);
-    apiRequest<OptionChainData>(`/market/options/chain?${qs.toString()}`)
-      .then((res) => {
-        setChain(res);
-        setNotice(null);
-        if (!expiry && res.expiry_date) setExpiry(res.expiry_date);
-      })
-      .catch((e) => setNotice(e instanceof Error ? e.message : "Failed to load option chain"));
-  }, [underlying, expiry]);
+    let cancelled = false;
+    const loadChain = () => {
+      const qs = new URLSearchParams({ underlying });
+      if (expiry) qs.set("expiry_date", expiry);
+      apiRequest<OptionChainData>(`/market/options/chain?${qs.toString()}`)
+        .then((res) => {
+          if (cancelled) return;
+          setChain(res);
+          setNotice(null);
+          if (!expiry && res.expiry_date) setExpiry(res.expiry_date);
+        })
+        .catch((e) => {
+          if (!cancelled) {
+            setNotice(e instanceof Error ? e.message : "Failed to load option chain");
+          }
+        });
+    };
+    loadChain();
+    const timer = window.setInterval(loadChain, wsConnected ? 15000 : 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [underlying, expiry, wsConnected]);
+
+  const strikes = chain?.strikes ?? [];
+  const atmIdx = strikes.findIndex((s) => s.is_atm);
+  const visibleStrikes =
+    nearAtmOnly && atmIdx >= 0
+      ? strikes.slice(Math.max(0, atmIdx - 8), Math.min(strikes.length, atmIdx + 9))
+      : strikes;
+  const spotValue = Number(chain?.spot_price ?? 0);
+  const snapshotIst = chain?.snapshot_ts_utc
+    ? new Intl.DateTimeFormat("en-IN", {
+        timeZone: "Asia/Kolkata",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      }).format(new Date(chain.snapshot_ts_utc))
+    : null;
 
   return (
     <AppShell>
       <div className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-terminal-border pb-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-lg font-semibold text-white">Options Chain &amp; Greeks</h1>
-              <ProvenanceBadge label={chain?.provenance || "PAPER"} />
+        <PageHeader
+          title="Options Chain & Greeks"
+          subtitle="BSM European Greeks, solved IV, PCR, expected move, and liquidity scoring"
+          badge={
+            <>
+              <ProvenanceBadge label={chain?.provenance || activeProvenance} />
+              <span
+                className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded border ${
+                  wsConnected
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                    : "border-slate-200 bg-slate-100 text-slate-700"
+                }`}
+              >
+                {wsConnected ? "WS LIVE" : "REST"}
+              </span>
+              {snapshotIst && (
+                <span className="text-[10px] font-mono text-terminal-muted">
+                  Snapshot {snapshotIst} IST
+                </span>
+              )}
+            </>
+          }
+          actions={
+            <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+              <select
+                aria-label="Select underlying"
+                value={underlying}
+                onChange={(e) => {
+                  setUnderlying(e.target.value);
+                  setExpiry("");
+                }}
+                className="terminal-input"
+              >
+                {UNDERLYINGS.map((u) => (
+                  <option key={u} value={u}>
+                    {u}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Select expiry date"
+                value={expiry}
+                onChange={(e) => setExpiry(e.target.value)}
+                className="terminal-input"
+              >
+                {(chain?.available_expiries || []).map((exp) => (
+                  <option key={exp} value={exp}>
+                    {exp}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => setNearAtmOnly((v) => !v)}
+                aria-pressed={nearAtmOnly}
+                className={`px-2.5 py-1.5 rounded-md border font-sans font-medium transition-colors ${
+                  nearAtmOnly
+                    ? "bg-sky-700 border-sky-700 text-white"
+                    : "bg-terminal-panel border-terminal-border-strong text-terminal-secondary hover:bg-terminal-surface"
+                }`}
+              >
+                {nearAtmOnly ? "Near ATM (±8)" : "All Strikes"}
+              </button>
             </div>
-            <p className="text-xs text-terminal-muted">
-              BSM European Greeks, solved IV, PCR, expected move, and liquidity scoring
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-            <select
-              value={underlying}
-              onChange={(e) => {
-                setUnderlying(e.target.value);
-                setExpiry("");
-              }}
-              className="rounded border border-terminal-border bg-terminal-panel px-2.5 py-1.5 text-white"
-            >
-              {UNDERLYINGS.map((u) => (
-                <option key={u} value={u}>
-                  {u}
-                </option>
-              ))}
-            </select>
-            <select
-              value={expiry}
-              onChange={(e) => setExpiry(e.target.value)}
-              className="rounded border border-terminal-border bg-terminal-panel px-2.5 py-1.5 text-white"
-            >
-              {(chain?.available_expiries || []).map((exp) => (
-                <option key={exp} value={exp}>
-                  {exp}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
+          }
+        />
 
-        {notice && (
-          <div className="rounded border border-amber-500/40 bg-amber-500/10 text-amber-200 px-3 py-2 text-xs">
-            {notice}
-          </div>
+        {notice && <NoticeBanner message={notice} tone="warning" />}
+        {!notice && chain?.provenance === "STALE" && (
+          <NoticeBanner
+            tone="info"
+            message="Option contract quotes carry exchange last-session/delayed timestamps (>5s). Displaying latest chain snapshot; live order safety checks enforce fresh market hours."
+          />
         )}
 
         {chain && (
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs font-mono">
-            <div className="rounded border border-terminal-border bg-terminal-panel p-2.5">
-              <div className="text-terminal-muted">SPOT / ATM</div>
-              <div className="text-white font-semibold mt-0.5 tabular-nums">
-                {chain.spot_price} / {chain.atm_strike}
+          <div className="space-y-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs font-mono">
+              <div className="terminal-card p-3">
+                <div className="text-[11px] text-terminal-muted">SPOT / SYN FWD</div>
+                <div className="text-terminal-text font-semibold mt-0.5 tabular-nums">
+                  {chain.spot_price} / {chain.synthetic_forward_price ?? chain.spot_price}
+                </div>
+              </div>
+              <div className="terminal-card p-3">
+                <div className="text-[11px] text-terminal-muted">PCR (OI / VOL)</div>
+                <div className="text-sky-700 font-semibold mt-0.5 tabular-nums">
+                  {chain.pcr_oi ?? "-"} / {chain.pcr_volume ?? "-"}
+                </div>
+              </div>
+              <div className="terminal-card p-3">
+                <div className="text-[11px] text-terminal-muted">ATM IV / 25Δ SKEW</div>
+                <div className="text-terminal-text font-semibold mt-0.5 tabular-nums">
+                  {chain.atm_iv ? `${chain.atm_iv}%` : "N/A"} /{" "}
+                  {chain.iv_skew_25d ? `${chain.iv_skew_25d}%` : "-"}
+                </div>
+              </div>
+              <div className="terminal-card p-3">
+                <div className="text-[11px] text-terminal-muted">1-SD EXP MOVE</div>
+                <div className="text-amber-700 font-semibold mt-0.5 tabular-nums">
+                  ±{chain.expected_move_points ?? "-"} ({chain.expected_move_pct ?? "-"}%)
+                </div>
+              </div>
+              <div className="terminal-card p-3">
+                <div className="text-[11px] text-terminal-muted">MAX PAIN / OI WALLS</div>
+                <div className="text-terminal-text font-semibold mt-0.5 tabular-nums">
+                  {chain.max_pain_strike ?? "-"} ({chain.oi_support_strike ?? "-"}–
+                  {chain.oi_resistance_strike ?? "-"})
+                </div>
+              </div>
+              <div className="terminal-card p-3">
+                <div className="text-[11px] text-terminal-muted">NET GEX / FLIP</div>
+                <div className="text-violet-700 font-semibold mt-0.5 truncate tabular-nums">
+                  {chain.total_net_gex ?? "0"} · {chain.gamma_flip_strike ?? "-"}
+                </div>
               </div>
             </div>
-            <div className="rounded border border-terminal-border bg-terminal-panel p-2.5">
-              <div className="text-terminal-muted">PCR (OI / VOL)</div>
-              <div className="text-sky-300 font-semibold mt-0.5 tabular-nums">
-                {chain.pcr_oi ?? "-"} / {chain.pcr_volume ?? "-"}
+
+            {chain.greeks_flow && (
+              <div className="terminal-card px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="text-terminal-muted">POSITIONING:</span>
+                  <span className="px-2 py-0.5 rounded border border-sky-200 bg-sky-50 text-sky-800 font-semibold">
+                    {chain.greeks_flow.dominant_positioning.replaceAll("_", " ")}
+                  </span>
+                  <span className="text-terminal-secondary">
+                    CE ΔOI {chain.greeks_flow.net_call_oi_change.toLocaleString()} (ΔFlow{" "}
+                    {chain.greeks_flow.call_delta_flow})
+                  </span>
+                  <span className="text-terminal-secondary">
+                    PE ΔOI {chain.greeks_flow.net_put_oi_change.toLocaleString()} (ΔFlow{" "}
+                    {chain.greeks_flow.put_delta_flow})
+                  </span>
+                </div>
+                <Link
+                  href="/paper-trading"
+                  className="text-[11px] font-semibold text-sky-700 hover:underline"
+                >
+                  Stage ATM Trade →
+                </Link>
               </div>
-            </div>
-            <div className="rounded border border-terminal-border bg-terminal-panel p-2.5">
-              <div className="text-terminal-muted">ATM IV</div>
-              <div className="text-white font-semibold mt-0.5 tabular-nums">
-                {chain.atm_iv ? `${chain.atm_iv}%` : "N/A"}
-              </div>
-            </div>
-            <div className="rounded border border-terminal-border bg-terminal-panel p-2.5">
-              <div className="text-terminal-muted">1-SD EXP MOVE</div>
-              <div className="text-amber-300 font-semibold mt-0.5 tabular-nums">
-                ±{chain.expected_move_points ?? "-"} ({chain.expected_move_pct ?? "-"}%)
-              </div>
-            </div>
-            <div className="rounded border border-terminal-border bg-terminal-panel p-2.5">
-              <div className="text-terminal-muted">MAX PAIN</div>
-              <div className="text-white font-semibold mt-0.5 tabular-nums">
-                {chain.max_pain_strike ?? "-"}
-              </div>
-            </div>
-            <div className="rounded border border-terminal-border bg-terminal-panel p-2.5">
-              <div className="text-terminal-muted">SNAPSHOT UTC</div>
-              <div className="text-slate-300 mt-0.5 truncate">{chain.snapshot_ts_utc.slice(11, 19)}</div>
-            </div>
+            )}
           </div>
         )}
 
-        <div className="rounded-lg border border-terminal-border bg-terminal-panel overflow-x-auto">
+        <div className="flex flex-wrap items-center gap-4 text-[11px] text-terminal-muted">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-3 rounded-sm bg-sky-100 border border-sky-200" />
+            CE ITM Shading
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-3 rounded-sm bg-amber-100 border border-amber-200" />
+            PE ITM Shading
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-3 rounded-sm bg-sky-200 border border-sky-300" />
+            ATM Strike
+          </span>
+        </div>
+
+        <div className="terminal-card overflow-x-auto max-h-[68vh]">
           <table className="w-full text-[11px] font-mono tabular-nums text-right">
-            <thead className="bg-terminal-bg/80 text-terminal-muted border-b border-terminal-border">
+            <thead className="terminal-table-head whitespace-nowrap shadow-panel">
               <tr>
-                <th className="px-2 py-2">CE OI</th>
-                <th className="px-2 py-2">CE IV%</th>
-                <th className="px-2 py-2">CE Δ</th>
-                <th className="px-2 py-2">CE θ</th>
-                <th className="px-2 py-2">CE Bid/Ask</th>
-                <th className="px-2 py-2 text-emerald-300">CE LTP</th>
-                <th className="px-3 py-2 text-center bg-terminal-surface text-white">STRIKE</th>
-                <th className="px-2 py-2 text-rose-300">PE LTP</th>
-                <th className="px-2 py-2">PE Bid/Ask</th>
-                <th className="px-2 py-2">PE θ</th>
-                <th className="px-2 py-2">PE Δ</th>
-                <th className="px-2 py-2">PE IV%</th>
-                <th className="px-2 py-2">PE OI</th>
+                <th className="px-2 py-2.5">CE OI (ΔOI)</th>
+                <th className="px-2 py-2.5">CE IV%</th>
+                <th className="px-2 py-2.5">CE Δ / P%</th>
+                <th className="px-2 py-2.5">CE θ</th>
+                <th className="px-2 py-2.5">CE Bid/Ask</th>
+                <th className="px-2 py-2.5 text-emerald-700 font-semibold">CE LTP</th>
+                <th className="px-3 py-2.5 text-center bg-terminal-surface border-x border-terminal-border text-terminal-text font-bold">
+                  STRIKE
+                </th>
+                <th className="px-2 py-2.5 text-rose-700 font-semibold">PE LTP</th>
+                <th className="px-2 py-2.5">PE Bid/Ask</th>
+                <th className="px-2 py-2.5">PE θ</th>
+                <th className="px-2 py-2.5">PE Δ / P%</th>
+                <th className="px-2 py-2.5">PE IV%</th>
+                <th className="px-2 py-2.5">PE OI (ΔOI)</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-terminal-border/60">
-              {(chain?.strikes || []).map((row) => (
-                <tr
-                  key={row.strike_price}
-                  className={row.is_atm ? "bg-sky-500/10" : "hover:bg-terminal-surface/40"}
-                >
-                  <td className="px-2 py-1.5">{row.CE ? row.CE.open_interest.toLocaleString() : "-"}</td>
-                  <td className="px-2 py-1.5">{row.CE?.iv ?? "-"}</td>
-                  <td className="px-2 py-1.5">{row.CE?.delta ?? "-"}</td>
-                  <td className="px-2 py-1.5">{row.CE?.theta ?? "-"}</td>
-                  <td className="px-2 py-1.5 text-terminal-muted">
-                    {row.CE ? `${row.CE.bid_price ?? "-"}/${row.CE.ask_price ?? "-"}` : "-"}
+            <tbody className="divide-y divide-terminal-border">
+              {visibleStrikes.length === 0 ? (
+                <tr>
+                  <td colSpan={13} className="px-3 py-8 text-center text-terminal-muted font-sans">
+                    No option chain strikes loaded.
                   </td>
-                  <td className="px-2 py-1.5 text-emerald-300 font-semibold">
-                    {row.CE?.ltp ?? "-"}
-                    {row.CE && row.CE.warnings.length > 0 && (
-                      <span className="ml-1 text-amber-400" title={row.CE.warnings.join(", ")}>
-                        !
-                      </span>
-                    )}
-                  </td>
-                  <td className="px-3 py-1.5 text-center font-bold bg-terminal-surface/80 text-white">
-                    {row.strike_price}
-                    {row.is_atm && <span className="ml-1 text-[9px] text-sky-300">ATM</span>}
-                  </td>
-                  <td className="px-2 py-1.5 text-rose-300 font-semibold">
-                    {row.PE?.ltp ?? "-"}
-                    {row.PE && row.PE.warnings.length > 0 && (
-                      <span className="ml-1 text-amber-400" title={row.PE.warnings.join(", ")}>
-                        !
-                      </span>
-                    )}
-                  </td>
-                  <td className="px-2 py-1.5 text-terminal-muted">
-                    {row.PE ? `${row.PE.bid_price ?? "-"}/${row.PE.ask_price ?? "-"}` : "-"}
-                  </td>
-                  <td className="px-2 py-1.5">{row.PE?.theta ?? "-"}</td>
-                  <td className="px-2 py-1.5">{row.PE?.delta ?? "-"}</td>
-                  <td className="px-2 py-1.5">{row.PE?.iv ?? "-"}</td>
-                  <td className="px-2 py-1.5">{row.PE ? row.PE.open_interest.toLocaleString() : "-"}</td>
                 </tr>
-              ))}
+              ) : (
+                visibleStrikes.map((row) => {
+                  const strikeNum = Number(row.strike_price);
+                  const isCeItm = spotValue > 0 && strikeNum < spotValue;
+                  const isPeItm = spotValue > 0 && strikeNum > spotValue;
+                  const ceBg = row.is_atm
+                    ? "bg-sky-100/70"
+                    : isCeItm
+                      ? "bg-sky-50/55"
+                      : "";
+                  const peBg = row.is_atm
+                    ? "bg-sky-100/70"
+                    : isPeItm
+                      ? "bg-amber-50/55"
+                      : "";
+
+                  return (
+                    <tr
+                      key={row.strike_price}
+                      className={
+                        row.is_atm
+                          ? "bg-sky-50/80"
+                          : "hover:bg-terminal-surface/50 transition-colors"
+                      }
+                    >
+                      <td className={`px-2 py-1.5 text-terminal-secondary ${ceBg}`}>
+                        {buildupShortLabel(row.CE?.oi_buildup) && (
+                          <span
+                            title={row.CE?.oi_buildup || ""}
+                            className={`mr-1.5 inline-block px-1 py-0.2 rounded border text-[9px] font-bold ${
+                              buildupShortLabel(row.CE?.oi_buildup)!.tone
+                            }`}
+                          >
+                            {buildupShortLabel(row.CE?.oi_buildup)!.code}
+                          </span>
+                        )}
+                        {row.CE ? row.CE.open_interest.toLocaleString() : "-"}
+                        {row.CE?.oi_change != null && row.CE.oi_change !== 0 && (
+                          <span
+                            className={`ml-1 text-[10px] ${
+                              row.CE.oi_change > 0 ? "text-emerald-700" : "text-rose-700"
+                            }`}
+                          >
+                            ({row.CE.oi_change > 0 ? "+" : ""}
+                            {row.CE.oi_change.toLocaleString()})
+                          </span>
+                        )}
+                      </td>
+                      <td className={`px-2 py-1.5 text-terminal-secondary ${ceBg}`}>
+                        {row.CE?.iv ?? "-"}
+                      </td>
+                      <td className={`px-2 py-1.5 text-terminal-secondary ${ceBg}`}>
+                        {row.CE?.delta ?? "-"}
+                        {row.CE?.prob_itm && (
+                          <span className="ml-1 text-[10px] text-terminal-muted">
+                            ({Math.round(Number(row.CE.prob_itm) * 100)}%)
+                          </span>
+                        )}
+                      </td>
+                      <td className={`px-2 py-1.5 text-terminal-secondary ${ceBg}`}>
+                        {row.CE?.theta ?? "-"}
+                      </td>
+                      <td className={`px-2 py-1.5 text-terminal-muted ${ceBg}`}>
+                        {row.CE ? `${row.CE.bid_price ?? "-"}/${row.CE.ask_price ?? "-"}` : "-"}
+                      </td>
+                      <td className={`px-2 py-1.5 text-emerald-700 font-semibold ${ceBg}`}>
+                        {row.CE?.ltp ?? "-"}
+                        {row.CE && row.CE.warnings.length > 0 && (
+                          <span
+                            className="ml-1 text-amber-700 font-bold"
+                            title={row.CE.warnings.join(", ")}
+                          >
+                            !
+                          </span>
+                        )}
+                      </td>
+                      <td
+                        className={`px-3 py-1.5 text-center font-bold border-x border-terminal-border ${
+                          row.is_atm
+                            ? "bg-sky-100 text-sky-950"
+                            : "bg-terminal-surface text-terminal-text"
+                        }`}
+                      >
+                        {row.strike_price}
+                        {row.is_atm && (
+                          <span className="ml-1.5 inline-flex items-center px-1 py-0.5 leading-none rounded bg-sky-700 text-white text-[9px] font-semibold">
+                            ATM
+                          </span>
+                        )}
+                      </td>
+                      <td className={`px-2 py-1.5 text-rose-700 font-semibold ${peBg}`}>
+                        {row.PE?.ltp ?? "-"}
+                        {row.PE && row.PE.warnings.length > 0 && (
+                          <span
+                            className="ml-1 text-amber-700 font-bold"
+                            title={row.PE.warnings.join(", ")}
+                          >
+                            !
+                          </span>
+                        )}
+                      </td>
+                      <td className={`px-2 py-1.5 text-terminal-muted ${peBg}`}>
+                        {row.PE ? `${row.PE.bid_price ?? "-"}/${row.PE.ask_price ?? "-"}` : "-"}
+                      </td>
+                      <td className={`px-2 py-1.5 text-terminal-secondary ${peBg}`}>
+                        {row.PE?.theta ?? "-"}
+                      </td>
+                      <td className={`px-2 py-1.5 text-terminal-secondary ${peBg}`}>
+                        {row.PE?.delta ?? "-"}
+                        {row.PE?.prob_itm && (
+                          <span className="ml-1 text-[10px] text-terminal-muted">
+                            ({Math.round(Number(row.PE.prob_itm) * 100)}%)
+                          </span>
+                        )}
+                      </td>
+                      <td className={`px-2 py-1.5 text-terminal-secondary ${peBg}`}>
+                        {row.PE?.iv ?? "-"}
+                      </td>
+                      <td className={`px-2 py-1.5 text-terminal-secondary ${peBg}`}>
+                        {row.PE ? row.PE.open_interest.toLocaleString() : "-"}
+                        {row.PE?.oi_change != null && row.PE.oi_change !== 0 && (
+                          <span
+                            className={`ml-1 text-[10px] ${
+                              row.PE.oi_change > 0 ? "text-emerald-700" : "text-rose-700"
+                            }`}
+                          >
+                            ({row.PE.oi_change > 0 ? "+" : ""}
+                            {row.PE.oi_change.toLocaleString()})
+                          </span>
+                        )}
+                        {buildupShortLabel(row.PE?.oi_buildup) && (
+                          <span
+                            title={row.PE?.oi_buildup || ""}
+                            className={`ml-1.5 inline-block px-1 py-0.2 rounded border text-[9px] font-bold ${
+                              buildupShortLabel(row.PE?.oi_buildup)!.tone
+                            }`}
+                          >
+                            {buildupShortLabel(row.PE?.oi_buildup)!.code}
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
             </tbody>
           </table>
         </div>

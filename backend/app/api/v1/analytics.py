@@ -52,8 +52,32 @@ async def get_indicators(
         "support_levels": [str(x) for x in b.support_levels],
         "resistance_levels": [str(x) for x in b.resistance_levels],
         "breakout_signal": b.breakout_signal,
+        "supertrend": str(b.supertrend) if b.supertrend is not None else None,
+        "supertrend_direction": b.supertrend_direction,
+        "vwap_upper_1sd": str(b.vwap_upper_1sd) if b.vwap_upper_1sd is not None else None,
+        "vwap_lower_1sd": str(b.vwap_lower_1sd) if b.vwap_lower_1sd is not None else None,
+        "cpr": b.cpr,
+        "orb": b.orb,
+        "volume_profile": b.volume_profile,
         "series": b.series,
     }
+
+
+@router.get("/mtf-confluence")
+async def get_mtf_confluence(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    symbol: str = Query(default="NIFTY"),
+) -> dict[str, Any]:
+    return await _svc().get_mtf_confluence(db, symbol)
+
+
+@router.get("/sectors")
+async def get_sector_correlation(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    return await _svc().get_sector_correlation(db)
 
 
 @router.get("/greeks")

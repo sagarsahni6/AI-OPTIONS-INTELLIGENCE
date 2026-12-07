@@ -12,6 +12,7 @@ from app.core.exceptions import AuthenticationError
 from app.core.logging import get_logger
 from app.core.security import JWTManager
 from app.core.time_utils import utc_now
+from app.database.redis_client import get_redis
 
 logger = get_logger(__name__)
 router = APIRouter(tags=["WebSocket"])
@@ -21,6 +22,7 @@ PUBLIC_CHANNELS = {
     "market:options",
     "ai:status",
     "system:health",
+    "positions:updates",
 }
 
 
@@ -31,6 +33,14 @@ class ClientSubscription:
     channels: set[str] = field(default_factory=set)
     queue: asyncio.Queue[dict[str, Any]] = field(default_factory=lambda: asyncio.Queue(maxsize=256))
     seq: int = 0
+    option_underlying: str = "NIFTY"
+    option_expiry: str | None = None
+
+
+def _json_safe_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Ensure nested Decimal/datetime/UUID objects are serialized to JSON-safe primitives."""
+    serialized = json.loads(json.dumps(payload, default=str))
+    return serialized if isinstance(serialized, dict) else {"value": serialized}
 
 
 class WebSocketHub:
@@ -50,6 +60,21 @@ class WebSocketHub:
         async with self._lock:
             self._clients.pop(websocket, None)
 
+    def has_subscribers(self, channel: str) -> bool:
+        return any(channel in c.channels for c in self._clients.values())
+
+    def get_subscribed_option_targets(self) -> list[tuple[str, str | None]]:
+        targets: list[tuple[str, str | None]] = []
+        seen: set[tuple[str, str | None]] = set()
+        for c in list(self._clients.values()):
+            if "market:options" not in c.channels:
+                continue
+            key = (c.option_underlying or "NIFTY", c.option_expiry)
+            if key not in seen:
+                seen.add(key)
+                targets.append(key)
+        return targets
+
     @staticmethod
     def is_channel_authorized(user_id: str, channel: str) -> bool:
         if channel in PUBLIC_CHANNELS:
@@ -63,18 +88,22 @@ class WebSocketHub:
     async def broadcast(self, channel: str, event_type: str, payload: dict[str, Any]) -> None:
         async with self._lock:
             clients = list(self._clients.values())
-        for client in clients:
-            if channel not in client.channels:
-                continue
-            if not self.is_channel_authorized(client.user_id, channel):
-                continue
+        targets = [
+            c
+            for c in clients
+            if channel in c.channels and self.is_channel_authorized(c.user_id, channel)
+        ]
+        if not targets:
+            return
+        safe_payload = _json_safe_payload(payload)
+        for client in targets:
             client.seq += 1
             message = {
                 "channel": channel,
                 "event_type": event_type,
                 "seq": client.seq,
                 "ts_utc": utc_now().isoformat(),
-                "payload": payload,
+                "payload": safe_payload,
             }
             if client.queue.full():
                 # Drop oldest message under backpressure so slow consumers don't stall system
@@ -89,6 +118,20 @@ class WebSocketHub:
 
 
 ws_hub = WebSocketHub()
+
+
+async def publish_ws_event(channel: str, event_type: str, payload: dict[str, Any]) -> None:
+    """Broadcast in-process AND publish to Redis ws:broadcast so worker processes reach WS clients."""
+    await ws_hub.broadcast(channel, event_type, payload)
+    redis = await get_redis()
+    if redis is not None:
+        try:
+            await redis.publish(
+                "ws:broadcast",
+                json.dumps({"channel": channel, "event_type": event_type, "payload": payload}, default=str),
+            )
+        except Exception:
+            pass
 
 
 @router.websocket("/ws/v1/stream")
@@ -113,12 +156,20 @@ async def stream_endpoint(websocket: WebSocket) -> None:
     client = await ws_hub.register(user_id, websocket)
 
     async def writer_loop() -> None:
-        try:
-            while True:
+        while True:
+            try:
                 msg = await client.queue.get()
-                await websocket.send_json(msg)
-        except Exception:
-            pass
+            except asyncio.CancelledError:
+                raise
+            try:
+                raw_text = json.dumps(msg, default=str)
+            except (TypeError, ValueError) as exc:
+                logger.warning("ws_frame_serialize_failed", error=str(exc))
+                continue
+            try:
+                await websocket.send_text(raw_text)
+            except Exception:
+                break
 
     writer_task = asyncio.create_task(writer_loop())
     try:
@@ -158,6 +209,20 @@ async def stream_endpoint(websocket: WebSocket) -> None:
                         "event_type": "SUBSCRIBED",
                         "accepted": accepted,
                         "rejected": rejected,
+                    }
+                )
+            elif action == "subscribe_options":
+                underlying = str(msg.get("underlying") or "NIFTY").strip().upper()
+                raw_expiry = msg.get("expiry_date")
+                expiry_str = str(raw_expiry).strip() if raw_expiry else None
+                client.option_underlying = underlying or "NIFTY"
+                client.option_expiry = expiry_str or None
+                client.channels.add("market:options")
+                await websocket.send_json(
+                    {
+                        "event_type": "OPTIONS_SUBSCRIBED",
+                        "underlying": client.option_underlying,
+                        "expiry_date": client.option_expiry,
                     }
                 )
             elif action == "unsubscribe":

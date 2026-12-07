@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Any
 
 
 @dataclass(slots=True)
@@ -136,3 +137,66 @@ def calculate_multi_leg_size(
         capped_by_freeze=capped,
         reason="OK",
     )
+
+
+def calculate_kelly_and_vix_adjusted_lots(
+    *,
+    base_lots: int,
+    win_rate_pct: float | None = None,
+    reward_to_risk: float | None = None,
+    sample_count: int = 0,
+    vix_level: float | None = None,
+    vix_change_pct: float | None = None,
+    capital_inr: Decimal | None = None,
+    per_lot_loss_inr: Decimal | None = None,
+) -> dict[str, Any]:
+    """Scale position size conservatively for VIX spikes and fractional Quarter-Kelly expectancy.
+
+    Strictly returns <= base_lots so RiskProfile & DeterministicRiskEngine limits are never exceeded.
+    """
+    safe_base = max(1, int(base_lots))
+    vix_mult = 1.0
+    notes: list[str] = []
+    if vix_change_pct is not None and vix_change_pct >= 5.0:
+        vix_mult = 0.5
+        notes.append(f"VIX_SPIKE_HALF_SIZE (+{vix_change_pct:.1f}%)")
+    elif vix_level is not None and vix_level >= 19.0:
+        vix_mult = 0.5
+        notes.append(f"HIGH_VIX_HALF_SIZE ({vix_level:.1f})")
+    elif vix_level is not None and vix_level >= 16.5:
+        vix_mult = 0.75
+        notes.append(f"ELEVATED_VIX_REDUCED ({vix_level:.1f})")
+
+    quarter_kelly_pct: float | None = None
+    kelly_capped_lots = safe_base
+    if (
+        sample_count >= 10
+        and win_rate_pct is not None
+        and reward_to_risk is not None
+        and reward_to_risk > 0
+    ):
+        p = max(0.01, min(0.95, win_rate_pct / 100.0))
+        q = 1.0 - p
+        b = reward_to_risk
+        full_kelly = (p * b - q) / b
+        if full_kelly <= 0:
+            kelly_capped_lots = 1
+            quarter_kelly_pct = 0.0
+            notes.append("NEGATIVE_KELLY_FLOOR_1L")
+        else:
+            q_kelly = max(0.0025, min(0.10, full_kelly * 0.25))
+            quarter_kelly_pct = round(q_kelly * 100.0, 2)
+            if capital_inr is not None and per_lot_loss_inr is not None and per_lot_loss_inr > Decimal("0"):
+                kelly_budget = float(capital_inr) * q_kelly
+                k_lots = max(1, math.floor(kelly_budget / float(per_lot_loss_inr)))
+                kelly_capped_lots = min(safe_base, k_lots)
+                if kelly_capped_lots < safe_base:
+                    notes.append(f"QUARTER_KELLY_CAP_{quarter_kelly_pct:.2f}%")
+
+    adjusted = max(1, min(safe_base, math.floor(kelly_capped_lots * vix_mult)))
+    return {
+        "adjusted_lots": adjusted,
+        "vix_multiplier": vix_mult,
+        "quarter_kelly_pct": quarter_kelly_pct,
+        "reason": "; ".join(notes) if notes else "FULL_BASE_LOTS",
+    }

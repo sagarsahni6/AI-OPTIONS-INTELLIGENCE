@@ -16,11 +16,16 @@ from app.core.config import UserRole, get_settings
 from app.core.exceptions import SafetyViolationError
 from app.core.time_utils import IST, utc_now
 from app.database.session import get_db_session
-from app.models.paper import PaperAccount, PaperPosition
+from app.models.paper import PaperAccount
 from app.models.risk import DailyRiskSnapshot, RiskEvent
 from app.models.user import User
 from app.risk.engine import DeterministicRiskEngine, RiskEvaluationInput
-from app.risk.kill_switch import activate_kill_switch, deactivate_kill_switch, get_or_create_risk_profile
+from app.risk.kill_switch import (
+    activate_kill_switch,
+    count_open_baskets,
+    deactivate_kill_switch,
+    get_or_create_risk_profile,
+)
 
 router = APIRouter(prefix="/risk", tags=["Risk"])
 
@@ -29,6 +34,9 @@ class UpdateRiskLimitsRequest(BaseModel):
     capital_inr: Decimal = Field(gt=Decimal("0"))
     risk_per_trade_pct: Decimal = Field(gt=Decimal("0"), le=Decimal("5.00"))
     max_risk_per_trade_pct: Decimal = Field(gt=Decimal("0"), le=Decimal("5.00"))
+    scalping_risk_pct: Decimal | None = Field(default=None, gt=Decimal("0"), le=Decimal("5.00"))
+    intraday_risk_pct: Decimal | None = Field(default=None, gt=Decimal("0"), le=Decimal("5.00"))
+    swing_risk_pct: Decimal | None = Field(default=None, gt=Decimal("0"), le=Decimal("5.00"))
     daily_loss_limit_pct: Decimal = Field(gt=Decimal("0"), le=Decimal("10.00"))
     weekly_loss_limit_pct: Decimal = Field(gt=Decimal("0"), le=Decimal("20.00"))
     max_simultaneous_positions: int = Field(ge=1, le=10)
@@ -65,25 +73,23 @@ async def get_risk_status(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     profile = await get_or_create_risk_profile(db, current_user.id)
+    settings = get_settings()
+    mode_key = "LIVE" if settings.trading_mode.value.startswith("LIVE") else "PAPER"
     today_ist = utc_now().astimezone(IST).date()
     snap = await db.scalar(
         select(DailyRiskSnapshot).where(
             DailyRiskSnapshot.user_id == current_user.id,
             DailyRiskSnapshot.trading_date == today_ist,
+            DailyRiskSnapshot.execution_mode == mode_key,
         )
     )
     paper_acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == current_user.id))
-    open_positions = 0
-    if paper_acc is not None:
-        rows = (
-            await db.scalars(
-                select(PaperPosition).where(
-                    PaperPosition.paper_account_id == paper_acc.id,
-                    PaperPosition.status == "OPEN",
-                )
-            )
-        ).all()
-        open_positions = len(rows)
+    open_positions = await count_open_baskets(
+        db,
+        user_id=current_user.id,
+        execution_mode=mode_key,
+        paper_account_id=paper_acc.id if paper_acc else None,
+    )
 
     await db.commit()
     return {
@@ -102,6 +108,7 @@ async def get_risk_status(
         "weekly_lockout_triggered": snap.weekly_lockout_triggered if snap else False,
         "allow_naked_short": profile.allow_naked_short,
         "allow_averaging_losers": profile.allow_averaging_losers,
+        "execution_mode": mode_key,
     }
 
 
@@ -116,6 +123,9 @@ async def get_risk_limits(
         "capital_inr": str(profile.capital_inr.quantize(Decimal("0.01"))),
         "risk_per_trade_pct": str(profile.risk_per_trade_pct),
         "max_risk_per_trade_pct": str(profile.max_risk_per_trade_pct),
+        "scalping_risk_pct": str(profile.scalping_risk_pct),
+        "intraday_risk_pct": str(profile.intraday_risk_pct),
+        "swing_risk_pct": str(profile.swing_risk_pct),
         "daily_loss_limit_pct": str(profile.daily_loss_limit_pct),
         "weekly_loss_limit_pct": str(profile.weekly_loss_limit_pct),
         "max_simultaneous_positions": profile.max_simultaneous_positions,
@@ -143,9 +153,16 @@ async def update_risk_limits(
         raise SafetyViolationError("risk_per_trade_pct cannot exceed max_risk_per_trade_pct")
 
     profile = await get_or_create_risk_profile(db, current_user.id)
+    old_capital = profile.capital_inr
     profile.capital_inr = payload.capital_inr
     profile.risk_per_trade_pct = payload.risk_per_trade_pct
     profile.max_risk_per_trade_pct = payload.max_risk_per_trade_pct
+    if payload.scalping_risk_pct is not None:
+        profile.scalping_risk_pct = min(payload.scalping_risk_pct, payload.max_risk_per_trade_pct)
+    if payload.intraday_risk_pct is not None:
+        profile.intraday_risk_pct = min(payload.intraday_risk_pct, payload.max_risk_per_trade_pct)
+    if payload.swing_risk_pct is not None:
+        profile.swing_risk_pct = min(payload.swing_risk_pct, payload.max_risk_per_trade_pct)
     profile.daily_loss_limit_pct = payload.daily_loss_limit_pct
     profile.weekly_loss_limit_pct = payload.weekly_loss_limit_pct
     profile.max_simultaneous_positions = payload.max_simultaneous_positions
@@ -154,6 +171,14 @@ async def update_risk_limits(
     profile.max_bid_ask_spread_pct = payload.max_bid_ask_spread_pct
     profile.allow_naked_short = payload.allow_naked_short
     profile.allow_averaging_losers = payload.allow_averaging_losers
+
+    paper_acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == current_user.id))
+    if paper_acc is not None and payload.capital_inr != old_capital:
+        delta = (payload.capital_inr - old_capital).quantize(Decimal("0.01"))
+        paper_acc.initial_capital_inr = payload.capital_inr
+        paper_acc.cash_balance_inr = max(
+            Decimal("0.00"), (paper_acc.cash_balance_inr + delta).quantize(Decimal("0.01"))
+        )
 
     db.add(
         RiskEvent(

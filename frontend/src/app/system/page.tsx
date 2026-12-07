@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import { AppShell } from "@/components/common/AppShell";
+import { NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
 import type { AuditLogEntry, IntegrationHealthItem, ReadinessStatus } from "@/types/trading";
 
@@ -28,17 +29,19 @@ export default function SystemPage() {
   return (
     <AppShell>
       <div className="space-y-4">
-        <div className="border-b border-terminal-border pb-3">
-          <h1 className="text-lg font-semibold text-white">System Monitoring &amp; Audit Trail</h1>
-          <p className="text-xs text-terminal-muted">
-            Readiness probes, broker/AI integration health, and immutable audit logs
-          </p>
-        </div>
+        <PageHeader
+          title="System Monitoring & Audit Trail"
+          subtitle="Readiness probes, broker/AI integration health, and immutable audit logs"
+        />
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <div className="rounded-lg border border-terminal-border bg-terminal-panel p-4 text-xs font-mono space-y-1">
-            <div className="text-terminal-muted">READINESS</div>
-            <div className={`text-base font-semibold ${readiness?.ready ? "text-emerald-300" : "text-amber-300"}`}>
+          <div className="terminal-card p-4 text-xs font-mono space-y-1">
+            <div className="text-[11px] text-terminal-muted">READINESS</div>
+            <div
+              className={`text-base font-semibold ${
+                readiness?.ready ? "text-emerald-700" : "text-amber-700"
+              }`}
+            >
               {readiness?.ready ? "READY" : "CHECKING"}
             </div>
             <div className="text-terminal-muted">
@@ -46,12 +49,9 @@ export default function SystemPage() {
             </div>
           </div>
           {integrations.map((item) => (
-            <div
-              key={item.service_name}
-              className="rounded-lg border border-terminal-border bg-terminal-panel p-4 text-xs font-mono space-y-1"
-            >
-              <div className="text-terminal-muted uppercase">{item.service_name}</div>
-              <div className="text-base font-semibold text-sky-300">{item.status}</div>
+            <div key={item.service_name} className="terminal-card p-4 text-xs font-mono space-y-1">
+              <div className="text-[11px] text-terminal-muted uppercase">{item.service_name}</div>
+              <div className="text-base font-semibold text-sky-700">{item.status}</div>
               <div className="text-terminal-muted truncate">
                 {item.last_error || JSON.stringify(item.details)}
               </div>
@@ -60,39 +60,41 @@ export default function SystemPage() {
         </div>
 
         {authNotice && (
-          <div className="rounded border border-amber-500/40 bg-amber-500/10 text-amber-200 px-3 py-2 text-xs">
-            {authNotice}
-          </div>
+          <NoticeBanner message={authNotice} tone="warning" showSignIn={!getStoredAccessToken()} />
         )}
 
-        <div className="rounded-lg border border-terminal-border bg-terminal-panel overflow-hidden">
-          <div className="px-4 py-2.5 border-b border-terminal-border text-xs font-mono uppercase tracking-wider text-terminal-muted">
+        <div className="terminal-card overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-terminal-border text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted bg-terminal-bg/60">
             Recent Audit Events
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs font-mono">
-              <thead className="bg-terminal-bg/60 text-terminal-muted border-b border-terminal-border">
+              <thead className="terminal-table-head">
                 <tr>
-                  <th className="px-3 py-2">Timestamp (UTC)</th>
-                  <th className="px-3 py-2">Action</th>
-                  <th className="px-3 py-2">Resource</th>
-                  <th className="px-3 py-2">Correlation ID</th>
+                  <th className="px-3 py-2.5">Timestamp (UTC)</th>
+                  <th className="px-3 py-2.5">Action</th>
+                  <th className="px-3 py-2.5">Resource</th>
+                  <th className="px-3 py-2.5">Correlation ID</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-terminal-border/60">
+              <tbody className="divide-y divide-terminal-border">
                 {logs.length === 0 ? (
                   <tr>
-                    <td colSpan={4} className="px-3 py-4 text-center text-terminal-muted">
+                    <td colSpan={4} className="px-3 py-6 text-center text-terminal-muted font-sans">
                       No audit records loaded.
                     </td>
                   </tr>
                 ) : (
                   logs.map((row) => (
-                    <tr key={row.id} className="hover:bg-terminal-surface/50">
-                      <td className="px-3 py-2 whitespace-nowrap">{row.occurred_at}</td>
-                      <td className="px-3 py-2 text-sky-300">{row.action}</td>
-                      <td className="px-3 py-2">{row.resource_type}</td>
-                      <td className="px-3 py-2 text-terminal-muted">{row.correlation_id || "-"}</td>
+                    <tr key={row.id} className="hover:bg-terminal-surface/60 transition-colors">
+                      <td className="px-3 py-2 whitespace-nowrap text-terminal-secondary">
+                        {row.occurred_at}
+                      </td>
+                      <td className="px-3 py-2 text-sky-700 font-semibold">{row.action}</td>
+                      <td className="px-3 py-2 text-terminal-text">{row.resource_type}</td>
+                      <td className="px-3 py-2 text-terminal-muted">
+                        {row.correlation_id || "-"}
+                      </td>
                     </tr>
                   ))
                 )}

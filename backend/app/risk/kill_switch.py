@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import uuid
+from datetime import timedelta
+from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
 from app.brokers.base import BrokerAdapter
-from app.core.time_utils import utc_now
-from app.models.paper import PaperAccount, PaperOrder
-from app.models.risk import KillSwitchEvent, RiskEvent, RiskProfile
-from app.models.trading import BrokerOrder
+from app.core.time_utils import IST, utc_now
+from app.models.paper import PaperAccount, PaperOrder, PaperPosition
+from app.models.risk import DailyRiskSnapshot, KillSwitchEvent, RiskEvent, RiskProfile
+from app.models.trading import BrokerOrder, Position
+from app.notifications.service import NotificationService, NotificationType
 
 
 async def get_or_create_risk_profile(db: AsyncSession, user_id: uuid.UUID) -> RiskProfile:
@@ -147,3 +150,147 @@ async def deactivate_kill_switch(
     )
     await db.commit()
     return {"kill_switch_active": False, "reason": reason}
+
+
+async def count_open_baskets(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    execution_mode: str,
+    paper_account_id: uuid.UUID | None = None,
+) -> int:
+    """Count open logical positions grouping multi-leg baskets as 1 position."""
+    if execution_mode == "PAPER":
+        acc_id = paper_account_id
+        if acc_id is None:
+            acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == user_id))
+            if acc is None:
+                return 0
+            acc_id = acc.id
+        cnt = await db.scalar(
+            select(func.count(func.distinct(func.coalesce(PaperPosition.basket_id, PaperPosition.id)))).where(
+                PaperPosition.paper_account_id == acc_id,
+                PaperPosition.status == "OPEN",
+            )
+        )
+        return int(cnt or 0)
+
+    cnt = await db.scalar(
+        select(func.count(func.distinct(func.coalesce(Position.basket_id, Position.id)))).where(
+            Position.user_id == user_id,
+            Position.status.in_(["OPEN", "EXIT_PENDING"]),
+        )
+    )
+    return int(cnt or 0)
+
+
+async def list_open_symbols(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    execution_mode: str,
+    paper_account_id: uuid.UUID | None = None,
+) -> list[str]:
+    """Return active open symbols for duplicate/averaging risk validation."""
+    if execution_mode == "PAPER":
+        acc_id = paper_account_id
+        if acc_id is None:
+            acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == user_id))
+            if acc is None:
+                return []
+            acc_id = acc.id
+        rows = (
+            await db.scalars(
+                select(PaperPosition.trading_symbol).where(
+                    PaperPosition.paper_account_id == acc_id,
+                    PaperPosition.status == "OPEN",
+                )
+            )
+        ).all()
+        return list(rows)
+
+    rows = (
+        await db.scalars(
+            select(Position.trading_symbol).where(
+                Position.user_id == user_id,
+                Position.status.in_(["OPEN", "EXIT_PENDING"]),
+            )
+        )
+    ).all()
+    return list(rows)
+
+
+async def record_daily_realized_pnl(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    profile: RiskProfile,
+    execution_mode: str,
+    realized_delta: Decimal,
+) -> DailyRiskSnapshot:
+    """Update daily risk snapshot and trigger daily/weekly loss lockouts across PAPER or LIVE."""
+    today_ist = utc_now().astimezone(IST).date()
+    mode_key = "LIVE" if execution_mode.startswith("LIVE") else "PAPER"
+    snap = await db.scalar(
+        select(DailyRiskSnapshot).where(
+            DailyRiskSnapshot.user_id == user_id,
+            DailyRiskSnapshot.trading_date == today_ist,
+            DailyRiskSnapshot.execution_mode == mode_key,
+        )
+    )
+    if snap is None:
+        snap = DailyRiskSnapshot(
+            user_id=user_id,
+            trading_date=today_ist,
+            execution_mode=mode_key,
+            realized_pnl_inr=Decimal("0.00"),
+            unrealized_pnl_inr=Decimal("0.00"),
+            consecutive_losses=0,
+        )
+        db.add(snap)
+
+    snap.realized_pnl_inr = (snap.realized_pnl_inr + realized_delta).quantize(Decimal("0.01"))
+    if realized_delta < Decimal("0.00"):
+        snap.consecutive_losses += 1
+    elif realized_delta > Decimal("0.00"):
+        snap.consecutive_losses = 0
+
+    notifier = NotificationService()
+    daily_limit = (profile.capital_inr * profile.daily_loss_limit_pct / Decimal("100")).quantize(Decimal("0.01"))
+    if snap.realized_pnl_inr <= -daily_limit:
+        snap.daily_lockout_triggered = True
+        await notifier.emit(
+            db,
+            user_id=user_id,
+            event_type=NotificationType.DAILY_RISK_LOCKOUT,
+            severity="CRITICAL",
+            title=f"Daily Loss Limit Reached ({mode_key})",
+            message=f"{mode_key} realized P&L ₹{snap.realized_pnl_inr} breached -₹{daily_limit}.",
+            dedup_key=f"{mode_key.lower()}-daily-lockout-{today_ist.isoformat()}",
+        )
+
+    week_start = today_ist - timedelta(days=6)
+    past_snaps = (
+        await db.scalars(
+            select(DailyRiskSnapshot).where(
+                DailyRiskSnapshot.user_id == user_id,
+                DailyRiskSnapshot.execution_mode == mode_key,
+                DailyRiskSnapshot.trading_date >= week_start,
+                DailyRiskSnapshot.trading_date < today_ist,
+            )
+        )
+    ).all()
+    weekly_pnl = snap.realized_pnl_inr + sum((s.realized_pnl_inr for s in past_snaps), Decimal("0.00"))
+    weekly_limit = (profile.capital_inr * profile.weekly_loss_limit_pct / Decimal("100")).quantize(Decimal("0.01"))
+    if weekly_pnl <= -weekly_limit:
+        snap.weekly_lockout_triggered = True
+        await notifier.emit(
+            db,
+            user_id=user_id,
+            event_type=NotificationType.DAILY_RISK_LOCKOUT,
+            severity="CRITICAL",
+            title=f"Weekly Loss Limit Reached ({mode_key})",
+            message=f"{mode_key} 7-day realized P&L ₹{weekly_pnl} breached -₹{weekly_limit}.",
+            dedup_key=f"{mode_key.lower()}-weekly-lockout-{today_ist.isoformat()}",
+        )
+    return snap

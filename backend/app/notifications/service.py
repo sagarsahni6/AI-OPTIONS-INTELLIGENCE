@@ -8,9 +8,10 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.time_utils import utc_now
 from app.models.system import NotificationEvent
-from app.websocket.hub import ws_hub
+from app.websocket.hub import publish_ws_event
 
 
 class NotificationType(StrEnum):
@@ -46,7 +47,7 @@ class InAppWebSocketChannel(NotificationChannel):
     async def send(self, event: NotificationEvent) -> None:
         if event.user_id is None:
             return
-        await ws_hub.broadcast(
+        await publish_ws_event(
             f"user:{event.user_id}:notifications",
             "NOTIFICATION",
             {
@@ -56,6 +57,7 @@ class InAppWebSocketChannel(NotificationChannel):
                 "title": event.title,
                 "message": event.message,
                 "sent_at": event.sent_at.isoformat(),
+                "payload": event.payload,
             },
         )
 
@@ -64,7 +66,20 @@ class NotificationService:
     """Deduplicated in-app notification manager with pluggable delivery channels."""
 
     def __init__(self, channels: list[NotificationChannel] | None = None) -> None:
-        self.channels = channels or [InAppWebSocketChannel()]
+        if channels is not None:
+            self.channels = channels
+            return
+        resolved: list[NotificationChannel] = [InAppWebSocketChannel()]
+        settings = get_settings()
+        if (
+            settings.telegram_enabled
+            and (settings.telegram_bot_token or "").strip()
+            and (settings.telegram_chat_id or "").strip()
+        ):
+            from app.notifications.telegram import TelegramNotificationChannel
+
+            resolved.append(TelegramNotificationChannel())
+        self.channels = resolved
 
     async def emit(
         self,

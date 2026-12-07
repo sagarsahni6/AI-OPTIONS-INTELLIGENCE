@@ -10,10 +10,12 @@ from app.api.v1 import (
     backtests,
     compliance,
     dashboard,
+    intel,
     journal,
     market,
     notifications,
     paper,
+    portfolio,
     risk,
     signals,
     strategies,
@@ -26,6 +28,7 @@ api_v1_router.include_router(auth.router)
 api_v1_router.include_router(dashboard.router)
 api_v1_router.include_router(market.router)
 api_v1_router.include_router(analytics.router)
+api_v1_router.include_router(intel.router)
 api_v1_router.include_router(ai.router)
 api_v1_router.include_router(strategies.router)
 api_v1_router.include_router(signals.router)
@@ -34,6 +37,7 @@ api_v1_router.include_router(trading.router)
 api_v1_router.include_router(risk.router)
 api_v1_router.include_router(backtests.router)
 api_v1_router.include_router(paper.router)
+api_v1_router.include_router(portfolio.router)
 api_v1_router.include_router(journal.router)
 api_v1_router.include_router(notifications.router)
 api_v1_router.include_router(compliance.router)

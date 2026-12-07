@@ -1,27 +1,226 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import json
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import date
+from typing import Any
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from sqlalchemy import select
 
+from app.analytics.service import AnalyticsService
 from app.api.v1.router import api_v1_router
-from app.core.config import get_settings
+from app.brokers.angel_one.client import AngelOneAdapter
+from app.brokers.factory import get_broker_adapter, prime_broker_credentials_from_db, reset_broker_adapter
+from app.core.config import TradingMode, apply_runtime_overrides, get_settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging, correlation_id_ctx, get_logger, user_id_ctx
 from app.core.security import SlidingWindowRateLimiter
-from app.database.redis_client import close_redis, get_redis
-from app.database.session import get_engine
+from app.database.redis_client import close_redis, get_redis, invalidate_redis
+from app.database.session import get_engine, get_session_factory
+from app.execution.live_monitor import LivePositionMonitor
+from app.market_data.ingestion.service import MarketDataService
+from app.market_data.ingestion.streamer import live_streamer
+from app.market_data.recorder import is_nse_market_hours, record_market_history_snapshot
+from app.models.paper import PaperAccount, PaperPosition
+from app.models.user import SystemSetting, User
 from app.monitoring.metrics import http_request_duration_seconds, http_requests_total
+from app.notifications.scanner import run_trade_suggestion_scan
+from app.paper_trading.auto_trader import manage_open_auto_positions
+from app.paper_trading.engine import PaperTradingEngine
 from app.websocket.hub import router as ws_router
+from app.websocket.hub import ws_hub
 
 logger = get_logger(__name__)
 _fallback_limiter = SlidingWindowRateLimiter(redis_client=None)
+
+
+async def _relay_redis_ws_events() -> None:
+    """Forward market/execution broadcasts published on Redis Pub/Sub to active WebSocket clients."""
+    redis = await get_redis()
+    if redis is None:
+        return
+    pubsub = redis.pubsub()
+    await pubsub.subscribe("ws:broadcast")
+    try:
+        while True:
+            msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+            if msg and isinstance(msg.get("data"), (str, bytes)):
+                try:
+                    data = json.loads(msg["data"])
+                    await ws_hub.broadcast(
+                        str(data["channel"]),
+                        str(data["event_type"]),
+                        dict(data.get("payload") or {}),
+                    )
+                except Exception:
+                    pass
+            await asyncio.sleep(0.05)
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):
+            await pubsub.unsubscribe("ws:broadcast")
+            await pubsub.close()
+        raise
+
+
+async def _inprocess_quotes_loop() -> None:
+    """Broadcast live indices, watchlist equities, and active option chain updates over WebSocket."""
+    session_factory = get_session_factory()
+    loop_count = 0
+    while True:
+        try:
+            loop_count += 1
+            broker = get_broker_adapter()
+            if isinstance(broker, AngelOneAdapter):
+                await live_streamer.ensure_running(broker)
+
+            need_quotes = ws_hub.has_subscribers("market:quotes")
+            need_options = ws_hub.has_subscribers("market:options")
+            # Even with 0 WS subscribers, refresh indices every 2nd tick (4s) to keep live freshness heartbeat warm
+            if need_quotes or need_options or (loop_count % 2 == 0):
+                async with session_factory() as db:
+                    mkt = MarketDataService(broker)
+                    if need_quotes or (loop_count % 2 == 0):
+                        indices = await mkt.get_indices_quotes(db)
+                        if need_quotes:
+                            for q in indices:
+                                await ws_hub.broadcast("market:quotes", "INDEX_QUOTE", q)
+
+                    if need_quotes:
+                        watchlist_items = await mkt.get_watchlist(db)
+                        for item in watchlist_items:
+                            if item.get("instrument_type") != "INDEX":
+                                await ws_hub.broadcast("market:quotes", "QUOTE_UPDATE", item)
+                        # Ensure /market priority stocks (RELIANCE, TCS) emit even if outside top-20 slice
+                        w_syms = {str(w.get("underlying_name", "")).upper() for w in watchlist_items}
+                        for p_sym in ("RELIANCE", "TCS"):
+                            if p_sym not in w_syms:
+                                with contextlib.suppress(Exception):
+                                    pq = await mkt.get_quote_for_symbol(db, p_sym)
+                                    await ws_hub.broadcast("market:quotes", "QUOTE_UPDATE", pq)
+
+                    if need_options and (loop_count % 2 == 0):
+                        analytics = AnalyticsService(broker)
+                        for underlying, exp_str in ws_hub.get_subscribed_option_targets()[:3]:
+                            exp_dt: date | None = None
+                            if exp_str:
+                                with contextlib.suppress(ValueError):
+                                    exp_dt = date.fromisoformat(exp_str)
+                            with contextlib.suppress(Exception):
+                                chain = await analytics.get_enriched_option_chain(
+                                    db, underlying, expiry_date=exp_dt, include_term_structure=False
+                                )
+                                await ws_hub.broadcast("market:options", "OPTION_CHAIN_UPDATE", chain)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("inprocess_quotes_loop_error", error=str(exc))
+        await asyncio.sleep(2.0)
+
+
+async def _inprocess_position_monitor_loop() -> None:
+    """Monitor paper/live SL, target, trailing SL, and emit real-time MTM position updates."""
+    session_factory = get_session_factory()
+    while True:
+        try:
+            settings = get_settings()
+            broker = get_broker_adapter()
+            async with session_factory() as db:
+                paper_closed: list[dict[str, Any]] = []
+                live_closed: list[dict[str, Any]] = []
+                total_live_checked = 0
+                paper_eng = PaperTradingEngine(broker)
+                live_mon = (
+                    LivePositionMonitor(broker)
+                    if settings.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED
+                    else None
+                )
+                user_ids = list((await db.scalars(select(User.id).where(User.is_active.is_(True)))).all())
+                has_positions = False
+                for uid in user_ids:
+                    p_res = await paper_eng.monitor_open_positions(db, user_id=uid)
+                    paper_closed.extend(p_res)
+                    auto_closed = await manage_open_auto_positions(
+                        db, broker=broker, user_id=uid, trigger_source="MONITOR"
+                    )
+                    paper_closed.extend(auto_closed)
+                    if live_mon is not None:
+                        res = await live_mon.monitor_user_positions(db, user_id=uid)
+                        live_closed.extend(list(res.get("exited") or []))
+                        total_live_checked += int(res.get("checked_positions") or 0)
+                    # Check if paper positions exist even when none closed so UI MTM refreshes
+                    acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == uid))
+                    if acc is not None:
+                        open_cnt = await db.scalar(
+                            select(PaperPosition.id).where(
+                                PaperPosition.paper_account_id == acc.id,
+                                PaperPosition.status == "OPEN",
+                            ).limit(1)
+                        )
+                        if open_cnt is not None:
+                            has_positions = True
+                await db.commit()
+                if paper_closed or live_closed or has_positions or total_live_checked > 0:
+                    await ws_hub.broadcast(
+                        "positions:updates",
+                        "POSITIONS_MONITORED",
+                        {
+                            "paper_closed": paper_closed,
+                            "live_closed": live_closed,
+                            "mtm_refresh": True,
+                        },
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("inprocess_monitor_loop_error", error=str(exc))
+        await asyncio.sleep(4.0)
+
+
+async def _inprocess_opportunity_scanner_loop() -> None:
+    """Periodically scan watchlist for trade suggestions and emit real-time notifications."""
+    await asyncio.sleep(15)
+    while True:
+        try:
+            out = await run_trade_suggestion_scan(timeframe="5m", force=False)
+            await ws_hub.broadcast(
+                "ai:status",
+                "SCAN_COMPLETED",
+                {
+                    "scanned_count": len(out.get("scanned_instruments") or []),
+                    "notifications_emitted": int(out.get("notifications_emitted") or 0),
+                },
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("inprocess_scanner_loop_error", error=str(exc))
+        await asyncio.sleep(180)
+
+
+async def _inprocess_history_recorder_loop() -> None:
+    """Capture 5m option-chain contract bars & volatility snapshots during NSE market hours."""
+    await asyncio.sleep(20)
+    session_factory = get_session_factory()
+    while True:
+        try:
+            if is_nse_market_hours():
+                broker = get_broker_adapter()
+                async with session_factory() as db:
+                    await record_market_history_snapshot(db, broker)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("inprocess_history_recorder_error", error=str(exc))
+        await asyncio.sleep(300)
 
 
 @asynccontextmanager
@@ -36,8 +235,54 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         live_execution_enabled=settings.live_execution_enabled,
     )
     get_engine()
-    await get_redis()
+    if settings.environment != "test":
+        with contextlib.suppress(Exception):
+            async with get_session_factory()() as db:
+                await prime_broker_credentials_from_db(db)
+                saved_mode = await db.scalar(
+                    select(SystemSetting).where(SystemSetting.setting_key == "runtime_execution_mode")
+                )
+                if saved_mode and isinstance(saved_mode.setting_value, dict):
+                    mode_val = saved_mode.setting_value
+                    apply_runtime_overrides(
+                        trading_mode=TradingMode(str(mode_val["trading_mode"]))
+                        if mode_val.get("trading_mode")
+                        else None,
+                        broker_adapter=mode_val.get("broker_adapter"),
+                        live_execution_enabled=bool(mode_val.get("live_execution_enabled", False)),
+                    )
+                    reset_broker_adapter()
+                saved_adv = await db.scalar(
+                    select(SystemSetting).where(SystemSetting.setting_key == "advanced_integrations")
+                )
+                if saved_adv and isinstance(saved_adv.setting_value, dict):
+                    adv_val = saved_adv.setting_value
+                    apply_runtime_overrides(
+                        telegram_enabled=adv_val.get("telegram_enabled"),
+                        telegram_chat_id=adv_val.get("telegram_chat_id"),
+                        smart_limit_chase_enabled=adv_val.get("smart_limit_chase_enabled"),
+                        adaptive_learning_enabled=adv_val.get("adaptive_learning_enabled"),
+                    )
+
+    redis = await get_redis()
+    bg_tasks: list[asyncio.Task[None]] = []
+    if settings.environment != "test":
+        active_broker = get_broker_adapter()
+        if isinstance(active_broker, AngelOneAdapter):
+            with contextlib.suppress(Exception):
+                await live_streamer.start(active_broker)
+        if redis is not None:
+            bg_tasks.append(asyncio.create_task(_relay_redis_ws_events()))
+        bg_tasks.append(asyncio.create_task(_inprocess_quotes_loop()))
+        bg_tasks.append(asyncio.create_task(_inprocess_position_monitor_loop()))
+        bg_tasks.append(asyncio.create_task(_inprocess_opportunity_scanner_loop()))
+        bg_tasks.append(asyncio.create_task(_inprocess_history_recorder_loop()))
     yield
+    await live_streamer.stop()
+    for t in bg_tasks:
+        t.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
     await close_redis()
     logger.info("application_stopped")
 
@@ -77,7 +322,11 @@ def create_app() -> FastAPI:
             limit = settings.auth_rate_limit_per_minute if is_sensitive_auth else settings.rate_limit_per_minute
             redis = await get_redis()
             limiter = SlidingWindowRateLimiter(redis_client=redis) if redis else _fallback_limiter
-            allowed = await limiter.is_allowed(f"{client_ip}:{is_sensitive_auth}", limit=limit)
+            try:
+                allowed = await limiter.is_allowed(f"{client_ip}:{is_sensitive_auth}", limit=limit)
+            except Exception:
+                invalidate_redis()
+                allowed = await _fallback_limiter.is_allowed(f"{client_ip}:{is_sensitive_auth}", limit=limit)
             if not allowed:
                 correlation_id_ctx.reset(corr_token)
                 user_id_ctx.reset(user_token)
@@ -95,6 +344,18 @@ def create_app() -> FastAPI:
 
         try:
             response = await call_next(request)
+        except Exception as exc:
+            logger.exception("middleware_unhandled_exception", error_type=type(exc).__name__)
+            response = JSONResponse(
+                status_code=500,
+                content={
+                    "error": {
+                        "code": "INTERNAL_SERVER_ERROR",
+                        "message": "An unexpected internal error occurred.",
+                        "correlation_id": corr_id,
+                    }
+                },
+            )
         finally:
             elapsed = time.perf_counter() - started
             correlation_id_ctx.reset(corr_token)

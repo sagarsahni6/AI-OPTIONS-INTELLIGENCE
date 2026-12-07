@@ -54,3 +54,8 @@ class SafetyViolationError(AppError):
 class BrokerError(AppError):
     def __init__(self, message: str, code: str = "BROKER_ERROR", status_code: int = 502) -> None:
         super().__init__(code=code, message=message, status_code=status_code)
+
+
+class ValidationError(AppError):
+    def __init__(self, message: str, code: str = "VALIDATION_ERROR") -> None:
+        super().__init__(code=code, message=message, status_code=422)

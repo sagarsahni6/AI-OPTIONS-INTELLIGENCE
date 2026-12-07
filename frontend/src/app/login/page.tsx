@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import { useRouter } from "next/navigation";
-import { Lock, ShieldCheck } from "lucide-react";
+import { Eye, EyeOff, Lock, ShieldCheck } from "lucide-react";
 import { ApiError, apiRequest, setStoredTokens } from "@/lib/api";
 import type { TokenResponse, UserProfile } from "@/types/trading";
 
@@ -11,6 +11,7 @@ export default function LoginPage() {
   const [mode, setMode] = useState<"login" | "bootstrap">("login");
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [mfaCode, setMfaCode] = useState("");
   const [email, setEmail] = useState("");
   const [username, setUsername] = useState("");
@@ -74,32 +75,34 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="min-h-screen bg-terminal-bg flex items-center justify-center p-4">
-      <div className="w-full max-w-md rounded-xl border border-terminal-border bg-terminal-panel p-6 shadow-2xl space-y-5">
-        <div className="flex items-center justify-between border-b border-terminal-border pb-4">
+    <div className="min-h-screen bg-terminal-bg bg-[radial-gradient(ellipse_at_top,_rgba(2,132,199,0.08),_transparent_55%)] flex items-center justify-center p-4">
+      <div className="w-full max-w-md rounded-xl border border-terminal-border bg-terminal-panel p-6 shadow-panel-md space-y-5">
+        <div className="flex items-start justify-between gap-3 border-b border-terminal-border pb-4">
           <div>
-            <div className="flex items-center gap-2 text-sm font-semibold text-white">
-              <ShieldCheck className="w-4 h-4 text-emerald-400" />
+            <div className="flex items-center gap-2 text-sm font-bold text-terminal-text tracking-tight">
+              <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
               <span>AI OPTIONS INTELLIGENCE</span>
             </div>
             <p className="text-xs text-terminal-muted mt-1">
               NSE F&amp;O Semi-Automated Trading Terminal
             </p>
           </div>
-          <span className="text-[10px] font-mono px-2 py-0.5 rounded border border-sky-500/40 bg-sky-500/15 text-sky-300">
+          <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded border border-sky-200 bg-sky-50 text-sky-800 shrink-0">
             PAPER DEFAULT
           </span>
         </div>
 
-        <div className="flex gap-1 bg-terminal-bg p-1 rounded border border-terminal-border text-xs">
+        <div className="flex gap-1 bg-terminal-surface p-1 rounded-lg border border-terminal-border text-xs">
           <button
             type="button"
             onClick={() => {
               setMode("login");
               setError(null);
             }}
-            className={`flex-1 py-1.5 rounded font-medium ${
-              mode === "login" ? "bg-terminal-surface text-white" : "text-terminal-muted"
+            className={`flex-1 py-1.5 rounded-md font-semibold transition-colors ${
+              mode === "login"
+                ? "bg-terminal-panel text-terminal-text shadow-panel"
+                : "text-terminal-muted hover:text-terminal-text"
             }`}
           >
             Sign In
@@ -110,8 +113,10 @@ export default function LoginPage() {
               setMode("bootstrap");
               setError(null);
             }}
-            className={`flex-1 py-1.5 rounded font-medium ${
-              mode === "bootstrap" ? "bg-terminal-surface text-white" : "text-terminal-muted"
+            className={`flex-1 py-1.5 rounded-md font-semibold transition-colors ${
+              mode === "bootstrap"
+                ? "bg-terminal-panel text-terminal-text shadow-panel"
+                : "text-terminal-muted hover:text-terminal-text"
             }`}
           >
             First-Time Setup
@@ -119,50 +124,88 @@ export default function LoginPage() {
         </div>
 
         {error && (
-          <div className="text-xs rounded border border-rose-500/40 bg-rose-500/10 text-rose-200 px-3 py-2">
+          <div
+            role="alert"
+            className="text-xs rounded-md border border-rose-200 bg-rose-50 text-rose-800 px-3 py-2 font-medium"
+          >
             {error}
           </div>
         )}
         {info && (
-          <div className="text-xs rounded border border-sky-500/40 bg-sky-500/10 text-sky-200 px-3 py-2">
+          <div
+            role="status"
+            className="text-xs rounded-md border border-sky-200 bg-sky-50 text-sky-900 px-3 py-2 font-medium"
+          >
             {info}
           </div>
         )}
 
         {mode === "login" ? (
-          <form onSubmit={handleLogin} className="space-y-3">
+          <form onSubmit={handleLogin} className="space-y-3.5">
             <div>
-              <label className="block text-xs text-slate-300 mb-1">Username or Email</label>
+              <label
+                htmlFor="login-identifier"
+                className="block text-xs font-medium text-terminal-secondary mb-1"
+              >
+                Username or Email
+              </label>
               <input
+                id="login-identifier"
                 type="text"
                 required
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
-                className="w-full rounded border border-terminal-border bg-terminal-bg px-3 py-2 text-sm text-white focus:outline-none focus:border-sky-500"
+                className="terminal-input w-full py-2 text-sm"
                 placeholder="admin_trader"
               />
             </div>
             <div>
-              <label className="block text-xs text-slate-300 mb-1">Password</label>
-              <input
-                type="password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full rounded border border-terminal-border bg-terminal-bg px-3 py-2 text-sm text-white focus:outline-none focus:border-sky-500"
-                placeholder="••••••••••••"
-              />
+              <label
+                htmlFor="login-password"
+                className="block text-xs font-medium text-terminal-secondary mb-1"
+              >
+                Password
+              </label>
+              <div className="relative">
+                <input
+                  id="login-password"
+                  type={showPassword ? "text" : "password"}
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="terminal-input w-full py-2 pr-9 text-sm"
+                  placeholder="••••••••••••"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  className="absolute inset-y-0 right-0 px-2.5 flex items-center text-terminal-muted hover:text-terminal-text"
+                  aria-label="Toggle password visibility"
+                >
+                  {showPassword ? (
+                    <EyeOff className="w-4 h-4" aria-hidden="true" />
+                  ) : (
+                    <Eye className="w-4 h-4" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
             </div>
             {(needsMfa || mfaCode) && (
               <div>
-                <label className="block text-xs text-slate-300 mb-1">MFA TOTP Code</label>
+                <label
+                  htmlFor="login-mfa"
+                  className="block text-xs font-medium text-terminal-secondary mb-1"
+                >
+                  MFA TOTP Code
+                </label>
                 <input
+                  id="login-mfa"
                   type="text"
                   inputMode="numeric"
                   maxLength={6}
                   value={mfaCode}
                   onChange={(e) => setMfaCode(e.target.value)}
-                  className="w-full rounded border border-terminal-border bg-terminal-bg px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-sky-500"
+                  className="terminal-input w-full py-2 text-sm font-mono"
                   placeholder="123456"
                 />
               </div>
@@ -170,63 +213,101 @@ export default function LoginPage() {
             <button
               type="submit"
               disabled={submitting}
-              className="w-full flex items-center justify-center gap-2 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white text-sm font-medium py-2 transition-colors"
+              className="w-full flex items-center justify-center gap-2 rounded-md bg-sky-700 hover:bg-sky-800 disabled:opacity-60 text-white text-sm font-semibold py-2.5 transition-colors shadow-panel"
             >
-              <Lock className="w-4 h-4" />
+              <Lock className="w-4 h-4" aria-hidden="true" />
               <span>{submitting ? "Authenticating..." : "Sign In to Terminal"}</span>
             </button>
           </form>
         ) : (
           <form onSubmit={handleBootstrap} className="space-y-3">
             <div>
-              <label className="block text-xs text-slate-300 mb-1">Email</label>
+              <label
+                htmlFor="setup-email"
+                className="block text-xs font-medium text-terminal-secondary mb-1"
+              >
+                Email
+              </label>
               <input
+                id="setup-email"
                 type="email"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                className="w-full rounded border border-terminal-border bg-terminal-bg px-3 py-2 text-sm text-white focus:outline-none focus:border-sky-500"
+                className="terminal-input w-full py-2 text-sm"
                 placeholder="trader@example.com"
               />
             </div>
             <div>
-              <label className="block text-xs text-slate-300 mb-1">Username</label>
+              <label
+                htmlFor="setup-username"
+                className="block text-xs font-medium text-terminal-secondary mb-1"
+              >
+                Username
+              </label>
               <input
+                id="setup-username"
                 type="text"
                 required
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                className="w-full rounded border border-terminal-border bg-terminal-bg px-3 py-2 text-sm text-white focus:outline-none focus:border-sky-500"
+                className="terminal-input w-full py-2 text-sm"
                 placeholder="primary_trader"
               />
             </div>
             <div>
-              <label className="block text-xs text-slate-300 mb-1">Full Name</label>
+              <label
+                htmlFor="setup-fullname"
+                className="block text-xs font-medium text-terminal-secondary mb-1"
+              >
+                Full Name
+              </label>
               <input
+                id="setup-fullname"
                 type="text"
                 required
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
-                className="w-full rounded border border-terminal-border bg-terminal-bg px-3 py-2 text-sm text-white focus:outline-none focus:border-sky-500"
+                className="terminal-input w-full py-2 text-sm"
                 placeholder="Primary Trader"
               />
             </div>
             <div>
-              <label className="block text-xs text-slate-300 mb-1">Password (min 12 chars)</label>
-              <input
-                type="password"
-                required
-                minLength={12}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full rounded border border-terminal-border bg-terminal-bg px-3 py-2 text-sm text-white focus:outline-none focus:border-sky-500"
-                placeholder="Minimum 12 characters"
-              />
+              <label
+                htmlFor="setup-password"
+                className="block text-xs font-medium text-terminal-secondary mb-1"
+              >
+                Password (min 12 chars)
+              </label>
+              <div className="relative">
+                <input
+                  id="setup-password"
+                  type={showPassword ? "text" : "password"}
+                  required
+                  minLength={12}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="terminal-input w-full py-2 pr-9 text-sm"
+                  placeholder="Minimum 12 characters"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  className="absolute inset-y-0 right-0 px-2.5 flex items-center text-terminal-muted hover:text-terminal-text"
+                  aria-label="Toggle password visibility"
+                >
+                  {showPassword ? (
+                    <EyeOff className="w-4 h-4" aria-hidden="true" />
+                  ) : (
+                    <Eye className="w-4 h-4" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
             </div>
             <button
               type="submit"
               disabled={submitting}
-              className="w-full rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-sm font-medium py-2 transition-colors"
+              className="w-full rounded-md bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-sm font-semibold py-2.5 transition-colors shadow-panel"
             >
               {submitting ? "Initializing..." : "Initialize Primary Admin"}
             </button>

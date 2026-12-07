@@ -230,6 +230,130 @@ async def test_expired_and_tampered_proposal_and_duplicate_idempotency(db_sessio
         )
         rec = await reconcile_orders_and_trades(db_session, broker=uncertain_broker, user_id=user.id)
         assert rec["checked"] == 1
+
+        # Emergency live position exit actually submits a closing broker order and logs PositionEvent
+        from app.api.v1.trading import exit_live_position
+        from app.models.trading import Position, PositionEvent
+
+        open_pos = Position(
+            user_id=user.id,
+            proposal_id=valid_prop.id,
+            trading_symbol=ce["trading_symbol"],
+            symbol_token=ce["token"] if "token" in ce else "50001",
+            side="BUY",
+            quantity=75,
+            average_entry_price=ltp,
+            current_price=ltp,
+            stop_loss_price=ltp - Decimal("2.50"),
+            target_price=ltp + Decimal("5.00"),
+            status="OPEN",
+        )
+        db_session.add(open_pos)
+        await db_session.commit()
+
+        from app.brokers import factory as broker_factory_mod
+
+        orig_get_broker = broker_factory_mod.get_broker_adapter
+        import app.api.v1.trading as trading_api_mod
+
+        trading_api_mod.get_broker_adapter = lambda: MockBrokerAdapter()  # type: ignore[assignment]
+        try:
+            exit_res = await exit_live_position(open_pos.id, user, db_session)
+            assert exit_res["status"] == "EXIT_PENDING"
+            assert exit_res["broker_accepted"] is True
+            assert exit_res["broker_order_id"] is not None
+            ev = await db_session.scalar(select(PositionEvent).where(PositionEvent.position_id == open_pos.id))
+            assert ev is not None and ev.event_type == "EXIT_ORDER_SUBMITTED"
+        finally:
+            trading_api_mod.get_broker_adapter = orig_get_broker
     finally:
         le_mod.get_settings = orig_get_settings
         comp_mod.get_settings = orig_get_settings
+
+
+async def test_live_mode_proposal_uses_confirmed_margin_and_compliance_gate(db_session) -> None:
+    from app.core import config as cfg_mod
+    from app.core.security import hash_password
+    from app.execution import approval_service as app_svc_mod
+    from app.models.user import User
+    from app.risk.kill_switch import activate_kill_switch, deactivate_kill_switch
+
+    user = User(
+        email="liveprop@aioptions.in",
+        username="live_prop_user",
+        full_name="Live Prop User",
+        password_hash=hash_password("StrongPass#2026"),
+        role="ADMIN",
+    )
+    db_session.add(user)
+    await db_session.commit()
+
+    broker = MockBrokerAdapter()
+
+    async def _confirmed_margin(legs):
+        m = await MockBrokerAdapter.get_margin(broker, legs)
+        m.is_estimated = False
+        return m
+
+    broker.get_margin = _confirmed_margin  # type: ignore[method-assign]
+    svc = ProposalApprovalService(broker)
+    await svc.market_svc.sync_instruments(db_session)
+    chain = await svc.market_svc.get_option_chain_raw(db_session, "NIFTY")
+    atm = min(chain["strikes"], key=lambda s: abs(Decimal(str(s["strike_price"])) - Decimal(str(chain["atm_strike"]))))
+    ce = atm["CE"]
+    ltp = Decimal(str(ce["ltp"]))
+
+    live_settings = Settings(
+        environment="test",
+        trading_mode=TradingMode.LIVE_APPROVAL_REQUIRED,
+        live_execution_enabled=True,
+        broker_adapter="angel_one",
+        angel_static_ip="203.0.113.10",
+    )
+    orig_get_settings = cfg_mod.get_settings
+    app_svc_mod.get_settings = lambda: live_settings  # type: ignore[assignment]
+    try:
+        # 1. With unverified compliance, R15 blocks while R09 passes (confirmed margin fetched)
+        with pytest.raises(SafetyViolationError) as exc_unverified:
+            await svc.create_proposal(
+                db_session,
+                user_id=user.id,
+                trading_symbol=ce["trading_symbol"],
+                stop_loss_price=ltp - Decimal("2.50"),
+                target_price=ltp + Decimal("5.00"),
+            )
+        assert "R15_BROKER_KILL_SWITCH_COMPLIANCE" in str(exc_unverified.value)
+        assert "R09_MARGIN_CHECK" not in str(exc_unverified.value)
+
+        # 2. Attest compliance, then activate kill switch -> fails specifically on R15 with Kill Switch hint
+        for code, _ in REQUIRED_COMPLIANCE_CHECKS:
+            await attest_compliance_check(
+                db_session, user_id=user.id, check_code=code, is_satisfied=True, evidence_note="Verified"
+            )
+        await activate_kill_switch(db_session, user_id=user.id, trigger_source="MANUAL", reason="Safety test")
+        with pytest.raises(SafetyViolationError) as exc_ks:
+            await svc.create_proposal(
+                db_session,
+                user_id=user.id,
+                trading_symbol=ce["trading_symbol"],
+                stop_loss_price=ltp - Decimal("2.50"),
+                target_price=ltp + Decimal("5.00"),
+            )
+        assert "R15_BROKER_KILL_SWITCH_COMPLIANCE" in str(exc_ks.value)
+        assert "Kill switch is ACTIVE" in str(exc_ks.value)
+        assert "R09_MARGIN_CHECK" not in str(exc_ks.value)
+
+        # 3. Deactivate kill switch -> single-leg LIVE proposal succeeds cleanly with confirmed margin
+        await deactivate_kill_switch(db_session, user_id=user.id, reason="Safety check done")
+        prop = await svc.create_proposal(
+            db_session,
+            user_id=user.id,
+            trading_symbol=ce["trading_symbol"],
+            stop_loss_price=ltp - Decimal("2.50"),
+            target_price=ltp + Decimal("5.00"),
+        )
+        assert prop.execution_mode == TradingMode.LIVE_APPROVAL_REQUIRED.value
+        assert prop.margin_is_estimated is False
+        assert prop.estimated_margin_inr > Decimal("0")
+    finally:
+        app_svc_mod.get_settings = orig_get_settings
