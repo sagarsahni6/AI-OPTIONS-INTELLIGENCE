@@ -230,7 +230,7 @@ async def test_budget_calibrated_wings_and_new_strategy_catalog(db_session) -> N
 
 def test_orchestrator_consensus_counts_market_regime_and_excludes_vetoed() -> None:
     strat_agent = AGENT_BY_KEY["strategy"]
-    assert strat_agent.prompt_version == "v2.0.0"
+    assert strat_agent.prompt_version == "v2.1.0"
     assert "50,000" not in strat_agent.system_prompt
     assert "account_context" in strat_agent.system_prompt
 

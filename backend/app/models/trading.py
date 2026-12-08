@@ -171,6 +171,7 @@ class Position(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
     average_entry_price: Mapped[Decimal] = mapped_column(PriceNumeric, nullable=False)
     current_price: Mapped[Decimal] = mapped_column(PriceNumeric, nullable=False)
+    initial_stop_loss_price: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
     stop_loss_price: Mapped[Decimal] = mapped_column(PriceNumeric, nullable=False)
     target_price: Mapped[Decimal] = mapped_column(PriceNumeric, nullable=False)
     highest_favorable_price: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
@@ -179,6 +180,7 @@ class Position(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     realized_pnl_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
     unrealized_pnl_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="OPEN")
+    exit_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
     opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

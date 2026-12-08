@@ -29,6 +29,10 @@ from app.risk.kill_switch import count_open_baskets, get_or_create_risk_profile,
 from app.strategies.registry import sync_strategy_catalog
 
 
+def _round_to_tick(price: Decimal, tick: Decimal = Decimal("0.05")) -> Decimal:
+    return ((price / tick).quantize(Decimal("1")) * tick).quantize(Decimal("0.01"))
+
+
 def compute_proposal_binding_hash(
     *,
     proposal_id: uuid.UUID,
@@ -204,17 +208,17 @@ class ProposalApprovalService:
                 (Decimal(leg["price"]) * (1 if leg["side"] == "BUY" else -1) for leg in resolved_legs),
                 Decimal("0.00"),
             )
-            net_entry = max(Decimal("0.05"), abs(signed_net).quantize(Decimal("0.05")))
+            net_entry = max(Decimal("0.05"), _round_to_tick(abs(signed_net)))
             entry_px = net_entry
             if stop_loss_price is None:
                 if signed_net < Decimal("0"):
-                    sl_px = (net_entry * Decimal("1.80")).quantize(Decimal("0.05"))
+                    sl_px = _round_to_tick(net_entry * Decimal("1.80"))
                     tgt_px = target_price or max(
-                        Decimal("0.05"), (net_entry * Decimal("0.30")).quantize(Decimal("0.05"))
+                        Decimal("0.05"), _round_to_tick(net_entry * Decimal("0.30"))
                     )
                 else:
-                    sl_px = max(Decimal("0.05"), (net_entry * Decimal("0.50")).quantize(Decimal("0.05")))
-                    tgt_px = target_price or (net_entry * Decimal("2.00")).quantize(Decimal("0.05"))
+                    sl_px = max(Decimal("0.05"), _round_to_tick(net_entry * Decimal("0.50")))
+                    tgt_px = target_price or _round_to_tick(net_entry * Decimal("2.00"))
         else:
             margin_per_lot = (entry_px * Decimal(inst.lot_size)).quantize(Decimal("0.01"))
             margin_is_est = True

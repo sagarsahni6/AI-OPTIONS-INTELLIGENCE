@@ -122,6 +122,8 @@ def enrich_option_chain(
     atm_ivs: list[Decimal] = []
     highest_call_oi: tuple[int, str | None] = (-1, None)
     highest_put_oi: tuple[int, str | None] = (-1, None)
+    call_oi_ranked: list[tuple[int, str]] = []
+    put_oi_ranked: list[tuple[int, str]] = []
     call_25d_candidates: list[tuple[float, Decimal]] = []
     put_25d_candidates: list[tuple[float, Decimal]] = []
     total_net_gex = Decimal("0.00")
@@ -130,6 +132,12 @@ def enrich_option_chain(
     enriched_strikes: list[dict[str, Any]] = []
     net_call_oi_chg = 0
     net_put_oi_chg = 0
+    weighted_put_writing_flow = 0.0
+    weighted_call_writing_flow = 0.0
+    weighted_call_buying_flow = 0.0
+    weighted_put_buying_flow = 0.0
+    fallback_iv_count = 0
+    total_iv_attempts = 0
     call_delta_flow = Decimal("0.00")
     put_delta_flow = Decimal("0.00")
     buildup_counts: dict[str, dict[str, int]] = {"CE": {}, "PE": {}}
@@ -173,6 +181,10 @@ def enrich_option_chain(
             )
             combined_warnings = list(dict.fromkeys([*(leg.get("warnings") or []), *liq_warnings]))
 
+            if greeks.iv_status != "VALID":
+                fallback_iv_count += 1
+            total_iv_attempts += 1
+
             if is_atm and greeks.implied_volatility is not None:
                 atm_ivs.append(greeks.implied_volatility)
             if greeks.implied_volatility is not None:
@@ -188,6 +200,16 @@ def enrich_option_chain(
                 highest_call_oi = (oi, str(strike))
             if opt_type == "PE" and oi > highest_put_oi[0]:
                 highest_put_oi = (oi, str(strike))
+            if opt_type == "CE":
+                if oi > highest_call_oi[0]:
+                    highest_call_oi = (oi, str(strike))
+                if oi > 0:
+                    call_oi_ranked.append((oi, str(strike)))
+            if opt_type == "PE":
+                if oi > highest_put_oi[0]:
+                    highest_put_oi = (oi, str(strike))
+                if oi > 0:
+                    put_oi_ranked.append((oi, str(strike)))
 
             # Dealer Gamma Exposure (GEX): positive for long dealer calls, negative for puts
             gex_val = (greeks.gamma * Decimal(oi) * Decimal(lot_sz) * spot * spot * Decimal("0.01")).quantize(
@@ -203,12 +225,22 @@ def enrich_option_chain(
             oi_buildup = _classify_oi_buildup(ltp=ltp, prev_close=prev_close, oi_change=oi_change)
             buildup_counts[opt_type][oi_buildup] = buildup_counts[opt_type].get(oi_buildup, 0) + 1
             if oi_change is not None:
+                abs_d = abs(float(greeks.delta))
+                flow_mag = abs(int(oi_change)) * (0.5 + abs_d) if abs_d >= 0.08 else 0.0
                 if opt_type == "CE":
                     net_call_oi_chg += int(oi_change)
                     call_delta_flow += greeks.delta * Decimal(int(oi_change))
+                    if oi_buildup == "SHORT_BUILDUP":
+                        weighted_call_writing_flow += flow_mag
+                    elif oi_buildup == "LONG_BUILDUP":
+                        weighted_call_buying_flow += flow_mag
                 else:
                     net_put_oi_chg += int(oi_change)
                     put_delta_flow += greeks.delta * Decimal(int(oi_change))
+                    if oi_buildup == "SHORT_BUILDUP":
+                        weighted_put_writing_flow += flow_mag
+                    elif oi_buildup == "LONG_BUILDUP":
+                        weighted_put_buying_flow += flow_mag
 
             new_row[opt_type] = {
                 **leg,
@@ -269,11 +301,21 @@ def enrich_option_chain(
 
     provenance = "STALE" if (raw_chain["provenance"] == "STALE" or any_atm_stale) else raw_chain["provenance"]
 
-    if net_put_oi_chg > net_call_oi_chg and buildup_counts["PE"].get("SHORT_BUILDUP", 0) >= buildup_counts["CE"].get(
+    if weighted_put_writing_flow > weighted_call_writing_flow * 1.15 and net_put_oi_chg > 0:
+        dominant_pos = "PUT_WRITING_SUPPORT"
+    elif weighted_call_writing_flow > weighted_put_writing_flow * 1.15 and net_call_oi_chg > 0:
+        dominant_pos = "CALL_WRITING_RESISTANCE"
+    elif weighted_call_buying_flow > weighted_put_buying_flow * 1.15:
+        dominant_pos = "LONG_CALL_ACCUMULATION"
+    elif weighted_put_buying_flow > weighted_call_buying_flow * 1.15:
+        dominant_pos = "LONG_PUT_HEDGING"
+    elif net_put_oi_chg > net_call_oi_chg and buildup_counts["PE"].get("SHORT_BUILDUP", 0) > buildup_counts["CE"].get(
         "SHORT_BUILDUP", 0
     ):
         dominant_pos = "PUT_WRITING_SUPPORT"
-    elif net_call_oi_chg > net_put_oi_chg and buildup_counts["CE"].get("SHORT_BUILDUP", 0) > 0:
+    elif net_call_oi_chg > net_put_oi_chg and buildup_counts["CE"].get("SHORT_BUILDUP", 0) > buildup_counts["PE"].get(
+        "SHORT_BUILDUP", 0
+    ):
         dominant_pos = "CALL_WRITING_RESISTANCE"
     elif buildup_counts["CE"].get("LONG_BUILDUP", 0) > buildup_counts["PE"].get("LONG_BUILDUP", 0):
         dominant_pos = "LONG_CALL_ACCUMULATION"
@@ -281,6 +323,12 @@ def enrich_option_chain(
         dominant_pos = "LONG_PUT_HEDGING"
     else:
         dominant_pos = "BALANCED"
+
+    fallback_iv_ratio = round(fallback_iv_count / max(1, total_iv_attempts), 4)
+    call_oi_ranked.sort(key=lambda x: x[0], reverse=True)
+    put_oi_ranked.sort(key=lambda x: x[0], reverse=True)
+    oi_resistance_walls = [k for _, k in call_oi_ranked[:3]]
+    oi_support_walls = [k for _, k in put_oi_ranked[:3]]
 
     return {
         "underlying_name": raw_chain["underlying_name"],
@@ -302,6 +350,9 @@ def enrich_option_chain(
         "max_pain_strike": str(max_pain) if max_pain is not None else None,
         "oi_resistance_strike": highest_call_oi[1],
         "oi_support_strike": highest_put_oi[1],
+        "oi_resistance_walls": oi_resistance_walls,
+        "oi_support_walls": oi_support_walls,
+        "fallback_iv_ratio": fallback_iv_ratio,
         "greeks_flow": {
             "net_call_oi_change": net_call_oi_chg,
             "net_put_oi_change": net_put_oi_chg,

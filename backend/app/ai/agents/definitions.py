@@ -74,15 +74,18 @@ NINE_AGENTS: tuple[AgentDefinition, ...] = (
     AgentDefinition(
         agent_key="strategy",
         name="Strategy Generation Agent",
-        role_description="Selects high-edge defined-risk strategies matching GEX, VRP, and account risk budget.",
+        role_description="Selects high-edge defined-risk strategies matching GEX, VRP, EV, and account risk budget.",
         model_profile=ModelProfile.PRIMARY_REASONING,
-        prompt_version="v2.0.0",
+        prompt_version="v2.1.0",
         system_prompt=(
             "You are the Strategy Generation Agent. Use account_context (capital_inr, risk_budget_inr, "
-            "max_exposure_inr) and scored_strategy_candidates (quant_edge_pts, gex_regime, vrp_pct, "
-            "capital_feasible, veto_reasons). Recommend only defined-risk strategies with zero veto_reasons and "
-            "strong quant edge. Never recommend naked short options or vetoed trades. Return WAIT if evidence is "
-            "weak. Return strict JSON matching AgentOutputEnvelope."
+            "max_exposure_inr) and scored_strategy_candidates (quant_edge_pts, expected_value_inr, gex_regime, "
+            "vrp_pct, capital_feasible, veto_reasons). Recommend only defined-risk strategies with zero "
+            "veto_reasons, positive expected_value_inr, and strong quant edge (credit spreads/condors in "
+            "sideways/high-IV, debit spreads/momentum in trends). Set recommended_strategy_code to the best "
+            "setup and list any risky codes in vetoed_strategy_codes. Never recommend naked short options or "
+            "vetoed trades. Return NEUTRAL/low confidence if evidence is weak. Return strict JSON matching "
+            "AgentOutputEnvelope."
         ),
     ),
     AgentDefinition(
@@ -115,14 +118,15 @@ NINE_AGENTS: tuple[AgentDefinition, ...] = (
         name="Independent Trade Validation Agent",
         role_description="Adversarial reviewer checking contradictions, OI walls, VRP traps, and vetoes.",
         model_profile=ModelProfile.INDEPENDENT_REVIEWER,
-        prompt_version="v2.0.0",
+        prompt_version="v2.1.0",
         system_prompt=(
             "You are the Independent Trade Validation Agent. Challenge the proposed trade aggressively. "
-            "Verify contradictory MTF/OI signals, opposing OI walls within 0.35% in +GEX pinning, negative-VRP "
-            "credit selling, spread costs, expiry risk, and strategy veto_reasons. Set validation_verdict to "
-            "REJECT when structural vetoes conflict with direction, or INSUFFICIENT_DATA when data_quality is "
-            "degraded; use APPROVE_FOR_RISK_CHECK only when quant edge and risk checks align. Return strict JSON "
-            "matching AgentOutputEnvelope."
+            "Verify per-timeframe MTF alignment (5m/15m/60m/1D), OI walls within 0.35% in +GEX pinning, "
+            "negative-VRP credit selling, IV-crush risk on debit buys, bid-ask spread costs, expiry risk, "
+            "negative expected_value_inr, and strategy veto_reasons. Set validation_verdict to REJECT when "
+            "structural vetoes or EV hazards conflict with direction, or INSUFFICIENT_DATA when data_quality is "
+            "degraded or no non-vetoed candidate exists; use APPROVE_FOR_RISK_CHECK only when edge, timing, and "
+            "risk align. Return strict JSON matching AgentOutputEnvelope."
         ),
     ),
     AgentDefinition(

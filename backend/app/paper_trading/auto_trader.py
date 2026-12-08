@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import datetime, time, timedelta
 from decimal import Decimal
@@ -8,6 +9,7 @@ from typing import Any
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.learning import compute_learning_scoreboard
 from app.audit.service import record_audit_log
 from app.brokers.base import BrokerAdapter
 from app.core.config import TradingMode, get_settings
@@ -25,11 +27,39 @@ from app.models.user import User, UserSetting
 from app.notifications.service import NotificationService, NotificationType
 from app.paper_trading.engine import PaperTradingEngine
 from app.risk.kill_switch import count_open_baskets, get_or_create_risk_profile
-from app.risk.portfolio_guard import evaluate_portfolio_entry_guard, get_correlation_matrix_safe
+from app.risk.portfolio_guard import (
+    evaluate_portfolio_entry_guard,
+    get_correlation_matrix_safe,
+    infer_position_direction,
+)
 from app.risk.sizing import calculate_kelly_and_vix_adjusted_lots
+from app.strategies.registry import STRATEGY_BY_CODE
 from app.websocket.hub import ws_hub
 
 logger = get_logger(__name__)
+
+_USER_AUTO_LOCKS: dict[uuid.UUID, asyncio.Lock] = {}
+
+
+def _get_user_auto_lock(user_id: uuid.UUID) -> asyncio.Lock:
+    lock = _USER_AUTO_LOCKS.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _USER_AUTO_LOCKS[user_id] = lock
+    return lock
+
+
+CREDIT_STRATEGY_CODES = {
+    "OI_WALL_CREDIT_SPREAD",
+    "BULL_PUT_SPREAD",
+    "BEAR_CALL_SPREAD",
+    "IRON_CONDOR",
+    "IRON_BUTTERFLY",
+    "SWING_THETA_CONDOR",
+    "MAX_PAIN_IRON_FLY",
+    "EXPIRY_ZERO_DTE_DECAY",
+    "DEFINED_RISK_STRANGLE",
+}
 
 AUTO_TRADE_CONFIG_KEY = "paper_auto_trade_config"
 AUTO_TRADE_STATE_KEY = "paper_auto_trade_state"
@@ -54,10 +84,12 @@ DEFAULT_AUTO_TRADE_CONFIG: dict[str, Any] = {
     "max_trades_per_scan": 2,
     "require_ai_alignment": True,
     "min_reward_to_risk": 1.2,
+    "min_credit_reward_to_risk": 0.30,
+    "require_ev_positive": True,
     "min_liquidity_score": 25.0,
     "lot_sizing_mode": "CONFIDENCE_SCALED",
     "max_lots_per_trade": 2,
-    "max_daily_auto_trades": 8,
+    "max_daily_auto_trades": 4,
     "cooldown_minutes": 15,
     "drawdown_pause_pct": 60.0,
     "trailing_sl_pct": 15.0,
@@ -66,7 +98,7 @@ DEFAULT_AUTO_TRADE_CONFIG: dict[str, Any] = {
     "avoid_opening_closing_window": True,
     "partial_scale_out_enabled": True,
     "auto_roll_untested_wings": False,
-    "avoid_midday_chop_ist": False,
+    "avoid_midday_chop_ist": True,
     "max_correlated_positions": 1,
     "enable_vix_kelly_sizing": True,
     "scan_watchlist": list(DEFAULT_AUTO_WATCHLIST),
@@ -117,6 +149,7 @@ def _normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         "auto_roll_untested_wings",
         "avoid_midday_chop_ist",
         "enable_vix_kelly_sizing",
+        "require_ev_positive",
     ):
         if bool_key in raw:
             data[bool_key] = bool(raw[bool_key])
@@ -129,6 +162,8 @@ def _normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         data["max_trades_per_scan"] = _clamp_int(raw["max_trades_per_scan"], 2, 1, 5)
     if "min_reward_to_risk" in raw:
         data["min_reward_to_risk"] = _clamp_float(raw["min_reward_to_risk"], 1.2, 0.5, 5.0)
+    if "min_credit_reward_to_risk" in raw:
+        data["min_credit_reward_to_risk"] = _clamp_float(raw["min_credit_reward_to_risk"], 0.30, 0.15, 2.0)
     if "min_liquidity_score" in raw:
         data["min_liquidity_score"] = _clamp_float(raw["min_liquidity_score"], 25.0, 0.0, 95.0)
     if raw.get("lot_sizing_mode") in {"FIXED_1_LOT", "RISK_BUDGET", "CONFIDENCE_SCALED"}:
@@ -136,7 +171,7 @@ def _normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     if "max_lots_per_trade" in raw:
         data["max_lots_per_trade"] = _clamp_int(raw["max_lots_per_trade"], 2, 1, 10)
     if "max_daily_auto_trades" in raw:
-        data["max_daily_auto_trades"] = _clamp_int(raw["max_daily_auto_trades"], 8, 1, 30)
+        data["max_daily_auto_trades"] = _clamp_int(raw["max_daily_auto_trades"], 4, 1, 30)
     if "max_correlated_positions" in raw:
         data["max_correlated_positions"] = _clamp_int(raw["max_correlated_positions"], 1, 1, 5)
     if "cooldown_minutes" in raw:
@@ -282,12 +317,17 @@ async def _load_recent_ai_map(
         sym = str(analysis.get("instrument") or "").upper()
         if not sym:
             continue
+        risk_flags = [str(f).upper() for f in (analysis.get("risk_flags") or [])]
+        verdict = str(item.get("validation_verdict") or "").upper()
+        is_degraded = "NIM_OFFLINE_DEGRADED" in risk_flags
         ai_map[sym] = {
             "decision": str(analysis.get("decision") or "WAIT").upper(),
             "bias": str(analysis.get("bias") or "NEUTRAL").upper(),
             "confidence": float(analysis.get("confidence") or 0.0),
             "market_regime": str(analysis.get("market_regime") or "UNKNOWN").upper(),
             "data_quality": str(analysis.get("data_quality") or "VALID").upper(),
+            "validation_verdict": verdict or None,
+            "is_degraded": is_degraded,
             "strategy_candidates": list(analysis.get("strategy_candidates") or []),
             "opportunity": dict(item.get("opportunity") or {}),
             "from_live_scan": True,
@@ -307,12 +347,15 @@ async def _load_recent_ai_map(
         if not sym or sym in ai_map:
             continue
         payload = row.structured_payload or {}
+        risk_flags = [str(f).upper() for f in (payload.get("risk_flags") or [])]
         ai_map[sym] = {
             "decision": str(row.decision or "WAIT").upper(),
             "bias": str(row.bias or "NEUTRAL").upper(),
             "confidence": float(row.confidence or 0),
             "market_regime": str(row.market_regime or "UNKNOWN").upper(),
             "data_quality": str(row.data_quality or "VALID").upper(),
+            "validation_verdict": None,
+            "is_degraded": "NIM_OFFLINE_DEGRADED" in risk_flags,
             "strategy_candidates": list(payload.get("strategy_candidates") or []),
             "opportunity": {},
             "from_live_scan": False,
@@ -394,8 +437,6 @@ async def manage_open_auto_positions(
     config = await get_auto_trade_config(db, uid)
     if not config.get("enabled"):
         return []
-    if not config.get("auto_exit_on_time_stop") and not config.get("auto_exit_on_ai_reversal"):
-        return []
 
     settings = get_settings()
     if settings.trading_mode != TradingMode.PAPER or settings.live_execution_enabled:
@@ -472,36 +513,43 @@ async def manage_open_auto_positions(
                 ai_dec = ai_ctx["decision"]
                 ai_conf = float(ai_ctx["confidence"])
                 ai_bias = ai_ctx["bias"]
-                if ai_dec == "REJECT" and ai_conf >= 70.0:
+                if ai_dec == "REJECT" and ai_conf >= 70.0 and age_minutes >= 5.0:
                     exit_reason = "AI_REVERSAL_EXIT"
                     action_status = "AI_REVERSAL_EXIT"
                     detail_msg = f"AI independent validation switched to REJECT ({ai_conf:.0f}% conf)"
                 elif (
-                    pos_bias is not None
+                    age_minutes >= 15.0
+                    and pos_bias is not None
                     and ai_dec == "CANDIDATE"
-                    and ai_conf >= 72.0
+                    and ai_conf >= 75.0
                     and ai_bias in {"BULLISH", "BEARISH"}
                     and ai_bias != pos_bias
                 ):
                     exit_reason = "AI_REVERSAL_EXIT"
                     action_status = "AI_REVERSAL_EXIT"
                     detail_msg = (
-                        f"AI reversal: position={pos_bias}, active AI={ai_bias} ({ai_conf:.0f}% conf)"
+                        f"AI reversal after {int(age_minutes)}m: position={pos_bias}, "
+                        f"active AI={ai_bias} ({ai_conf:.0f}% conf)"
                     )
 
         if exit_reason is None:
             # Post-entry dynamic management: +1R partial scale-out or untested wing rolling
+            init_sl_px = (
+                head.initial_stop_loss_price
+                if head.initial_stop_loss_price is not None
+                else head.stop_loss_price
+            )
             if (
                 b_id is None
                 and config.get("partial_scale_out_enabled")
                 and not head.partial_exit_taken
-                and head.stop_loss_price is not None
+                and init_sl_px is not None
                 and head.quantity >= (2 * max(1, head.lot_size))
             ):
                 try:
                     q_now = await broker.get_quote(head.exchange or "NFO", head.symbol_token, head.trading_symbol)
                     cur_px = q_now.ltp
-                    init_risk = abs(head.average_entry_price - head.stop_loss_price)
+                    init_risk = abs(head.average_entry_price - init_sl_px)
                     is_buy_leg = head.side.upper() == "BUY"
                     hit_1r = init_risk > Decimal("0") and (
                         (is_buy_leg and cur_px >= head.average_entry_price + init_risk)
@@ -685,10 +733,42 @@ async def _execute_candidate_paper(
 
     basket_sl: Decimal | None = None
     basket_tgt: Decimal | None = None
-    if candidate.get("max_loss_per_lot_inr"):
-        basket_sl = -(abs(Decimal(str(candidate["max_loss_per_lot_inr"]))) * Decimal(lots)).quantize(Decimal("0.01"))
-    if candidate.get("max_profit_per_lot_inr"):
-        basket_tgt = (abs(Decimal(str(candidate["max_profit_per_lot_inr"]))) * Decimal(lots)).quantize(Decimal("0.01"))
+    lots_dec = Decimal(lots)
+    spec = STRATEGY_BY_CODE.get(strat_code)
+    sb = candidate.get("score_breakdown") or {}
+    is_credit = strat_code in CREDIT_STRATEGY_CODES or (
+        spec is not None and spec.category == "SELLING"
+    ) or (isinstance(sb, dict) and sb.get("category") == "SELLING")
+
+    raw_max_loss = (
+        abs(Decimal(str(candidate["max_loss_per_lot_inr"])))
+        if candidate.get("max_loss_per_lot_inr")
+        else None
+    )
+    raw_max_profit = (
+        abs(Decimal(str(candidate["max_profit_per_lot_inr"])))
+        if candidate.get("max_profit_per_lot_inr")
+        else None
+    )
+
+    if is_credit:
+        if raw_max_profit is not None and raw_max_profit > Decimal("0"):
+            basket_tgt = (raw_max_profit * Decimal("0.55") * lots_dec).quantize(Decimal("0.01"))
+            sl_per_lot = max(Decimal("300.00"), raw_max_profit * Decimal("1.25"))
+            if raw_max_loss is not None and raw_max_loss > Decimal("0"):
+                sl_per_lot = min(raw_max_loss * Decimal("0.85"), sl_per_lot)
+            basket_sl = -(sl_per_lot * lots_dec).quantize(Decimal("0.01"))
+        elif raw_max_loss is not None and raw_max_loss > Decimal("0"):
+            basket_sl = -(raw_max_loss * Decimal("0.65") * lots_dec).quantize(Decimal("0.01"))
+    else:
+        if raw_max_loss is not None and raw_max_loss > Decimal("0"):
+            sl_mult = Decimal("1.00") if strat_code == "LOW_IV_BB_SQUEEZE_STRADDLE" else Decimal("0.55")
+            basket_sl = -(raw_max_loss * sl_mult * lots_dec).quantize(Decimal("0.01"))
+        if raw_max_profit is not None and raw_max_profit > Decimal("0"):
+            basket_tgt = (raw_max_profit * Decimal("0.75") * lots_dec).quantize(Decimal("0.01"))
+        elif basket_sl is not None:
+            basket_tgt = (abs(basket_sl) * Decimal("1.50")).quantize(Decimal("0.01"))
+
     return await paper_engine.submit_basket(
         db,
         user_id=user_id,
@@ -709,29 +789,107 @@ def _select_best_candidate_for_symbol(
     ai_ctx: dict[str, Any] | None,
     config: dict[str, Any],
     preferred_codes: list[str] | None = None,
-    ai_score_override: float | None = None,
 ) -> tuple[dict[str, Any] | None, float, float, bool, list[dict[str, Any]], float | None]:
-    """Filter, align with AI verdict, and composite-score candidates for one underlying."""
+    """Filter, fail-closed AI gate, and composite-score candidates for one underlying."""
     min_conf = float(config["min_confidence"])
     min_rr = float(config.get("min_reward_to_risk") or 1.2)
+    min_credit_rr = float(config.get("min_credit_reward_to_risk") or 0.30)
+    require_ev_positive = bool(config.get("require_ev_positive", True))
     min_liq = float(config.get("min_liquidity_score") or 25.0)
     require_ai = bool(config.get("require_ai_alignment", True))
 
     skip_events: list[dict[str, Any]] = []
     near_miss_score: float | None = None
+    top_code = str(sym_cands[0].get("strategy_code") if sym_cands else "AI_GATE")
+    viable_cands = [
+        c
+        for c in sym_cands
+        if c.get("status") == "CANDIDATE"
+        and c.get("asset_class") != "FUTURES"
+        and bool(c.get("legs"))
+        and not c.get("veto_reasons")
+        and float(c.get("quality_score") or 0.0) > min_conf
+    ]
+    has_viable_cand = any(bool(c.get("capital_feasible", True)) for c in viable_cands)
 
-    if require_ai and ai_ctx is not None and ai_ctx.get("decision") == "REJECT":
-        skip_events.append(
-            _build_action_entry(
-                instrument=sym,
-                strategy_code=str(sym_cands[0].get("strategy_code") if sym_cands else "AI_GATE"),
-                source=source_name,
-                score_pct=float(ai_ctx.get("confidence") or 0.0),
-                status="SKIPPED_AI_VETO",
-                reason=f"Blocked by AI REJECT verdict ({float(ai_ctx.get('confidence') or 0):.0f}% conf)",
+    if require_ai:
+        if ai_ctx is None:
+            best_raw = max((float(c.get("quality_score") or 0.0) for c in sym_cands), default=0.0)
+            if not has_viable_cand:
+                if viable_cands:
+                    infeasible = viable_cands[0]
+                    infeasible_score = float(infeasible.get("quality_score") or best_raw)
+                    skip_events.append(
+                        _build_action_entry(
+                            instrument=sym,
+                            strategy_code=str(infeasible.get("strategy_code") or top_code),
+                            source=source_name,
+                            score_pct=infeasible_score,
+                            status="SKIPPED_RISK_BUDGET",
+                            reason=str(infeasible.get("sizing_note") or "Per-lot risk exceeds trade budget"),
+                        )
+                    )
+                    return None, 0.0, 0.0, False, skip_events, infeasible_score or None
+                skip_events.append(
+                    _build_action_entry(
+                        instrument=sym,
+                        strategy_code=top_code,
+                        source=source_name,
+                        score_pct=best_raw,
+                        status="SKIPPED_CONFIDENCE",
+                        reason=f"No non-vetoed CANDIDATE above {min_conf:.0f}% threshold",
+                    )
+                )
+                return None, 0.0, 0.0, False, skip_events, best_raw or None
+            skip_events.append(
+                _build_action_entry(
+                    instrument=sym,
+                    strategy_code=top_code,
+                    source=source_name,
+                    score_pct=best_raw,
+                    status="SKIPPED_AI_REQUIRED",
+                    reason="Fail-closed: AI analysis required (require_ai_alignment=True)",
+                )
             )
-        )
-        return None, 0.0, 0.0, False, skip_events, None
+            return None, 0.0, 0.0, False, skip_events, None
+        ai_dec = str(ai_ctx.get("decision") or "WAIT").upper()
+        ai_conf_val = float(ai_ctx.get("confidence") or 0.0)
+        if ai_dec == "REJECT":
+            skip_events.append(
+                _build_action_entry(
+                    instrument=sym,
+                    strategy_code=top_code,
+                    source=source_name,
+                    score_pct=ai_conf_val,
+                    status="SKIPPED_AI_VETO",
+                    reason=f"Blocked by AI REJECT verdict ({ai_conf_val:.0f}% conf)",
+                )
+            )
+            return None, 0.0, 0.0, False, skip_events, None
+        if ai_ctx.get("data_quality") != "VALID" or ai_ctx.get("is_degraded"):
+            skip_events.append(
+                _build_action_entry(
+                    instrument=sym,
+                    strategy_code=top_code,
+                    source=source_name,
+                    score_pct=ai_conf_val,
+                    status="SKIPPED_AI_DEGRADED",
+                    reason="Fail-closed: AI validation degraded or stale market data",
+                )
+            )
+            return None, 0.0, 0.0, False, skip_events, None
+        if ai_dec != "CANDIDATE" or ai_ctx.get("validation_verdict") in {"REJECT", "INSUFFICIENT_DATA"}:
+            skip_events.append(
+                _build_action_entry(
+                    instrument=sym,
+                    strategy_code=top_code,
+                    source=source_name,
+                    score_pct=ai_conf_val,
+                    status="SKIPPED_AI_NOT_CANDIDATE",
+                    reason=f"AI decision={ai_dec} (only CANDIDATE + APPROVE executes)",
+                )
+            )
+            return None, 0.0, 0.0, False, skip_events, None
 
     ordered_cands: list[dict[str, Any]] = []
     if preferred_codes:
@@ -748,14 +906,17 @@ def _select_best_candidate_for_symbol(
     scored_viable: list[tuple[float, float, bool, dict[str, Any]]] = []
     budget_skipped: dict[str, Any] | None = None
     bias_skipped: dict[str, Any] | None = None
+    ev_skipped: dict[str, Any] | None = None
     rr_skipped: dict[str, Any] | None = None
     liq_skipped: dict[str, Any] | None = None
 
     for c in ordered_cands:
         if c.get("status") != "CANDIDATE" or c.get("asset_class") == "FUTURES" or not c.get("legs"):
             continue
+        if c.get("veto_reasons"):
+            continue
         strat_code = str(c.get("strategy_code") or "SETUP")
-        raw_score = float(ai_score_override if ai_score_override is not None else (c.get("quality_score") or 0.0))
+        raw_score = float(c.get("quality_score") or 0.0)
 
         if raw_score <= min_conf:
             near_miss_score = max(near_miss_score or 0.0, raw_score)
@@ -774,12 +935,29 @@ def _select_best_candidate_for_symbol(
                 )
             continue
 
+        if require_ev_positive and c.get("expected_value_inr") is not None:
+            try:
+                ev_val = float(c["expected_value_inr"])
+                if ev_val <= 0.0:
+                    if ev_skipped is None:
+                        ev_skipped = _build_action_entry(
+                            instrument=sym,
+                            strategy_code=strat_code,
+                            source=source_name,
+                            score_pct=raw_score,
+                            status="SKIPPED_NEGATIVE_EV",
+                            reason=f"Expected value ₹{ev_val:.2f} <= 0",
+                        )
+                    continue
+            except (TypeError, ValueError):
+                pass
+
         # AI bias alignment check
         cand_dir = str(c.get("direction") or "NEUTRAL").upper()
         has_ai_confluence = False
         confluence_bonus = 0.0
         if ai_ctx is not None:
-            ai_dec = ai_ctx.get("decision")
+            ai_dec = str(ai_ctx.get("decision") or "").upper()
             ai_bias = str(ai_ctx.get("bias") or "NEUTRAL").upper()
             if (
                 require_ai
@@ -800,17 +978,32 @@ def _select_best_candidate_for_symbol(
                 continue
             if ai_dec == "CANDIDATE" and (
                 (cand_dir == ai_bias and cand_dir in {"BULLISH", "BEARISH"})
-                or (cand_dir == "NEUTRAL" and ai_ctx.get("market_regime") == "SIDEWAYS_RANGE")
+                or (
+                    cand_dir == "NEUTRAL"
+                    and (
+                        ai_ctx.get("market_regime") in {"SIDEWAYS_RANGE", "HIGH_VOLATILITY"}
+                        or ai_bias == "NEUTRAL"
+                    )
+                )
             ):
                 has_ai_confluence = True
                 confluence_bonus = 5.0 if cand_dir == ai_bias else 2.5
 
-        # Optional R:R floor when candidate carries reward_to_risk
+        sb = c.get("score_breakdown") or {}
+        spec = STRATEGY_BY_CODE.get(strat_code)
+        is_credit = (
+            strat_code in CREDIT_STRATEGY_CODES
+            or (spec is not None and spec.category == "SELLING")
+            or (isinstance(sb, dict) and sb.get("category") == "SELLING")
+        )
+        eff_min_rr = min_credit_rr if is_credit else min_rr
+
+        # Category-aware R:R floor
         rr_val = 1.5
         if c.get("reward_to_risk") is not None:
             try:
                 rr_val = float(c["reward_to_risk"])
-                if rr_val < min_rr:
+                if rr_val < eff_min_rr:
                     if rr_skipped is None:
                         rr_skipped = _build_action_entry(
                             instrument=sym,
@@ -818,14 +1011,13 @@ def _select_best_candidate_for_symbol(
                             source=source_name,
                             score_pct=raw_score,
                             status="SKIPPED_LOW_RR",
-                            reason=f"Reward:Risk {rr_val:.2f} < minimum {min_rr:.2f}",
+                            reason=f"Reward:Risk {rr_val:.2f} < minimum {eff_min_rr:.2f}",
                         )
                     continue
             except (TypeError, ValueError):
                 pass
 
         # Optional liquidity floor when StrategyEngine breakdown is present
-        sb = c.get("score_breakdown") or {}
         if isinstance(sb, dict) and sb.get("min_leg_liquidity_score") is not None:
             try:
                 liq = float(sb["min_leg_liquidity_score"])
@@ -843,7 +1035,7 @@ def _select_best_candidate_for_symbol(
             except (TypeError, ValueError):
                 pass
 
-        rr_bonus = max(0.0, min(3.0, (rr_val - min_rr) * 1.5))
+        rr_bonus = max(0.0, min(3.0, (rr_val - eff_min_rr) * 1.5))
         composite = round(raw_score + confluence_bonus + rr_bonus, 2)
         scored_viable.append((composite, raw_score, has_ai_confluence, c))
 
@@ -852,7 +1044,7 @@ def _select_best_candidate_for_symbol(
         top_comp, top_raw, top_conf, top_cand = scored_viable[0]
         return top_cand, top_comp, top_raw, top_conf, [], near_miss_score
 
-    for skip in (bias_skipped, budget_skipped, rr_skipped, liq_skipped):
+    for skip in (bias_skipped, ev_skipped, budget_skipped, rr_skipped, liq_skipped):
         if skip is not None:
             skip_events.append(skip)
             break
@@ -969,6 +1161,26 @@ async def maybe_auto_trade_for_user(
     uid = user_id if user_id is not None else (user.id if user is not None else None)
     if uid is None:
         raise ValueError("user or user_id is required")
+    async with _get_user_auto_lock(uid):
+        return await _maybe_auto_trade_for_user_locked(
+            db,
+            broker=broker,
+            uid=uid,
+            candidates_by_symbol=candidates_by_symbol,
+            ai_results=ai_results,
+            trigger_source=trigger_source,
+        )
+
+
+async def _maybe_auto_trade_for_user_locked(
+    db: AsyncSession,
+    *,
+    broker: BrokerAdapter,
+    uid: uuid.UUID,
+    candidates_by_symbol: dict[str, list[dict[str, Any]]] | None = None,
+    ai_results: list[dict[str, Any]] | None = None,
+    trigger_source: str = "SCAN",
+) -> dict[str, Any]:
     config = await get_auto_trade_config(db, uid)
     if not config.get("enabled"):
         return {"enabled": False, "executed": [], "skipped": []}
@@ -1035,7 +1247,7 @@ async def maybe_auto_trade_for_user(
 
     now = utc_now()
     now_ist = to_ist(now)
-    # Scheduled scanner avoids opening volatility spike (09:15-09:20) and late intraday entries (>=14:50)
+    # Scheduled scanner avoids opening volatility spike (09:15-09:20) and late intraday entries (>=14:00)
     if (
         config.get("avoid_opening_closing_window")
         and settings.environment != "test"
@@ -1045,12 +1257,12 @@ async def maybe_auto_trade_for_user(
         t_ist = now_ist.time()
         in_open_spike = time(9, 15) <= t_ist < time(9, 20)
         holding_sel = str(config.get("holding_mode") or "INTRADAY")
-        in_late_cutoff = holding_sel == "INTRADAY" and time(14, 50) <= t_ist <= time(15, 30)
+        in_late_cutoff = holding_sel == "INTRADAY" and time(14, 0) <= t_ist <= time(15, 30)
         if in_open_spike or in_late_cutoff:
             window_reason = (
                 "Skipped opening spike window (09:15-09:20 IST)"
                 if in_open_spike
-                else "Skipped late INTRADAY entry window (>=14:50 IST)"
+                else "Skipped late INTRADAY entry window (>=14:00 IST)"
             )
             action = _build_action_entry(
                 instrument="SYSTEM",
@@ -1113,7 +1325,7 @@ async def maybe_auto_trade_for_user(
         return {"enabled": True, "executed": [], "skipped": skipped, "lifecycle_closed": lifecycle_closed}
 
     daily_auto_trades = await _count_today_auto_trades(db, uid, now)
-    max_daily_trades = int(config.get("max_daily_auto_trades") or 8)
+    max_daily_trades = int(config.get("max_daily_auto_trades") or 4)
     if daily_auto_trades >= max_daily_trades:
         action = _build_action_entry(
             instrument="SYSTEM",
@@ -1185,7 +1397,6 @@ async def maybe_auto_trade_for_user(
                 ai_ctx=ai_map.get(sym),
                 config=config,
                 preferred_codes=ai_pref_codes,
-                ai_score_override=conf,
             )
             if chosen is None:
                 if cand_skips:
@@ -1230,17 +1441,26 @@ async def maybe_auto_trade_for_user(
     max_exposure_inr = (profile.capital_inr * profile.max_open_exposure_pct / Decimal("100")).quantize(Decimal("0.01"))
     pulse_ctx: dict[str, Any] = {}
     corr_matrix: dict[str, dict[str, float]] = {}
+    strategy_perf_by_code: dict[str, dict[str, Any]] = {}
+    overall_sample_count = 0
     if queue:
         try:
             pulse_ctx = await get_market_pulse(db, broker)
             corr_matrix = await get_correlation_matrix_safe(db, broker)
         except Exception as exc:
             logger.debug("auto_trader_portfolio_context_fallback", error=str(exc))
+        try:
+            sb_perf = await compute_learning_scoreboard(db, lookback_days=45)
+            overall_sample_count = int(sb_perf.get("sample_trades") or 0)
+            strategy_perf_by_code = {str(r["strategy_code"]): r for r in (sb_perf.get("strategies") or [])}
+        except Exception:
+            strategy_perf_by_code = {}
 
     for _prio, comp_score, score_pct, has_conf, source_name, sym, cand in queue:
         strat_code = str(cand.get("strategy_code") or "AUTO_PAPER")
         if sym in processed_symbols:
             continue
+        is_hedged_multi_leg = len(cand.get("legs") or []) >= 2
         if (
             config.get("avoid_midday_chop_ist")
             and settings.environment != "test"
@@ -1248,6 +1468,7 @@ async def maybe_auto_trade_for_user(
             and now_ist.weekday() < 5
             and time(11, 45) <= now_ist.time() < time(13, 15)
             and str(cand.get("direction") or "NEUTRAL").upper() != "NEUTRAL"
+            and not (has_conf and is_hedged_multi_leg)
         ):
             act = _build_action_entry(
                 instrument=sym,
@@ -1322,12 +1543,22 @@ async def maybe_auto_trade_for_user(
             continue
 
         processed_symbols.add(sym)
+        est_open_delta = 0.0
+        neutral_tags = ("CONDOR", "BUTTERFLY", "STRANGLE", "IRON_FLY")
+        for op in open_positions:
+            if op.basket_id is not None and any(tag in (op.strategy_code or "").upper() for tag in neutral_tags):
+                continue
+            op_dir = infer_position_direction(str(op.side), trading_symbol=str(op.trading_symbol))
+            sign = 1.0 if op_dir == "BULLISH" else -1.0
+            est_open_delta += sign * float(op.quantity) * 0.45
+
         guard_res = evaluate_portfolio_entry_guard(
             open_positions=open_positions,
             candidate_underlying=sym,
             candidate_direction=str(cand.get("direction") or "NEUTRAL"),
             correlation_matrix=corr_matrix,
             max_correlated_positions=int(config.get("max_correlated_positions") or 1),
+            current_portfolio_delta=est_open_delta,
             candidate_net_delta=float((cand.get("net_greeks") or {}).get("net_delta") or 0.0),
         )
         if not guard_res.get("allowed", True):
@@ -1361,9 +1592,14 @@ async def maybe_auto_trade_for_user(
         if config.get("enable_vix_kelly_sizing") and target_lots > 1:
             rr_val = float(cand["reward_to_risk"]) if cand.get("reward_to_risk") else None
             per_lot_l = Decimal(str(cand["max_loss_per_lot_inr"])) if cand.get("max_loss_per_lot_inr") else None
+            st_stats = strategy_perf_by_code.get(strat_code) or {}
+            eff_win_rate = float(st_stats["win_rate_pct"]) if st_stats.get("win_rate_pct") is not None else None
+            eff_samples = int(st_stats.get("trades") or overall_sample_count)
             dyn_sz = calculate_kelly_and_vix_adjusted_lots(
                 base_lots=target_lots,
+                win_rate_pct=eff_win_rate,
                 reward_to_risk=rr_val,
+                sample_count=eff_samples,
                 vix_level=pulse_ctx.get("vix_level"),
                 vix_change_pct=pulse_ctx.get("vix_change_pct"),
                 capital_inr=profile.capital_inr,

@@ -49,8 +49,9 @@ def analyze_strategy_payoff(
             else:
                 net_put_delta_zero -= leg.quantity
 
-    # Upside unlimited risk if net short calls; downside capped at spot=0 for puts (large finite risk)
+    # Upside unlimited risk if net short calls; downside severe/uncapped risk if net short puts without hedge
     unlimited_upside_loss = net_call_delta_inf < 0
+    uncapped_downside_short_put = net_put_delta_zero < 0
     unlimited_upside_profit = net_call_delta_inf > 0
 
     strikes = sorted({leg.strike for leg in legs})
@@ -106,9 +107,9 @@ def analyze_strategy_payoff(
     min_pnl = min(p for _, p in pnls)
     max_pnl = max(p for _, p in pnls)
 
-    max_loss_inr = None if unlimited_upside_loss else max(Decimal("0.00"), -min_pnl)
+    max_loss_inr = None if (unlimited_upside_loss or uncapped_downside_short_put) else max(Decimal("0.00"), -min_pnl)
     max_profit_inr = None if unlimited_upside_profit else max(Decimal("0.00"), max_pnl)
-    is_defined_risk = not unlimited_upside_loss
+    is_defined_risk = (not unlimited_upside_loss) and (not uncapped_downside_short_put)
 
     rr: Decimal | None = None
     if max_loss_inr is not None and max_loss_inr > Decimal("0") and max_profit_inr is not None:

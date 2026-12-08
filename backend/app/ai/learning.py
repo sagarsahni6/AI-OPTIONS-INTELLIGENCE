@@ -104,6 +104,7 @@ async def compute_learning_scoreboard(
     strategy_rows.sort(key=lambda r: float(r["net_pnl_inr"]), reverse=True)
 
     pair_rows = []
+    quarantined_pairs: list[dict[str, Any]] = []
     for (code, reg), b in by_pair.items():
         n = b["trades"]
         wr = round((b["wins"] / n) * 100.0, 1) if n > 0 else 0.0
@@ -112,25 +113,37 @@ async def compute_learning_scoreboard(
             if b["gross_loss"] > 0
             else (2.0 if b["gross_profit"] > 0 else 0.0)
         )
-        pair_rows.append(
-            {
-                "strategy_code": code,
-                "market_regime": reg,
-                "trades": n,
-                "win_rate_pct": wr,
-                "profit_factor": pf,
-                "net_pnl_inr": str(Decimal(f"{b['net_pnl']:.2f}")),
-            }
-        )
+        is_quarantined = n >= 10 and (pf < 0.85 or b["net_pnl"] < 0)
+        row_obj = {
+            "strategy_code": code,
+            "market_regime": reg,
+            "trades": n,
+            "win_rate_pct": wr,
+            "profit_factor": pf,
+            "net_pnl_inr": str(Decimal(f"{b['net_pnl']:.2f}")),
+            "quarantined": is_quarantined,
+        }
+        pair_rows.append(row_obj)
+        if is_quarantined:
+            quarantined_pairs.append(row_obj)
     pair_rows.sort(key=lambda r: (r["trades"], float(r["net_pnl_inr"])), reverse=True)
 
-    # Evaluate agent directional alignment with subsequent winning/losing analyses/outcomes
+    # Evaluate agent directional alignment causally (post-analysis entries only, excluding degraded placeholders)
     analyses = list(
         (await db.scalars(select(AIAnalysis).where(AIAnalysis.created_at >= cutoff).limit(200))).all()
     )
     run_ids = [a.run_id for a in analyses]
     agent_outs = (
-        list((await db.scalars(select(AIAgentOutput).where(AIAgentOutput.run_id.in_(run_ids)))).all())
+        list(
+            (
+                await db.scalars(
+                    select(AIAgentOutput).where(
+                        AIAgentOutput.run_id.in_(run_ids),
+                        AIAgentOutput.status != "DEGRADED",
+                    )
+                )
+            ).all()
+        )
         if run_ids
         else []
     )
@@ -138,9 +151,28 @@ async def compute_learning_scoreboard(
     for j in journals:
         journal_by_sym_day.setdefault(j.underlying_name.upper(), []).append(j)
 
+    def _infer_journal_direction(j: TradeJournal) -> str | None:
+        snap = j.decision_snapshot or {}
+        d_snap = str(snap.get("direction") or "").upper()
+        if d_snap in {"BULLISH", "BEARISH"}:
+            return d_snap
+        sym_u = j.trading_symbol.upper()
+        code_u = (j.strategy_code or "").upper()
+        if "BULL" in code_u or "CALL" in code_u:
+            return "BULLISH"
+        if "BEAR" in code_u or "PUT" in code_u:
+            return "BEARISH"
+        if sym_u.endswith("CE"):
+            return "BULLISH"
+        if sym_u.endswith("PE"):
+            return "BEARISH"
+        return None
+
     analysis_by_run = {a.run_id: a for a in analyses}
     agent_stats: dict[str, dict[str, int]] = {}
     for ao in agent_outs:
+        if ao.validation_status in {"DEGRADED_WAIT", "UNCONFIGURED_PLACEHOLDER"}:
+            continue
         an = analysis_by_run.get(ao.run_id)
         if an is None:
             continue
@@ -152,15 +184,23 @@ async def compute_learning_scoreboard(
             (
                 j
                 for j in journal_by_sym_day.get(an.instrument.upper(), [])
-                if j.entry_ts is not None and abs((j.entry_ts - an.created_at).total_seconds()) <= 7200
+                if j.entry_ts is not None
+                and 0.0 <= (j.entry_ts - an.created_at).total_seconds() <= 3600.0
             ),
             None,
         )
         if matched_j is None:
             continue
+        trade_dir = _infer_journal_direction(matched_j)
+        if trade_dir not in {"BULLISH", "BEARISH"}:
+            continue
+        pnl_val = float(matched_j.net_pnl_inr)
+        if pnl_val == 0.0:
+            continue
+        is_hit = (bias == trade_dir and pnl_val > 0.0) or (bias != trade_dir and pnl_val < 0.0)
         bucket = agent_stats.setdefault(ao.agent_key, {"calls": 0, "hits": 0})
         bucket["calls"] += 1
-        if float(matched_j.net_pnl_inr) > 0:
+        if is_hit:
             bucket["hits"] += 1
 
     agent_rows: list[dict[str, Any]] = []
@@ -188,6 +228,7 @@ async def compute_learning_scoreboard(
         "adaptive_ready": len(journals) >= 8,
         "strategies": strategy_rows,
         "by_strategy_regime": pair_rows[:25],
+        "quarantined_pairs": quarantined_pairs,
         "agents": agent_rows,
         "calibration_by_strategy": calibration_by_strategy,
         "adaptive_agent_weights": adaptive_agent_weights,

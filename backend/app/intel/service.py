@@ -70,6 +70,7 @@ async def get_intel_context(
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Summarize latest FII/DII institutional flow and active macro event risk for AI & Risk engines."""
+    now_ist = to_ist(now_utc or utc_now())
     latest_fii = await db.scalar(select(FiiDiiSnapshot).order_by(desc(FiiDiiSnapshot.trade_date)).limit(1))
     event_active, blocking = await is_event_risk_active(db, now_utc=now_utc)
     if latest_fii is None:
@@ -81,18 +82,20 @@ async def get_intel_context(
         }
     else:
         combined = latest_fii.fii_net_cash_inr + latest_fii.dii_net_cash_inr
+        age_days = max(0, (now_ist.date() - latest_fii.trade_date).days)
+        is_stale_fii = age_days > 3
         fii_summary = {
-            "status": "AVAILABLE",
+            "status": "STALE" if is_stale_fii else "AVAILABLE",
+            "age_days": age_days,
             "trade_date": latest_fii.trade_date.isoformat(),
             "fii_net_cash_inr": str(latest_fii.fii_net_cash_inr),
             "dii_net_cash_inr": str(latest_fii.dii_net_cash_inr),
             "fii_index_fut_net_inr": str(latest_fii.fii_index_fut_net_inr),
             "fii_index_opt_net_inr": str(latest_fii.fii_index_opt_net_inr),
             "combined_net_inr": str(combined.quantize(Decimal("0.01"))),
-            "net_bias": latest_fii.net_bias,
+            "net_bias": "NEUTRAL" if is_stale_fii else latest_fii.net_bias,
             "notes": latest_fii.notes,
         }
-    now_ist = to_ist(now_utc or utc_now())
     upcoming = (
         await db.scalars(
             select(MarketEventEntry)

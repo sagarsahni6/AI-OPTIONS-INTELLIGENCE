@@ -79,3 +79,5 @@ class GeneratedStrategyCandidate:
     net_greeks: dict[str, str] = field(default_factory=dict)
     prob_of_profit_pct: Decimal | None = None
     return_on_margin_pct: Decimal | None = None
+    expected_value_inr: Decimal | None = None
+    entry_rule_failures: list[str] = field(default_factory=list)

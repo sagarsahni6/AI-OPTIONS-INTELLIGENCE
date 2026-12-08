@@ -5,11 +5,16 @@ from decimal import Decimal
 
 from app.backtesting.charges import calculate_option_trade_charges
 from app.backtesting.data_loader import (
+    HistoricalDataset,
+    HistoricalOptionBar,
     PointInTimeWindow,
     generate_synthetic_historical_dataset,
     parse_nse_option_csv,
 )
 from app.backtesting.simulator import BacktestConfig, EventDrivenBacktester
+from app.brokers.base import BrokerCandle
+from app.core.config import DataProvenance
+from app.core.time_utils import IST
 
 
 def test_indian_statutory_option_charges_calculation() -> None:
@@ -66,3 +71,148 @@ def test_nse_csv_option_parser_and_reproducible_simulation() -> None:
 
     assert len(trades1) == len(trades2)
     assert metrics1["net_pnl_inr"] == metrics2["net_pnl_inr"]
+
+
+def test_backtester_final_bar_squareoff_and_no_intrabar_lookahead() -> None:
+    """Verify final-bar END_OF_DATASET_SQUAREOFF and SL checked before +1R BE ratcheting."""
+    session_start = datetime(2026, 11, 2, 9, 15, tzinfo=IST)
+    expiry = date(2026, 11, 5)
+    bt = EventDrivenBacktester()
+
+    def _build_ds(*, spike_sl_on_last_bar: bool) -> HistoricalDataset:
+        bars: list[BrokerCandle] = []
+        opts: dict[datetime, list[HistoricalOptionBar]] = {}
+        spot = Decimal("24400.00")
+        for idx in range(28):
+            ts = (session_start + timedelta(minutes=5 * idx)).astimezone(UTC)
+            spot = Decimal("24400.00") + Decimal(idx * 18)
+            bars.append(
+                BrokerCandle(
+                    candle_ts_utc=ts,
+                    open_price=spot - Decimal("5.00"),
+                    high_price=spot + Decimal("12.00"),
+                    low_price=spot - Decimal("8.00"),
+                    close_price=spot,
+                    volume=80000,
+                    provenance=DataProvenance.BACKTEST,
+                )
+            )
+            # Option steadily flat around 100 so no premature TP/SL until final bar
+            px = Decimal("102.00")
+            hi = Decimal("104.00")
+            lo = Decimal("99.00")
+            if idx == 27 and spike_sl_on_last_bar:
+                # Bar hits BOTH stop-loss (70 <= 78) AND +1R peak (132 >= 122): must trigger SL, not BE
+                hi = Decimal("132.00")
+                lo = Decimal("70.00")
+                px = Decimal("102.00")
+            atm_k = (spot / Decimal("50")).quantize(Decimal("1")) * Decimal("50")
+            opts[ts] = [
+                HistoricalOptionBar(
+                    bar_ts_utc=ts,
+                    underlying_name="NIFTY",
+                    trading_symbol="NIFTY05NOV2624750CE",
+                    expiry_date=expiry,
+                    strike_price=Decimal("24750"),
+                    option_type="CE",
+                    open_price=px,
+                    high_price=hi,
+                    low_price=lo,
+                    close_price=px,
+                    bid_price=px - Decimal("0.20"),
+                    ask_price=px + Decimal("0.20"),
+                    volume=50000,
+                    open_interest=300000,
+                    lot_size=75,
+                ),
+                HistoricalOptionBar(
+                    bar_ts_utc=ts,
+                    underlying_name="NIFTY",
+                    trading_symbol=f"NIFTY05NOV26{int(atm_k)}PE",
+                    expiry_date=expiry,
+                    strike_price=atm_k,
+                    option_type="PE",
+                    open_price=Decimal("90.00"),
+                    high_price=Decimal("92.00"),
+                    low_price=Decimal("88.00"),
+                    close_price=Decimal("90.00"),
+                    bid_price=Decimal("89.80"),
+                    ask_price=Decimal("90.20"),
+                    volume=50000,
+                    open_interest=300000,
+                    lot_size=75,
+                ),
+            ]
+        return HistoricalDataset(
+            underlying_name="NIFTY",
+            data_source="UNIT_TEST",
+            dataset_version="1.0",
+            underlying_bars=bars,
+            option_bars_by_ts=opts,
+        )
+
+    # Case A: Reaches dataset end without hitting SL/TP -> END_OF_DATASET_SQUAREOFF
+    ds_end = _build_ds(spike_sl_on_last_bar=False)
+    cfg = BacktestConfig(
+        strategy_code="LONG_CALL_MOMENTUM",
+        underlying_name="NIFTY",
+        start_date=date(2026, 11, 2),
+        end_date=date(2026, 11, 2),
+        holding_mode="SWING",
+        enable_quant_filters=False,
+    )
+    trades_end = bt._simulate_bars(ds_end, cfg, ds_end.underlying_bars)
+    assert len(trades_end) == 1
+    assert trades_end[0].exit_reason == "END_OF_DATASET_SQUAREOFF"
+
+    # Case B: Last bar breaches SL AND reaches +1R high -> must exit STOP_LOSS (no look-ahead BE)
+    ds_sl = _build_ds(spike_sl_on_last_bar=True)
+    trades_sl = bt._simulate_bars(ds_sl, cfg, ds_sl.underlying_bars)
+    assert len(trades_sl) == 1
+    assert trades_sl[0].exit_reason == "STOP_LOSS"
+
+
+def test_multi_regime_backtest_profit_factor_exceeds_threshold() -> None:
+    """Overhauled strategy/exit suite should deliver Profit Factor > 1.30 across regimes."""
+    start = date(2026, 10, 19)
+    end = date(2026, 11, 13)
+    ds = generate_synthetic_historical_dataset(
+        underlying_name="NIFTY",
+        start_date=start,
+        end_date=end,
+    )
+    bt = EventDrivenBacktester()
+    gross_win = Decimal("0.00")
+    gross_loss = Decimal("0.00")
+    total_net = Decimal("0.00")
+    total_trades = 0
+    for code in (
+        "LONG_CALL_MOMENTUM",
+        "LONG_PUT_MOMENTUM",
+        "BULL_CALL_SPREAD",
+        "BEAR_PUT_SPREAD",
+        "OI_WALL_CREDIT_SPREAD",
+    ):
+        trades, _, _ = bt.simulate(
+            ds,
+            BacktestConfig(
+                strategy_code=code,
+                underlying_name="NIFTY",
+                start_date=start,
+                end_date=end,
+                initial_capital_inr=Decimal("500000.00"),
+                enable_quant_filters=True,
+            ),
+        )
+        for tr in trades:
+            total_trades += 1
+            total_net += tr.net_pnl_inr
+            if tr.net_pnl_inr > 0:
+                gross_win += tr.net_pnl_inr
+            elif tr.net_pnl_inr < 0:
+                gross_loss += abs(tr.net_pnl_inr)
+
+    assert total_trades >= 20
+    assert total_net > Decimal("0.00")
+    profit_factor = float(gross_win / max(Decimal("1.00"), gross_loss))
+    assert profit_factor > 1.30

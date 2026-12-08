@@ -37,6 +37,16 @@ class QuantEdgeContext:
     constituent_breadth_score: float | None = None
     expiry_dte_days: int | None = None
     learning_calibration_pts: float = 0.0
+    expected_value_inr: Decimal | None = None
+    prob_of_profit_pct: Decimal | None = None
+    risk_budget_inr: Decimal | None = None
+    macd_histogram: Decimal | None = None
+    vwap_upper_1sd: Decimal | None = None
+    vwap_lower_1sd: Decimal | None = None
+    fii_net_bias: str | None = None
+    entry_rule_failures: list[str] = field(default_factory=list)
+    quarantined: bool = False
+    quarantine_reason: str | None = None
 
 
 @dataclass(slots=True)
@@ -193,12 +203,20 @@ def _evaluate_vrp_edge(
         elif vrp_f is not None and vrp_f >= 6.0:
             vetoes.append("ELEVATED_IV_STRADDLE_CRUSH_RISK")
     else:
-        if (ivp_val is not None and ivp_val <= 35.0) or (vrp_f is not None and vrp_f <= 1.5):
+        is_naked_option_buy = (
+            spec.category in {"BUYING", "SCALPING"}
+            and len(legs) == 1
+            and legs[0].option_type in {"CE", "PE"}
+        )
+        adx_val = float(ctx.adx_14) if ctx.adx_14 is not None else 18.0
+        if ((ivp_val is not None and ivp_val <= 40.0) or (vrp_f is not None and vrp_f <= 1.5)) and adx_val >= 20.0:
             pts += 3.0
-        elif vrp_f is not None and vrp_f >= 8.0:
-            pts -= 5.0
-            if len(legs) == 1 and vrp_f >= 10.0:
-                vetoes.append("EXTREME_IV_CRUSH_RISK")
+        elif is_naked_option_buy and vrp_f is not None and vrp_f >= 6.5:
+            pts -= 6.0
+            vetoes.append("EXTREME_IV_CRUSH_RISK")
+        elif is_naked_option_buy and ivp_val is not None and ivp_val >= 75.0 and (vrp_f is None or vrp_f >= 3.0):
+            pts -= 4.5
+            vetoes.append("HIGH_IVP_DEBIT_CRUSH_RISK")
 
     return pts, vrp_pct, vetoes
 
@@ -281,6 +299,27 @@ def _evaluate_structure_fit(
     elif direction == "BEARISH" and ctx.supertrend_direction == "BEARISH" and vp.get("price_position") != "ABOVE_VA":
         pts += 1.0
 
+    # VWAP +/- 1SD stretch guard & MACD momentum confirmation
+    if spot > 0 and spec.category in {"BUYING", "SCALPING"}:
+        if direction == "BULLISH" and ctx.vwap_upper_1sd is not None:
+            u1 = float(ctx.vwap_upper_1sd)
+            if spot > u1 * 1.002:
+                pts -= 3.5
+        elif direction == "BEARISH" and ctx.vwap_lower_1sd is not None:
+            l1 = float(ctx.vwap_lower_1sd)
+            if spot < l1 * 0.998:
+                pts -= 3.5
+
+    if ctx.macd_histogram is not None and direction in {"BULLISH", "BEARISH"}:
+        mh = float(ctx.macd_histogram)
+        if (direction == "BULLISH" and mh > 0) or (direction == "BEARISH" and mh < 0):
+            pts += 1.5
+        elif (direction == "BULLISH" and mh < 0) or (direction == "BEARISH" and mh > 0):
+            pts -= 2.0
+
+    if ctx.fii_net_bias in {"BULLISH", "BEARISH"} and direction in {"BULLISH", "BEARISH"}:
+        pts += 1.5 if ctx.fii_net_bias == direction else -1.5
+
     return pts
 
 
@@ -333,8 +372,16 @@ def score_strategy_candidate(
         iv_diff = float(atm_iv_pct - hv_20_pct)
         if spec.category == "DEFINED_RISK_SELLING":
             vol_pts = 15.0 if iv_diff >= 0 else 8.0
+            vol_pts = 15.0 if iv_diff >= 1.5 else (11.0 if iv_diff >= 0.0 else 5.0)
         else:
             vol_pts = 15.0 if iv_diff <= 4.0 else 7.0
+            adx_for_vol = float(quant_context.adx_14) if (quant_context and quant_context.adx_14 is not None) else 20.0
+            if -3.0 <= iv_diff <= 2.0 and adx_for_vol >= 20.0:
+                vol_pts = 15.0
+            elif iv_diff <= 3.5:
+                vol_pts = 11.0
+            else:
+                vol_pts = 5.0
 
     # 5. Historical expectancy & profit factor (20 pts)
     if historical_expectancy_inr is not None and historical_profit_factor is not None:
@@ -408,6 +455,26 @@ def score_strategy_candidate(
         cal_pts = max(-5.0, min(5.0, float(quant_context.learning_calibration_pts or 0.0)))
         quant_edge_pts = max(-15.0, min(15.0, gex_pts + oi_pts + vrp_pts + struct_pts + macro_pts + cal_pts))
         veto_reasons = list(dict.fromkeys([*gex_vetoes, *oi_vetoes, *vrp_vetoes, *macro_vetoes]))
+        ev_pts = 0.0
+        ev_vetoes: list[str] = []
+        if quant_context.expected_value_inr is not None:
+            ev_val = float(quant_context.expected_value_inr)
+            if ev_val <= 0.0:
+                ev_pts -= 6.0
+                ev_vetoes.append("NEGATIVE_EXPECTED_VALUE")
+            elif quant_context.risk_budget_inr and float(quant_context.risk_budget_inr) > 0:
+                ev_ratio = ev_val / float(quant_context.risk_budget_inr)
+                ev_pts += min(4.0, max(0.0, ev_ratio * 10.0))
+        if quant_context.quarantined:
+            ev_vetoes.append(quant_context.quarantine_reason or "STRATEGY_REGIME_QUARANTINED")
+
+        cal_pts = max(-8.0, min(5.0, float(quant_context.learning_calibration_pts or 0.0)))
+        quant_edge_pts = max(-30.0, min(15.0, gex_pts + oi_pts + vrp_pts + struct_pts + macro_pts + ev_pts + cal_pts))
+        veto_reasons = list(
+            dict.fromkeys(
+                [*gex_vetoes, *oi_vetoes, *vrp_vetoes, *macro_vetoes, *ev_vetoes, *quant_context.entry_rule_failures]
+            )
+        )
 
     raw_total = max(
         0.0,
@@ -426,7 +493,7 @@ def score_strategy_candidate(
         total_score=total,
         status="CANDIDATE" if meets_evidence else "WAIT",
         breakdown={
-            "formula_version": "v3.0.0",
+            "formula_version": "v4.0.0",
             "regime_compatibility_pts": round(regime_pts, 2),
             "liquidity_spread_pts": round(liq_pts, 2),
             "reward_to_risk_pts": round(rr_pts, 2),

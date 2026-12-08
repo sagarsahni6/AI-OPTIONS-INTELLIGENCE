@@ -111,13 +111,15 @@ class AgentOutputEnvelope(BaseModel):
     warnings: list[str] = Field(default_factory=list, max_length=10)
     invalidating_conditions: list[str] = Field(default_factory=list, max_length=10)
     validation_verdict: ValidationVerdict | None = None
+    recommended_strategy_code: str | None = Field(default=None, max_length=64)
+    vetoed_strategy_codes: list[str] = Field(default_factory=list, max_length=10)
 
     @field_validator("summary")
     @classmethod
     def _clean_summary(cls, value: str) -> str:
         return _reject_prompt_injection(value)
 
-    @field_validator("observations", "warnings", "invalidating_conditions")
+    @field_validator("observations", "warnings", "invalidating_conditions", "vetoed_strategy_codes")
     @classmethod
     def _clean_items(cls, items: list[str]) -> list[str]:
         return [_reject_prompt_injection(item) for item in items]

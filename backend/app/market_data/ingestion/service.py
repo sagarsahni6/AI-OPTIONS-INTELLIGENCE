@@ -200,7 +200,12 @@ class MarketDataService:
         is_live_broker = getattr(self.broker, "adapter_name", "mock") == "angel_one"
         for inst in instruments:
             if is_live_broker:
-                cached_q = await self._get_cached_live_quote(inst, settings.market_data_stale_ms)
+                cache_stale_ms = (
+                    max(settings.market_data_stale_ms, 20_000)
+                    if inst.option_type in {"CE", "PE"}
+                    else settings.market_data_stale_ms
+                )
+                cached_q = await self._get_cached_live_quote(inst, cache_stale_ms)
                 if cached_q is not None:
                     out[(inst.exchange, inst.token)] = cached_q
                     continue
@@ -499,6 +504,50 @@ class MarketDataService:
             return inst, await self._overlay_live_tick_on_candles(inst, result_candles, settings_stale_ms=30_000)
         return inst, result_candles
 
+    async def get_nearest_future_instrument(self, db: AsyncSession, underlying_name: str) -> Instrument | None:
+        today_ist = utc_now().astimezone(IST).date()
+        fut = await db.scalar(
+            select(Instrument)
+            .where(
+                func.upper(Instrument.underlying_name) == underlying_name.strip().upper(),
+                Instrument.instrument_type.in_(["FUTIDX", "FUTSTK"]),
+                Instrument.is_active.is_(True),
+                Instrument.expiry_date >= today_ist,
+            )
+            .order_by(Instrument.expiry_date.asc())
+            .limit(1)
+        )
+        return fut
+
+    async def attach_index_futures_proxy(
+        self,
+        db: AsyncSession,
+        inst: Instrument,
+        candles: list[BrokerCandle],
+        timeframe: str,
+    ) -> list[BrokerCandle]:
+        """Populate zero-volume NSE index spot candles with nearest active FUTIDX bar volume for VWAP/profile."""
+        if inst.instrument_type != "INDEX" or not candles:
+            return candles
+        if sum(int(c.volume or 0) for c in candles) > 0:
+            return candles
+        try:
+            fut = await self.get_nearest_future_instrument(db, inst.underlying_name)
+            if fut is None:
+                return candles
+            _, fut_candles = await self.get_candles(db, fut.trading_symbol, timeframe=timeframe, limit=len(candles))
+            if not fut_candles:
+                return candles
+            fut_vol_by_ts = {to_utc(fc.candle_ts_utc): int(fc.volume or 0) for fc in fut_candles}
+            return [
+                c.model_copy(update={"volume": fut_vol_by_ts[to_utc(c.candle_ts_utc)]})
+                if to_utc(c.candle_ts_utc) in fut_vol_by_ts
+                else c
+                for c in candles
+            ]
+        except Exception:
+            return candles
+
     async def _overlay_live_tick_on_candles(
         self,
         inst: Instrument,
@@ -561,6 +610,26 @@ class MarketDataService:
                 await shared_cache.set_json(persist_key, {"saved": True}, ttl_seconds=15)
             except Exception:
                 await db.rollback()
+        order_flow = compute_order_flow_imbalance(quote.bids, quote.asks)
+        order_flow_source = "SPOT_L2"
+        if (
+            inst.instrument_type == "INDEX"
+            and order_flow.get("bid_qty_total", 0) == 0
+            and order_flow.get("ask_qty_total", 0) == 0
+        ):
+            try:
+                fut = await self.get_nearest_future_instrument(db, inst.underlying_name)
+                if fut is not None:
+                    fut_map = await self._fetch_quotes_map([fut])
+                    fq = fut_map.get((fut.exchange, fut.token))
+                    if fq is None:
+                        fq = await self.broker.get_quote(fut.exchange, fut.token, fut.trading_symbol)
+                    fut_flow = compute_order_flow_imbalance(fq.bids, fq.asks)
+                    if fut_flow.get("bid_qty_total", 0) > 0 or fut_flow.get("ask_qty_total", 0) > 0:
+                        order_flow = fut_flow
+                        order_flow_source = "FUTIDX_PROXY"
+            except Exception:
+                pass
         return {
             "instrument_id": str(inst.id),
             "exchange": inst.exchange,
@@ -585,7 +654,8 @@ class MarketDataService:
             "warnings": quality.warnings,
             "bids": [{"price": str(b.price), "quantity": b.quantity, "orders": b.orders} for b in quote.bids],
             "asks": [{"price": str(a.price), "quantity": a.quantity, "orders": a.orders} for a in quote.asks],
-            "order_flow": compute_order_flow_imbalance(quote.bids, quote.asks),
+            "order_flow": order_flow,
+            "order_flow_source": order_flow_source,
         }
 
     async def get_option_chain_raw(
@@ -645,13 +715,13 @@ class MarketDataService:
             )
         ).all()
 
-        # Trim wide chains to the nearest 25 strikes around ATM (max 50 contracts) for single-batch quote speed
+        # Cover up to 35 strikes (±17 around ATM) so outer OI walls, Max Pain & GEX aren't clipped
         valid_strikes = sorted({c.strike_price for c in all_contracts if c.strike_price is not None})
-        if len(valid_strikes) > 25:
+        if len(valid_strikes) > 35:
             atm_idx = min(range(len(valid_strikes)), key=lambda idx: abs(valid_strikes[idx] - spot_quote.ltp))
-            lo = max(0, atm_idx - 12)
-            hi = min(len(valid_strikes), lo + 25)
-            lo = max(0, hi - 25)
+            lo = max(0, atm_idx - 17)
+            hi = min(len(valid_strikes), lo + 35)
+            lo = max(0, hi - 35)
             kept_strikes = set(valid_strikes[lo:hi])
             contracts = [c for c in all_contracts if c.strike_price in kept_strikes]
         else:
@@ -664,6 +734,7 @@ class MarketDataService:
         total_call_vol = 0
         total_put_vol = 0
         settings = get_settings()
+        chain_stale_ms = max(settings.market_data_stale_ms, 20_000)
 
         has_batch = getattr(self.broker, "get_quotes_batch", None) is not None
         for c in contracts:
@@ -674,7 +745,7 @@ class MarketDataService:
                 if has_batch:
                     continue
                 q = await self.broker.get_quote(c.exchange, c.token, c.trading_symbol)
-            qual = validate_quote_quality(q, max_stale_ms=settings.market_data_stale_ms)
+            qual = validate_quote_quality(q, max_stale_ms=chain_stale_ms)
             bucket = strikes_map.setdefault(
                 c.strike_price,
                 {"strike_price": c.strike_price, "CE": None, "PE": None},

@@ -68,16 +68,32 @@ class NIMCircuitBreaker:
             self.opened_at = time.monotonic()
 
 
+def _supports_disable_thinking(model_id: str) -> bool:
+    mid = (model_id or "").lower()
+    return (
+        mid.startswith(("nvidia/nemotron-3", "moonshotai/kimi", "z-ai/glm", "minimaxai/minimax"))
+        or "reasoning" in mid
+    )
+
+
 def extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Parse strict JSON object, stripping markdown fences if emitted."""
-    cleaned = raw_text.strip()
+    """Parse strict JSON object, stripping reasoning <think> blocks, markdown fences, or prose."""
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL).strip()
     fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, flags=re.DOTALL)
     if fence_match:
         cleaned = fence_match.group(1).strip()
+    elif not cleaned.startswith("{"):
+        start_idx = cleaned.find("{")
+        end_idx = cleaned.rfind("}")
+        if start_idx != -1 and end_idx > start_idx:
+            cleaned = cleaned[start_idx : end_idx + 1]
     parsed = json.loads(cleaned)
     if not isinstance(parsed, dict):
         raise ValueError("AI response must be a JSON object")
     return parsed
+
+
+_SHARED_CIRCUIT_BREAKER = NIMCircuitBreaker()
 
 
 class NvidiaNIMClient:
@@ -90,7 +106,7 @@ class NvidiaNIMClient:
     ) -> None:
         self.settings = settings or get_settings()
         self._transport = transport
-        self.circuit_breaker = NIMCircuitBreaker()
+        self.circuit_breaker = NIMCircuitBreaker() if transport is not None else _SHARED_CIRCUIT_BREAKER
 
     def is_configured(self) -> bool:
         return bool(self.settings.nvidia_api_key.strip())
@@ -126,10 +142,14 @@ class NvidiaNIMClient:
         if not available_ids:
             return None
         preferred_prefixes = (
+            "nvidia/nemotron-3-ultra-550b-a55b",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
             "meta/llama-3.3-70b-instruct",
             "meta/llama-3.1-70b-instruct",
             "qwen/qwen2.5",
             "mistralai/mistral-large",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
             "meta/llama-3.1-8b-instruct",
         )
         for pref in preferred_prefixes:
@@ -137,6 +157,60 @@ class NvidiaNIMClient:
             if match:
                 return match
         return available_ids[0]
+
+    @staticmethod
+    def pick_model_for_profile(
+        available_ids: list[str],
+        profile: ModelProfile,
+        *,
+        exclude: set[str] | None = None,
+    ) -> str | None:
+        """Select optimal distinct model ID per profile from the live catalog."""
+        if not available_ids:
+            return None
+        excluded = exclude or set()
+        pools: dict[ModelProfile, tuple[str, ...]] = {
+            ModelProfile.PRIMARY_REASONING: (
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "nvidia/nemotron-3-ultra-550b-a55b",
+                "meta/llama-3.3-70b-instruct",
+                "qwen/qwen2.5-72b-instruct",
+                "meta/llama-3.1-70b-instruct",
+                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+                "minimaxai/minimax-m3.1-flash",
+            ),
+            ModelProfile.INDEPENDENT_REVIEWER: (
+                "nvidia/nemotron-3-ultra-550b-a55b",
+                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+                "qwen/qwen2.5-72b-instruct",
+                "meta/llama-3.3-70b-instruct",
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "nvidia/nemotron-3.5-lightning-30b-a3b",
+            ),
+            ModelProfile.FAST_ANALYTICAL: (
+                "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "meta/llama-3.1-8b-instruct",
+            ),
+            ModelProfile.FALLBACK: (
+                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+                "minimaxai/minimax-m3.1-flash",
+                "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "meta/llama-3.1-8b-instruct",
+            ),
+        }
+        prefs = pools.get(profile, ())
+        for pref in prefs:
+            match = next((m for m in available_ids if m.startswith(pref) and m not in excluded), None)
+            if match:
+                return match
+        for pref in prefs:
+            match = next((m for m in available_ids if m.startswith(pref)), None)
+            if match:
+                return match
+        non_excluded = next((m for m in available_ids if m not in excluded), None)
+        return non_excluded or NvidiaNIMClient.pick_preferred_model(available_ids)
 
     async def chat_completion(
         self,
@@ -146,7 +220,8 @@ class NvidiaNIMClient:
         system_prompt: str,
         user_payload: dict[str, Any],
         temperature: float = 0.1,
-        max_tokens: int = 1200,
+        max_tokens: int = 2000,
+        timeout_seconds: float | None = None,
     ) -> NIMCompletionResult:
         if self.circuit_breaker.is_open():
             nim_inference_errors_total.labels(profile.value, "circuit_open").inc()
@@ -158,10 +233,10 @@ class NvidiaNIMClient:
         if not model_id:
             raise NIMUnavailableError(f"No model configured for profile {profile.value}", code="MODEL_UNSET")
 
-        body = {
+        body: dict[str, Any] = {
             "model": model_id,
             "temperature": temperature,
-            "max_tokens": max_tokens,
+            "max_tokens": max(2400, int(max_tokens)),
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -171,85 +246,99 @@ class NvidiaNIMClient:
                 },
             ],
         }
+        if _supports_disable_thinking(model_id):
+            body["chat_template_kwargs"] = {"enable_thinking": False}
 
-        max_attempts = max(1, self.settings.nvidia_max_retries)
+        max_attempts = max(2, self.settings.nvidia_max_retries)
+        eff_timeout = float(timeout_seconds or self.settings.nvidia_request_timeout_seconds)
         started = time.perf_counter()
         last_error: Exception | None = None
 
-        for attempt in range(max_attempts):
-            try:
-                async with httpx.AsyncClient(
-                    base_url=self.settings.nvidia_base_url,
-                    timeout=float(self.settings.nvidia_request_timeout_seconds),
-                    transport=self._transport,
-                ) as client:
+        async with httpx.AsyncClient(
+            base_url=self.settings.nvidia_base_url,
+            timeout=eff_timeout,
+            transport=self._transport,
+        ) as client:
+            for attempt in range(max_attempts):
+                try:
                     response = await client.post("/chat/completions", headers=self._headers(), json=body)
 
-                if response.status_code in {429, 500, 502, 503, 504}:
-                    last_error = NIMUnavailableError(
-                        f"NIM HTTP {response.status_code}", code=f"HTTP_{response.status_code}"
+                    if response.status_code == 400 and "chat_template_kwargs" in body and attempt < max_attempts - 1:
+                        body.pop("chat_template_kwargs", None)
+                        continue
+
+                    if response.status_code in {429, 500, 502, 503, 504}:
+                        last_error = NIMUnavailableError(
+                            f"NIM HTTP {response.status_code}", code=f"HTTP_{response.status_code}"
+                        )
+                        if attempt < self.settings.nvidia_max_retries - 1:
+                            await asyncio.sleep((0.5 * (2**attempt)) + random.uniform(0.05, 0.25))  # noqa: S311
+                            continue
+                        self.circuit_breaker.record_failure()
+                        nim_inference_errors_total.labels(profile.value, f"http_{response.status_code}").inc()
+                        raise last_error
+
+                    if response.status_code == 404:
+                        self.circuit_breaker.record_failure()
+                        nim_inference_errors_total.labels(profile.value, "http_404").inc()
+                        raise NIMUnavailableError(
+                            f"NIM model '{model_id}' not found (404)",
+                            code="MODEL_NOT_FOUND",
+                        )
+
+                    if response.status_code >= 400:
+                        self.circuit_breaker.record_failure()
+                        nim_inference_errors_total.labels(profile.value, f"http_{response.status_code}").inc()
+                        raise NIMUnavailableError(
+                            f"NIM rejected request ({response.status_code})",
+                            code=f"HTTP_{response.status_code}",
+                        )
+
+                    raw_resp = response.json()
+                    choices = raw_resp.get("choices") or []
+                    if not choices:
+                        raise ValueError("Empty choices in NIM response")
+                    content = str((choices[0].get("message") or {}).get("content") or "")
+                    parsed = extract_json_object(content)
+
+                    usage = raw_resp.get("usage") or {}
+                    prompt_tok = int(usage.get("prompt_tokens") or 0)
+                    comp_tok = int(usage.get("completion_tokens") or 0)
+                    total_tok = int(usage.get("total_tokens") or (prompt_tok + comp_tok))
+                    est_cost = (Decimal(total_tok) / Decimal("1000000") * DEFAULT_COST_PER_1M_TOKENS_USD).quantize(
+                        Decimal("0.0001")
                     )
-                    if attempt < max_attempts - 1:
+
+                    elapsed = time.perf_counter() - started
+                    nim_inference_latency_seconds.labels(profile.value).observe(elapsed)
+                    self.circuit_breaker.record_success()
+
+                    return NIMCompletionResult(
+                        content=content,
+                        parsed_json=parsed,
+                        model_id=str(raw_resp.get("model") or model_id),
+                        prompt_tokens=prompt_tok,
+                        completion_tokens=comp_tok,
+                        total_tokens=total_tok,
+                        estimated_cost_usd=est_cost,
+                        latency_ms=int(elapsed * 1000),
+                        is_mock=False,
+                    )
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    last_error = exc
+                    if attempt < self.settings.nvidia_max_retries - 1:
                         await asyncio.sleep((0.5 * (2**attempt)) + random.uniform(0.05, 0.25))  # noqa: S311
                         continue
                     self.circuit_breaker.record_failure()
-                    nim_inference_errors_total.labels(profile.value, f"http_{response.status_code}").inc()
-                    raise last_error
-
-                if response.status_code == 404:
-                    self.circuit_breaker.record_failure()
-                    nim_inference_errors_total.labels(profile.value, "http_404").inc()
-                    raise NIMUnavailableError(
-                        f"NIM model '{model_id}' not found (404)",
-                        code="MODEL_NOT_FOUND",
-                    )
-
-                if response.status_code >= 400:
-                    self.circuit_breaker.record_failure()
-                    nim_inference_errors_total.labels(profile.value, f"http_{response.status_code}").inc()
-                    raise NIMUnavailableError(
-                        f"NIM rejected request ({response.status_code})",
-                        code=f"HTTP_{response.status_code}",
-                    )
-
-                raw_resp = response.json()
-                choices = raw_resp.get("choices") or []
-                if not choices:
-                    raise ValueError("Empty choices in NIM response")
-                content = str((choices[0].get("message") or {}).get("content") or "")
-                parsed = extract_json_object(content)
-
-                usage = raw_resp.get("usage") or {}
-                prompt_tok = int(usage.get("prompt_tokens") or 0)
-                comp_tok = int(usage.get("completion_tokens") or 0)
-                total_tok = int(usage.get("total_tokens") or (prompt_tok + comp_tok))
-                est_cost = (Decimal(total_tok) / Decimal("1000000") * DEFAULT_COST_PER_1M_TOKENS_USD).quantize(
-                    Decimal("0.0001")
-                )
-
-                elapsed = time.perf_counter() - started
-                nim_inference_latency_seconds.labels(profile.value).observe(elapsed)
-                self.circuit_breaker.record_success()
-
-                return NIMCompletionResult(
-                    content=content,
-                    parsed_json=parsed,
-                    model_id=str(raw_resp.get("model") or model_id),
-                    prompt_tokens=prompt_tok,
-                    completion_tokens=comp_tok,
-                    total_tokens=total_tok,
-                    estimated_cost_usd=est_cost,
-                    latency_ms=int(elapsed * 1000),
-                    is_mock=False,
-                )
-            except (httpx.TimeoutException, httpx.TransportError, json.JSONDecodeError, ValueError) as exc:
-                last_error = exc
-                if attempt < max_attempts - 1 and isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
-                    await asyncio.sleep((0.5 * (2**attempt)) + random.uniform(0.05, 0.25))  # noqa: S311
-                    continue
-                self.circuit_breaker.record_failure()
-                nim_inference_errors_total.labels(profile.value, type(exc).__name__).inc()
-                raise NIMUnavailableError(f"NIM inference failed: {type(exc).__name__}") from exc
+                    nim_inference_errors_total.labels(profile.value, type(exc).__name__).inc()
+                    raise NIMUnavailableError(f"NIM inference failed: {type(exc).__name__}") from exc
+                except (json.JSONDecodeError, ValueError) as exc:
+                    last_error = exc
+                    if attempt < max_attempts - 1:
+                        body.pop("chat_template_kwargs", None)
+                        continue
+                    nim_inference_errors_total.labels(profile.value, type(exc).__name__).inc()
+                    raise NIMUnavailableError(f"NIM inference failed: {type(exc).__name__}") from exc
 
         self.circuit_breaker.record_failure()
         raise NIMUnavailableError(f"NIM inference failed after retries: {last_error}")

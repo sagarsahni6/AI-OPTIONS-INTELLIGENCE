@@ -99,15 +99,17 @@ def compute_backtest_metrics(
             }
         )
 
-    # Trade-level Sharpe & Sortino
+    # Time-normalized annualized Sharpe & Sortino based on active trading sessions
     rets = np.array([float(p / initial_capital_inr) for p in pnls], dtype=float)
     mean_r = float(np.mean(rets))
     std_r = float(np.std(rets, ddof=1)) if len(rets) > 1 else 0.0
     downside = rets[rets < 0]
     down_std = float(np.std(downside, ddof=1)) if len(downside) > 1 else 0.0
-    scale = math.sqrt(len(rets))
-    sharpe = round((mean_r / std_r) * scale, 2) if std_r > 1e-9 else 0.0
-    sortino = round((mean_r / down_std) * scale, 2) if down_std > 1e-9 else 0.0
+    unique_days = len({t.exit_ts.date() for t in trades if getattr(t, "exit_ts", None) is not None})
+    eff_days = max(1, unique_days)
+    annual_scale = math.sqrt(min(len(rets) * (252.0 / eff_days), len(rets) * 25.0))
+    sharpe = round((mean_r / std_r) * annual_scale, 2) if std_r > 1e-9 else 0.0
+    sortino = round((mean_r / down_std) * annual_scale, 2) if down_std > 1e-9 else 0.0
 
     regime_breakdown: dict[str, dict[str, Any]] = {}
     for t in trades:

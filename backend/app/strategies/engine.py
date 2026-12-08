@@ -17,6 +17,7 @@ from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.core.time_utils import IST, utc_now
 from app.intel.market_pulse import get_market_pulse
+from app.intel.service import get_intel_context
 from app.models.backtest import BacktestMetric, BacktestParameter, BacktestRun
 from app.models.market import Instrument
 from app.models.risk import RiskProfile
@@ -105,9 +106,11 @@ class StrategyEngine:
         *,
         min_strike: Decimal | None = None,
         max_strike: Decimal | None = None,
+        min_liquidity_score: float = 40.0,
     ) -> dict[str, Any] | None:
-        """Select strike closest to target |delta| (respecting liquidity & wing bounds), falling back to offset."""
-        candidates: list[tuple[float, dict[str, Any]]] = []
+        """Select strike closest to target |delta| (respecting liquidity & wing bounds), falling back safely."""
+        preferred: list[tuple[float, dict[str, Any]]] = []
+        relaxed: list[tuple[float, dict[str, Any]]] = []
         for row in strikes:
             leg = row.get(option_type)
             if not leg or leg.get("delta") is None:
@@ -121,11 +124,30 @@ class StrategyEngine:
             if liq < 25.0:
                 continue
             delta_dist = abs(abs(float(leg["delta"])) - target_abs_delta)
-            candidates.append((delta_dist, row))
-        if candidates:
-            candidates.sort(key=lambda pair: pair[0])
-            return candidates[0][1]
-        return StrategyEngine._pick_strike_row(strikes, fallback_offset)
+            if liq >= min_liquidity_score:
+                preferred.append((delta_dist, row))
+            else:
+                relaxed.append((delta_dist, row))
+        if preferred:
+            preferred.sort(key=lambda pair: pair[0])
+            return preferred[0][1]
+        if relaxed:
+            relaxed.sort(key=lambda pair: pair[0])
+            return relaxed[0][1]
+        fb = StrategyEngine._pick_strike_row(strikes, fallback_offset)
+        if fb is not None:
+            k_fb = Decimal(str(fb["strike_price"]))
+            if (min_strike is None or k_fb > min_strike) and (max_strike is None or k_fb < max_strike):
+                return fb
+        # Bounded strike fallback when offset violates min/max strike
+        bounded = [
+            row
+            for row in strikes
+            if row.get(option_type)
+            and (min_strike is None or Decimal(str(row["strike_price"])) > min_strike)
+            and (max_strike is None or Decimal(str(row["strike_price"])) < max_strike)
+        ]
+        return bounded[0] if bounded else None
 
     @staticmethod
     def _build_leg(
@@ -218,6 +240,8 @@ class StrategyEngine:
                 continue
             if fallback_pair is None:
                 fallback_pair = (short_leg, long_leg)
+            # Keep tightening fallback to the tightest (lowest max-loss) valid wing rather than widest
+            fallback_pair = (short_leg, long_leg)
             width = abs(short_leg.strike_price - long_leg.strike_price)
             net_credit = max(Decimal("0.00"), short_leg.entry_price - long_leg.entry_price)
             est_max_loss = max(Decimal("0.00"), (width - net_credit) * lot_dec)
@@ -253,6 +277,8 @@ class StrategyEngine:
             legs = [sp, sc, lp, lc]
             if not fallback:
                 fallback = legs
+            # Keep tightening fallback to the tightest valid wing so max loss is minimized
+            fallback = legs
             max_wing_w = max(
                 abs(sp.strike_price - lp.strike_price),
                 abs(lc.strike_price - sc.strike_price),
@@ -297,8 +323,21 @@ class StrategyEngine:
             opt = "PE" if (regime_name == "BEARISH_TREND" or bias_name == "BEARISH") else "CE"
             direction = "BULLISH" if opt == "CE" else "BEARISH"
             r = self._pick_strike_by_delta(strikes, opt, 0.50, 0)
+            sig_dir = str(meta.get("signal_direction") or "").upper()
+            eff_dir = bias_name if bias_name in {"BULLISH", "BEARISH"} else sig_dir
+            if regime_name == "BEARISH_TREND":
+                eff_dir = "BEARISH"
+            elif regime_name == "BULLISH_TREND":
+                eff_dir = "BULLISH"
+            if eff_dir not in {"BULLISH", "BEARISH"}:
+                return "NEUTRAL", []
+            opt = "PE" if eff_dir == "BEARISH" else "CE"
+            r = self._pick_strike_by_delta(
+                strikes, opt, 0.50, 0, min_liquidity_score=float(spec.min_liquidity_score)
+            )
             leg = self._build_leg(r, opt, "BUY", expiry_dt) if r else None
             return direction, [leg] if leg else []
+            return eff_dir, [leg] if leg else []
 
         if code == "LOW_IV_BB_SQUEEZE_STRADDLE":
             center = self._pick_strike_row(strikes, 0)
@@ -342,31 +381,57 @@ class StrategyEngine:
 
         if code == "OI_WALL_CREDIT_SPREAD":
             spot_dec = Decimal(str(meta.get("spot_price") or "0"))
-            if regime_name == "BEARISH_TREND" or bias_name == "BEARISH":
+
+            def _build_put_wall() -> tuple[str, list[StrategyLegBlueprint]]:
+                wall_k = Decimal(str(meta["oi_support_strike"])) if meta.get("oi_support_strike") else None
+                r_short = (
+                    self._pick_strike_near_level(strikes, wall_k, "PE", max_strike=spot_dec if spot_dec > 0 else None)
+                    if wall_k is not None
+                    else None
+                ) or self._pick_strike_by_delta(
+                    strikes, "PE", 0.25, -1, min_liquidity_score=float(spec.min_liquidity_score)
+                )
+                pair = (
+                    self._fit_credit_spread_to_budget(strikes, r_short, "PE", expiry_dt, -1, risk_budget_inr)
+                    if r_short
+                    else None
+                )
+                return ("BULLISH", [pair[0], pair[1]]) if pair else ("BULLISH", [])
+
+            def _build_call_wall() -> tuple[str, list[StrategyLegBlueprint]]:
                 wall_k = Decimal(str(meta["oi_resistance_strike"])) if meta.get("oi_resistance_strike") else None
                 r_short = (
                     self._pick_strike_near_level(strikes, wall_k, "CE", min_strike=spot_dec if spot_dec > 0 else None)
                     if wall_k is not None
                     else None
-                ) or self._pick_strike_by_delta(strikes, "CE", 0.25, 1)
+                ) or self._pick_strike_by_delta(
+                    strikes, "CE", 0.25, 1, min_liquidity_score=float(spec.min_liquidity_score)
+                )
                 pair = (
                     self._fit_credit_spread_to_budget(strikes, r_short, "CE", expiry_dt, 1, risk_budget_inr)
                     if r_short
                     else None
                 )
-                return "BEARISH", [pair[0], pair[1]] if pair else []
-            wall_k = Decimal(str(meta["oi_support_strike"])) if meta.get("oi_support_strike") else None
-            r_short = (
-                self._pick_strike_near_level(strikes, wall_k, "PE", max_strike=spot_dec if spot_dec > 0 else None)
-                if wall_k is not None
-                else None
-            ) or self._pick_strike_by_delta(strikes, "PE", 0.25, -1)
-            pair = (
-                self._fit_credit_spread_to_budget(strikes, r_short, "PE", expiry_dt, -1, risk_budget_inr)
-                if r_short
-                else None
-            )
-            return "BULLISH", [pair[0], pair[1]] if pair else []
+                return ("BEARISH", [pair[0], pair[1]]) if pair else ("BEARISH", [])
+
+            if regime_name == "BEARISH_TREND" or bias_name == "BEARISH":
+                return _build_call_wall()
+            if regime_name == "BULLISH_TREND" or bias_name == "BULLISH":
+                return _build_put_wall()
+            # In SIDEWAYS_RANGE, evaluate both Put and Call wall spreads and pick cleaner cushion/credit
+            put_d, put_legs = _build_put_wall()
+            call_d, call_legs = _build_call_wall()
+            if put_legs and call_legs:
+                put_dist = float(abs(spot_dec - put_legs[0].strike_price)) if spot_dec > 0 else 0.0
+                call_dist = float(abs(call_legs[0].strike_price - spot_dec)) if spot_dec > 0 else 0.0
+                put_credit = float(put_legs[0].entry_price - put_legs[1].entry_price)
+                call_credit = float(call_legs[0].entry_price - call_legs[1].entry_price)
+                return (
+                    (call_d, call_legs)
+                    if (call_dist * max(0.5, call_credit) > put_dist * max(0.5, put_credit))
+                    else (put_d, put_legs)
+                )
+            return (put_d, put_legs) if put_legs else (call_d, call_legs)
 
         if code in {"IRON_CONDOR", "SWING_THETA_CONDOR"}:
             sp = self._pick_strike_by_delta(strikes, "PE", 0.20, -2)
@@ -463,7 +528,10 @@ class StrategyEngine:
         if len(legs) == 1 and legs[0].prob_itm is not None:
             p = legs[0].prob_itm if legs[0].side == "BUY" else (Decimal("1") - legs[0].prob_itm)
             pop_pct = (p * Decimal("100")).quantize(Decimal("0.01"))
-        elif strategy_code in {"BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"} and legs[0].prob_itm is not None:
+        elif (
+            strategy_code in {"BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "OI_WALL_CREDIT_SPREAD"}
+            and legs[0].prob_itm is not None
+        ):
             pop_pct = ((Decimal("1") - legs[0].prob_itm) * Decimal("100")).quantize(Decimal("0.01"))
         elif (
             strategy_code in {"BULL_CALL_SPREAD", "BEAR_PUT_SPREAD", "SWING_BULL_CALL_SPREAD", "SWING_BEAR_PUT_SPREAD"}
@@ -475,6 +543,33 @@ class StrategyEngine:
             short_ce_itm = legs[2].prob_itm or Decimal("0.20")
             pop_val = max(Decimal("0.05"), Decimal("1") - short_pe_itm - short_ce_itm)
             pop_pct = (pop_val * Decimal("100")).quantize(Decimal("0.01"))
+        elif (
+            strategy_code in {"IRON_BUTTERFLY", "MAX_PAIN_IRON_FLY", "EXPIRY_ZERO_DTE_DECAY"}
+            and len(legs) >= 4
+        ):
+            wing_pe_itm = legs[2].prob_itm if legs[2].prob_itm is not None else Decimal("0.18")
+            wing_ce_itm = legs[3].prob_itm if legs[3].prob_itm is not None else Decimal("0.18")
+            wing_inside = max(Decimal("0.35"), Decimal("1") - wing_pe_itm - wing_ce_itm)
+            max_wing_w = max(
+                abs(legs[0].strike_price - legs[2].strike_price),
+                abs(legs[3].strike_price - legs[1].strike_price),
+            )
+            net_credit = max(
+                Decimal("0"),
+                (legs[0].entry_price + legs[1].entry_price) - (legs[2].entry_price + legs[3].entry_price),
+            )
+            credit_ratio = (
+                min(Decimal("1.0"), net_credit / max_wing_w)
+                if max_wing_w > Decimal("0")
+                else Decimal("0.60")
+            )
+            pop_val = min(
+                Decimal("0.82"),
+                max(Decimal("0.45"), wing_inside * (Decimal("0.85") + Decimal("0.20") * credit_ratio)),
+            )
+            pop_pct = (pop_val * Decimal("100")).quantize(Decimal("0.01"))
+        elif strategy_code == "PAIR_RELATIVE_STRENGTH_SPREAD" and len(legs) >= 2:
+            pop_pct = Decimal("55.00")
         elif len(legs) == 1 and legs[0].option_type in {"FUT", "EQ"}:
             pop_pct = Decimal("52.00")
 
@@ -530,18 +625,49 @@ class StrategyEngine:
         except Exception:
             pulse = {}
         cal_map: dict[str, float] = {}
+        pair_cal_map: dict[tuple[str, str], dict[str, Any]] = {}
+        quarantined_pairs: set[tuple[str, str]] = set()
         if get_settings().adaptive_learning_enabled:
             try:
                 sb = await compute_learning_scoreboard(db, lookback_days=45)
                 if sb.get("adaptive_ready"):
                     cal_map = dict(sb.get("calibration_by_strategy") or {})
+                    for row in sb.get("by_strategy_regime") or []:
+                        k = (str(row.get("strategy_code") or "").upper(), str(row.get("market_regime") or "").upper())
+                        pair_cal_map[k] = row
+                        if int(row.get("trades") or 0) >= 10 and (
+                            float(row.get("profit_factor") or 1.0) < 0.85
+                            or float(row.get("net_pnl_inr") or 0.0) < 0
+                        ):
+                            quarantined_pairs.add(k)
             except Exception:
                 cal_map = {}
+
+        fii_net_bias = "NEUTRAL"
+        try:
+            intel_ctx = await get_intel_context(db)
+            fii_obj = intel_ctx.get("fii_dii") or {}
+            if fii_obj.get("status") == "AVAILABLE":
+                fii_net_bias = str(fii_obj.get("net_bias") or "NEUTRAL").upper()
+        except Exception:
+            fii_net_bias = "NEUTRAL"
 
         strikes = chain.get("strikes") or []
         expiry_dt = date.fromisoformat(chain["expiry_date"])
         today_ist = utc_now().astimezone(IST).date()
         expiry_dte_days = max(0, (expiry_dt - today_ist).days)
+        signal_dir = "NEUTRAL"
+        if regime.bias in {"BULLISH", "BEARISH"}:
+            signal_dir = regime.bias
+        elif indicators.breakout_signal == "BULLISH_BREAKOUT" or (
+            indicators.supertrend_direction == "BULLISH" and int(mtf.get("alignment_score") or 0) >= 25
+        ):
+            signal_dir = "BULLISH"
+        elif indicators.breakout_signal == "BEARISH_BREAKDOWN" or (
+            indicators.supertrend_direction == "BEARISH" and int(mtf.get("alignment_score") or 0) <= -25
+        ):
+            signal_dir = "BEARISH"
+        chain = {**chain, "signal_direction": signal_dir}
 
         quant_ctx = QuantEdgeContext(
             spot_price=_dec_or_none(chain.get("spot_price")) or indicators.latest_close,
@@ -573,6 +699,10 @@ class StrategyEngine:
                 else None
             ),
             expiry_dte_days=expiry_dte_days,
+            macd_histogram=indicators.macd_histogram,
+            vwap_upper_1sd=indicators.vwap_upper_1sd,
+            vwap_lower_1sd=indicators.vwap_lower_1sd,
+            fii_net_bias=fii_net_bias,
         )
 
         avail_expiries = [date.fromisoformat(str(e)) for e in (chain.get("available_expiries") or [])]
@@ -587,13 +717,13 @@ class StrategyEngine:
             if swing_expiry_dt != expiry_dt
             else chain
         )
+        swing_chain = {**swing_chain, "signal_direction": signal_dir}
         swing_strikes = swing_chain.get("strikes") or strikes
 
         atm_iv = Decimal(vol["atm_iv_pct"]) if vol.get("atm_iv_pct") else None
         hv_20 = Decimal(vol["hv_20_pct"]) if vol.get("hv_20_pct") else None
         atr_val = indicators.atr_14 or Decimal("30.00")
         spot_dec = Decimal(str(chain.get("spot_price") or indicators.latest_close or "24500.00"))
-        atr_pct = (atr_val / spot_dec) if spot_dec > Decimal("0") else Decimal("0.005")
 
         # Lookup active non-option instruments (FUT & EQ) for multi-asset strategies
         fut_inst = await db.scalar(
@@ -730,6 +860,20 @@ class StrategyEngine:
                 legs = [short_leg, long_leg]
                 direction = "NEUTRAL"
                 total_charges = Decimal("50.00")
+                per_leg_chg = await self._cached_total_charges(
+                    BrokerOrderRequest(
+                        exchange="NFO",
+                        trading_symbol=long_leg.trading_symbol,
+                        symbol_token=long_leg.token,
+                        side="BUY",
+                        order_type="LIMIT",
+                        quantity=long_leg.lot_size,
+                        price=long_leg.entry_price,
+                        order_tag="STRAT_EST",
+                        idempotency_key=f"est-{spec.strategy_code}-{long_leg.token}",
+                    )
+                )
+                total_charges = per_leg_chg * Decimal("2")
                 margin_total = await self._cached_total_margin(
                     [
                         MarginLegRequest(
@@ -743,12 +887,19 @@ class StrategyEngine:
                     ]
                 )
                 net_debit = max(Decimal("1.00"), long_leg.entry_price - short_leg.entry_price)
+                raw_debit = long_leg.entry_price - short_leg.entry_price
+                net_debit = max(Decimal("1.00"), raw_debit)
                 net_entry = net_debit
                 sl_px = max(Decimal("0.05"), (net_debit * Decimal("0.65")).quantize(Decimal("0.05")))
                 tgt_px = (net_debit * Decimal("1.45")).quantize(Decimal("0.05"))
                 max_loss_lot = ((net_debit - sl_px) * Decimal(long_leg.lot_size)) + total_charges
                 max_profit_lot = ((tgt_px - net_debit) * Decimal(long_leg.lot_size)) - total_charges
                 rr = (max_profit_lot / max_loss_lot).quantize(Decimal("0.01")) if max_loss_lot > 0 else Decimal("1.10")
+                sl_px = max(Decimal("0.05"), (net_debit * Decimal("0.70")).quantize(Decimal("0.05")))
+                tgt_px = (net_debit * Decimal("1.35")).quantize(Decimal("0.05"))
+                max_loss_lot = (max(Decimal("0.05"), net_debit - sl_px) * Decimal(long_leg.lot_size)) + total_charges
+                max_profit_lot = (max(Decimal("0.05"), tgt_px - net_debit) * Decimal(long_leg.lot_size)) - total_charges
+                rr = (max_profit_lot / max_loss_lot).quantize(Decimal("0.01")) if max_loss_lot > 0 else Decimal("0.00")
                 payoff_breakevens = [short_leg.strike_price]
             elif spec.strategy_code == "PAIR_RELATIVE_STRENGTH_SPREAD":
                 peer_sym = (
@@ -766,6 +917,22 @@ class StrategyEngine:
                 )
                 if peer_has_inst is None:
                     continue
+                rs_val = 0.0
+                try:
+                    sec = await compute_sector_rotation_and_correlation(db, self.broker)
+                    rs_map = {
+                        s["symbol"]: float(s.get("relative_strength_vs_nifty") or 0)
+                        for s in sec.get("sectors") or []
+                    }
+                    rs_val = rs_map.get(u_name, 0.0)
+                except Exception as exc:
+                    logger.debug("sector_relative_strength_unavailable", symbol=u_name, error=str(exc))
+                    continue
+                if abs(rs_val) < 0.35:
+                    continue
+                direction = "BULLISH" if rs_val > 0 else "BEARISH"
+                lead_opt = "PE" if direction == "BEARISH" else "CE"
+                lag_opt = "CE" if lead_opt == "PE" else "PE"
                 try:
                     peer_chain = await self.analytics.get_enriched_option_chain(
                         db, peer_sym, include_term_structure=False
@@ -794,15 +961,24 @@ class StrategyEngine:
                         direction = "BULLISH" if rs_map[u_name] > 0 else "BEARISH"
                 except Exception:
                     pass
+                n1 = l1.entry_price * Decimal(l1.lot_size)
+                n2 = max(Decimal("1"), l2.entry_price * Decimal(l2.lot_size))
+                l2.lots = max(1, min(3, round(float(n1 / n2))))
                 legs = [l1, l2]
                 total_charges = Decimal("50.00")
                 margin_total = (l1.entry_price * Decimal(l1.lot_size)) + (l2.entry_price * Decimal(l2.lot_size))
+                total_charges = Decimal("80.00")
+                margin_total = n1 + (l2.entry_price * Decimal(l2.lot_size * l2.lots))
                 net_entry = l1.entry_price + l2.entry_price
                 sl_px = max(Decimal("0.05"), (net_entry * Decimal("0.70")).quantize(Decimal("0.05")))
                 tgt_px = (net_entry * Decimal("1.45")).quantize(Decimal("0.05"))
                 avg_lot = (l1.lot_size + l2.lot_size) // 2
                 max_loss_lot = ((net_entry - sl_px) * Decimal(avg_lot)) + total_charges
                 max_profit_lot = ((tgt_px - net_entry) * Decimal(avg_lot)) - total_charges
+                sl_px = max(Decimal("0.05"), (net_entry * Decimal("0.72")).quantize(Decimal("0.05")))
+                tgt_px = (net_entry * Decimal("1.42")).quantize(Decimal("0.05"))
+                max_loss_lot = (margin_total * Decimal("0.28")) + total_charges
+                max_profit_lot = (margin_total * Decimal("0.42")) - total_charges
                 rr = (max_profit_lot / max_loss_lot).quantize(Decimal("0.01")) if max_loss_lot > 0 else Decimal("1.40")
                 payoff_breakevens = [l1.strike_price]
             else:
@@ -870,10 +1046,20 @@ class StrategyEngine:
                 )
                 payoff_breakevens = payoff.breakevens
                 if len(legs) == 1:
-                    vol_stop_frac = min(Decimal("0.35"), max(Decimal("0.18"), atr_pct * Decimal("22")))
+                    delta_abs = abs(float(first_leg.delta)) if first_leg.delta is not None else 0.50
+                    spot_risk = min(
+                        spot_dec * Decimal("0.0085"),
+                        max(spot_dec * Decimal("0.0025"), atr_val * Decimal("1.2")),
+                    )
+                    raw_opt_stop = (
+                        spot_risk * Decimal(str(max(0.25, delta_abs)))
+                    ) / max(Decimal("1.00"), first_leg.entry_price)
+                    vol_stop_frac = min(Decimal("0.25"), max(Decimal("0.14"), raw_opt_stop))
                     if spec.trading_style == "SCALPING":
-                        vol_stop_frac = min(Decimal("0.22"), vol_stop_frac)
-                    tgt_mult = Decimal("1.00") + (vol_stop_frac * Decimal("1.95"))
+                        vol_stop_frac = min(Decimal("0.20"), vol_stop_frac)
+                    # Realistic intraday target: ~1.5x option risk (bounded by expected move to wall)
+                    target_rr_mult = Decimal("1.52")
+                    tgt_mult = Decimal("1.00") + (vol_stop_frac * target_rr_mult)
                     sl_px = max(
                         Decimal("0.05"),
                         (first_leg.entry_price * (Decimal("1") - vol_stop_frac)).quantize(Decimal("0.05")),
@@ -883,8 +1069,8 @@ class StrategyEngine:
                     max_profit_lot = ((tgt_px - first_leg.entry_price) * Decimal(first_leg.lot_size)) - total_charges
                     rr = (max_profit_lot / max_loss_lot).quantize(Decimal("0.01")) if max_loss_lot > 0 else Decimal("0")
                 elif spec.strategy_code == "LOW_IV_BB_SQUEEZE_STRADDLE" and net_entry > Decimal("0"):
-                    sl_px = max(Decimal("0.05"), (net_entry * Decimal("0.65")).quantize(Decimal("0.05")))
-                    tgt_px = (net_entry * Decimal("1.75")).quantize(Decimal("0.05"))
+                    sl_px = max(Decimal("0.05"), (net_entry * Decimal("0.68")).quantize(Decimal("0.05")))
+                    tgt_px = (net_entry * Decimal("1.55")).quantize(Decimal("0.05"))
                     max_loss_lot = ((net_entry - sl_px) * Decimal(first_leg.lot_size)) + total_charges
                     max_profit_lot = ((tgt_px - net_entry) * Decimal(first_leg.lot_size)) - total_charges
                     rr = (
@@ -892,15 +1078,95 @@ class StrategyEngine:
                         if max_loss_lot > 0
                         else Decimal("1.50")
                     )
-                else:
-                    sl_px = max(Decimal("0.05"), (abs(net_entry) * Decimal("0.55")).quantize(Decimal("0.05")))
-                    tgt_px = max(Decimal("0.05"), (abs(net_entry) * Decimal("1.60")).quantize(Decimal("0.05")))
+                elif spec.category == "DEFINED_RISK_SELLING" and net_entry < Decimal("0"):
+                    credit_px = abs(net_entry)
+                    # Credit spreads profit as net debit to close drops toward 0; stop at 1.0x credit adverse move
+                    sl_px = (credit_px * Decimal("2.00")).quantize(Decimal("0.05"))
+                    tgt_px = max(Decimal("0.05"), (credit_px * Decimal("0.45")).quantize(Decimal("0.05")))
                     max_loss_lot = payoff.max_loss_inr or margin_total
                     max_profit_lot = payoff.max_profit_inr
-                    rr = payoff.reward_to_risk or Decimal("0.50")
+                    rr = payoff.reward_to_risk or Decimal("0.40")
+                else:
+                    debit_px = abs(net_entry)
+                    sl_px = max(Decimal("0.05"), (debit_px * Decimal("0.55")).quantize(Decimal("0.05")))
+                    tgt_px = max(Decimal("0.05"), (debit_px * Decimal("1.75")).quantize(Decimal("0.05")))
+                    max_loss_lot = payoff.max_loss_inr or margin_total
+                    max_profit_lot = payoff.max_profit_inr
+                    rr = payoff.reward_to_risk or Decimal("1.10")
+
+            # Evaluate concrete entry_rules, DTE, spread & quarantine constraints
+            entry_failures: list[str] = []
+            rules = spec.entry_rules or {}
+            strat_dte = max(0, ((legs[0].expiry_date if legs else expiry_dt) - today_ist).days)
+            if spec.min_dte_days > 0 and strat_dte < spec.min_dte_days:
+                entry_failures.append(f"ENTRY_MIN_DTE_{spec.min_dte_days}")
+            adx_f = float(indicators.adx_14) if indicators.adx_14 is not None else 18.0
+            rsi_f = float(indicators.rsi_14) if indicators.rsi_14 is not None else 50.0
+            vr_f = float(indicators.volume_ratio) if indicators.volume_ratio is not None else 1.0
+            if rules.get("min_adx") is not None and adx_f < float(rules["min_adx"]):
+                entry_failures.append("ENTRY_LOW_ADX")
+            if rules.get("max_adx") is not None and adx_f > float(rules["max_adx"]):
+                entry_failures.append("ENTRY_HIGH_ADX_FOR_RANGE")
+            if direction == "BULLISH" and rules.get("rsi_max") is not None and rsi_f > float(rules["rsi_max"]):
+                entry_failures.append("ENTRY_RSI_OVERBOUGHT_CHASE")
+            if direction == "BEARISH" and rules.get("rsi_min") is not None and rsi_f < float(rules["rsi_min"]):
+                entry_failures.append("ENTRY_RSI_OVERSOLD_CHASE")
+            if rules.get("volume_ratio_min") is not None and vr_f < float(rules["volume_ratio_min"]):
+                entry_failures.append("ENTRY_LOW_VOLUME_EXPANSION")
+            if rules.get("orb_breakout") and str((indicators.orb or {}).get("status") or "") not in {
+                "ORB_BULLISH",
+                "ORB_BEARISH",
+            }:
+                entry_failures.append("ENTRY_NO_ORB_BREAKOUT")
+            if (
+                rules.get("negative_gex")
+                and quant_ctx.total_net_gex is not None
+                and quant_ctx.total_net_gex >= Decimal("0")
+            ):
+                entry_failures.append("ENTRY_REQUIRES_NEGATIVE_GEX")
+            if rules.get("max_vwap_dist_pct") is not None and indicators.vwap and spot_dec > 0:
+                vwap_dist = abs(float(spot_dec - indicators.vwap)) / float(spot_dec) * 100.0
+                if vwap_dist > float(rules["max_vwap_dist_pct"]):
+                    entry_failures.append("ENTRY_EXTENDED_FROM_VWAP")
+            if rules.get("max_bb_width_pct") is not None and indicators.bb_width_pct is not None:
+                if float(indicators.bb_width_pct) > float(rules["max_bb_width_pct"]):
+                    entry_failures.append("ENTRY_BB_NOT_COMPRESSED")
+            if spec.strategy_code == "CALENDAR_IV_TERM_SPREAD":
+                ts_val = float(quant_ctx.iv_term_spread) if quant_ctx.iv_term_spread is not None else 0.0
+                if ts_val < float(rules.get("min_iv_term_spread", 1.0)):
+                    entry_failures.append("ENTRY_TERM_SPREAD_BELOW_MIN")
+                cal_debit = legs[1].entry_price - legs[0].entry_price if len(legs) == 2 else None
+                if cal_debit is not None and cal_debit < Decimal(str(rules.get("min_net_debit", 5.0))):
+                    entry_failures.append("ENTRY_CALENDAR_DEBIT_INVALID")
+            for leg in legs:
+                if leg.bid_price and leg.ask_price and leg.entry_price > 0:
+                    sp_pct = float((leg.ask_price - leg.bid_price) / leg.entry_price * Decimal("100"))
+                    if sp_pct > float(spec.max_spread_pct):
+                        entry_failures.append("ENTRY_WIDE_BID_ASK_SPREAD")
+                        break
+
+            net_greeks, pop_pct = self._compute_portfolio_greeks_and_pop(legs, spec.strategy_code)
+            pop_frac = (pop_pct / Decimal("100")) if pop_pct is not None else Decimal("0.50")
+            if spec.category == "DEFINED_RISK_SELLING" and net_entry < Decimal("0") and legs:
+                est_win_inr = (abs(net_entry) * Decimal("0.55") * Decimal(legs[0].lot_size)) - total_charges
+                est_stop_inr = (abs(net_entry) * Decimal("1.00") * Decimal(legs[0].lot_size)) + total_charges
+            else:
+                est_win_inr = max_profit_lot if max_profit_lot is not None else max_loss_lot
+                est_stop_inr = max_loss_lot
+            ev_inr = ((pop_frac * est_win_inr) - ((Decimal("1") - pop_frac) * est_stop_inr)).quantize(Decimal("0.01"))
 
             hist_exp, hist_pf = await self._lookup_historical_performance(db, spec.strategy_code, u_name)
+            pair_key = (spec.strategy_code.upper(), regime.regime.upper())
+            is_quarantined = pair_key in quarantined_pairs
             quant_ctx.learning_calibration_pts = float(cal_map.get(spec.strategy_code, 0.0))
+            quant_ctx.expected_value_inr = ev_inr
+            quant_ctx.prob_of_profit_pct = pop_pct
+            quant_ctx.risk_budget_inr = risk_budget_inr
+            quant_ctx.entry_rule_failures = entry_failures
+            quant_ctx.quarantined = is_quarantined
+            quant_ctx.quarantine_reason = (
+                f"QUARANTINED_{spec.strategy_code}_IN_{regime.regime}" if is_quarantined else None
+            )
             score_res = score_strategy_candidate(
                 spec=spec,
                 market_regime=regime.regime,
@@ -961,6 +1227,8 @@ class StrategyEngine:
                 net_greeks=net_greeks,
                 prob_of_profit_pct=pop_pct,
                 return_on_margin_pct=rom_pct,
+                expected_value_inr=ev_inr,
+                entry_rule_failures=entry_failures,
             )
             generated.append(candidate_obj)
 
@@ -1000,7 +1268,7 @@ class StrategyEngine:
                 candidate_id=None,
                 validation_status=score_res.status,
                 reward_to_risk=rr,
-                expected_value=(rr * Decimal("0.5") - Decimal("0.5")).quantize(Decimal("0.0001")),
+                expected_value=ev_inr,
                 evaluation_notes=score_res.breakdown,
             )
             sig = TradeSignal(
@@ -1057,6 +1325,8 @@ class StrategyEngine:
                 "return_on_margin_pct": str(candidate_obj.return_on_margin_pct)
                 if candidate_obj.return_on_margin_pct is not None
                 else None,
+                "expected_value_inr": str(ev_inr),
+                "category": spec.category,
                 "legs": db_cand.legs_spec,
                 "score_breakdown": score_res.breakdown,
                 "veto_reasons": score_res.breakdown.get("veto_reasons", []),

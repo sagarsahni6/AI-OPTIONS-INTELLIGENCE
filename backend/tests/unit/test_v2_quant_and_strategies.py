@@ -22,6 +22,10 @@ from app.indicators.engine import (
     compute_volume_profile,
 )
 from app.option_chain.analyzer import enrich_option_chain
+from app.strategies.base import StrategyLegBlueprint
+from app.strategies.engine import StrategyEngine
+from app.strategies.registry import STRATEGY_BY_CODE
+from app.strategies.scoring import QuantEdgeContext, score_strategy_candidate
 
 
 def _sample_candles(n: int = 60, trend: float = 2.0) -> list[BrokerCandle]:
@@ -198,3 +202,173 @@ async def test_agent_consensus_and_nim_auto_repoint(db_session) -> None:
     new_model, _, _ = await resolve_model_for_profile(db_session, ModelProfile.PRIMARY_REASONING, orch.settings)
     assert new_model == "meta/llama-3.3-70b-instruct"
     _ = uuid.uuid4()
+
+
+def test_vrp_crush_only_vetoes_single_leg_option_buys() -> None:
+    exp = date(2026, 12, 10)
+    ce_long = StrategyLegBlueprint(
+        token="1001",
+        trading_symbol="NIFTY10DEC2624500CE",
+        option_type="CE",
+        side="BUY",
+        strike_price=Decimal("24500"),
+        expiry_date=exp,
+        lot_size=75,
+        lots=1,
+        entry_price=Decimal("180.00"),
+        bid_price=Decimal("179.50"),
+        ask_price=Decimal("180.50"),
+        liquidity_score=Decimal("85.00"),
+        delta=Decimal("0.52"),
+        prob_itm=Decimal("0.52"),
+    )
+    ce_short = StrategyLegBlueprint(
+        token="1002",
+        trading_symbol="NIFTY10DEC2624700CE",
+        option_type="CE",
+        side="SELL",
+        strike_price=Decimal("24700"),
+        expiry_date=exp,
+        lot_size=75,
+        lots=1,
+        entry_price=Decimal("95.00"),
+        bid_price=Decimal("94.50"),
+        ask_price=Decimal("95.50"),
+        liquidity_score=Decimal("85.00"),
+        delta=Decimal("0.30"),
+        prob_itm=Decimal("0.30"),
+    )
+    fut_leg = StrategyLegBlueprint(
+        token="2001",
+        trading_symbol="NIFTY10DEC26FUT",
+        option_type="FUT",
+        side="BUY",
+        strike_price=Decimal("0"),
+        expiry_date=exp,
+        lot_size=75,
+        lots=1,
+        entry_price=Decimal("24550.00"),
+        bid_price=Decimal("24548.00"),
+        ask_price=Decimal("24552.00"),
+        liquidity_score=Decimal("90.00"),
+        delta=Decimal("1.00"),
+        prob_itm=Decimal("0.52"),
+    )
+    high_vrp_ctx = QuantEdgeContext(
+        spot_price=Decimal("24525"),
+        iv_percentile=Decimal("82.0"),
+        iv_history_status="VALID",
+        parkinson_hv_pct=Decimal("10.0"),
+        adx_14=Decimal("28.0"),
+        supertrend_direction="BULLISH",
+        expected_value_inr=Decimal("1200.00"),
+        prob_of_profit_pct=Decimal("55.00"),
+        risk_budget_inr=Decimal("10000.00"),
+    )
+
+    single_leg_res = score_strategy_candidate(
+        spec=STRATEGY_BY_CODE["LONG_CALL_MOMENTUM"],
+        market_regime="BULLISH_TREND",
+        legs=[ce_long],
+        reward_to_risk=Decimal("1.80"),
+        atm_iv_pct=Decimal("18.50"),
+        hv_20_pct=Decimal("10.00"),
+        direction="BULLISH",
+        quant_context=high_vrp_ctx,
+    )
+    spread_res = score_strategy_candidate(
+        spec=STRATEGY_BY_CODE["BULL_CALL_SPREAD"],
+        market_regime="BULLISH_TREND",
+        legs=[ce_long, ce_short],
+        reward_to_risk=Decimal("1.60"),
+        atm_iv_pct=Decimal("18.50"),
+        hv_20_pct=Decimal("10.00"),
+        direction="BULLISH",
+        quant_context=high_vrp_ctx,
+    )
+    fut_res = score_strategy_candidate(
+        spec=STRATEGY_BY_CODE["FUTURES_MOMENTUM"],
+        market_regime="BULLISH_TREND",
+        legs=[fut_leg],
+        reward_to_risk=Decimal("1.60"),
+        atm_iv_pct=Decimal("18.50"),
+        hv_20_pct=Decimal("10.00"),
+        direction="BULLISH",
+        quant_context=high_vrp_ctx,
+    )
+
+    assert "EXTREME_IV_CRUSH_RISK" in single_leg_res.breakdown["veto_reasons"]
+    assert "EXTREME_IV_CRUSH_RISK" not in spread_res.breakdown["veto_reasons"]
+    assert "HIGH_IVP_DEBIT_CRUSH_RISK" not in spread_res.breakdown["veto_reasons"]
+    assert "EXTREME_IV_CRUSH_RISK" not in fut_res.breakdown["veto_reasons"]
+
+
+def test_pop_for_iron_butterfly_zero_dte_and_oi_wall_spread() -> None:
+    exp = date(2026, 12, 10)
+    sp = StrategyLegBlueprint(
+        token="1",
+        trading_symbol="NIFTY10DEC2624500PE",
+        option_type="PE",
+        side="SELL",
+        strike_price=Decimal("24500"),
+        expiry_date=exp,
+        lot_size=75,
+        lots=1,
+        entry_price=Decimal("120.00"),
+        bid_price=Decimal("119.00"),
+        ask_price=Decimal("121.00"),
+        liquidity_score=Decimal("85.00"),
+        prob_itm=Decimal("0.48"),
+    )
+    sc = StrategyLegBlueprint(
+        token="2",
+        trading_symbol="NIFTY10DEC2624500CE",
+        option_type="CE",
+        side="SELL",
+        strike_price=Decimal("24500"),
+        expiry_date=exp,
+        lot_size=75,
+        lots=1,
+        entry_price=Decimal("130.00"),
+        bid_price=Decimal("129.00"),
+        ask_price=Decimal("131.00"),
+        liquidity_score=Decimal("85.00"),
+        prob_itm=Decimal("0.52"),
+    )
+    lp = StrategyLegBlueprint(
+        token="3",
+        trading_symbol="NIFTY10DEC2624200PE",
+        option_type="PE",
+        side="BUY",
+        strike_price=Decimal("24200"),
+        expiry_date=exp,
+        lot_size=75,
+        lots=1,
+        entry_price=Decimal("25.00"),
+        bid_price=Decimal("24.00"),
+        ask_price=Decimal("26.00"),
+        liquidity_score=Decimal("85.00"),
+        prob_itm=Decimal("0.16"),
+    )
+    lc = StrategyLegBlueprint(
+        token="4",
+        trading_symbol="NIFTY10DEC2624800CE",
+        option_type="CE",
+        side="BUY",
+        strike_price=Decimal("24800"),
+        expiry_date=exp,
+        lot_size=75,
+        lots=1,
+        entry_price=Decimal("28.00"),
+        bid_price=Decimal("27.00"),
+        ask_price=Decimal("29.00"),
+        liquidity_score=Decimal("85.00"),
+        prob_itm=Decimal("0.17"),
+    )
+
+    _, fly_pop = StrategyEngine._compute_portfolio_greeks_and_pop([sp, sc, lp, lc], "EXPIRY_ZERO_DTE_DECAY")
+    _, ib_pop = StrategyEngine._compute_portfolio_greeks_and_pop([sp, sc, lp, lc], "IRON_BUTTERFLY")
+    _, oi_pop = StrategyEngine._compute_portfolio_greeks_and_pop([sp, lp], "OI_WALL_CREDIT_SPREAD")
+    assert fly_pop is not None and Decimal("55.00") <= fly_pop <= Decimal("82.00")
+    assert ib_pop == fly_pop
+    assert oi_pop is not None and oi_pop == Decimal("52.00")  # 1 - 0.48 = 0.52

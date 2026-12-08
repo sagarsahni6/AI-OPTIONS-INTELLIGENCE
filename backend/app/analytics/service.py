@@ -46,6 +46,7 @@ class AnalyticsService:
         limit: int = 120,
     ) -> tuple[str, IndicatorBundle]:
         inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=timeframe, limit=limit)
+        candles = await self.market_svc.attach_index_futures_proxy(db, inst, candles, timeframe)
         bundle = calculate_indicators(candles, timeframe=timeframe)
         if bundle.latest_ts_utc is not None:
             latest_ind = await db.scalar(
@@ -106,6 +107,9 @@ class AnalyticsService:
 
         # Load today's session-opening snapshot (fallback to earliest recorded) to compute ΔOI
         session_start_utc = datetime.combine(to_ist(utc_now()).date(), time(9, 0), tzinfo=IST).astimezone(UTC)
+        # Load today's session-opening snapshot (or yesterday's late close snapshot) to compute ΔOI accurately
+        today_ist = to_ist(utc_now()).date()
+        session_start_utc = datetime.combine(today_ist, time(9, 0), tzinfo=IST).astimezone(UTC)
         prev_snap = await db.scalar(
             select(OptionChainSnapshot)
             .where(
@@ -117,13 +121,17 @@ class AnalyticsService:
             .limit(1)
         )
         if prev_snap is None:
+            prev_day_floor_utc = datetime.combine(today_ist - timedelta(days=4), time(9, 0), tzinfo=IST).astimezone(UTC)
             prev_snap = await db.scalar(
                 select(OptionChainSnapshot)
                 .where(
                     OptionChainSnapshot.underlying_name == u_name,
                     OptionChainSnapshot.expiry_date == target_exp,
+                    OptionChainSnapshot.snapshot_ts < session_start_utc,
+                    OptionChainSnapshot.snapshot_ts >= prev_day_floor_utc,
                 )
                 .order_by(OptionChainSnapshot.snapshot_ts.asc())
+                .order_by(desc(OptionChainSnapshot.snapshot_ts))
                 .limit(1)
             )
         prev_oi_map: dict[str, int] = {}
@@ -243,18 +251,40 @@ class AnalyticsService:
             (atm_iv - hv_20).quantize(Decimal("0.01")) if (atm_iv is not None and hv_20 is not None) else None
         )
 
-        db.add(
-            VolatilitySnapshot(
-                instrument_id=inst.id,
-                snapshot_ts=utc_now(),
-                atm_iv=atm_iv,
-                iv_percentile=ivp,
-                hv_20=hv_20,
-                expected_move_points=exp_pts,
-                expected_move_pct=exp_pct,
-                payload={"iv_history_status": iv_hist_status, "history_samples": len(historical_ivs)},
+        # Persist at most 1 VolatilitySnapshot per IST trading day so intraday polls don't inflate IVP/IVR history
+        now = utc_now()
+        today_ist = to_ist(now).date()
+        day_start_utc = datetime.combine(today_ist, time(0, 0), tzinfo=IST).astimezone(UTC)
+        existing_today = await db.scalar(
+            select(VolatilitySnapshot)
+            .where(
+                VolatilitySnapshot.instrument_id == inst.id,
+                VolatilitySnapshot.snapshot_ts >= day_start_utc,
             )
+            .order_by(desc(VolatilitySnapshot.snapshot_ts))
+            .limit(1)
         )
+        if existing_today is None:
+            db.add(
+                VolatilitySnapshot(
+                    instrument_id=inst.id,
+                    snapshot_ts=now,
+                    atm_iv=atm_iv,
+                    iv_percentile=ivp,
+                    hv_20=hv_20,
+                    expected_move_points=exp_pts,
+                    expected_move_pct=exp_pct,
+                    payload={"iv_history_status": iv_hist_status, "history_samples": len(historical_ivs)},
+                )
+            )
+        else:
+            existing_today.snapshot_ts = now
+            existing_today.atm_iv = atm_iv
+            existing_today.iv_percentile = ivp
+            existing_today.hv_20 = hv_20
+            existing_today.expected_move_points = exp_pts
+            existing_today.expected_move_pct = exp_pct
+            existing_today.payload = {"iv_history_status": iv_hist_status, "history_samples": len(historical_ivs)}
         await db.commit()
 
         return {
@@ -281,18 +311,30 @@ class AnalyticsService:
         timeframe: str = "5m",
     ) -> tuple[RegimeClassification, IndicatorBundle]:
         inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=timeframe, limit=100)
+        candles = await self.market_svc.attach_index_futures_proxy(db, inst, candles, timeframe)
         indicators = calculate_indicators(candles, timeframe=timeframe)
         hv_20 = compute_historical_volatility(candles, window=20)
+        hv_20 = compute_historical_volatility(candles, window=20, timeframe=timeframe)
 
         higher_tf_ind: IndicatorBundle | None = None
+        secondary_htf_ind: IndicatorBundle | None = None
         if timeframe in {"1m", "3m", "5m"}:
             _, htf_candles = await self.market_svc.get_candles(db, symbol, timeframe="15m", limit=80)
+            htf_candles = await self.market_svc.attach_index_futures_proxy(db, inst, htf_candles, "15m")
             higher_tf_ind = calculate_indicators(htf_candles, timeframe="15m")
+            _, htf60_candles = await self.market_svc.get_candles(db, symbol, timeframe="60m", limit=60)
+            htf60_candles = await self.market_svc.attach_index_futures_proxy(db, inst, htf60_candles, "60m")
+            secondary_htf_ind = calculate_indicators(htf60_candles, timeframe="60m")
+        elif timeframe in {"15m", "30m"}:
+            _, htf60_candles = await self.market_svc.get_candles(db, symbol, timeframe="60m", limit=60)
+            htf60_candles = await self.market_svc.attach_index_futures_proxy(db, inst, htf60_candles, "60m")
+            higher_tf_ind = calculate_indicators(htf60_candles, timeframe="60m")
 
         regime = classify_market_regime(
             indicators,
             hv_20_pct=hv_20,
             higher_tf_indicators=higher_tf_ind,
+            secondary_htf_indicators=secondary_htf_ind,
         )
         latest_reg = await db.scalar(
             select(RegimeSnapshot)
@@ -368,6 +410,7 @@ class AnalyticsService:
         inst_sym = symbol.upper()
         for tf in ("5m", "15m", "60m", "1D"):
             inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=tf, limit=80)
+            candles = await self.market_svc.attach_index_futures_proxy(db, inst, candles, tf)
             inst_sym = inst.trading_symbol
             bundles[tf] = calculate_indicators(candles, timeframe=tf)
         confluence = compute_mtf_confluence(bundles)

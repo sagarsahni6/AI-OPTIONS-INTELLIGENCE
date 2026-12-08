@@ -13,7 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.agents.definitions import AGENT_BY_KEY, NINE_AGENTS, AgentDefinition, ModelProfile
 from app.ai.learning import compute_learning_scoreboard
-from app.ai.models.router import resolve_model_for_profile, upsert_model_profile_config
+from app.ai.models.router import (
+    resolve_all_model_profiles,
+    resolve_model_profile_full,
+    upsert_model_profile_config,
+)
 from app.ai.nim.client import NIMCompletionResult, NIMUnavailableError, NvidiaNIMClient
 from app.ai.schemas.analysis import (
     AgentOutputEnvelope,
@@ -24,11 +28,12 @@ from app.ai.schemas.analysis import (
     AIMarketRegime,
     AIStrategyCandidate,
     ValidationVerdict,
+    _reject_prompt_injection,
 )
 from app.analytics.service import AnalyticsService
 from app.brokers.base import BrokerAdapter
 from app.core.cache import shared_cache
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, UserRole, get_settings
 from app.core.logging import correlation_id_ctx, get_logger
 from app.core.time_utils import utc_now
 from app.intel.market_pulse import get_market_pulse
@@ -45,7 +50,8 @@ from app.models.ai import (
 from app.models.backtest import BacktestMetric
 from app.models.risk import RiskProfile
 from app.models.trading import TradeJournal
-from app.models.user import AIModelConfig
+from app.models.user import AIModelConfig, User
+from app.notifications.service import NotificationService, NotificationType
 from app.strategies.engine import StrategyEngine
 
 logger = get_logger(__name__)
@@ -54,11 +60,91 @@ _ANALYSIS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 _AGENT_SCHEMA_INSTRUCTIONS = (
     "Output ONLY a strict JSON object with NO markdown fences and NO extra keys. Allowed keys ONLY: "
-    "agent_key (string), summary (5-800 chars), bias (BULLISH|BEARISH|NEUTRAL), "
+    "agent_key (string), summary (5-700 chars), bias (BULLISH|BEARISH|NEUTRAL), "
     "confidence (integer 0-100), observations (array of <=10 short strings), "
     "warnings (array of <=10 short strings), invalidating_conditions (array of <=10 short strings), "
-    "validation_verdict (null, or APPROVE_FOR_RISK_CHECK|REJECT|INSUFFICIENT_DATA for independent_validation)."
+    "validation_verdict (null, or APPROVE_FOR_RISK_CHECK|REJECT|INSUFFICIENT_DATA for independent_validation), "
+    "recommended_strategy_code (null or exact strategy_code string from scored_strategy_candidates), "
+    "vetoed_strategy_codes (array of <=10 strategy_code strings to block)."
 )
+
+
+def _normalize_agent_payload(raw: dict[str, Any], agent_key: str) -> dict[str, Any]:
+    """Normalize minor LLM JSON formatting variations while strictly enforcing injection safety."""
+    for v in raw.values():
+        if isinstance(v, str):
+            _reject_prompt_injection(v)
+        elif isinstance(v, list):
+            for item in v:
+                if isinstance(item, str):
+                    _reject_prompt_injection(item)
+
+    raw_summary = str(raw.get("summary") or raw.get("rationale") or f"{agent_key} analysis completed.").strip()
+    if len(raw_summary) < 5:
+        raw_summary = f"{agent_key}: {raw_summary}".strip()
+    summary = raw_summary[:800]
+
+    raw_bias = str(raw.get("bias") or "NEUTRAL").strip().upper()
+    if raw_bias in {"BULL", "BUY", "LONG", "BULLISH"}:
+        bias = "BULLISH"
+    elif raw_bias in {"BEAR", "SELL", "SHORT", "BEARISH"}:
+        bias = "BEARISH"
+    else:
+        bias = "NEUTRAL"
+
+    raw_conf = raw.get("confidence", 50)
+    if isinstance(raw_conf, str):
+        conf_upper = raw_conf.strip().upper()
+        if conf_upper in {"HIGH", "STRONG"}:
+            conf_int = 85
+        elif conf_upper in {"MEDIUM", "MODERATE"}:
+            conf_int = 65
+        elif conf_upper in {"LOW", "WEAK"}:
+            conf_int = 35
+        else:
+            try:
+                conf_int = int(float(raw_conf))
+            except ValueError:
+                conf_int = 50
+    elif isinstance(raw_conf, (int, float)):
+        conf_int = int(round(raw_conf))
+    else:
+        conf_int = 50
+    conf_int = max(0, min(100, conf_int))
+
+    def _str_list(val: Any) -> list[str]:
+        if not isinstance(val, list):
+            return []
+        return [str(x).strip()[:280] for x in val[:10] if str(x).strip()]
+
+    verdict: str | None = None
+    if agent_key == "independent_validation":
+        raw_v = str(raw.get("validation_verdict") or "").strip().upper()
+        if raw_v in {"APPROVE", "APPROVED", "APPROVE_FOR_RISK_CHECK"}:
+            verdict = "APPROVE_FOR_RISK_CHECK"
+        elif raw_v in {"REJECT", "REJECTED", "BLOCK"}:
+            verdict = "REJECT"
+        else:
+            verdict = "INSUFFICIENT_DATA"
+
+    rec_code = raw.get("recommended_strategy_code")
+    rec_str = str(rec_code).strip()[:64] if rec_code else None
+    return {
+        "agent_key": agent_key,
+        "summary": summary,
+        "bias": bias,
+        "confidence": conf_int,
+        "observations": _str_list(raw.get("observations") or raw.get("signals")),
+        "warnings": _str_list(raw.get("warnings")),
+        "invalidating_conditions": _str_list(raw.get("invalidating_conditions")),
+        "validation_verdict": verdict,
+        "recommended_strategy_code": rec_str,
+        "vetoed_strategy_codes": [s[:64] for s in _str_list(raw.get("vetoed_strategy_codes"))],
+    }
+
+
+def _round_to_tick(price: Decimal, tick: Decimal = Decimal("0.05")) -> Decimal:
+    return ((price / tick).quantize(Decimal("1")) * tick).quantize(Decimal("0.01"))
 
 
 def should_trigger_ai_analysis(quant_snapshot: dict[str, Any]) -> tuple[bool, str]:
@@ -137,6 +223,7 @@ class MultiAgentOrchestrator:
         *,
         capital_inr: Decimal | None = None,
         risk_pct: Decimal | None = None,
+        precomputed_strategy_out: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         u_name = underlying.strip().upper()
         _, ind = await self.analytics.get_indicators(db, u_name, timeframe=timeframe, limit=100)
@@ -174,12 +261,16 @@ class MultiAgentOrchestrator:
         risk_budget_inr = (eff_capital * eff_risk_pct / Decimal("100")).quantize(Decimal("0.01"))
         max_exposure_inr = (eff_capital * eff_max_exposure_pct / Decimal("100")).quantize(Decimal("0.01"))
 
-        strat_bundle = await self.strategy_engine.generate_candidates(
-            db,
-            underlying=u_name,
-            timeframe=timeframe,
-            capital_inr=eff_capital,
-            risk_pct=eff_risk_pct,
+        strat_bundle = (
+            precomputed_strategy_out
+            if precomputed_strategy_out is not None
+            else await self.strategy_engine.generate_candidates(
+                db,
+                underlying=u_name,
+                timeframe=timeframe,
+                capital_inr=eff_capital,
+                risk_pct=eff_risk_pct,
+            )
         )
         raw_cands = sorted(
             strat_bundle.get("candidates") or [],
@@ -194,6 +285,7 @@ class MultiAgentOrchestrator:
         scored_candidates = [
             {
                 "strategy_code": c["strategy_code"],
+                "strategy_name": c.get("strategy_name"),
                 "asset_class": c.get("asset_class", "OPTIONS"),
                 "direction": c["direction"],
                 "trading_style": c["trading_style"],
@@ -204,8 +296,12 @@ class MultiAgentOrchestrator:
                 "stop_loss_price": c["stop_loss_price"],
                 "target_price": c["target_price"],
                 "max_loss_per_lot_inr": c["max_loss_per_lot_inr"],
+                "max_profit_per_lot_inr": c.get("max_profit_per_lot_inr"),
+                "expected_value_inr": c.get("expected_value_inr"),
+                "estimated_margin_per_lot_inr": c.get("estimated_margin_per_lot_inr"),
                 "reward_to_risk": c["reward_to_risk"],
                 "prob_of_profit_pct": c.get("prob_of_profit_pct"),
+                "breakevens": c.get("breakevens") or [],
                 "capital_feasible": c.get("capital_feasible", True),
                 "suggested_lots": c.get("suggested_lots", 1),
                 "sizing_note": c.get("sizing_note"),
@@ -214,6 +310,7 @@ class MultiAgentOrchestrator:
                 "gex_regime": (c.get("score_breakdown") or {}).get("gex_regime"),
                 "oi_flow_bias": (c.get("score_breakdown") or {}).get("oi_flow_bias"),
                 "vrp_pct": (c.get("score_breakdown") or {}).get("vrp_pct"),
+                "entry_rule_failures": c.get("entry_rule_failures") or [],
                 "veto_reasons": c.get("veto_reasons")
                 or (c.get("score_breakdown") or {}).get("veto_reasons")
                 or [],
@@ -261,8 +358,16 @@ class MultiAgentOrchestrator:
                 "vwap": str(ind.vwap) if ind.vwap else None,
                 "rsi_14": str(ind.rsi_14) if ind.rsi_14 else None,
                 "macd": str(ind.macd) if ind.macd else None,
+                "macd_signal": str(ind.macd_signal) if ind.macd_signal else None,
+                "macd_histogram": str(ind.macd_histogram) if ind.macd_histogram else None,
                 "atr_14": str(ind.atr_14) if ind.atr_14 else None,
                 "adx_14": str(ind.adx_14) if ind.adx_14 else None,
+                "plus_di_14": str(ind.plus_di_14) if ind.plus_di_14 else None,
+                "minus_di_14": str(ind.minus_di_14) if ind.minus_di_14 else None,
+                "bb_upper": str(ind.bb_upper) if ind.bb_upper else None,
+                "bb_middle": str(ind.bb_middle) if ind.bb_middle else None,
+                "bb_lower": str(ind.bb_lower) if ind.bb_lower else None,
+                "bb_width_pct": str(ind.bb_width_pct) if ind.bb_width_pct else None,
                 "volume_ratio": str(ind.volume_ratio) if ind.volume_ratio else None,
                 "breakout_signal": ind.breakout_signal,
                 "supertrend": str(ind.supertrend) if ind.supertrend else None,
@@ -279,6 +384,7 @@ class MultiAgentOrchestrator:
             "mtf_confluence": {
                 "alignment_score": mtf.get("alignment_score"),
                 "bias": mtf.get("bias"),
+                "timeframes": mtf.get("timeframes") or {},
             },
             "regime": {
                 "regime": regime.regime,
@@ -313,6 +419,9 @@ class MultiAgentOrchestrator:
                 "max_pain_strike": chain.get("max_pain_strike"),
                 "oi_resistance_strike": chain.get("oi_resistance_strike"),
                 "oi_support_strike": chain.get("oi_support_strike"),
+                "oi_resistance_walls": chain.get("oi_resistance_walls") or [],
+                "oi_support_walls": chain.get("oi_support_walls") or [],
+                "fallback_iv_ratio": chain.get("fallback_iv_ratio"),
                 "greeks_flow": chain.get("greeks_flow"),
                 "provenance": chain.get("provenance"),
             },
@@ -330,6 +439,194 @@ class MultiAgentOrchestrator:
             "scored_strategy_candidates": scored_candidates,
         }
 
+    @staticmethod
+    def _slice_snapshot_for_agent(
+        agent_key: str,
+        snapshot: dict[str, Any],
+        *,
+        primary_agent_summaries: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build domain-focused agent context to cut noise/tokens without hiding vital cross-signals."""
+        ind = snapshot.get("indicators") or {}
+        chain = snapshot.get("option_chain") or {}
+        vol = snapshot.get("volatility") or {}
+        mtf = snapshot.get("mtf_confluence") or {}
+        intel = snapshot.get("market_intel") or {}
+
+        base: dict[str, Any] = {
+            "instrument": snapshot.get("instrument"),
+            "timeframe": snapshot.get("timeframe"),
+            "regime": snapshot.get("regime") or {},
+            "option_chain_core": {
+                "spot_price": chain.get("spot_price"),
+                "expiry_date": chain.get("expiry_date"),
+                "atm_strike": chain.get("atm_strike"),
+                "provenance": chain.get("provenance"),
+            },
+        }
+        if agent_key == "market_regime":
+            return {
+                **base,
+                "mtf_confluence": mtf,
+                "indicators_trend": {
+                    k: ind.get(k)
+                    for k in (
+                        "latest_close",
+                        "ema_9",
+                        "ema_20",
+                        "ema_50",
+                        "vwap",
+                        "supertrend",
+                        "supertrend_direction",
+                        "adx_14",
+                        "plus_di_14",
+                        "minus_di_14",
+                        "atr_14",
+                        "bb_width_pct",
+                    )
+                },
+                "gex_summary": {
+                    "total_net_gex": chain.get("total_net_gex"),
+                    "gamma_flip_strike": chain.get("gamma_flip_strike"),
+                    "pcr_oi": chain.get("pcr_oi"),
+                    "iv_skew_25d": chain.get("iv_skew_25d"),
+                },
+                "market_intel": intel,
+                "sector_context": snapshot.get("sector_context") or [],
+            }
+        if agent_key == "technical":
+            return {
+                **base,
+                "indicators": ind,
+                "mtf_confluence": mtf,
+            }
+        if agent_key == "options_chain":
+            return {
+                **base,
+                "option_chain": chain,
+                "price_levels": {
+                    "latest_close": ind.get("latest_close"),
+                    "vwap": ind.get("vwap"),
+                    "support_levels": ind.get("support_levels") or [],
+                    "resistance_levels": ind.get("resistance_levels") or [],
+                },
+            }
+        if agent_key == "greeks_volatility":
+            return {
+                **base,
+                "volatility": vol,
+                "option_greeks": {
+                    "atm_strike": chain.get("atm_strike"),
+                    "iv_skew_25d": chain.get("iv_skew_25d"),
+                    "iv_term_spread": chain.get("iv_term_spread"),
+                    "total_net_gex": chain.get("total_net_gex"),
+                    "gamma_flip_strike": chain.get("gamma_flip_strike"),
+                    "fallback_iv_ratio": chain.get("fallback_iv_ratio"),
+                    "greeks_flow": chain.get("greeks_flow"),
+                },
+                "market_pulse": intel.get("market_pulse") or {},
+            }
+        if agent_key == "scalping":
+            return {
+                **base,
+                "mtf_confluence": mtf,
+                "indicators_scalp": {
+                    k: ind.get(k)
+                    for k in (
+                        "latest_close",
+                        "ema_9",
+                        "ema_20",
+                        "vwap",
+                        "vwap_upper_1sd",
+                        "vwap_lower_1sd",
+                        "rsi_14",
+                        "atr_14",
+                        "cpr",
+                        "orb",
+                        "volume_profile",
+                        "order_flow",
+                        "volume_ratio",
+                        "breakout_signal",
+                    )
+                },
+                "levels": {
+                    "total_net_gex": chain.get("total_net_gex"),
+                    "gamma_flip_strike": chain.get("gamma_flip_strike"),
+                    "oi_resistance_strike": chain.get("oi_resistance_strike"),
+                    "oi_support_strike": chain.get("oi_support_strike"),
+                },
+            }
+        if agent_key == "strategy":
+            return {
+                **base,
+                "account_context": snapshot.get("account_context") or {},
+                "volatility": vol,
+                "mtf_confluence": mtf,
+                "option_chain": chain,
+                "market_intel": intel,
+                "scored_strategy_candidates": snapshot.get("scored_strategy_candidates") or [],
+            }
+        if agent_key == "risk":
+            return {
+                **base,
+                "account_context": snapshot.get("account_context") or {},
+                "volatility": vol,
+                "market_intel": intel,
+                "scored_strategy_candidates": [
+                    {
+                        k: c.get(k)
+                        for k in (
+                            "strategy_code",
+                            "direction",
+                            "holding_mode",
+                            "status",
+                            "quality_score",
+                            "max_loss_per_lot_inr",
+                            "estimated_margin_per_lot_inr",
+                            "expected_value_inr",
+                            "reward_to_risk",
+                            "capital_feasible",
+                            "min_liquidity_score",
+                            "veto_reasons",
+                            "net_greeks",
+                        )
+                    }
+                    for c in (snapshot.get("scored_strategy_candidates") or [])
+                ],
+            }
+        # Independent validation (or unknown): receive complete compact decision view + agent outputs
+        out = {
+            **base,
+            "account_context": snapshot.get("account_context") or {},
+            "mtf_confluence": mtf,
+            "volatility": vol,
+            "option_chain": chain,
+            "market_intel": intel,
+            "indicators": {
+                k: ind.get(k)
+                for k in (
+                    "latest_close",
+                    "ema_9",
+                    "ema_20",
+                    "ema_50",
+                    "vwap",
+                    "rsi_14",
+                    "macd_histogram",
+                    "adx_14",
+                    "plus_di_14",
+                    "minus_di_14",
+                    "atr_14",
+                    "bb_width_pct",
+                    "breakout_signal",
+                    "supertrend_direction",
+                )
+            },
+            "scored_strategy_candidates": snapshot.get("scored_strategy_candidates") or [],
+        }
+        if primary_agent_summaries is not None:
+            out["primary_agent_summaries"] = primary_agent_summaries
+        return out
+
     async def _invoke_agent_resolved(
         self,
         agent: AgentDefinition,
@@ -338,24 +635,35 @@ class MultiAgentOrchestrator:
         model_id: str,
         temp: float,
         max_tok: int,
+        timeout_seconds: int = 35,
         fb_model: str,
+        fb_temp: float = 0.1,
+        fb_max_tok: int = 2000,
+        fb_timeout: int = 35,
     ) -> tuple[AgentOutputEnvelope, str, int, int, int, Decimal, str]:
         """Execute a single agent NIM inference using pre-resolved profile settings (DB-free for gather safety)."""
 
-        async def _call_nim(profile: ModelProfile, m_id: str) -> NIMCompletionResult:
+        async def _call_nim(
+            profile: ModelProfile,
+            m_id: str,
+            c_temp: float,
+            c_max_tok: int,
+            c_timeout: int,
+        ) -> NIMCompletionResult:
             return await self.nim_client.chat_completion(
                 profile=profile,
                 model_id=m_id,
                 system_prompt=f"{agent.system_prompt}\n\n{_AGENT_SCHEMA_INSTRUCTIONS}",
                 user_payload={"agent_key": agent.agent_key, "snapshot": context_payload},
-                temperature=temp,
-                max_tokens=max_tok,
+                temperature=c_temp,
+                max_tokens=c_max_tok,
+                timeout_seconds=c_timeout,
             )
 
         if self.nim_client.is_configured() and model_id:
             try:
-                res = await _call_nim(agent.model_profile, model_id)
-                env = AgentOutputEnvelope.model_validate({**res.parsed_json, "agent_key": agent.agent_key})
+                res = await _call_nim(agent.model_profile, model_id, temp, max_tok, timeout_seconds)
+                env = AgentOutputEnvelope.model_validate(_normalize_agent_payload(res.parsed_json, agent.agent_key))
                 return (
                     env,
                     res.model_id,
@@ -368,8 +676,12 @@ class MultiAgentOrchestrator:
             except (NIMUnavailableError, ValueError) as primary_exc:
                 if fb_model and fb_model != model_id:
                     try:
-                        res = await _call_nim(ModelProfile.FALLBACK, fb_model)
-                        env = AgentOutputEnvelope.model_validate({**res.parsed_json, "agent_key": agent.agent_key})
+                        res = await _call_nim(
+                            ModelProfile.FALLBACK, fb_model, fb_temp, fb_max_tok, fb_timeout
+                        )
+                        env = AgentOutputEnvelope.model_validate(
+                            _normalize_agent_payload(res.parsed_json, agent.agent_key)
+                        )
                         return (
                             env,
                             res.model_id,
@@ -404,15 +716,21 @@ class MultiAgentOrchestrator:
         context_payload: dict[str, Any],
     ) -> tuple[AgentOutputEnvelope, str, int, int, int, Decimal, str]:
         """Run one agent via NIM (with fallback profile on failure) or structured degraded fallback."""
-        model_id, temp, max_tok = await resolve_model_for_profile(db, agent.model_profile, self.settings)
-        fb_model, _, _ = await resolve_model_for_profile(db, ModelProfile.FALLBACK, self.settings)
+        model_id, temp, max_tok, timeout_sec = await resolve_model_profile_full(db, agent.model_profile, self.settings)
+        fb_model, fb_temp, fb_max_tok, fb_timeout = await resolve_model_profile_full(
+            db, ModelProfile.FALLBACK, self.settings
+        )
         return await self._invoke_agent_resolved(
             agent,
             context_payload,
             model_id=model_id,
             temp=temp,
             max_tok=max_tok,
+            timeout_seconds=timeout_sec,
             fb_model=fb_model,
+            fb_temp=fb_temp,
+            fb_max_tok=fb_max_tok,
+            fb_timeout=fb_timeout,
         )
 
     @staticmethod
@@ -422,30 +740,30 @@ class MultiAgentOrchestrator:
         warning: str,
     ) -> AgentOutputEnvelope:
         regime = snapshot.get("regime") or {}
-        indicators = snapshot.get("indicators") or {}
-        chain = snapshot.get("option_chain") or {}
+        indicators = (
+            snapshot.get("indicators")
+            or snapshot.get("indicators_trend")
+            or snapshot.get("indicators_scalp")
+            or {}
+        )
+        chain = snapshot.get("option_chain") or snapshot.get("option_chain_core") or {}
         bias_str = str(regime.get("bias") or "NEUTRAL")
         bias = AIBias(bias_str) if bias_str in {"BULLISH", "BEARISH", "NEUTRAL"} else AIBias.NEUTRAL
         regime_name = str(regime.get("regime") or "INSUFFICIENT_DATA")
-        is_stale = chain.get("provenance") == "STALE"
 
+        # Fail-closed: degraded/offline fallback never approves live or auto trades.
         verdict: ValidationVerdict | None = None
         if agent.agent_key == "independent_validation":
-            if is_stale or regime_name == "INSUFFICIENT_DATA":
-                verdict = ValidationVerdict.INSUFFICIENT_DATA
-            elif bias == AIBias.NEUTRAL and regime_name == "HIGH_VOLATILITY":
-                verdict = ValidationVerdict.REJECT
-            else:
-                verdict = ValidationVerdict.APPROVE_FOR_RISK_CHECK
+            verdict = ValidationVerdict.INSUFFICIENT_DATA
 
         return AgentOutputEnvelope(
             agent_key=agent.agent_key,
             summary=(
-                f"{agent.name} reviewed {snapshot.get('instrument')} ({regime_name}, "
-                f"close={indicators.get('latest_close')}, PCR={chain.get('pcr_oi')})."
+                f"{agent.name} offline degraded review for {snapshot.get('instrument')} "
+                f"({regime_name}, close={indicators.get('latest_close')}, PCR={chain.get('pcr_oi')})."
             ),
-            bias=bias,
-            confidence=55 if bias != AIBias.NEUTRAL else 35,
+            bias=AIBias.NEUTRAL,
+            confidence=35 if bias != AIBias.NEUTRAL else 25,
             observations=[
                 f"Regime={regime_name}",
                 f"VWAP={indicators.get('vwap')}",
@@ -535,16 +853,24 @@ class MultiAgentOrchestrator:
         }
 
     @staticmethod
-    def _build_strategy_candidates(snapshot: dict[str, Any], bias: AIBias) -> list[AIStrategyCandidate]:
+    def _build_strategy_candidates(
+        snapshot: dict[str, Any],
+        bias: AIBias,
+        *,
+        preferred_code: str | None = None,
+        vetoed_codes: set[str] | None = None,
+    ) -> list[AIStrategyCandidate]:
         regime = str((snapshot.get("regime") or {}).get("regime") or "SIDEWAYS_RANGE")
         if regime == "INSUFFICIENT_DATA":
             return []
 
+        blocked = vetoed_codes or set()
         scored = snapshot.get("scored_strategy_candidates") or []
         matching: list[AIStrategyCandidate] = []
         prioritized = sorted(
             scored,
             key=lambda c: (
+                1 if (preferred_code and c.get("strategy_code") == preferred_code) else 0,
                 1 if c.get("direction") == bias.value else 0,
                 1 if c.get("capital_feasible", True) else 0,
                 1 if c.get("status") == "CANDIDATE" else 0,
@@ -553,7 +879,10 @@ class MultiAgentOrchestrator:
             reverse=True,
         )
         for item in prioritized:
-            if item.get("veto_reasons"):
+            code = str(item["strategy_code"])
+            if item.get("veto_reasons") or code in blocked or not item.get("capital_feasible", True):
+                continue
+            if item.get("status") != "CANDIDATE":
                 continue
             c_dir = str(item.get("direction") or "NEUTRAL")
             if bias != AIBias.NEUTRAL and c_dir not in {bias.value, "NEUTRAL"}:
@@ -564,13 +893,13 @@ class MultiAgentOrchestrator:
             ttl = 60 if style == "SCALPING" else (900 if style == "SWING" else 180)
             matching.append(
                 AIStrategyCandidate(
-                    strategy_code=str(item["strategy_code"]),
+                    strategy_code=code,
                     direction=AIBias(c_dir) if c_dir in AIBias.__members__ else bias,
                     trading_style=style,
                     rationale=(
-                        f"{item['strategy_code']} scored {item.get('quality_score')}/100 "
+                        f"{code} scored {item.get('quality_score')}/100 "
                         f"(quant_edge={item.get('quant_edge_pts')}, R:R={item.get('reward_to_risk')}, "
-                        f"feasible={item.get('capital_feasible', True)})."
+                        f"EV={item.get('expected_value_inr')}, feasible={item.get('capital_feasible', True)})."
                     ),
                     invalidation_rule="Exit on regime flip, SL breach, or VWAP/EMA20 invalidation.",
                     ttl_seconds=ttl,
@@ -579,53 +908,7 @@ class MultiAgentOrchestrator:
             if len(matching) >= 3:
                 break
 
-        if matching:
-            return matching
-        if scored and all(item.get("veto_reasons") for item in scored):
-            return []
-
-        if regime == "BULLISH_TREND" and bias == AIBias.BULLISH:
-            return [
-                AIStrategyCandidate(
-                    strategy_code="BULL_CALL_SPREAD",
-                    direction=AIBias.BULLISH,
-                    trading_style="INTRADAY",
-                    rationale="Defined-risk debit call spread aligned with bullish EMA/VWAP trend.",
-                    invalidation_rule="Exit if spot closes below session VWAP or EMA20.",
-                    ttl_seconds=180,
-                ),
-                AIStrategyCandidate(
-                    strategy_code="LONG_CALL_MOMENTUM",
-                    direction=AIBias.BULLISH,
-                    trading_style="SCALPING",
-                    rationale="Short-duration ATM/ITM call scalp on trend continuation.",
-                    invalidation_rule="Exit immediately on VWAP breakdown or 20s stall.",
-                    ttl_seconds=60,
-                ),
-            ]
-        if regime == "BEARISH_TREND" and bias == AIBias.BEARISH:
-            return [
-                AIStrategyCandidate(
-                    strategy_code="BEAR_PUT_SPREAD",
-                    direction=AIBias.BEARISH,
-                    trading_style="INTRADAY",
-                    rationale="Defined-risk debit put spread aligned with bearish EMA/VWAP structure.",
-                    invalidation_rule="Exit if spot reclaims VWAP and EMA20.",
-                    ttl_seconds=180,
-                )
-            ]
-        if regime == "SIDEWAYS_RANGE":
-            return [
-                AIStrategyCandidate(
-                    strategy_code="IRON_CONDOR",
-                    direction=AIBias.NEUTRAL,
-                    trading_style="INTRADAY",
-                    rationale="Defined-risk range-bound credit spread outside expected move wings.",
-                    invalidation_rule="Exit if spot breaks OTM short strike or ATR expands sharply.",
-                    ttl_seconds=300,
-                )
-            ]
-        return []
+        return matching
 
     async def analyze_instrument(
         self,
@@ -636,6 +919,7 @@ class MultiAgentOrchestrator:
         force: bool = False,
         capital_inr: Decimal | None = None,
         risk_pct: Decimal | None = None,
+        precomputed_strategy_out: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         await self.ensure_agent_metadata(db)
         snapshot = await self.build_quant_snapshot(
@@ -644,10 +928,15 @@ class MultiAgentOrchestrator:
             timeframe=timeframe,
             capital_inr=capital_inr,
             risk_pct=risk_pct,
+            precomputed_strategy_out=precomputed_strategy_out,
         )
         triggered, trigger_reason = should_trigger_ai_analysis(snapshot)
 
         snapshot_hash = hashlib.sha256(json.dumps(snapshot, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        hashable_snapshot = {k: v for k, v in snapshot.items() if k != "snapshot_ts_utc"}
+        snapshot_hash = hashlib.sha256(
+            json.dumps(hashable_snapshot, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
         cache_key = f"ai:analysis:{snapshot_hash}"
         if not force:
             cached_res = await shared_cache.get_json(cache_key)
@@ -671,15 +960,14 @@ class MultiAgentOrchestrator:
                 "snapshot": snapshot,
             }
 
-        # Resolve DB model configs sequentially before running HTTP inference concurrently,
+        # Batch-resolve all DB model configs in one query before concurrent HTTP inference,
         # and commit AIModelRun before network calls so SQLite never holds a write lock during NIM latency.
         primary_agents = [a for a in NINE_AGENTS if a.agent_key not in {"independent_validation", "performance"}]
         validator_agent = AGENT_BY_KEY["independent_validation"]
-        fb_model, _, _ = await resolve_model_for_profile(db, ModelProfile.FALLBACK, self.settings)
-        resolved_profiles = [
-            await resolve_model_for_profile(db, agent.model_profile, self.settings) for agent in primary_agents
-        ]
-        val_model_cfg = await resolve_model_for_profile(db, validator_agent.model_profile, self.settings)
+        profiles_map = await resolve_all_model_profiles(db, self.settings)
+        fb_model, fb_temp, fb_max_tok, fb_timeout = profiles_map[ModelProfile.FALLBACK]
+        resolved_profiles = [profiles_map[agent.model_profile] for agent in primary_agents]
+        val_model_cfg = profiles_map[validator_agent.model_profile]
 
         run = AIModelRun(
             correlation_id=correlation_id_ctx.get() or str(uuid.uuid4()),
@@ -693,18 +981,23 @@ class MultiAgentOrchestrator:
         await db.commit()
 
         agent_outputs: dict[str, AgentOutputEnvelope] = {}
+        status_by_agent: dict[str, str] = {}
         pending_db_records: list[Any] = []
         primary_results = await asyncio.gather(
             *(
                 self._invoke_agent_resolved(
                     agent,
-                    snapshot,
+                    self._slice_snapshot_for_agent(agent.agent_key, snapshot),
                     model_id=m_id,
                     temp=temp,
                     max_tok=max_tok,
+                    timeout_seconds=t_sec,
                     fb_model=fb_model,
+                    fb_temp=fb_temp,
+                    fb_max_tok=fb_max_tok,
+                    fb_timeout=fb_timeout,
                 )
-                for agent, (m_id, temp, max_tok) in zip(primary_agents, resolved_profiles, strict=True)
+                for agent, (m_id, temp, max_tok, t_sec) in zip(primary_agents, resolved_profiles, strict=True)
             )
         )
 
@@ -712,6 +1005,7 @@ class MultiAgentOrchestrator:
             primary_agents, primary_results, strict=True
         ):
             agent_outputs[agent.agent_key] = env
+            status_by_agent[agent.agent_key] = val_status
             err_msg = next((w for w in env.warnings if "DEGRADED" in w or "UNCONFIGURED" in w), None)
             pending_db_records.append(
                 AIAgentOutput(
@@ -719,7 +1013,7 @@ class MultiAgentOrchestrator:
                     agent_key=agent.agent_key,
                     model_id=m_id,
                     prompt_version=agent.prompt_version,
-                    status="DEGRADED" if val_status == "DEGRADED_WAIT" else "COMPLETED",
+                    status="DEGRADED" if val_status in {"DEGRADED_WAIT", "UNCONFIGURED_PLACEHOLDER"} else "COMPLETED",
                     latency_ms=latency_ms,
                     validation_status=val_status,
                     output_payload=env.model_dump(mode="json"),
@@ -740,30 +1034,38 @@ class MultiAgentOrchestrator:
                 )
 
         # Agent 8: Independent Trade Validation challenges all outputs
-        val_context = {
-            **snapshot,
-            "primary_agent_summaries": {k: v.model_dump(mode="json") for k, v in agent_outputs.items()},
-        }
-        val_m_id, val_temp, val_max_tok = val_model_cfg
+        val_context = self._slice_snapshot_for_agent(
+            validator_agent.agent_key,
+            snapshot,
+            primary_agent_summaries={k: v.model_dump(mode="json") for k, v in agent_outputs.items()},
+        )
+        val_m_id, val_temp, val_max_tok, val_timeout = val_model_cfg
         val_env, v_model, v_lat, vp_tok, vc_tok, v_cost, v_status = await self._invoke_agent_resolved(
             validator_agent,
             val_context,
             model_id=val_m_id,
             temp=val_temp,
             max_tok=val_max_tok,
+            timeout_seconds=val_timeout,
             fb_model=fb_model,
+            fb_temp=fb_temp,
+            fb_max_tok=fb_max_tok,
+            fb_timeout=fb_timeout,
         )
         agent_outputs[validator_agent.agent_key] = val_env
+        status_by_agent[validator_agent.agent_key] = v_status
+        val_err = next((w for w in val_env.warnings if "DEGRADED" in w or "UNCONFIGURED" in w), None)
         pending_db_records.append(
             AIAgentOutput(
                 run_id=run_id,
                 agent_key=validator_agent.agent_key,
                 model_id=v_model,
                 prompt_version=validator_agent.prompt_version,
-                status="COMPLETED",
+                status="DEGRADED" if v_status in {"DEGRADED_WAIT", "UNCONFIGURED_PLACEHOLDER"} else "COMPLETED",
                 latency_ms=v_lat,
                 validation_status=v_status,
                 output_payload=val_env.model_dump(mode="json"),
+                error_detail=val_err,
             )
         )
         if vp_tok or vc_tok:
@@ -806,15 +1108,36 @@ class MultiAgentOrchestrator:
             )
         )
 
-        candidates = self._build_strategy_candidates(snapshot, bias_enum)
+        preferred_strat = (
+            agent_outputs["strategy"].recommended_strategy_code
+            if "strategy" in agent_outputs
+            else None
+        )
+        strat_vetoed = set(agent_outputs["strategy"].vetoed_strategy_codes) if "strategy" in agent_outputs else set()
+        agent_vetoed = strat_vetoed | set(val_env.vetoed_strategy_codes or [])
+        candidates = self._build_strategy_candidates(
+            snapshot,
+            bias_enum,
+            preferred_code=preferred_strat,
+            vetoed_codes=agent_vetoed,
+        )
         supporting = list(snapshot["regime"].get("supporting_evidence") or [])[:6]
         contradictory = list(val_env.warnings)[:6]
         risk_flags = [
             w
             for env in agent_outputs.values()
             for w in env.warnings
-            if "WAIT" in w or "SPREAD" in w or "UNCONFIGURED" in w
+            if "WAIT" in w or "SPREAD" in w or "UNCONFIGURED" in w or "DEGRADED" in w
         ]
+        degraded_states = {"DEGRADED_WAIT", "UNCONFIGURED_PLACEHOLDER"}
+        critical_degraded = (
+            status_by_agent.get("strategy") in degraded_states
+            or status_by_agent.get("independent_validation") in degraded_states
+        )
+        any_nim_degraded = any(s == "DEGRADED_WAIT" for s in status_by_agent.values())
+        if critical_degraded:
+            risk_flags.append("NIM_OFFLINE_DEGRADED")
+
         intel_ctx = snapshot.get("market_intel") or {}
         event_blocked = bool(intel_ctx.get("event_risk_active"))
         if event_blocked:
@@ -826,6 +1149,8 @@ class MultiAgentOrchestrator:
             decision = AIDecision.WAIT
         elif verdict == ValidationVerdict.REJECT:
             decision = AIDecision.REJECT
+        elif critical_degraded:
+            decision = AIDecision.WAIT
         elif regime_enum == AIMarketRegime.HIGH_VOLATILITY and agreement_pct < 40.0:
             decision = AIDecision.WAIT
             risk_flags.append("LOW_AGENT_CONSENSUS_IN_HIGH_VOL")
@@ -896,6 +1221,31 @@ class MultiAgentOrchestrator:
             run_row.completed_at = utc_now()
         db.add_all(pending_db_records)
         db.add(db_analysis)
+        if any_nim_degraded:
+            notifier = NotificationService()
+            user_rows = (
+                await db.scalars(
+                    select(User.id).where(
+                        User.is_active.is_(True),
+                        User.role.in_([UserRole.ADMIN.value, UserRole.TRADER.value]),
+                    )
+                )
+            ).all()
+            nim_bucket = utc_now().strftime("%Y%m%d%H")
+            for uid in user_rows:
+                await notifier.emit(
+                    db,
+                    user_id=uid,
+                    event_type=NotificationType.NVIDIA_NIM_UNAVAILABLE,
+                    severity="WARNING",
+                    title="NVIDIA NIM AI Degraded (Fail-Closed WAIT)",
+                    message=(
+                        f"{snapshot['instrument']} AI review fell back to degraded mode; "
+                        "new automated entries are blocked until NIM inference recovers."
+                    ),
+                    dedup_key=f"nim-unavailable-{nim_bucket}",
+                    payload={"instrument": snapshot["instrument"], "run_id": str(run_id)},
+                )
         await db.commit()
 
         preferred_code = (
@@ -928,8 +1278,8 @@ class MultiAgentOrchestrator:
             "quality_score": float(top_scored["quality_score"]) if top_scored else 0.0,
             "spot_price": snapshot["option_chain"].get("spot_price"),
             "entry_range": (
-                f"₹{(entry_val * Decimal('0.99')).quantize(Decimal('0.05'))} – "
-                f"₹{(entry_val * Decimal('1.01')).quantize(Decimal('0.05'))}"
+                f"₹{_round_to_tick(entry_val * Decimal('0.99'))} – "
+                f"₹{_round_to_tick(entry_val * Decimal('1.01'))}"
                 if entry_val is not None
                 else None
             ),
@@ -1052,7 +1402,7 @@ class MultiAgentOrchestrator:
                 agent_key=perf_agent.agent_key,
                 model_id=m_id,
                 prompt_version=perf_agent.prompt_version,
-                status="COMPLETED",
+                status="DEGRADED" if val_status in {"DEGRADED_WAIT", "UNCONFIGURED_PLACEHOLDER"} else "COMPLETED",
                 latency_ms=latency_ms,
                 validation_status=val_status,
                 output_payload=env.model_dump(mode="json"),
@@ -1115,21 +1465,48 @@ class MultiAgentOrchestrator:
                 reg_row.last_verified_at = now
                 reg_row.capabilities = item
 
-        # Auto-repoint any active ModelProfile configs pointing to unavailable NIM models
+        # Seed missing profile configs and repoint unavailable ones with distinct optimal models
         if available_ids:
-            preferred = NvidiaNIMClient.pick_preferred_model(available_ids)
-            if preferred:
-                configs = (await db.scalars(select(AIModelConfig).where(AIModelConfig.is_active.is_(True)))).all()
-                for cfg in configs:
-                    if cfg.model_id not in available_set:
-                        await upsert_model_profile_config(
-                            db,
-                            profile=ModelProfile(cfg.profile_name),
-                            model_id=preferred,
-                            temperature=str(cfg.temperature),
-                            max_tokens=int(cfg.max_tokens),
-                            timeout_seconds=int(cfg.timeout_seconds),
-                        )
+            configs = {cfg.profile_name: cfg for cfg in (await db.scalars(select(AIModelConfig))).all()}
+            chosen_distinct: set[str] = set()
+            profile_order = (
+                ModelProfile.PRIMARY_REASONING,
+                ModelProfile.INDEPENDENT_REVIEWER,
+                ModelProfile.FAST_ANALYTICAL,
+                ModelProfile.FALLBACK,
+            )
+            profile_defaults = {
+                ModelProfile.PRIMARY_REASONING: ("0.10", 2800, 45),
+                ModelProfile.INDEPENDENT_REVIEWER: ("0.10", 2600, 40),
+                ModelProfile.FAST_ANALYTICAL: ("0.10", 2400, 30),
+                ModelProfile.FALLBACK: ("0.10", 2400, 30),
+            }
+            for prof in profile_order:
+                existing_cfg = configs.get(prof.value)
+                needs_seed = existing_cfg is None or not existing_cfg.is_active
+                needs_repoint = (
+                    existing_cfg is not None
+                    and existing_cfg.is_active
+                    and existing_cfg.model_id not in available_set
+                )
+                picked = NvidiaNIMClient.pick_model_for_profile(
+                    available_ids, prof, exclude=chosen_distinct
+                ) or NvidiaNIMClient.pick_preferred_model(available_ids)
+                if picked and (needs_seed or needs_repoint):
+                    chosen_distinct.add(picked)
+                    d_temp, d_tok, d_timeout = profile_defaults[prof]
+                    await upsert_model_profile_config(
+                        db,
+                        profile=prof,
+                        model_id=picked,
+                        temperature=str(existing_cfg.temperature) if existing_cfg else d_temp,
+                        max_tokens=max(int(existing_cfg.max_tokens), d_tok) if existing_cfg else d_tok,
+                        timeout_seconds=max(int(existing_cfg.timeout_seconds), d_timeout)
+                        if existing_cfg
+                        else d_timeout,
+                    )
+                elif existing_cfg is not None and existing_cfg.is_active and existing_cfg.model_id in available_set:
+                    chosen_distinct.add(existing_cfg.model_id)
 
         await db.commit()
         rows = (

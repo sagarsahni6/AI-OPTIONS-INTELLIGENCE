@@ -266,7 +266,7 @@ async def test_market_pulse_calendar_and_v3_scoring(db_session) -> None:
     assert v3_veto.status == "WAIT"
     assert "REQUIRES_ZERO_DTE_EXPIRY" in v3_veto.breakdown["veto_reasons"]
     assert "VIX_SPIKE_CREDIT_HAZARD" in v3_veto.breakdown["veto_reasons"]
-    assert v3_veto.breakdown["formula_version"] == "v3.0.0"
+    assert v3_veto.breakdown["formula_version"] == "v4.0.0"
 
 
 async def test_closed_loop_learning_smart_chaser_and_telegram(db_session) -> None:

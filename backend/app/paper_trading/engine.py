@@ -20,6 +20,8 @@ from app.core.time_utils import IST, to_ist, utc_now
 from app.journal.service import record_journal_entry
 from app.market_data.ingestion.service import MarketDataService
 from app.market_data.quality.validator import validate_quote_quality
+from app.models.ai import AIAnalysis
+from app.models.analytics import RegimeSnapshot
 from app.models.market import Instrument
 from app.models.paper import (
     PaperAccount,
@@ -34,6 +36,32 @@ from app.notifications.service import NotificationService, NotificationType
 from app.risk.engine import DeterministicRiskEngine, RiskEvaluationInput
 from app.risk.kill_switch import count_open_baskets, get_or_create_risk_profile, record_daily_realized_pnl
 from app.websocket.hub import ws_hub
+
+
+def round_to_tick(price: Decimal, tick: Decimal = Decimal("0.05")) -> Decimal:
+    """Round price to exact tick increments (e.g. 0.05 INR for NSE options)."""
+    return ((price / tick).quantize(Decimal("1")) * tick).quantize(Decimal("0.01"))
+
+
+async def _resolve_latest_regime(db: AsyncSession, underlying: str) -> str:
+    reg_row = await db.scalar(
+        select(RegimeSnapshot)
+        .join(Instrument, RegimeSnapshot.instrument_id == Instrument.id)
+        .where(Instrument.underlying_name == underlying.upper())
+        .order_by(desc(RegimeSnapshot.snapshot_ts))
+        .limit(1)
+    )
+    if reg_row is not None and reg_row.regime and reg_row.regime != "INSUFFICIENT_DATA":
+        return str(reg_row.regime)
+    ai_row = await db.scalar(
+        select(AIAnalysis)
+        .where(AIAnalysis.instrument == underlying.upper())
+        .order_by(desc(AIAnalysis.created_at))
+        .limit(1)
+    )
+    if ai_row is not None and ai_row.market_regime and ai_row.market_regime != "INSUFFICIENT_DATA":
+        return str(ai_row.market_regime)
+    return "PAPER_SESSION"
 
 
 class PaperTradingEngine:
@@ -108,7 +136,12 @@ class PaperTradingEngine:
         inst: Instrument = await self.market_svc.get_instrument(db, trading_symbol)
 
         quote = await self.broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
-        qual = validate_quote_quality(quote, max_stale_ms=settings.market_data_stale_ms)
+        leg_stale_ms = (
+            max(settings.market_data_stale_ms, 20_000)
+            if inst.instrument_type in {"OPTSTK", "OPTIDX"}
+            else settings.market_data_stale_ms
+        )
+        qual = validate_quote_quality(quote, max_stale_ms=leg_stale_ms)
         if not qual.is_valid:
             order_submissions_total.labels("PAPER", "REJECTED_STALE").inc()
             raise SafetyViolationError(
@@ -133,9 +166,13 @@ class PaperTradingEngine:
         if side.upper() == "BUY":
             sl_px = stop_loss_price or (entry_px * Decimal("0.97")).quantize(Decimal("0.05"))
             tgt_px = target_price or (entry_px * Decimal("1.10")).quantize(Decimal("0.05"))
+            sl_px = stop_loss_price or max(Decimal("0.05"), round_to_tick(entry_px * Decimal("0.80")))
+            tgt_px = target_price or round_to_tick(entry_px * Decimal("1.35"))
         else:
             sl_px = stop_loss_price or (entry_px * Decimal("1.03")).quantize(Decimal("0.05"))
             tgt_px = target_price or max(Decimal("0.05"), (entry_px * Decimal("0.90")).quantize(Decimal("0.05")))
+            sl_px = stop_loss_price or round_to_tick(entry_px * Decimal("1.20"))
+            tgt_px = target_price or max(Decimal("0.05"), round_to_tick(entry_px * Decimal("0.65")))
 
         today_ist = utc_now().astimezone(IST).date()
         daily_snap = await db.scalar(
@@ -176,7 +213,14 @@ class PaperTradingEngine:
                 quote_ts_utc=quote.quote_ts_utc,
                 quote_provenance="PAPER",
                 available_funds_inr=acc.cash_balance_inr - acc.reserved_margin_inr,
-                required_margin_per_lot_inr=(entry_px * Decimal(inst.lot_size)).quantize(Decimal("0.01")),
+                required_margin_per_lot_inr=(
+                    (entry_px * Decimal(inst.lot_size)).quantize(Decimal("0.01"))
+                    if side.upper() == "BUY"
+                    else max(
+                        Decimal("18000.00"),
+                        (entry_px * Decimal(inst.lot_size) * Decimal("3.5")).quantize(Decimal("0.01")),
+                    )
+                ),
                 margin_is_estimated=True,
                 estimated_charges_per_lot_inr=Decimal("25.00"),
                 today_realized_pnl_inr=daily_snap.realized_pnl_inr if daily_snap else Decimal("0.00"),
@@ -186,6 +230,7 @@ class PaperTradingEngine:
                 consecutive_losses=daily_snap.consecutive_losses if daily_snap else 0,
                 daily_lockout=bool(daily_snap.daily_lockout_triggered) if daily_snap else False,
             ),
+            max_stale_ms=leg_stale_ms,
         )
         if not risk_out.passed:
             order_submissions_total.labels("PAPER", "REJECTED_RISK").inc()
@@ -245,6 +290,7 @@ class PaperTradingEngine:
             fill_qty = min(requested_qty, max(inst.lot_size, (avail_depth // inst.lot_size) * inst.lot_size))
             base_px = ask_px if side.upper() == "BUY" else bid_px
             slip_pts = (base_px * (self.slippage_bps / Decimal("10000"))).quantize(Decimal("0.05"))
+            slip_pts = round_to_tick(base_px * (self.slippage_bps / Decimal("10000")))
             fill_px = (base_px + slip_pts) if side.upper() == "BUY" else max(Decimal("0.05"), base_px - slip_pts)
             charges = calculate_option_trade_charges(side=side, price=fill_px, quantity=fill_qty).total_charges_inr
 
@@ -291,6 +337,7 @@ class PaperTradingEngine:
                 lot_size=inst.lot_size,
                 average_entry_price=fill_px,
                 current_price=fill_px,
+                initial_stop_loss_price=sl_px,
                 stop_loss_price=sl_px,
                 target_price=tgt_px,
                 highest_favorable_price=fill_px,
@@ -376,8 +423,14 @@ class PaperTradingEngine:
             quote = await self.broker.get_quote(exchange, pos.symbol_token, pos.trading_symbol)
             base_px = (quote.bid_price or quote.ltp) if pos.side == "BUY" else (quote.ask_price or quote.ltp)
             slip_pts = (base_px * (self.slippage_bps / Decimal("10000"))).quantize(Decimal("0.05"))
+            slip_pts = round_to_tick(base_px * (self.slippage_bps / Decimal("10000")))
             exit_px = max(Decimal("0.05"), base_px - slip_pts) if pos.side.upper() == "BUY" else (base_px + slip_pts)
 
+        entry_charges = calculate_option_trade_charges(
+            side=pos.side,
+            price=pos.average_entry_price,
+            quantity=pos.quantity,
+        ).total_charges_inr
         exit_charges = calculate_option_trade_charges(
             side="SELL" if pos.side == "BUY" else "BUY",
             price=exit_px,
@@ -390,18 +443,29 @@ class PaperTradingEngine:
             else (pos.average_entry_price - exit_px) * Decimal(pos.quantity)
         )
         net_pnl = (gross_pnl - exit_charges).quantize(Decimal("0.01"))
+        # Cash balance already deducted entry_charges when the order filled; net_pnl includes both legs' charges.
+        cash_delta = (gross_pnl - exit_charges).quantize(Decimal("0.01"))
+        total_charges = (entry_charges + exit_charges).quantize(Decimal("0.01"))
+        net_pnl = (gross_pnl - total_charges).quantize(Decimal("0.01"))
 
         entry_notional = (pos.average_entry_price * Decimal(pos.quantity)).quantize(Decimal("0.01"))
-        margin_to_release = pos.reserved_margin_inr if pos.reserved_margin_inr > Decimal("0.00") else entry_notional
+        if pos.basket_id is not None:
+            margin_to_release = pos.reserved_margin_inr
+        else:
+            margin_to_release = (
+                pos.reserved_margin_inr if pos.reserved_margin_inr > Decimal("0.00") else entry_notional
+            )
         acc.reserved_margin_inr = max(Decimal("0.00"), acc.reserved_margin_inr - margin_to_release)
-        acc.cash_balance_inr = (acc.cash_balance_inr + net_pnl).quantize(Decimal("0.01"))
+        acc.cash_balance_inr = (acc.cash_balance_inr + cash_delta).quantize(Decimal("0.01"))
         acc.realized_pnl_inr = (acc.realized_pnl_inr + net_pnl).quantize(Decimal("0.01"))
         acc.total_charges_inr = (acc.total_charges_inr + exit_charges).quantize(Decimal("0.01"))
 
+        pos.reserved_margin_inr = Decimal("0.00")
         pos.current_price = exit_px
-        pos.realized_pnl_inr = net_pnl
+        pos.realized_pnl_inr = (pos.realized_pnl_inr + net_pnl).quantize(Decimal("0.01"))
         pos.unrealized_pnl_inr = Decimal("0.00")
         pos.status = "CLOSED"
+        pos.exit_reason = exit_reason
         pos.closed_at = utc_now()
 
         db.add(
@@ -410,7 +474,7 @@ class PaperTradingEngine:
                 event_type=exit_reason,
                 trigger_price=exit_px,
                 pnl_inr=net_pnl,
-                details=f"Closed {pos.quantity} qty @ ₹{exit_px} ({exit_reason})",
+                details=f"Closed {pos.quantity} qty @ ₹{exit_px} ({exit_reason}; charges ₹{total_charges})",
             )
         )
 
@@ -419,6 +483,7 @@ class PaperTradingEngine:
             inst_row = await db.scalar(select(Instrument).where(Instrument.trading_symbol == pos.trading_symbol))
             resolved_underlying = inst_row.underlying_name if inst_row else pos.trading_symbol[:5]
 
+        market_regime = await _resolve_latest_regime(db, resolved_underlying)
         outcome = "WIN" if net_pnl > Decimal("0") else ("LOSS" if net_pnl < Decimal("0") else "BREAKEVEN")
         await record_journal_entry(
             db,
@@ -427,10 +492,10 @@ class PaperTradingEngine:
             underlying_name=resolved_underlying,
             trading_symbol=pos.trading_symbol,
             strategy_code=pos.strategy_code or "PAPER_EXECUTION",
-            market_regime="PAPER_SESSION",
+            market_regime=market_regime,
             outcome_status=outcome,
             net_pnl_inr=net_pnl,
-            charges_inr=exit_charges,
+            charges_inr=total_charges,
             entry_ts=pos.opened_at,
             exit_ts=pos.closed_at,
             notes=exit_reason,
@@ -603,78 +668,84 @@ class PaperTradingEngine:
                 basket_legs_map.setdefault(pos.basket_id, []).append(pos)
                 if pos.expiry_date and pos.expiry_date < now_ist.date():
                     baskets_to_exit_reasons.setdefault(pos.basket_id, "BASKET_EXPIRY_SETTLEMENT")
-                elif pos.expiry_date == now_ist.date() and now_ist.time() >= time(15, 25):
+                elif pos.expiry_date == now_ist.date() and now_ist.time() >= time(15, 15):
                     baskets_to_exit_reasons.setdefault(pos.basket_id, "BASKET_EXPIRY_EOD")
-                elif pos.holding_mode.upper() != "SWING" and now_ist.time() >= time(15, 25):
+                elif pos.holding_mode.upper() != "SWING" and now_ist.time() >= time(15, 15):
                     baskets_to_exit_reasons.setdefault(pos.basket_id, "BASKET_EOD_SQUAREOFF")
                 continue
 
-            # Update trailing stop-loss & breakeven lock when single-leg price moves favorably
-            fav = pos.highest_favorable_price or pos.average_entry_price
-            if is_buy and ltp > fav:
-                pos.highest_favorable_price = ltp
-                fav = ltp
-            elif (not is_buy) and ltp < fav:
-                pos.highest_favorable_price = ltp
-                fav = ltp
-
-            if pos.trailing_sl_pct is not None and pos.trailing_sl_pct > Decimal("0"):
-                trail_frac = pos.trailing_sl_pct / Decimal("100")
-                if is_buy:
-                    new_sl = (fav * (Decimal("1") - trail_frac)).quantize(Decimal("0.05"))
-                    if pos.stop_loss_price is None or new_sl > pos.stop_loss_price:
-                        pos.stop_loss_price = new_sl
-                else:
-                    new_sl = (fav * (Decimal("1") + trail_frac)).quantize(Decimal("0.05"))
-                    if pos.stop_loss_price is None or new_sl < pos.stop_loss_price:
-                        pos.stop_loss_price = new_sl
-
-            # Auto-shift SL to breakeven once +1R favorable move is reached
-            if not pos.breakeven_triggered and pos.stop_loss_price is not None:
-                init_risk = abs(pos.average_entry_price - pos.stop_loss_price)
-                if init_risk > Decimal("0"):
-                    if (
-                        is_buy
-                        and ltp >= pos.average_entry_price + init_risk
-                        and pos.stop_loss_price < pos.average_entry_price
-                    ):
-                        pos.stop_loss_price = pos.average_entry_price
-                        pos.breakeven_triggered = True
-                    elif (
-                        (not is_buy)
-                        and ltp <= pos.average_entry_price - init_risk
-                        and pos.stop_loss_price > pos.average_entry_price
-                    ):
-                        pos.stop_loss_price = pos.average_entry_price
-                        pos.breakeven_triggered = True
-
-            # Stage 2 profit lock: once price reaches 65% of target distance, lock a +25% target floor
-            if pos.target_price is not None:
-                tgt_dist = abs(pos.target_price - pos.average_entry_price)
-                if tgt_dist > Decimal("0"):
-                    if is_buy and ltp >= pos.average_entry_price + (tgt_dist * Decimal("0.65")):
-                        profit_floor = (
-                            pos.average_entry_price + (tgt_dist * Decimal("0.25"))
-                        ).quantize(Decimal("0.05"))
-                        if pos.stop_loss_price is None or profit_floor > pos.stop_loss_price:
-                            pos.stop_loss_price = profit_floor
-                            pos.breakeven_triggered = True
-                    elif (not is_buy) and ltp <= pos.average_entry_price - (tgt_dist * Decimal("0.65")):
-                        profit_floor = max(
-                            Decimal("0.05"),
-                            (pos.average_entry_price - (tgt_dist * Decimal("0.25"))).quantize(Decimal("0.05")),
-                        )
-                        if pos.stop_loss_price is None or profit_floor < pos.stop_loss_price:
-                            pos.stop_loss_price = profit_floor
-                            pos.breakeven_triggered = True
-
-            reason: str | None = None
             sl_hit = pos.stop_loss_price is not None and (
                 (is_buy and ltp <= pos.stop_loss_price) or ((not is_buy) and ltp >= pos.stop_loss_price)
             )
             tgt_hit = pos.target_price is not None and (
                 (is_buy and ltp >= pos.target_price) or ((not is_buy) and ltp <= pos.target_price)
             )
+
+            # Update HFP, +1R breakeven, profit floor, and trailing SL only when current tick did not breach SL/target
+            if not sl_hit and not tgt_hit:
+                fav = pos.highest_favorable_price or pos.average_entry_price
+                if is_buy and ltp > fav:
+                    pos.highest_favorable_price = ltp
+                    fav = ltp
+                elif (not is_buy) and ltp < fav:
+                    pos.highest_favorable_price = ltp
+                    fav = ltp
+
+                # 1. Auto-shift SL to breakeven once +1R favorable move (using immutable initial SL) is reached
+                init_sl = (
+                    pos.initial_stop_loss_price
+                    if pos.initial_stop_loss_price is not None
+                    else pos.stop_loss_price
+                )
+                if not pos.breakeven_triggered and init_sl is not None:
+                    init_risk = abs(pos.average_entry_price - init_sl)
+                    if init_risk > Decimal("0"):
+                        if (
+                            is_buy
+                            and ltp >= pos.average_entry_price + init_risk
+                            and (pos.stop_loss_price is None or pos.stop_loss_price < pos.average_entry_price)
+                        ):
+                            pos.stop_loss_price = pos.average_entry_price
+                            pos.breakeven_triggered = True
+                        elif (
+                            (not is_buy)
+                            and ltp <= pos.average_entry_price - init_risk
+                            and (pos.stop_loss_price is None or pos.stop_loss_price > pos.average_entry_price)
+                        ):
+                            pos.stop_loss_price = pos.average_entry_price
+                            pos.breakeven_triggered = True
+
+                # 2. Stage 2 profit lock: once price reaches 65% of target distance, lock a +25% target floor
+                if pos.target_price is not None:
+                    tgt_dist = abs(pos.target_price - pos.average_entry_price)
+                    if tgt_dist > Decimal("0"):
+                        if is_buy and ltp >= pos.average_entry_price + (tgt_dist * Decimal("0.65")):
+                            profit_floor = round_to_tick(pos.average_entry_price + (tgt_dist * Decimal("0.25")))
+                            if pos.stop_loss_price is None or profit_floor > pos.stop_loss_price:
+                                pos.stop_loss_price = profit_floor
+                                pos.breakeven_triggered = True
+                        elif (not is_buy) and ltp <= pos.average_entry_price - (tgt_dist * Decimal("0.65")):
+                            profit_floor = max(
+                                Decimal("0.05"),
+                                round_to_tick(pos.average_entry_price - (tgt_dist * Decimal("0.25"))),
+                            )
+                            if pos.stop_loss_price is None or profit_floor < pos.stop_loss_price:
+                                pos.stop_loss_price = profit_floor
+                                pos.breakeven_triggered = True
+
+                # 3. Trailing stop-loss activates ONLY after +1R breakeven has been secured
+                if pos.breakeven_triggered and pos.trailing_sl_pct is not None and pos.trailing_sl_pct > Decimal("0"):
+                    trail_frac = pos.trailing_sl_pct / Decimal("100")
+                    if is_buy:
+                        new_sl = max(Decimal("0.05"), round_to_tick(fav * (Decimal("1") - trail_frac)))
+                        if pos.stop_loss_price is None or new_sl > pos.stop_loss_price:
+                            pos.stop_loss_price = new_sl
+                    else:
+                        new_sl = round_to_tick(fav * (Decimal("1") + trail_frac))
+                        if pos.stop_loss_price is None or new_sl < pos.stop_loss_price:
+                            pos.stop_loss_price = new_sl
+
+            reason: str | None = None
             if sl_hit:
                 reason = "STOP_LOSS_TRIGGERED"
                 await self.notifier.emit(
@@ -698,9 +769,9 @@ class PaperTradingEngine:
                 )
             elif pos.expiry_date and pos.expiry_date < now_ist.date():
                 reason = "EXPIRY_SETTLEMENT"
-            elif pos.expiry_date == now_ist.date() and now_ist.time() >= time(15, 25):
+            elif pos.expiry_date == now_ist.date() and now_ist.time() >= time(15, 15):
                 reason = "EXPIRY_DAY_SQUAREOFF"
-            elif pos.holding_mode.upper() != "SWING" and now_ist.time() >= time(15, 25):
+            elif pos.holding_mode.upper() != "SWING" and now_ist.time() >= time(15, 15):
                 reason = "SESSION_EOD_SQUAREOFF"
 
             if reason:
@@ -784,7 +855,12 @@ class PaperTradingEngine:
         for raw_leg in legs:
             inst = await self.market_svc.get_instrument(db, str(raw_leg["trading_symbol"]))
             quote = await self.broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
-            qual = validate_quote_quality(quote, max_stale_ms=settings.market_data_stale_ms)
+            leg_stale_ms = (
+                max(settings.market_data_stale_ms, 20_000)
+                if inst.instrument_type in {"OPTSTK", "OPTIDX"}
+                else settings.market_data_stale_ms
+            )
+            qual = validate_quote_quality(quote, max_stale_ms=leg_stale_ms)
             if not qual.is_valid:
                 raise SafetyViolationError(
                     f"Stale/invalid quote for basket leg {inst.trading_symbol}",
@@ -817,7 +893,24 @@ class PaperTradingEngine:
         payoff = analyze_strategy_payoff(payoff_specs, estimated_charges_inr=total_charges_est)
         margin_est = await self.broker.get_margin(margin_reqs)
         first_inst, first_quote, first_side, first_px = resolved[0]
+        basket_stale_ms = (
+            max(settings.market_data_stale_ms, 20_000)
+            if any(item_inst.instrument_type in {"OPTSTK", "OPTIDX"} for item_inst, _, _, _ in resolved)
+            else settings.market_data_stale_ms
+        )
         per_lot_loss = payoff.max_loss_inr or margin_est.total_margin_inr
+        if (
+            payoff.max_loss_inr is not None
+            and payoff.net_debit_or_credit_inr > Decimal("0")
+            and basket_stop_loss_inr is not None
+            and basket_stop_loss_inr < Decimal("0")
+        ):
+            per_lot_sl = abs(basket_stop_loss_inr) / Decimal(max(1, lots))
+            guarded_debit_loss = max(
+                per_lot_sl * Decimal("1.10"),
+                payoff.max_loss_inr * Decimal("0.25"),
+            ).quantize(Decimal("0.01"))
+            per_lot_loss = min(payoff.max_loss_inr, guarded_debit_loss)
 
         open_positions = (
             await db.scalars(
@@ -871,6 +964,7 @@ class PaperTradingEngine:
                 consecutive_losses=daily_snap.consecutive_losses if daily_snap else 0,
                 daily_lockout=bool(daily_snap.daily_lockout_triggered) if daily_snap else False,
             ),
+            max_stale_ms=basket_stale_ms,
         )
         if not risk_out.passed:
             raise SafetyViolationError(
@@ -910,6 +1004,7 @@ class PaperTradingEngine:
         for idx, (inst, _quote, side, base_px) in enumerate(ordered):
             qty = exec_lots * inst.lot_size
             slip_pts = (base_px * (self.slippage_bps / Decimal("10000"))).quantize(Decimal("0.05"))
+            slip_pts = round_to_tick(base_px * (self.slippage_bps / Decimal("10000")))
             fill_px = (base_px + slip_pts) if side == "BUY" else max(Decimal("0.05"), base_px - slip_pts)
             charges = calculate_option_trade_charges(side=side, price=fill_px, quantity=qty).total_charges_inr
             acc.cash_balance_inr = (acc.cash_balance_inr - charges).quantize(Decimal("0.01"))
@@ -1090,8 +1185,14 @@ class PaperTradingEngine:
         quote = await self.broker.get_quote(exchange, pos.symbol_token, pos.trading_symbol)
         base_px = (quote.bid_price or quote.ltp) if pos.side.upper() == "BUY" else (quote.ask_price or quote.ltp)
         slip_pts = (base_px * (self.slippage_bps / Decimal("10000"))).quantize(Decimal("0.05"))
+        slip_pts = round_to_tick(base_px * (self.slippage_bps / Decimal("10000")))
         exit_px = max(Decimal("0.05"), base_px - slip_pts) if pos.side.upper() == "BUY" else (base_px + slip_pts)
 
+        entry_charges = calculate_option_trade_charges(
+            side=pos.side,
+            price=pos.average_entry_price,
+            quantity=exit_qty,
+        ).total_charges_inr
         exit_charges = calculate_option_trade_charges(
             side="SELL" if pos.side.upper() == "BUY" else "BUY",
             price=exit_px,
@@ -1103,6 +1204,9 @@ class PaperTradingEngine:
             else (pos.average_entry_price - exit_px) * Decimal(exit_qty)
         )
         net_pnl = (gross_pnl - exit_charges).quantize(Decimal("0.01"))
+        cash_delta = (gross_pnl - exit_charges).quantize(Decimal("0.01"))
+        total_charges = (entry_charges + exit_charges).quantize(Decimal("0.01"))
+        net_pnl = (gross_pnl - total_charges).quantize(Decimal("0.01"))
 
         margin_rel = (
             (pos.reserved_margin_inr * Decimal(exit_qty) / Decimal(pos.quantity)).quantize(Decimal("0.01"))
@@ -1111,6 +1215,7 @@ class PaperTradingEngine:
         )
         acc.reserved_margin_inr = max(Decimal("0.00"), acc.reserved_margin_inr - margin_rel)
         acc.cash_balance_inr = (acc.cash_balance_inr + net_pnl).quantize(Decimal("0.01"))
+        acc.cash_balance_inr = (acc.cash_balance_inr + cash_delta).quantize(Decimal("0.01"))
         acc.realized_pnl_inr = (acc.realized_pnl_inr + net_pnl).quantize(Decimal("0.01"))
         acc.total_charges_inr = (acc.total_charges_inr + exit_charges).quantize(Decimal("0.01"))
 
@@ -1137,12 +1242,13 @@ class PaperTradingEngine:
                 trigger_price=exit_px,
                 pnl_inr=net_pnl,
                 details=(
-                    f"Scaled out {exit_qty} qty @ ₹{exit_px}; {rem_qty} qty runner trailed to "
-                    f"breakeven ₹{pos.average_entry_price}"
+                    f"Scaled out {exit_qty} qty @ ₹{exit_px} (charges ₹{total_charges}); "
+                    f"{rem_qty} qty runner trailed to breakeven ₹{pos.average_entry_price}"
                 ),
             )
         )
         resolved_underlying = pos.underlying_name or pos.trading_symbol[:5]
+        market_regime = await _resolve_latest_regime(db, resolved_underlying)
         outcome = "WIN" if net_pnl > Decimal("0") else ("LOSS" if net_pnl < Decimal("0") else "BREAKEVEN")
         await record_journal_entry(
             db,
@@ -1151,10 +1257,10 @@ class PaperTradingEngine:
             underlying_name=resolved_underlying,
             trading_symbol=pos.trading_symbol,
             strategy_code=pos.strategy_code or "PAPER_EXECUTION",
-            market_regime="PAPER_SESSION",
+            market_regime=market_regime,
             outcome_status=outcome,
             net_pnl_inr=net_pnl,
-            charges_inr=exit_charges,
+            charges_inr=total_charges,
             entry_ts=pos.opened_at,
             exit_ts=utc_now(),
             notes=f"{exit_reason}:{exit_qty}/{rem_qty}",
@@ -1275,6 +1381,13 @@ class PaperTradingEngine:
             raise SafetyViolationError("Cannot roll CE short across PE short strike", code="ROLL_WOULD_INVERT")
 
         # Close existing untested spread (preserving basket_id margin continuity safely)
+        # Preserve basket margin allocation on remaining/new wing legs before closing the rolled spread
+        roll_margin_pool = (old_short_pos.reserved_margin_inr + old_long_pos.reserved_margin_inr).quantize(
+            Decimal("0.01")
+        )
+        old_short_pos.reserved_margin_inr = Decimal("0.00")
+        old_long_pos.reserved_margin_inr = Decimal("0.00")
+
         close_short = await self.exit_position(
             db, user_id=user_id, position_id=old_short_pos.id, exit_reason="WING_ROLL_CLOSE", update_daily_risk=False
         )
@@ -1292,6 +1405,7 @@ class PaperTradingEngine:
             q = await self.broker.get_quote(inst_row.exchange, inst_row.token, inst_row.trading_symbol)
             base_px = (q.ask_price or q.ltp) if side == "BUY" else (q.bid_price or q.ltp)
             slip = (base_px * (self.slippage_bps / Decimal("10000"))).quantize(Decimal("0.05"))
+            slip = round_to_tick(base_px * (self.slippage_bps / Decimal("10000")))
             fill_px = (base_px + slip) if side == "BUY" else max(Decimal("0.05"), base_px - slip)
             charges = calculate_option_trade_charges(side=side, price=fill_px, quantity=qty).total_charges_inr
             acc.cash_balance_inr = (acc.cash_balance_inr - charges).quantize(Decimal("0.01"))
@@ -1346,6 +1460,7 @@ class PaperTradingEngine:
                 highest_favorable_price=fill_px,
                 basket_stop_loss_inr=old_short_pos.basket_stop_loss_inr,
                 basket_target_inr=old_short_pos.basket_target_inr,
+                reserved_margin_inr=roll_margin_pool if idx == 0 else Decimal("0.00"),
                 adjustment_count=old_short_pos.adjustment_count + 1,
                 status="OPEN",
             )

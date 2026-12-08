@@ -5,10 +5,18 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
 
-from scipy.optimize import brentq
-from scipy.stats import norm
-
 from app.core.time_utils import IST, UTC, to_utc, utc_now
+
+_INV_SQRT_2 = 1.0 / math.sqrt(2.0)
+_INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x * _INV_SQRT_2))
+
+
+def _norm_pdf(x: float) -> float:
+    return _INV_SQRT_2PI * math.exp(-0.5 * x * x)
 
 DEFAULT_RISK_FREE_RATE = 0.068  # India 91-day T-bill baseline
 DEFAULT_DIVIDEND_YIELD = 0.0
@@ -88,7 +96,7 @@ def compute_prob_itm(
     d2 = (
         math.log(spot / strike) + (rate - dividend_yield - 0.5 * volatility * volatility) * t_years
     ) / (volatility * sqrt_t)
-    return float(norm.cdf(d2)) if is_call else float(norm.cdf(-d2))
+    return _norm_cdf(d2) if is_call else _norm_cdf(-d2)
 
 
 def time_to_expiry_years(expiry_date: date, as_of_utc: datetime | None = None) -> float:
@@ -132,26 +140,31 @@ def bsm_price_and_greeks(
 
     disc_q = math.exp(-dividend_yield * t_years)
     disc_r = math.exp(-rate * t_years)
-    pdf_d1 = float(norm.pdf(d1))
+    pdf_d1 = _norm_pdf(d1)
 
     if is_call:
-        price = spot * disc_q * float(norm.cdf(d1)) - strike * disc_r * float(norm.cdf(d2))
-        delta = disc_q * float(norm.cdf(d1))
+        cdf_d1 = _norm_cdf(d1)
+        cdf_d2 = _norm_cdf(d2)
+        price = spot * disc_q * cdf_d1 - strike * disc_r * cdf_d2
+        delta = disc_q * cdf_d1
         theta_annual = (
             -(spot * disc_q * pdf_d1 * volatility) / (2.0 * sqrt_t)
-            - rate * strike * disc_r * float(norm.cdf(d2))
-            + dividend_yield * spot * disc_q * float(norm.cdf(d1))
+            - rate * strike * disc_r * cdf_d2
+            + dividend_yield * spot * disc_q * cdf_d1
         )
-        rho_annual = strike * t_years * disc_r * float(norm.cdf(d2))
+        rho_annual = strike * t_years * disc_r * cdf_d2
     else:
-        price = strike * disc_r * float(norm.cdf(-d2)) - spot * disc_q * float(norm.cdf(-d1))
-        delta = disc_q * (float(norm.cdf(d1)) - 1.0)
+        cdf_d1 = _norm_cdf(d1)
+        cdf_neg_d1 = _norm_cdf(-d1)
+        cdf_neg_d2 = _norm_cdf(-d2)
+        price = strike * disc_r * cdf_neg_d2 - spot * disc_q * cdf_neg_d1
+        delta = disc_q * (cdf_d1 - 1.0)
         theta_annual = (
             -(spot * disc_q * pdf_d1 * volatility) / (2.0 * sqrt_t)
-            + rate * strike * disc_r * float(norm.cdf(-d2))
-            - dividend_yield * spot * disc_q * float(norm.cdf(-d1))
+            + rate * strike * disc_r * cdf_neg_d2
+            - dividend_yield * spot * disc_q * cdf_neg_d1
         )
-        rho_annual = -strike * t_years * disc_r * float(norm.cdf(-d2))
+        rho_annual = -strike * t_years * disc_r * cdf_neg_d2
 
     gamma = (disc_q * pdf_d1) / (spot * volatility * sqrt_t)
     vega_annual = spot * disc_q * pdf_d1 * sqrt_t
@@ -199,6 +212,8 @@ def solve_implied_volatility(
         return p - market_price
 
     try:
+        from scipy.optimize import brentq
+
         iv = float(brentq(objective, 1e-4, 5.0, xtol=1e-6, maxiter=100))
         return iv, "VALID"
     except ValueError:

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from decimal import Decimal
 
 from app.indicators.engine import IndicatorBundle
+from app.volatility.metrics import bars_per_day
 
 
 @dataclass(slots=True)
@@ -21,6 +23,7 @@ def classify_market_regime(
     *,
     hv_20_pct: Decimal | None = None,
     higher_tf_indicators: IndicatorBundle | None = None,
+    secondary_htf_indicators: IndicatorBundle | None = None,
     atm_iv_pct: Decimal | None = None,
     dte_days: int | None = None,
 ) -> RegimeClassification:
@@ -50,9 +53,11 @@ def classify_market_regime(
     atr = indicators.atr_14 or Decimal("0.0")
 
     atr_pct = (atr / close * Decimal("100")) if close > Decimal("0") else Decimal("0")
-    if atr_pct >= Decimal("0.90") or (hv_20_pct is not None and hv_20_pct >= Decimal("25.0")):
+    daily_scale = Decimal(str(round(math.sqrt(bars_per_day(indicators.timeframe)), 4)))
+    eq_daily_atr_pct = atr_pct * daily_scale
+    if eq_daily_atr_pct >= Decimal("1.80") or (hv_20_pct is not None and hv_20_pct >= Decimal("25.0")):
         vol_regime = "HIGH"
-    elif atr_pct <= Decimal("0.20"):
+    elif eq_daily_atr_pct <= Decimal("0.55") and (hv_20_pct is None or hv_20_pct <= Decimal("11.0")):
         vol_regime = "LOW"
     else:
         vol_regime = "NORMAL"
@@ -107,43 +112,49 @@ def classify_market_regime(
         bearish_score += 10
         evidence.append(f"ORB breakdown below {indicators.orb.get('orb_low')}")
 
+    plus_di = indicators.plus_di_14
+    minus_di = indicators.minus_di_14
     if adx >= Decimal("22"):
         evidence.append(f"ADX(14) confirms directional momentum ({adx})")
-        if bullish_score > bearish_score:
+        if plus_di is not None and minus_di is not None:
+            if plus_di > minus_di and bullish_score >= bearish_score:
+                bullish_score += 20
+                evidence.append(f"+DI ({plus_di}) > -DI ({minus_di})")
+            elif minus_di > plus_di and bearish_score >= bullish_score:
+                bearish_score += 20
+                evidence.append(f"-DI ({minus_di}) > +DI ({plus_di})")
+        elif bullish_score > bearish_score:
             bullish_score += 20
         elif bearish_score > bullish_score:
             bearish_score += 20
     else:
         evidence.append(f"ADX(14) indicates weak/rangebound momentum ({adx})")
 
-    # Multi-timeframe confluence check (e.g., 15m/60m higher timeframe alignment)
-    if (
-        higher_tf_indicators is not None
-        and higher_tf_indicators.candle_count >= 20
-        and higher_tf_indicators.ema_9 is not None
-        and higher_tf_indicators.ema_20 is not None
-        and higher_tf_indicators.latest_close is not None
-    ):
-        htf_bull = higher_tf_indicators.ema_9 > higher_tf_indicators.ema_20 and (
-            higher_tf_indicators.vwap is None or higher_tf_indicators.latest_close >= higher_tf_indicators.vwap
-        )
-        htf_bear = higher_tf_indicators.ema_9 < higher_tf_indicators.ema_20 and (
-            higher_tf_indicators.vwap is None or higher_tf_indicators.latest_close <= higher_tf_indicators.vwap
-        )
-        if htf_bull:
-            if bullish_score > bearish_score:
-                bullish_score += 15
-                evidence.append(f"MTF confluence aligned BULLISH ({higher_tf_indicators.timeframe})")
-            elif bearish_score > bullish_score:
-                bearish_score = max(0, bearish_score - 15)
-                invalidations.append(f"Counter-trend vs bullish {higher_tf_indicators.timeframe} structure")
-        elif htf_bear:
-            if bearish_score > bullish_score:
-                bearish_score += 15
-                evidence.append(f"MTF confluence aligned BEARISH ({higher_tf_indicators.timeframe})")
-            elif bullish_score > bearish_score:
-                bullish_score = max(0, bullish_score - 15)
-                invalidations.append(f"Counter-trend vs bearish {higher_tf_indicators.timeframe} structure")
+    # Multi-timeframe confluence check (e.g., 15m and 60m higher timeframe alignment)
+    for htf_ind, htf_bonus in ((higher_tf_indicators, 15), (secondary_htf_indicators, 10)):
+        if (
+            htf_ind is not None
+            and htf_ind.candle_count >= 20
+            and htf_ind.ema_9 is not None
+            and htf_ind.ema_20 is not None
+            and htf_ind.latest_close is not None
+        ):
+            htf_bull = htf_ind.ema_9 > htf_ind.ema_20 and (htf_ind.vwap is None or htf_ind.latest_close >= htf_ind.vwap)
+            htf_bear = htf_ind.ema_9 < htf_ind.ema_20 and (htf_ind.vwap is None or htf_ind.latest_close <= htf_ind.vwap)
+            if htf_bull:
+                if bullish_score > bearish_score:
+                    bullish_score += htf_bonus
+                    evidence.append(f"MTF confluence aligned BULLISH ({htf_ind.timeframe})")
+                elif bearish_score > bullish_score:
+                    bearish_score = max(0, bearish_score - htf_bonus)
+                    invalidations.append(f"Counter-trend vs bullish {htf_ind.timeframe} structure")
+            elif htf_bear:
+                if bearish_score > bullish_score:
+                    bearish_score += htf_bonus
+                    evidence.append(f"MTF confluence aligned BEARISH ({htf_ind.timeframe})")
+                elif bullish_score > bearish_score:
+                    bullish_score = max(0, bullish_score - htf_bonus)
+                    invalidations.append(f"Counter-trend vs bearish {htf_ind.timeframe} structure")
 
     if atm_iv_pct is not None and hv_20_pct is not None:
         spread = atm_iv_pct - hv_20_pct
@@ -154,15 +165,28 @@ def classify_market_regime(
 
     net_strength = Decimal(str(max(bullish_score, bearish_score)))
 
+    di_bull_ok = plus_di is None or minus_di is None or plus_di >= minus_di
+    di_bear_ok = plus_di is None or minus_di is None or minus_di >= plus_di
+
     if vol_regime == "HIGH" and adx < Decimal("20"):
         regime = "HIGH_VOLATILITY"
         bias = "NEUTRAL"
         invalidations.append("ATR% drops below 0.70% or clear trend emerges")
-    elif bullish_score >= 60 and bullish_score > bearish_score + 15:
+    elif (
+        bullish_score >= 60
+        and bullish_score > bearish_score + 15
+        and (adx >= Decimal("18") or bullish_score >= 75)
+        and di_bull_ok
+    ):
         regime = "BULLISH_TREND"
         bias = "BULLISH"
         invalidations.append(f"Close drops below VWAP ({vwap}) or EMA20 ({ema20})")
-    elif bearish_score >= 60 and bearish_score > bullish_score + 15:
+    elif (
+        bearish_score >= 60
+        and bearish_score > bullish_score + 15
+        and (adx >= Decimal("18") or bearish_score >= 75)
+        and di_bear_ok
+    ):
         regime = "BEARISH_TREND"
         bias = "BEARISH"
         invalidations.append(f"Close reclaims VWAP ({vwap}) and EMA20 ({ema20})")

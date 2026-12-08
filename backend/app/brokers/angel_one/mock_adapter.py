@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 import uuid
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -151,13 +152,40 @@ class MockBrokerAdapter(BrokerAdapter):
             "FINNIFTY": Decimal("23815.20"),
             "RELIANCE": Decimal("1312.50"),
             "TCS": Decimal("4155.00"),
+            "HDFCBANK": Decimal("1685.00"),
+            "ICICIBANK": Decimal("1280.00"),
+            "INFY": Decimal("1845.00"),
+            "SBIN": Decimal("830.00"),
+            "AXISBANK": Decimal("1175.00"),
+            "KOTAKBANK": Decimal("1790.00"),
+            "BHARTIARTL": Decimal("1610.00"),
+            "LT": Decimal("3620.00"),
+            "ITC": Decimal("480.00"),
             "NIFTY_IT": Decimal("42950.00"),
             "NIFTY_AUTO": Decimal("23640.00"),
             "NIFTY_PHARMA": Decimal("22410.00"),
             "NIFTY_METAL": Decimal("9180.00"),
             "NIFTY_FMCG": Decimal("57420.00"),
         }
-        return base.get(name, Decimal("1000.00"))
+        return base.get(name.upper(), Decimal("1000.00"))
+
+    @staticmethod
+    def _estimate_option_quote_metrics(
+        spot: Decimal,
+        strike: Decimal,
+        option_type: str,
+    ) -> tuple[Decimal, int, int]:
+        intrinsic = max(Decimal("0"), spot - strike) if option_type == "CE" else max(Decimal("0"), strike - spot)
+        distance = abs(spot - strike)
+        atm_tv = max(Decimal("12.00"), (spot * Decimal("0.0055")).quantize(Decimal("0.05")))
+        decay_scale = max(Decimal("1"), spot * Decimal("0.04"))
+        decay = math.exp(-min(6.0, float(distance / decay_scale)))
+        time_val = max(Decimal("4.00"), (atm_tv * Decimal(str(decay))).quantize(Decimal("0.05")))
+        ltp = (intrinsic + time_val).quantize(Decimal("0.05"))
+        is_near_atm = distance <= max(Decimal("20"), (spot * Decimal("0.008")).quantize(Decimal("1")))
+        oi = 1_450_000 if is_near_atm else 620_000
+        vol = 385_000 if is_near_atm else 110_000
+        return ltp, oi, vol
 
     async def authenticate(self) -> bool:
         self._authenticated = True
@@ -180,12 +208,29 @@ class MockBrokerAdapter(BrokerAdapter):
 
     async def get_quote(self, exchange: str, token: str, trading_symbol: str) -> BrokerQuote:
         now = utc_now()
-        inst = next((i for i in self._instruments if i.token == token), None)
+        sym_upper = trading_symbol.upper()
+        inst = next((i for i in self._instruments if i.token == token or i.trading_symbol == trading_symbol), None)
         oi: int | None
         if inst is None:
-            ltp = Decimal("150.00")
-            oi = 125000
-            vol = 45000
+            opt_match = re.match(r"^([A-Z&_ -]+?)\d{2}[A-Z]{3}\d{2}(\d+(?:\.\d+)?)(CE|PE)$", sym_upper)
+            fut_match = re.match(r"^([A-Z&_ -]+?)\d{2}[A-Z]{3}\d{2}FUT$", sym_upper)
+            if opt_match:
+                spot = self._spot_for_underlying(opt_match.group(1))
+                ltp, oi, vol = self._estimate_option_quote_metrics(
+                    spot,
+                    Decimal(opt_match.group(2)),
+                    opt_match.group(3),
+                )
+            elif fut_match:
+                spot_base = self._spot_for_underlying(fut_match.group(1))
+                ltp = (spot_base * Decimal("1.002")).quantize(Decimal("0.05"))
+                oi = 1_850_000
+                vol = 2_450_000
+            else:
+                base_sym = sym_upper[:-3] if sym_upper.endswith("-EQ") else sym_upper
+                ltp = self._spot_for_underlying(base_sym)
+                oi = None
+                vol = 2_450_000
         elif inst.instrument_type in {"INDEX", "EQ", "FUTIDX", "FUTSTK"}:
             spot_base = self._spot_for_underlying(inst.underlying_name)
             ltp = (
@@ -198,14 +243,7 @@ class MockBrokerAdapter(BrokerAdapter):
         else:
             spot = self._spot_for_underlying(inst.underlying_name)
             strike = inst.strike_price or spot
-            intrinsic = (
-                max(Decimal("0"), spot - strike) if inst.option_type == "CE" else max(Decimal("0"), strike - spot)
-            )
-            distance = abs(spot - strike)
-            time_val = max(Decimal("12.00"), Decimal("145.00") - distance * Decimal("0.18"))
-            ltp = (intrinsic + time_val).quantize(Decimal("0.05"))
-            oi = 1_450_000 if distance <= Decimal("200") else 620_000
-            vol = 385_000 if distance <= Decimal("200") else 110_000
+            ltp, oi, vol = self._estimate_option_quote_metrics(spot, strike, inst.option_type or "CE")
 
         spread = Decimal("0.50") if ltp >= Decimal("50") else Decimal("0.15")
         bid = max(Decimal("0.05"), (ltp - spread / 2).quantize(Decimal("0.05")))

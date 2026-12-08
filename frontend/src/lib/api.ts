@@ -73,20 +73,32 @@ export async function refreshAccessToken(): Promise<string | null> {
         return window.localStorage.getItem(ACCESS_KEY);
       }
 
-      const res = await fetch(`${getApiBase()}/auth/refresh`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refresh_token: latestRefresh }),
-      });
+      let res: Response;
+      try {
+        res = await fetch(`${getApiBase()}/auth/refresh`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh_token: latestRefresh }),
+          cache: "no-store",
+        });
+      } catch {
+        // Transient network / server restart / aborted navigation: never crash or wipe valid tokens
+        return null;
+      }
       if (!res.ok) {
-        if (window.localStorage.getItem(REFRESH_KEY) === latestRefresh) {
+        if ((res.status === 400 || res.status === 401 || res.status === 403 || res.status === 422) &&
+            window.localStorage.getItem(REFRESH_KEY) === latestRefresh) {
           clearStoredTokens();
         }
         return null;
       }
-      const data = await res.json();
-      setStoredTokens(data.access_token, data.refresh_token);
-      return data.access_token as string;
+      try {
+        const data = await res.json();
+        setStoredTokens(data.access_token, data.refresh_token);
+        return data.access_token as string;
+      } catch {
+        return null;
+      }
     };
 
     if (typeof navigator !== "undefined" && navigator.locks?.request) {

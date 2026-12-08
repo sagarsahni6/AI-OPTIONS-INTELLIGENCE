@@ -164,7 +164,7 @@ def build_dataset_from_underlying_candles(
         atm = round(c / step) * step
         t_yrs = time_to_expiry_years(expiry_dt, as_of_utc=bar_utc)
         bars_here: list[HistoricalOptionBar] = []
-        for mult in (-4, -3, -2, -1, 0, 1, 2, 3, 4):
+        for mult in range(-8, 9):
             strike = float(atm + mult * step)
             for opt in ("CE", "PE"):
                 px, *_ = bsm_price_and_greeks(
@@ -214,37 +214,67 @@ def generate_synthetic_historical_dataset(
     lot_size: int = 75,
     base_spot: Decimal = Decimal("24400.00"),
 ) -> HistoricalDataset:
-    """Deterministic multi-session BSM-priced historical dataset for backtest verification.
+    """Deterministic multi-regime BSM-priced historical dataset for backtest verification.
 
     Clearly labeled as SYNTHETIC_BSM_REPLAY — never disguised as real NSE historical ticks.
     """
+    u_name = underlying_name.strip().upper()
+    step = 100.0 if u_name == "BANKNIFTY" else 50.0
     underlying_bars: list[BrokerCandle] = []
     option_bars_by_ts: dict[datetime, list[HistoricalOptionBar]] = {}
 
     day = start_date
+    day_num = 0
     bar_idx = 0
     spot = float(base_spot)
 
     while day <= end_date:
         if day.weekday() < 5:
-            # Weekly expiry Thursday on or after current day
+            # Weekly Thursday expiry and next-week expiry for term-structure/calendar strategies
             days_to_thu = (3 - day.weekday()) % 7
             expiry_dt = day + timedelta(days=days_to_thu)
+            next_expiry_dt = expiry_dt + timedelta(days=7)
             exp_label = expiry_dt.strftime("%d%b%y").upper()
+            next_exp_label = next_expiry_dt.strftime("%d%b%y").upper()
 
+            # Rotate through realistic market regimes across days
+            regime_phase = day_num % 4  # 0=Bullish trend, 1=Sideways range, 2=Bearish trend, 3=Moderate chop/trend
             session_start_ist = datetime.combine(day, time(9, 15), tzinfo=IST)
-            # 75 5-minute bars per NSE day (09:15 to 15:25 IST)
+
             for k in range(75):
                 bar_ist = session_start_ist + timedelta(minutes=5 * k)
                 bar_utc = bar_ist.astimezone(UTC)
-                # Deterministic wave + directional trend
-                delta_move = math.sin(bar_idx * 0.14) * 18.0 + (4.5 if (day.toordinal() % 2 == 0) else -2.5)
+
+                # Realistic trend impulse + minor pullback structure
+                if regime_phase == 0:
+                    drift = 11.5 if 2 <= k < 50 else 3.0
+                    wave = math.sin(bar_idx * 0.28) * 9.0
+                    base_iv = 0.145
+                elif regime_phase == 1:
+                    drift = 0.2
+                    wave = math.sin(k * 0.35) * 14.0
+                    base_iv = 0.185
+                elif regime_phase == 2:
+                    drift = -11.0 if 2 <= k < 50 else -2.5
+                    wave = math.cos(bar_idx * 0.28) * 9.0
+                    base_iv = 0.165
+                else:
+                    drift = 6.5 if (day_num % 2 == 0) else -6.0
+                    wave = math.sin(bar_idx * 0.32) * 11.0
+                    base_iv = 0.155
+
+                delta_move = drift + wave
                 o = spot
                 c = max(1000.0, spot + delta_move)
-                h = max(o, c) + 12.0
-                low = min(o, c) - 12.0
+                h = max(o, c) + (10.0 if regime_phase != 1 else 7.0)
+                low = min(o, c) - (10.0 if regime_phase != 1 else 7.0)
                 spot = c
 
+                bar_vol = (
+                    68000 + (k % 12) * 5500
+                    if (regime_phase in {0, 2} and 2 <= k < 55)
+                    else 42000 + (k % 8) * 3000
+                )
                 underlying_bars.append(
                     BrokerCandle(
                         candle_ts_utc=bar_utc,
@@ -252,53 +282,104 @@ def generate_synthetic_historical_dataset(
                         high_price=Decimal(str(round(h, 2))),
                         low_price=Decimal(str(round(low, 2))),
                         close_price=Decimal(str(round(c, 2))),
-                        volume=45000 + (k % 10) * 4000,
+                        volume=bar_vol,
                         provenance=DataProvenance.BACKTEST,
                     )
                 )
 
-                atm = round(c / 50.0) * 50
+                atm = round(c / step) * step
                 t_yrs = time_to_expiry_years(expiry_dt, as_of_utc=bar_utc)
+                t_next_yrs = time_to_expiry_years(next_expiry_dt, as_of_utc=bar_utc)
                 bars_here: list[HistoricalOptionBar] = []
-                for step in (-100, -50, 0, 50, 100):
-                    strike = float(atm + step)
+
+                for mult in range(-14, 15):
+                    strike = float(atm + mult * step)
+                    # Volatility smile + put skew
+                    moneyness_skew = abs(mult) * 0.003 + (0.008 if mult < 0 else 0.0)
+                    local_iv = min(0.35, base_iv + moneyness_skew)
+                    # Concentrated OI walls at +-4 steps for credit spread anchoring
                     for opt in ("CE", "PE"):
                         px, *_ = bsm_price_and_greeks(
                             spot=c,
                             strike=strike,
                             t_years=max(t_yrs, 1e-4),
-                            volatility=0.16,
+                            volatility=local_iv,
                             option_type=opt,
                         )
                         px_dec = max(Decimal("1.00"), Decimal(str(round(px, 2))).quantize(Decimal("0.05")))
-                        spread = max(Decimal("0.10"), (px_dec * Decimal("0.006")).quantize(Decimal("0.05")))
+                        spread = max(Decimal("0.10"), (px_dec * Decimal("0.005")).quantize(Decimal("0.05")))
+                        # Intrabar range roughly scales with delta-adjusted underlying move + IV
+                        intrabar_swing = Decimal("0.028") if regime_phase != 1 else Decimal("0.020")
+                        if opt == "CE":
+                            wall_mult = max(0.35, 1.8 - abs(mult - 4) * 0.28)
+                        else:
+                            wall_mult = max(0.35, 1.8 - abs(mult + 4) * 0.28)
                         bars_here.append(
                             HistoricalOptionBar(
                                 bar_ts_utc=bar_utc,
-                                underlying_name=underlying_name,
-                                trading_symbol=f"{underlying_name}{exp_label}{int(strike)}{opt}",
+                                underlying_name=u_name,
+                                trading_symbol=f"{u_name}{exp_label}{int(strike)}{opt}",
                                 expiry_date=expiry_dt,
                                 strike_price=Decimal(str(int(strike))),
                                 option_type=opt,
                                 open_price=px_dec,
-                                high_price=(px_dec * Decimal("1.03")).quantize(Decimal("0.05")),
-                                low_price=max(Decimal("0.05"), (px_dec * Decimal("0.97")).quantize(Decimal("0.05"))),
+                                high_price=(px_dec * (Decimal("1") + intrabar_swing)).quantize(Decimal("0.05")),
+                                low_price=max(
+                                    Decimal("0.05"),
+                                    (px_dec * (Decimal("1") - intrabar_swing)).quantize(Decimal("0.05")),
+                                ),
                                 close_price=px_dec,
                                 bid_price=max(Decimal("0.05"), (px_dec - spread / 2).quantize(Decimal("0.05"))),
                                 ask_price=(px_dec + spread / 2).quantize(Decimal("0.05")),
-                                volume=25000,
-                                open_interest=450000,
+                                volume=max(8000, int(25000 * wall_mult)),
+                                open_interest=int(450000 * wall_mult),
                                 lot_size=lot_size,
                             )
                         )
+
+                # Far-expiry ATM+-2 bars for CALENDAR_IV_TERM_SPREAD simulation
+                far_iv = max(0.11, base_iv - 0.02)
+                for f_mult in (-2, 0, 2):
+                    f_strike = float(atm + f_mult * step)
+                    for opt in ("CE", "PE"):
+                        f_px, *_ = bsm_price_and_greeks(
+                            spot=c,
+                            strike=f_strike,
+                            t_years=max(t_next_yrs, 1e-3),
+                            volatility=far_iv,
+                            option_type=opt,
+                        )
+                        f_dec = max(Decimal("1.00"), Decimal(str(round(f_px, 2))).quantize(Decimal("0.05")))
+                        f_spread = max(Decimal("0.10"), (f_dec * Decimal("0.006")).quantize(Decimal("0.05")))
+                        bars_here.append(
+                            HistoricalOptionBar(
+                                bar_ts_utc=bar_utc,
+                                underlying_name=u_name,
+                                trading_symbol=f"{u_name}{next_exp_label}{int(f_strike)}{opt}",
+                                expiry_date=next_expiry_dt,
+                                strike_price=Decimal(str(int(f_strike))),
+                                option_type=opt,
+                                open_price=f_dec,
+                                high_price=(f_dec * Decimal("1.025")).quantize(Decimal("0.05")),
+                                low_price=max(Decimal("0.05"), (f_dec * Decimal("0.975")).quantize(Decimal("0.05"))),
+                                close_price=f_dec,
+                                bid_price=max(Decimal("0.05"), (f_dec - f_spread / 2).quantize(Decimal("0.05"))),
+                                ask_price=(f_dec + f_spread / 2).quantize(Decimal("0.05")),
+                                volume=15000,
+                                open_interest=220000,
+                                lot_size=lot_size,
+                            )
+                        )
+
                 option_bars_by_ts[bar_utc] = bars_here
                 bar_idx += 1
+            day_num += 1
         day += timedelta(days=1)
 
     return HistoricalDataset(
-        underlying_name=underlying_name,
+        underlying_name=u_name,
         data_source="SYNTHETIC_BSM_REPLAY",
-        dataset_version="bsm-replay-v1.0",
+        dataset_version="bsm-replay-v2.0",
         underlying_bars=underlying_bars,
         option_bars_by_ts=option_bars_by_ts,
     )

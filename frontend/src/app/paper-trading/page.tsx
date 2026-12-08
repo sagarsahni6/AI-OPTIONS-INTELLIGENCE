@@ -52,8 +52,11 @@ interface PaperPositionRow {
   target_price: string | null;
   trailing_sl_pct?: string | null;
   breakeven_triggered?: boolean;
+  realized_pnl_inr?: string;
   unrealized_pnl_inr: string;
   status: string;
+  exit_reason?: string | null;
+  closed_at?: string | null;
 }
 
 interface AutoTradeActionItem {
@@ -227,11 +230,11 @@ export default function PaperTradingPage() {
         apiRequest<AutoTradeStatus>("/paper/auto-trade/status"),
         includeChain
           ? apiRequest<{
-              strikes: Array<{
-                is_atm: boolean;
-                CE?: { trading_symbol: string; ltp: string; ask_price: string | null };
-              }>;
-            }>("/market/options/chain?underlying=NIFTY")
+            strikes: Array<{
+              is_atm: boolean;
+              CE?: { trading_symbol: string; ltp: string; ask_price: string | null };
+            }>;
+          }>("/market/options/chain?underlying=NIFTY")
           : Promise.resolve(null),
       ]);
       setAccount(acc);
@@ -467,8 +470,7 @@ export default function PaperTradingPage() {
       setAutoStatus(res);
       const count = res.scan_summary?.auto_traded_count ?? 0;
       setNotice(
-        `Auto-trade scan complete (${count} new paper trade(s) placed${
-          res.last_summary ? ` · ${res.last_summary}` : ""
+        `Auto-trade scan complete (${count} new paper trade(s) placed${res.last_summary ? ` · ${res.last_summary}` : ""
         }).`
       );
       await refresh();
@@ -577,13 +579,12 @@ export default function PaperTradingPage() {
                   Autonomous Paper Signal Engine
                 </span>
                 <span
-                  className={`px-2 py-0.5 rounded border text-[10px] font-mono font-semibold ${
-                    !autoStatus.paper_mode_active
+                  className={`px-2 py-0.5 rounded border text-[10px] font-mono font-semibold ${!autoStatus.paper_mode_active
                       ? "bg-amber-50 border-amber-200 text-amber-800"
                       : autoStatus.config.enabled
                         ? "bg-emerald-50 border-emerald-200 text-emerald-800"
                         : "bg-slate-100 border-slate-300 text-slate-700"
-                  }`}
+                    }`}
                 >
                   {!autoStatus.paper_mode_active
                     ? `MODE LOCKED (${autoStatus.trading_mode})`
@@ -631,11 +632,10 @@ export default function PaperTradingPage() {
                 <div>
                   <span className="text-terminal-muted block font-sans text-[10px]">Open Slots</span>
                   <span
-                    className={`font-semibold ${
-                      autoStatus.diagnostics.open_positions >= autoStatus.diagnostics.max_positions
+                    className={`font-semibold ${autoStatus.diagnostics.open_positions >= autoStatus.diagnostics.max_positions
                         ? "text-amber-700"
                         : "text-emerald-700"
-                    }`}
+                      }`}
                   >
                     {autoStatus.diagnostics.open_positions}/{autoStatus.diagnostics.max_positions}
                   </span>
@@ -660,11 +660,10 @@ export default function PaperTradingPage() {
                 <div>
                   <span className="text-terminal-muted block font-sans text-[10px]">Drawdown Pause</span>
                   <span
-                    className={`font-semibold ${
-                      autoStatus.diagnostics.drawdown_used_pct >= autoStatus.diagnostics.drawdown_pause_pct
+                    className={`font-semibold ${autoStatus.diagnostics.drawdown_used_pct >= autoStatus.diagnostics.drawdown_pause_pct
                         ? "text-rose-700"
                         : "text-terminal-text"
-                    }`}
+                      }`}
                   >
                     {autoStatus.diagnostics.drawdown_used_pct.toFixed(1)}% /{" "}
                     {autoStatus.diagnostics.drawdown_pause_pct.toFixed(0)}%
@@ -675,8 +674,8 @@ export default function PaperTradingPage() {
                   <span className="font-semibold text-terminal-secondary truncate block">
                     {Object.keys(autoStatus.diagnostics.active_cooldowns).length > 0
                       ? Object.entries(autoStatus.diagnostics.active_cooldowns)
-                          .map(([sym, mins]) => `${sym} (${mins}m)`)
-                          .join(", ")
+                        .map(([sym, mins]) => `${sym} (${mins}m)`)
+                        .join(", ")
                       : "None"}
                   </span>
                 </div>
@@ -988,10 +987,9 @@ export default function PaperTradingPage() {
                           </td>
                           <td className="px-2.5 py-1.5">
                             <span
-                              className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
-                                OUTCOME_BADGE_STYLES[act.status] ||
+                              className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${OUTCOME_BADGE_STYLES[act.status] ||
                                 "bg-amber-50 border-amber-200 text-amber-800"
-                              }`}
+                                }`}
                             >
                               {act.status}
                             </span>
@@ -1123,54 +1121,65 @@ export default function PaperTradingPage() {
                           <div>
                             ₹{p.average_entry_price} · LTP ₹{p.current_price}
                           </div>
-                          <div className={`text-[10px] font-semibold ${pnlTone(p.unrealized_pnl_inr)}`}>
-                            MTM {formatInr(p.unrealized_pnl_inr, 2, { signed: true })}
-                            {mtmPct !== null && p.status === "OPEN"
-                              ? ` (${mtmPct >= 0 ? "+" : ""}${mtmPct.toFixed(2)}%)`
-                              : ""}
+                          <div className={`text-[10px] font-semibold ${pnlTone(p.status === "OPEN" ? p.unrealized_pnl_inr : (p.realized_pnl_inr ?? "0.00"))}`}>
+                            {p.status === "OPEN" ? (
+                              <>
+                                MTM {formatInr(p.unrealized_pnl_inr, 2, { signed: true })}
+                                {mtmPct !== null ? ` (${mtmPct >= 0 ? "+" : ""}${mtmPct.toFixed(2)}%)` : ""}
+                              </>
+                            ) : (
+                              <>Realized {formatInr(p.realized_pnl_inr ?? "0.00", 2, { signed: true })}</>
+                            )}
                           </div>
                         </td>
-                      <td className="px-3 py-2 text-sky-700 font-semibold">
-                        {p.status}
-                        {p.breakeven_triggered && (
-                          <span className="ml-1 text-[10px] px-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
-                            BE
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-3 py-2">
-                        {p.status === "OPEN" && (
-                          <div className="flex flex-wrap gap-1">
-                            {!p.basket_id &&
-                              !p.partial_exit_taken &&
-                              p.quantity >= 2 * Math.max(1, p.lot_size ?? 1) && (
+                        <td className="px-3 py-2 text-sky-700 font-semibold">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span>{p.status}</span>
+                            {p.exit_reason && (
+                              <span className="text-[10px] px-1 rounded bg-slate-100 text-slate-700 border border-slate-200 font-normal">
+                                {p.exit_reason}
+                              </span>
+                            )}
+                            {p.breakeven_triggered && (
+                              <span className="text-[10px] px-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                BE
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2">
+                          {p.status === "OPEN" && (
+                            <div className="flex flex-wrap gap-1">
+                              {!p.basket_id &&
+                                !p.partial_exit_taken &&
+                                p.quantity >= 2 * Math.max(1, p.lot_size ?? 1) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => partialExitPos(p.id)}
+                                    className="px-2 py-0.5 rounded bg-sky-700 hover:bg-sky-800 text-white text-[11px] font-sans font-medium"
+                                  >
+                                    Scale 50%
+                                  </button>
+                                )}
+                              {p.basket_id && (p.adjustment_count ?? 0) < 2 && (
                                 <button
                                   type="button"
-                                  onClick={() => partialExitPos(p.id)}
-                                  className="px-2 py-0.5 rounded bg-sky-700 hover:bg-sky-800 text-white text-[11px] font-sans font-medium"
+                                  onClick={() => rollBasketWing(p.basket_id!)}
+                                  className="px-2 py-0.5 rounded bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-sans font-medium"
                                 >
-                                  Scale 50%
+                                  Roll Wing
                                 </button>
                               )}
-                            {p.basket_id && (p.adjustment_count ?? 0) < 2 && (
                               <button
                                 type="button"
-                                onClick={() => rollBasketWing(p.basket_id!)}
-                                className="px-2 py-0.5 rounded bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-sans font-medium"
+                                onClick={() => (p.basket_id ? exitBasket(p.basket_id) : exitPos(p.id))}
+                                className="px-2 py-0.5 rounded bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-sans font-medium"
                               >
-                                Roll Wing
+                                {p.basket_id ? "Exit Basket" : "Exit"}
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => (p.basket_id ? exitBasket(p.basket_id) : exitPos(p.id))}
-                              className="px-2 py-0.5 rounded bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-sans font-medium"
-                            >
-                              {p.basket_id ? "Exit Basket" : "Exit"}
-                            </button>
-                          </div>
-                        )}
-                      </td>
+                            </div>
+                          )}
+                        </td>
                       </tr>
                     );
                   })

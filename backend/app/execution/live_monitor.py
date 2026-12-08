@@ -20,6 +20,10 @@ from app.notifications.service import NotificationService, NotificationType
 from app.websocket.hub import ws_hub
 
 
+def _round_to_tick(price: Decimal, tick: Decimal = Decimal("0.05")) -> Decimal:
+    return ((price / tick).quantize(Decimal("1")) * tick).quantize(Decimal("0.01"))
+
+
 class LivePositionMonitor:
     """Monitors live broker positions for reconciliation, MTM, trailing SL, +1R breakeven, and EOD square-off."""
 
@@ -69,43 +73,67 @@ class LivePositionMonitor:
                 else (pos.average_entry_price - ltp) * Decimal(pos.quantity)
             ).quantize(Decimal("0.01"))
 
-            # Update HFP, trailing SL & +1R auto-breakeven (single-leg or explicit bounds; only tightens SL)
-            if is_buy:
-                if pos.highest_favorable_price is None or ltp > pos.highest_favorable_price:
-                    pos.highest_favorable_price = ltp
-                if pos.trailing_sl_pct is not None and pos.highest_favorable_price is not None:
-                    trailed = (
-                        pos.highest_favorable_price * (Decimal("1") - pos.trailing_sl_pct / Decimal("100"))
-                    ).quantize(Decimal("0.05"))
-                    if trailed > pos.stop_loss_price:
-                        pos.stop_loss_price = trailed
-                init_risk = pos.average_entry_price - pos.stop_loss_price
-                if (
-                    not pos.breakeven_triggered
-                    and init_risk > Decimal("0")
-                    and ltp >= pos.average_entry_price + init_risk
-                ):
-                    if pos.average_entry_price > pos.stop_loss_price:
-                        pos.stop_loss_price = pos.average_entry_price
-                        pos.breakeven_triggered = True
-            else:
-                if pos.highest_favorable_price is None or ltp < pos.highest_favorable_price:
-                    pos.highest_favorable_price = ltp
-                if pos.trailing_sl_pct is not None and pos.highest_favorable_price is not None:
-                    trailed = (
-                        pos.highest_favorable_price * (Decimal("1") + pos.trailing_sl_pct / Decimal("100"))
-                    ).quantize(Decimal("0.05"))
-                    if trailed < pos.stop_loss_price:
-                        pos.stop_loss_price = trailed
-                init_risk = pos.stop_loss_price - pos.average_entry_price
-                if (
-                    not pos.breakeven_triggered
-                    and init_risk > Decimal("0")
-                    and ltp <= pos.average_entry_price - init_risk
-                ):
-                    if pos.average_entry_price < pos.stop_loss_price:
-                        pos.stop_loss_price = pos.average_entry_price
-                        pos.breakeven_triggered = True
+            sl_hit = (is_buy and ltp <= pos.stop_loss_price) or ((not is_buy) and ltp >= pos.stop_loss_price)
+            tgt_hit = (
+                pos.target_price > Decimal("0")
+                and pos.target_price != pos.average_entry_price
+                and ((is_buy and ltp >= pos.target_price) or ((not is_buy) and ltp <= pos.target_price))
+            )
+
+            # Update HFP, +1R auto-breakeven, and trailing SL (only after +1R BE) when not already breached
+            if not sl_hit and not tgt_hit:
+                init_sl = (
+                    pos.initial_stop_loss_price
+                    if pos.initial_stop_loss_price is not None
+                    else pos.stop_loss_price
+                )
+                if is_buy:
+                    if pos.highest_favorable_price is None or ltp > pos.highest_favorable_price:
+                        pos.highest_favorable_price = ltp
+                    init_risk = pos.average_entry_price - init_sl
+                    if (
+                        not pos.breakeven_triggered
+                        and init_risk > Decimal("0")
+                        and ltp >= pos.average_entry_price + init_risk
+                    ):
+                        if pos.average_entry_price > pos.stop_loss_price:
+                            pos.stop_loss_price = pos.average_entry_price
+                            pos.breakeven_triggered = True
+                    if (
+                        pos.breakeven_triggered
+                        and pos.trailing_sl_pct is not None
+                        and pos.highest_favorable_price is not None
+                    ):
+                        trailed = max(
+                            Decimal("0.05"),
+                            _round_to_tick(
+                                pos.highest_favorable_price * (Decimal("1") - pos.trailing_sl_pct / Decimal("100"))
+                            ),
+                        )
+                        if trailed > pos.stop_loss_price:
+                            pos.stop_loss_price = trailed
+                else:
+                    if pos.highest_favorable_price is None or ltp < pos.highest_favorable_price:
+                        pos.highest_favorable_price = ltp
+                    init_risk = init_sl - pos.average_entry_price
+                    if (
+                        not pos.breakeven_triggered
+                        and init_risk > Decimal("0")
+                        and ltp <= pos.average_entry_price - init_risk
+                    ):
+                        if pos.average_entry_price < pos.stop_loss_price:
+                            pos.stop_loss_price = pos.average_entry_price
+                            pos.breakeven_triggered = True
+                    if (
+                        pos.breakeven_triggered
+                        and pos.trailing_sl_pct is not None
+                        and pos.highest_favorable_price is not None
+                    ):
+                        trailed = _round_to_tick(
+                            pos.highest_favorable_price * (Decimal("1") + pos.trailing_sl_pct / Decimal("100"))
+                        )
+                        if trailed < pos.stop_loss_price:
+                            pos.stop_loss_price = trailed
 
             mtm_updates.append(
                 {
@@ -118,12 +146,6 @@ class LivePositionMonitor:
             )
 
             reason: str | None = None
-            sl_hit = (is_buy and ltp <= pos.stop_loss_price) or ((not is_buy) and ltp >= pos.stop_loss_price)
-            tgt_hit = (
-                pos.target_price > Decimal("0")
-                and pos.target_price != pos.average_entry_price
-                and ((is_buy and ltp >= pos.target_price) or ((not is_buy) and ltp <= pos.target_price))
-            )
             expiry_date = inst.expiry_date if inst else None
 
             if sl_hit:
@@ -149,7 +171,9 @@ class LivePositionMonitor:
                     dedup_key=f"live-tgt-{pos.id}",
                     payload={"position_id": str(pos.id), "trading_symbol": pos.trading_symbol, "mode": "LIVE"},
                 )
-            elif expiry_date is not None and expiry_date <= now_ist.date() and now_ist.time() >= time(15, 15):
+            elif expiry_date is not None and expiry_date < now_ist.date():
+                reason = "LIVE_EXPIRY_SETTLEMENT"
+            elif expiry_date is not None and expiry_date == now_ist.date() and now_ist.time() >= time(15, 15):
                 reason = "LIVE_EXPIRY_SQUAREOFF"
             elif (
                 pos.holding_mode.upper() != "SWING"

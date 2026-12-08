@@ -138,3 +138,126 @@ async def test_independent_reviewer_rejection_blocks_candidate(db_session) -> No
     assert res["validation_verdict"] == "REJECT"
     assert res["analysis"]["decision"] == "REJECT"
     assert res["analysis"]["strategy_candidates"] == []
+
+
+async def test_degraded_nim_fail_closed_and_snapshot_cache_and_learning(db_session) -> None:
+    import uuid as _uuid
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+
+    from app.ai.learning import compute_learning_scoreboard
+    from app.models.ai import AIAgentOutput, AIAnalysis, AIModelRun
+    from app.models.trading import TradeJournal
+    from app.models.user import User
+
+    # 1. Fail-closed on NIM HTTP 503 failure
+    def failing_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": "nim_down"})
+
+    nim_fail = NvidiaNIMClient(
+        settings=Settings(environment="test", nvidia_api_key="nvapi-fail-test", nvidia_max_retries=1),
+        transport=httpx.MockTransport(failing_handler),
+    )
+    orch = MultiAgentOrchestrator(broker=MockBrokerAdapter(), nim_client=nim_fail)
+    fail_res = await orch.analyze_instrument(db_session, underlying="NIFTY", timeframe="5m", force=True)
+    assert fail_res["validation_verdict"] == "INSUFFICIENT_DATA"
+    assert fail_res["analysis"]["decision"] == "WAIT"
+    assert fail_res["analysis"]["strategy_candidates"] == []
+    assert "NIM_OFFLINE_DEGRADED" in fail_res["analysis"]["risk_flags"]
+
+    # 2. Second non-forced call with same market state hits cache despite advancing timestamp
+    cached_res = await orch.analyze_instrument(db_session, underlying="NIFTY", timeframe="5m", force=False)
+    assert cached_res["cached"] is True
+
+    # 3. Learning scoreboard: quarantine after >=10 poor trades + causal directional agent check
+    user = User(
+        email="learn@aioptions.in",
+        username="learn_tester",
+        full_name="Learn Tester",
+        password_hash="hashed_pw",
+    )
+    db_session.add(user)
+    await db_session.flush()
+
+    now = datetime.now(UTC)
+    run_id = _uuid.uuid4()
+    db_session.add(
+        AIModelRun(
+            id=run_id,
+            correlation_id="learn-corr-1",
+            underlying_name="NIFTY",
+            trigger_reason="TEST",
+            status="COMPLETED",
+        )
+    )
+    await db_session.flush()
+    db_session.add(
+        AIAnalysis(
+            run_id=run_id,
+            instrument="NIFTY",
+            market_regime="SIDEWAYS_RANGE",
+            bias="BEARISH",
+            confidence=75,
+            data_quality="VALID",
+            decision="CANDIDATE",
+            explanation="Bearish signal for test.",
+            structured_payload={},
+            input_data_ts=now - timedelta(minutes=25),
+            created_at=now - timedelta(minutes=25),
+        )
+    )
+    db_session.add(
+        AIAgentOutput(
+            run_id=run_id,
+            agent_key="technical",
+            model_id="test/m",
+            prompt_version="v1.0.0",
+            status="COMPLETED",
+            validation_status="VALID",
+            output_payload={"agent_key": "technical", "bias": "BULLISH", "summary": "Bull call"},
+        )
+    )
+    db_session.add(
+        AIAgentOutput(
+            run_id=run_id,
+            agent_key="options_chain",
+            model_id="test/m",
+            prompt_version="v2.0.0",
+            status="DEGRADED",
+            validation_status="DEGRADED_WAIT",
+            output_payload={"agent_key": "options_chain", "bias": "BEARISH", "summary": "Degraded output"},
+        )
+    )
+    # 10 losing trades for (LONG_CALL_MOMENTUM, SIDEWAYS_RANGE) -> triggers quarantine
+    for idx in range(10):
+        db_session.add(
+            TradeJournal(
+                user_id=user.id,
+                execution_mode="PAPER",
+                underlying_name="NIFTY",
+                trading_symbol="NIFTY29DEC2625000CE",
+                strategy_code="LONG_CALL_MOMENTUM",
+                market_regime="SIDEWAYS_RANGE",
+                net_pnl_inr=Decimal("-1560.00"),
+                charges_inr=Decimal("50.00"),
+                slippage_inr=Decimal("10.00"),
+                outcome_status="LOSS",
+                entry_ts=(now - timedelta(minutes=20)) if idx == 0 else (now - timedelta(days=2)),
+                exit_ts=(
+                    (now - timedelta(minutes=10))
+                    if idx == 0
+                    else (now - timedelta(days=2) + timedelta(minutes=15))
+                ),
+            )
+        )
+    await db_session.commit()
+
+    sb = await compute_learning_scoreboard(db_session, lookback_days=45)
+    assert any(
+        q["strategy_code"] == "LONG_CALL_MOMENTUM" and q["market_regime"] == "SIDEWAYS_RANGE"
+        for q in sb["quarantined_pairs"]
+    )
+    # Technical agent predicted BULLISH before a losing CE trade -> wrong call (0 winning_calls); degraded excluded
+    tech_row = next((a for a in sb["agents"] if a["agent_key"] == "technical"), None)
+    assert tech_row is not None and tech_row["directional_calls"] == 1 and tech_row["winning_calls"] == 0
+    assert all(a["agent_key"] != "options_chain" for a in sb["agents"])

@@ -98,6 +98,7 @@ async def submit_live_position_exit(
 
     exit_order.broker_order_id = res.broker_order_id
     exit_order.raw_response = res.raw_response
+    pos.exit_reason = reason
     if res.uncertain:
         exit_order.status = "UNCERTAIN_RECONCILE"
         pos.status = "UNCERTAIN_RECONCILE"

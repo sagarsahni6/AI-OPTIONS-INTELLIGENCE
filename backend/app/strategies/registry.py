@@ -20,14 +20,21 @@ STRATEGY_CATALOG: tuple[StrategySpec, ...] = (
         eligible_regimes=("BULLISH_TREND",),
         required_indicators=("ema_9", "ema_20", "vwap", "rsi_14", "atr_14"),
         required_market_data=("spot_quote", "option_chain", "bid_ask"),
-        entry_rules={"spot_above_vwap": True, "ema9_gt_ema20": True, "rsi_min": 55},
+        entry_rules={
+            "spot_above_vwap": True,
+            "ema9_gt_ema20": True,
+            "min_adx": 20.0,
+            "rsi_min": 52.0,
+            "rsi_max": 76.0,
+            "max_vwap_stretch_sd": 1.8,
+        },
         exit_rules={"eod_square_off_ist": "15:15", "trail_on_ema20_break": True},
-        stop_loss_method="30% option premium stop or underlying EMA20 breakdown",
-        target_method="60% option premium gain (2.0x risk)",
+        stop_loss_method="Delta/ATR-calibrated 16-26% option premium stop",
+        target_method="ATR/Expected-move capped ~1.5x option risk target",
         max_holding_minutes=150,
         min_liquidity_score=Decimal("55.00"),
         max_spread_pct=Decimal("2.00"),
-        min_reward_to_risk=Decimal("1.50"),
+        min_reward_to_risk=Decimal("1.35"),
         min_dte_days=0,
         invalidation_rules=("Close below session VWAP", "EMA9 crosses below EMA20"),
         backtest_config={"timeframe": "5m", "slippage_bps": 15},
@@ -43,14 +50,21 @@ STRATEGY_CATALOG: tuple[StrategySpec, ...] = (
         eligible_regimes=("BEARISH_TREND",),
         required_indicators=("ema_9", "ema_20", "vwap", "rsi_14", "atr_14"),
         required_market_data=("spot_quote", "option_chain", "bid_ask"),
-        entry_rules={"spot_below_vwap": True, "ema9_lt_ema20": True, "rsi_max": 45},
+        entry_rules={
+            "spot_below_vwap": True,
+            "ema9_lt_ema20": True,
+            "min_adx": 20.0,
+            "rsi_min": 24.0,
+            "rsi_max": 48.0,
+            "max_vwap_stretch_sd": 1.8,
+        },
         exit_rules={"eod_square_off_ist": "15:15", "trail_on_ema20_reclaim": True},
-        stop_loss_method="30% option premium stop or underlying EMA20 reclaim",
-        target_method="60% option premium gain (2.0x risk)",
+        stop_loss_method="Delta/ATR-calibrated 16-26% option premium stop",
+        target_method="ATR/Expected-move capped ~1.5x option risk target",
         max_holding_minutes=150,
         min_liquidity_score=Decimal("55.00"),
         max_spread_pct=Decimal("2.00"),
-        min_reward_to_risk=Decimal("1.50"),
+        min_reward_to_risk=Decimal("1.35"),
         min_dte_days=0,
         invalidation_rules=("Close above session VWAP", "EMA9 crosses above EMA20"),
         backtest_config={"timeframe": "5m", "slippage_bps": 15},
@@ -66,14 +80,14 @@ STRATEGY_CATALOG: tuple[StrategySpec, ...] = (
         eligible_regimes=("BULLISH_TREND", "BEARISH_TREND"),
         required_indicators=("vwap", "volume_ratio", "atr_14"),
         required_market_data=("spot_quote", "option_chain", "tight_spread"),
-        entry_rules={"volume_ratio_min": 1.2, "max_spread_pct": 1.2},
+        entry_rules={"volume_ratio_min": 1.15, "max_spread_pct": 1.5, "min_adx": 18.0, "require_vwap_side": True},
         exit_rules={"strict_time_stop_minutes": 25, "eod_square_off_ist": "15:15"},
-        stop_loss_method="20% option premium stop",
-        target_method="35% option premium target (1.75x risk)",
+        stop_loss_method="Delta/ATR-calibrated 14-20% option premium stop",
+        target_method="1.45x option risk target",
         max_holding_minutes=25,
         min_liquidity_score=Decimal("65.00"),
         max_spread_pct=Decimal("1.50"),
-        min_reward_to_risk=Decimal("1.50"),
+        min_reward_to_risk=Decimal("1.30"),
         min_dte_days=0,
         invalidation_rules=("Failure to follow through within 2 bars", "Spread widens > 1.5%"),
         backtest_config={"timeframe": "1m", "slippage_bps": 20},
@@ -227,14 +241,14 @@ STRATEGY_CATALOG: tuple[StrategySpec, ...] = (
         eligible_regimes=("BULLISH_TREND", "BEARISH_TREND", "HIGH_VOLATILITY"),
         required_indicators=("orb", "volume_ratio", "vwap", "atr_14"),
         required_market_data=("spot_quote", "option_chain", "tight_spread"),
-        entry_rules={"orb_breakout": True, "volume_ratio_min": 1.1},
+        entry_rules={"orb_breakout": True, "volume_ratio_min": 1.1, "require_directional_trigger": True},
         exit_rules={"strict_time_stop_minutes": 35, "eod_square_off_ist": "15:15"},
-        stop_loss_method="18% ATM option stop or ORB midpoint re-entry",
-        target_method="35% option premium gain (1.94x risk)",
+        stop_loss_method="16-20% ATM option stop or ORB midpoint re-entry",
+        target_method="1.5x option risk target",
         max_holding_minutes=35,
         min_liquidity_score=Decimal("60.00"),
         max_spread_pct=Decimal("1.80"),
-        min_reward_to_risk=Decimal("1.50"),
+        min_reward_to_risk=Decimal("1.30"),
         min_dte_days=0,
         invalidation_rules=("Spot re-enters ORB range", "Volume ratio collapses < 0.8"),
         backtest_config={"timeframe": "5m", "slippage_bps": 20},
@@ -393,14 +407,21 @@ STRATEGY_CATALOG: tuple[StrategySpec, ...] = (
         eligible_regimes=("BULLISH_TREND", "BEARISH_TREND"),
         required_indicators=("vwap", "cpr", "ema_20", "supertrend", "adx_14"),
         required_market_data=("spot_quote", "option_chain", "bid_ask"),
-        entry_rules={"near_vwap_or_cpr": True, "mtf_aligned": True, "no_oi_wall_trap": True},
+        entry_rules={
+            "near_vwap_or_cpr": True,
+            "max_vwap_dist_pct": 0.65,
+            "rsi_min": 42.0,
+            "rsi_max": 74.0,
+            "mtf_aligned": True,
+            "no_oi_wall_trap": True,
+        },
         exit_rules={"eod_square_off_ist": "15:15", "breakeven_at_1r": True},
-        stop_loss_method="22% ATM/1-ITM option premium stop below pullback pivot",
-        target_method="48% option premium gain (2.1x risk)",
+        stop_loss_method="Delta/ATR-calibrated 16-24% ATM/1-ITM option stop below pullback pivot",
+        target_method="1.5x option risk target capped at expected move / OI wall",
         max_holding_minutes=120,
         min_liquidity_score=Decimal("55.00"),
         max_spread_pct=Decimal("1.80"),
-        min_reward_to_risk=Decimal("1.60"),
+        min_reward_to_risk=Decimal("1.35"),
         min_dte_days=0,
         invalidation_rules=("Break against SuperTrend & VWAP", "Opposing OI wall <0.35% away"),
         backtest_config={"timeframe": "5m", "slippage_bps": 15},
@@ -416,14 +437,20 @@ STRATEGY_CATALOG: tuple[StrategySpec, ...] = (
         eligible_regimes=("BULLISH_TREND", "BEARISH_TREND", "HIGH_VOLATILITY"),
         required_indicators=("vwap", "volume_ratio", "orb", "atr_14"),
         required_market_data=("spot_quote", "option_chain", "greeks_flow"),
-        entry_rules={"negative_gex": True, "volume_expansion": True, "tight_spread": True},
+        entry_rules={
+            "negative_gex": True,
+            "volume_expansion": True,
+            "volume_ratio_min": 1.1,
+            "require_directional_trigger": True,
+            "tight_spread": True,
+        },
         exit_rules={"strict_time_stop_minutes": 35, "eod_square_off_ist": "15:15"},
-        stop_loss_method="18% option premium stop",
-        target_method="38% option premium target (2.1x risk)",
+        stop_loss_method="16-20% option premium stop",
+        target_method="1.5x option risk target",
         max_holding_minutes=35,
         min_liquidity_score=Decimal("60.00"),
         max_spread_pct=Decimal("1.50"),
-        min_reward_to_risk=Decimal("1.50"),
+        min_reward_to_risk=Decimal("1.30"),
         min_dte_days=0,
         invalidation_rules=("Spot crosses back inside Gamma Flip", "Volume dries < 0.8x"),
         backtest_config={"timeframe": "5m", "slippage_bps": 15},
@@ -491,8 +518,8 @@ STRATEGY_CATALOG: tuple[StrategySpec, ...] = (
         eligible_regimes=("SIDEWAYS_RANGE", "HIGH_VOLATILITY"),
         required_indicators=("bb_upper", "bb_lower", "adx_14", "cpr"),
         required_market_data=("spot_quote", "option_chain", "volatility"),
-        entry_rules={"low_vrp_or_ivp": True, "compressed_range": True},
-        exit_rules={"eod_square_off_ist": "15:15", "target_net_debit_pct": 75},
+        entry_rules={"low_vrp_or_ivp": True, "compressed_range": True, "max_adx": 24.0, "max_bb_width_pct": 2.4},
+        exit_rules={"eod_square_off_ist": "15:15", "target_net_debit_pct": 60},
         stop_loss_method="35% combined net straddle debit paid",
         target_method="75% combined net debit expansion (2.14x R:R)",
         max_holding_minutes=150,
@@ -532,26 +559,31 @@ STRATEGY_CATALOG: tuple[StrategySpec, ...] = (
     StrategySpec(
         strategy_code="CALENDAR_IV_TERM_SPREAD",
         name="Calendar IV Term Structure Spread",
-        version="1.0.0",
-        category="DEFINED_RISK_SELLING",
+        version="1.1.0",
+        category="BUYING",
         trading_style="SWING",
         description=(
-            "Defined-risk time spread selling elevated front-expiry ATM option against a cheaper "
-            "next-expiry ATM hedge when front IV term spread expands."
+            "Defined-risk debit time spread selling elevated front-expiry ATM option against a "
+            "next-expiry ATM long option when front IV term backwardation is genuinely positive."
         ),
         is_defined_risk=True,
         eligible_regimes=("SIDEWAYS_RANGE", "BULLISH_TREND", "BEARISH_TREND"),
         required_indicators=("ema_20", "atr_14"),
         required_market_data=("spot_quote", "option_chain", "term_structure"),
-        entry_rules={"positive_iv_term_spread": True, "matched_atm_strike": True},
-        exit_rules={"front_expiry_roll_before_dte0": True, "target_debit_pct": 45},
-        stop_loss_method="35% net calendar debit paid",
-        target_method="45% net calendar debit gain (1.28x R:R)",
+        entry_rules={
+            "positive_iv_term_spread": True,
+            "min_iv_term_spread": 1.0,
+            "min_net_debit": 5.0,
+            "matched_atm_strike": True,
+        },
+        exit_rules={"front_expiry_roll_before_dte0": True, "target_debit_pct": 35},
+        stop_loss_method="30% net calendar debit paid",
+        target_method="35% net calendar debit gain",
         max_holding_minutes=1440,
-        min_liquidity_score=Decimal("50.00"),
+        min_liquidity_score=Decimal("55.00"),
         max_spread_pct=Decimal("2.20"),
-        min_reward_to_risk=Decimal("0.80"),
-        min_dte_days=0,
+        min_reward_to_risk=Decimal("1.10"),
+        min_dte_days=1,
         invalidation_rules=("Front IV term spread collapses negative", "Large gap outside calendar tent"),
         backtest_config={"timeframe": "15m", "slippage_bps": 20},
     ),
@@ -606,6 +638,12 @@ async def sync_strategy_catalog(db: AsyncSession) -> dict[str, StrategyVersion]:
             db.add(tpl)
             await db.flush()
             existing_templates[spec.strategy_code] = tpl
+        else:
+            tpl.name = spec.name
+            tpl.category = spec.category
+            tpl.trading_style = spec.trading_style
+            tpl.is_defined_risk = spec.is_defined_risk
+            tpl.description = spec.description
 
         ver = await db.scalar(
             select(StrategyVersion).where(
@@ -628,6 +666,14 @@ async def sync_strategy_catalog(db: AsyncSession) -> dict[str, StrategyVersion]:
             )
             db.add(ver)
             await db.flush()
+        else:
+            ver.eligible_regimes = list(spec.eligible_regimes)
+            ver.required_indicators = list(spec.required_indicators)
+            ver.entry_rules = spec.entry_rules
+            ver.exit_rules = spec.exit_rules
+            ver.invalidation_rules = {"rules": list(spec.invalidation_rules)}
+            ver.backtest_config = spec.backtest_config
+            ver.max_holding_minutes = spec.max_holding_minutes
         versions_by_code[spec.strategy_code] = ver
 
     await db.commit()

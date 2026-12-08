@@ -21,8 +21,29 @@ class VolatilitySummary:
     data_status: str
 
 
-def compute_historical_volatility(candles: list[BrokerCandle], window: int = 20) -> Decimal | None:
-    """Annualized close-to-close realized volatility (252 sessions)."""
+_BARS_PER_DAY_MAP: dict[str, int] = {
+    "1m": 375,
+    "3m": 125,
+    "5m": 75,
+    "15m": 25,
+    "30m": 13,
+    "60m": 7,
+    "1D": 1,
+}
+
+
+def bars_per_day(timeframe: str) -> int:
+    """Return approximate NSE cash/F&O bars per 375-minute trading session."""
+    return _BARS_PER_DAY_MAP.get(timeframe, 1)
+
+
+def compute_historical_volatility(
+    candles: list[BrokerCandle],
+    window: int = 20,
+    *,
+    timeframe: str = "1D",
+) -> Decimal | None:
+    """Annualized close-to-close realized volatility scaled by timeframe bars per session."""
     if len(candles) < window + 1:
         return None
     closes = np.array([float(c.close_price) for c in sorted(candles, key=lambda x: x.candle_ts_utc)], dtype=float)
@@ -30,11 +51,16 @@ def compute_historical_volatility(candles: list[BrokerCandle], window: int = 20)
     if len(log_rets) < 2:
         return None
     std = float(np.std(log_rets, ddof=1))
-    annualized_pct = std * math.sqrt(252.0) * 100.0
+    annualized_pct = std * math.sqrt(252.0 * bars_per_day(timeframe)) * 100.0
     return Decimal(str(round(annualized_pct, 4)))
 
 
-def compute_parkinson_volatility(candles: list[BrokerCandle], window: int = 20) -> Decimal | None:
+def compute_parkinson_volatility(
+    candles: list[BrokerCandle],
+    window: int = 20,
+    *,
+    timeframe: str = "1D",
+) -> Decimal | None:
     if len(candles) < window:
         return None
     sample = sorted(candles, key=lambda x: x.candle_ts_utc)[-window:]
@@ -46,7 +72,7 @@ def compute_parkinson_volatility(candles: list[BrokerCandle], window: int = 20) 
     if len(hl_sq) < 2:
         return None
     variance = sum(hl_sq) / (4.0 * len(hl_sq) * math.log(2.0))
-    return Decimal(str(round(math.sqrt(variance) * math.sqrt(252.0) * 100.0, 4)))
+    return Decimal(str(round(math.sqrt(variance) * math.sqrt(252.0 * bars_per_day(timeframe)) * 100.0, 4)))
 
 
 def compute_iv_percentile_and_rank(

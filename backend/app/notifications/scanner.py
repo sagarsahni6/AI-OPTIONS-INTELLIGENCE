@@ -260,6 +260,7 @@ async def _execute_scan_with_session(
     eff_risk_pct = min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct) if profile is not None else None
 
     candidates_by_sym: dict[str, list[dict[str, Any]]] = {}
+    strategy_out_by_sym: dict[str, dict[str, Any]] = {}
     notified_pairs: set[tuple[str, str]] = set()
     for sym in effective_targets:
         try:
@@ -272,6 +273,7 @@ async def _execute_scan_with_session(
             )
             cands = list(strat_out.get("candidates") or [])
             candidates_by_sym[sym.upper()] = cands
+            strategy_out_by_sym[sym.upper()] = strat_out
             evs_strat = await notify_from_strategy_candidates(
                 db,
                 underlying=sym,
@@ -291,7 +293,19 @@ async def _execute_scan_with_session(
             await db.rollback()
             logger.warning("strategy_scan_symbol_failed", symbol=sym, error=str(exc))
 
-    for sym in effective_targets[:3]:
+    qualifying_ai_targets: list[str] = [
+        sym
+        for sym in effective_targets
+        if any(
+            c.get("status") == "CANDIDATE"
+            and not c.get("veto_reasons")
+            and bool(c.get("capital_feasible", True))
+            and float(c.get("quality_score") or 0.0) >= 60.0
+            for c in (candidates_by_sym.get(sym.upper()) or [])
+        )
+    ]
+    ai_targets = qualifying_ai_targets if qualifying_ai_targets else (effective_targets[:3] if force else [])
+    for sym in ai_targets:
         try:
             res = await orch.analyze_instrument(
                 db,
@@ -300,6 +314,7 @@ async def _execute_scan_with_session(
                 force=force,
                 capital_inr=eff_cap,
                 risk_pct=eff_risk_pct,
+                precomputed_strategy_out=strategy_out_by_sym.get(sym.upper()),
             )
             results.append(res)
             opp_strat = str((res.get("opportunity") or {}).get("strategy_code") or "")

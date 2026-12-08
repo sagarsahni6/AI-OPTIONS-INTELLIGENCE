@@ -134,10 +134,16 @@ def compute_atr_wilder(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, 
     return out
 
 
-def compute_adx(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, period: int = 14) -> float | None:
+def compute_adx_with_di(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    period: int = 14,
+) -> tuple[float | None, float | None, float | None]:
+    """Compute Wilder ADX(14), +DI(14), and -DI(14)."""
     n = len(closes)
     if n < period * 2:
-        return None
+        return None, None, None
     up_move = highs[1:] - highs[:-1]
     down_move = lows[:-1] - lows[1:]
     plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
@@ -147,12 +153,23 @@ def compute_adx(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, period:
         np.maximum(np.abs(highs[1:] - closes[:-1]), np.abs(lows[1:] - closes[:-1])),
     )
     atr_s = pd.Series(tr).ewm(alpha=1 / period, adjust=False).mean()
-    plus_di = 100.0 * (pd.Series(plus_dm).ewm(alpha=1 / period, adjust=False).mean() / atr_s.replace(0, np.nan))
-    minus_di = 100.0 * (pd.Series(minus_dm).ewm(alpha=1 / period, adjust=False).mean() / atr_s.replace(0, np.nan))
-    dx = 100.0 * (np.abs(plus_di - minus_di) / (plus_di + minus_di).replace(0, np.nan))
+    plus_di_s = 100.0 * (pd.Series(plus_dm).ewm(alpha=1 / period, adjust=False).mean() / atr_s.replace(0, np.nan))
+    minus_di_s = 100.0 * (pd.Series(minus_dm).ewm(alpha=1 / period, adjust=False).mean() / atr_s.replace(0, np.nan))
+    dx = 100.0 * (np.abs(plus_di_s - minus_di_s) / (plus_di_s + minus_di_s).replace(0, np.nan))
     adx_series = dx.ewm(alpha=1 / period, adjust=False).mean()
-    val = adx_series.iloc[-1]
-    return float(round(val, 4)) if np.isfinite(val) else None
+    adx_val = adx_series.iloc[-1]
+    pdi_val = plus_di_s.iloc[-1]
+    mdi_val = minus_di_s.iloc[-1]
+    return (
+        float(round(adx_val, 4)) if np.isfinite(adx_val) else None,
+        float(round(pdi_val, 4)) if np.isfinite(pdi_val) else None,
+        float(round(mdi_val, 4)) if np.isfinite(mdi_val) else None,
+    )
+
+
+def compute_adx(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, period: int = 14) -> float | None:
+    adx_val, _, _ = compute_adx_with_di(highs, lows, closes, period=period)
+    return adx_val
 
 
 def compute_supertrend(
@@ -204,6 +221,7 @@ def compute_supertrend(
 
 def compute_cpr_and_pivots(bars: list[BrokerCandle]) -> dict[str, str]:
     """Compute Central Pivot Range (PP, BC, TC) & R1/S1 from prior session (or available range)."""
+    """Compute Central Pivot Range (PP, BC, TC) & R1/S1 strictly from prior IST session."""
     if not bars:
         return {}
     latest_date = to_ist(bars[-1].candle_ts_utc).date()
@@ -213,6 +231,10 @@ def compute_cpr_and_pivots(bars: list[BrokerCandle]) -> dict[str, str]:
         ref = [b for b in prior_bars if to_ist(b.candle_ts_utc).date() == prev_day]
     else:
         ref = bars[:-1] if len(bars) > 1 else bars
+    if not prior_bars:
+        return {}
+    prev_day = to_ist(prior_bars[-1].candle_ts_utc).date()
+    ref = [b for b in prior_bars if to_ist(b.candle_ts_utc).date() == prev_day]
     high_v = max(float(b.high_price) for b in ref)
     low_v = min(float(b.low_price) for b in ref)
     close_v = float(ref[-1].close_price)
@@ -448,6 +470,9 @@ class IndicatorBundle:
     cpr: dict[str, str] = field(default_factory=dict)
     orb: dict[str, str] = field(default_factory=dict)
     volume_profile: dict[str, Any] = field(default_factory=dict)
+    plus_di_14: Decimal | None = None
+    minus_di_14: Decimal | None = None
+    bb_width_pct: Decimal | None = None
 
 
 def _to_dec(val: float, places: str = "0.0001") -> Decimal | None:
@@ -456,9 +481,16 @@ def _to_dec(val: float, places: str = "0.0001") -> Decimal | None:
     return Decimal(str(val)).quantize(Decimal(places))
 
 
-def calculate_indicators(candles: list[BrokerCandle], timeframe: str = "5m") -> IndicatorBundle:
+def calculate_indicators(
+    candles: list[BrokerCandle],
+    timeframe: str = "5m",
+    *,
+    closed_bars_only: bool = False,
+) -> IndicatorBundle:
     """Compute full technical indicator suite from ordered candles."""
     bars = sorted(candles, key=lambda c: c.candle_ts_utc)
+    if closed_bars_only and len(bars) >= 22:
+        bars = bars[:-1]
     if not bars:
         return IndicatorBundle(
             timeframe=timeframe,
@@ -531,6 +563,7 @@ def calculate_indicators(candles: list[BrokerCandle], timeframe: str = "5m") -> 
     rsi_arr = compute_rsi_wilder(closes, 14)
     atr_arr = compute_atr_wilder(highs, lows, closes, 14)
     adx_val = compute_adx(highs, lows, closes, 14)
+    adx_val, plus_di_val, minus_di_val = compute_adx_with_di(highs, lows, closes, 14)
 
     ema12 = compute_ema_series(closes, 12)
     ema26 = compute_ema_series(closes, 26)
@@ -543,6 +576,11 @@ def calculate_indicators(candles: list[BrokerCandle], timeframe: str = "5m") -> 
     bb_std = close_series.rolling(20).std(ddof=0).to_numpy()
     bb_upper = bb_mid + 2.0 * bb_std
     bb_lower = bb_mid - 2.0 * bb_std
+    bb_width_pct = (
+        _to_dec(((float(bb_upper[-1]) - float(bb_lower[-1])) / float(bb_mid[-1])) * 100.0, "0.0001")
+        if np.isfinite(bb_mid[-1]) and float(bb_mid[-1]) > 0 and np.isfinite(bb_upper[-1]) and np.isfinite(bb_lower[-1])
+        else None
+    )
 
     vol_sma = float(np.mean(volumes[-20:])) if len(volumes) >= 5 else float(np.mean(volumes))
     vol_ratio = (volumes[-1] / vol_sma) if vol_sma > 0 else 1.0
@@ -621,4 +659,7 @@ def calculate_indicators(candles: list[BrokerCandle], timeframe: str = "5m") -> 
         cpr=cpr_levels,
         orb=orb_levels,
         volume_profile=compute_volume_profile(bars),
+        plus_di_14=Decimal(str(plus_di_val)).quantize(Decimal("0.01")) if plus_di_val is not None else None,
+        minus_di_14=Decimal(str(minus_di_val)).quantize(Decimal("0.01")) if minus_di_val is not None else None,
+        bb_width_pct=bb_width_pct,
     )

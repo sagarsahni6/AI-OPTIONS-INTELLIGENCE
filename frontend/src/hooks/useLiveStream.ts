@@ -122,15 +122,22 @@ export function useLiveStream(channels: string[], options?: UseLiveStreamOptions
         setConnected(false);
         if (cancelled) return;
         const scheduleNext = async () => {
-          if (!opened) {
-            // Handshake rejected (e.g. expired access JWT -> 403): rotate once via shared mutex before retrying
-            const refreshed = await refreshAccessToken();
-            if (!refreshed || cancelled) return;
+          try {
+            if (!opened) {
+              // Handshake rejected (e.g. expired access JWT -> 403): rotate once via shared mutex before retrying
+              const refreshed = await refreshAccessToken();
+              if (!refreshed || cancelled) return;
+            }
+            if (cancelled || !getStoredAccessToken()) return;
+            const delay = retryRef.current;
+            retryRef.current = Math.min(15000, delay * 2);
+            timer = setTimeout(connect, delay);
+          } catch {
+            if (cancelled) return;
+            const delay = retryRef.current;
+            retryRef.current = Math.min(15000, delay * 2);
+            timer = setTimeout(connect, delay);
           }
-          if (cancelled || !getStoredAccessToken()) return;
-          const delay = retryRef.current;
-          retryRef.current = Math.min(15000, delay * 2);
-          timer = setTimeout(connect, delay);
         };
         void scheduleNext();
       };

@@ -16,6 +16,7 @@ from app.market_data.ingestion.service import MarketDataService
 from app.models.paper import PaperPosition
 from app.models.user import User
 from app.paper_trading.auto_trader import manage_open_auto_positions, maybe_auto_trade_for_user
+from app.paper_trading.engine import PaperTradingEngine
 from app.strategies.registry import sync_strategy_catalog
 
 
@@ -149,6 +150,21 @@ async def test_paper_auto_trade_strict_threshold_validation_and_risk_gate(
         assert res_rejected["skipped"][0]["status"] == "SKIPPED_VALIDATION"
 
         # 5. DeterministicRiskEngine blocks 1 lot exceeding ₹250 default risk budget
+        valid_ai_bull = [
+            {
+                "analysis": {
+                    "instrument": "NIFTY",
+                    "decision": "CANDIDATE",
+                    "bias": "BULLISH",
+                    "confidence": 86,
+                    "data_quality": "VALID",
+                    "market_regime": "BULLISH_TREND",
+                    "risk_flags": [],
+                    "strategy_candidates": [{"strategy_code": "LONG_CALL_MOMENTUM"}],
+                },
+                "validation_verdict": "APPROVE_FOR_RISK_CHECK",
+            }
+        ]
         small_sl_cand = {
             **high_loss_cand,
             "quality_score": 86.0,
@@ -160,7 +176,7 @@ async def test_paper_auto_trade_strict_threshold_validation_and_risk_gate(
             broker=broker,
             user=user,
             candidates_by_symbol={"NIFTY": [small_sl_cand]},
-            ai_results=[],
+            ai_results=valid_ai_bull,
         )
         assert res_risk_blocked["executed"] == []
         assert res_risk_blocked["skipped"][0]["status"] == "SKIPPED_RISK"
@@ -198,12 +214,45 @@ async def test_paper_auto_trade_strict_threshold_validation_and_risk_gate(
             "stop_loss_price": f"{max(1.0, ltp * 0.78):.2f}",
             "target_price": f"{ltp * 1.45:.2f}",
         }
-        res_exec = await maybe_auto_trade_for_user(
+        # Fail-closed check: missing AI context when require_ai_alignment=True must NOT trade
+        res_missing_ai = await maybe_auto_trade_for_user(
             db_session,
             broker=broker,
             user=user,
             candidates_by_symbol={"NIFTY": [tight_valid_cand]},
             ai_results=[],
+        )
+        assert res_missing_ai["executed"] == []
+        assert any(s["status"] == "SKIPPED_AI_REQUIRED" for s in res_missing_ai["skipped"])
+
+        # Fail-closed check: degraded AI WAIT must NOT trade even on high quant score
+        res_degraded_wait = await maybe_auto_trade_for_user(
+            db_session,
+            broker=broker,
+            user=user,
+            candidates_by_symbol={"NIFTY": [tight_valid_cand]},
+            ai_results=[
+                {
+                    "analysis": {
+                        "instrument": "NIFTY",
+                        "decision": "WAIT",
+                        "bias": "BULLISH",
+                        "confidence": 40,
+                        "data_quality": "VALID",
+                        "risk_flags": ["NIM_OFFLINE_DEGRADED"],
+                    },
+                    "validation_verdict": "INSUFFICIENT_DATA",
+                }
+            ],
+        )
+        assert res_degraded_wait["executed"] == []
+
+        res_exec = await maybe_auto_trade_for_user(
+            db_session,
+            broker=broker,
+            user=user,
+            candidates_by_symbol={"NIFTY": [tight_valid_cand]},
+            ai_results=valid_ai_bull,
         )
         assert len(res_exec["executed"]) == 1, f"skipped={res_exec.get('skipped')}"
         assert res_exec["executed"][0]["instrument"] == "NIFTY"
@@ -221,7 +270,7 @@ async def test_paper_auto_trade_strict_threshold_validation_and_risk_gate(
             broker=broker,
             user=user,
             candidates_by_symbol={"NIFTY": [tight_valid_cand]},
-            ai_results=[],
+            ai_results=valid_ai_bull,
         )
         assert res_dup["executed"] == []
         assert res_dup["skipped"][0]["status"] == "SKIPPED_DUPLICATE"
@@ -535,15 +584,47 @@ async def test_advanced_auto_trade_gates_sizing_and_lifecycle_exits(
         assert len(closed_time_stop) == 1
         assert closed_time_stop[0]["status"] == "TIME_STOP_EXPIRED"
 
-        # 4. Re-enter and verify AI reversal auto-exit when AI flips to BEARISH CANDIDATE
+        # 4. Re-enter and verify AI reversal hysteresis (<15m holds, >=15m exits on flip)
+        ai_bull_cand = [
+            {
+                "analysis": {
+                    "instrument": "NIFTY",
+                    "decision": "CANDIDATE",
+                    "bias": "BULLISH",
+                    "confidence": 88,
+                    "data_quality": "VALID",
+                    "strategy_candidates": [{"strategy_code": "VWAP_BREAKOUT_SCALP"}],
+                },
+                "validation_verdict": "APPROVE_FOR_RISK_CHECK",
+            }
+        ]
         exec_again = await maybe_auto_trade_for_user(
             db_session,
             broker=broker,
             user=user,
             candidates_by_symbol={"NIFTY": [feasible_scalp]},
-            ai_results=[],
+            ai_results=ai_bull_cand,
         )
         assert len(exec_again["executed"]) == 1
+
+        early_flip = await manage_open_auto_positions(
+            db_session,
+            broker=broker,
+            user=user,
+            ai_results=[
+                {
+                    "analysis": {
+                        "instrument": "NIFTY",
+                        "decision": "CANDIDATE",
+                        "bias": "BEARISH",
+                        "confidence": 80,
+                    }
+                }
+            ],
+            trigger_source="SCANNER",
+            now_override_utc=utc_now() + timedelta(minutes=3),
+        )
+        assert early_flip == []
 
         closed_reversal = await manage_open_auto_positions(
             db_session,
@@ -555,14 +636,272 @@ async def test_advanced_auto_trade_gates_sizing_and_lifecycle_exits(
                         "instrument": "NIFTY",
                         "decision": "CANDIDATE",
                         "bias": "BEARISH",
-                        "confidence": 78,
+                        "confidence": 80,
                     }
                 }
             ],
             trigger_source="SCANNER",
+            now_override_utc=utc_now() + timedelta(minutes=16),
         )
         assert len(closed_reversal) == 1
         assert closed_reversal[0]["status"] == "AI_REVERSAL_EXIT"
+    finally:
+        apply_runtime_overrides(
+            trading_mode=orig_mode,
+            broker_adapter=orig_broker,
+            live_execution_enabled=orig_live,
+        )
+
+
+async def test_submit_basket_long_straddle_honors_basket_stop_loss_and_midday_spread_bypass(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime
+
+    import app.paper_trading.auto_trader as auto_trader_mod
+    from app.core.exceptions import SafetyViolationError
+    from app.core.time_utils import IST
+    from app.models.market import Instrument
+    from app.risk.kill_switch import get_or_create_risk_profile
+
+    await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "straddle_sl@aioptions.in",
+            "username": "straddle_sl_user",
+            "full_name": "Straddle User",
+            "password": "StrongPassword#2026",
+        },
+    )
+    user = await db_session.scalar(select(User).where(User.username == "straddle_sl_user"))
+    assert user is not None
+
+    broker = MockBrokerAdapter()
+    paper_engine = PaperTradingEngine(broker)
+    acc = await paper_engine.get_or_create_account(db_session, user.id)
+    acc.cash_balance_inr = Decimal("1000000.00")
+    profile = await get_or_create_risk_profile(db_session, user.id)
+    profile.capital_inr = Decimal("1000000.00")
+    profile.risk_per_trade_pct = Decimal("1.00")
+    profile.max_risk_per_trade_pct = Decimal("1.00")
+    profile.max_simultaneous_positions = 4
+    await sync_strategy_catalog(db_session)
+    await MarketDataService(broker).sync_instruments(db_session)
+    await db_session.commit()
+
+    orig_mode = get_settings().trading_mode
+    orig_broker = get_settings().broker_adapter
+    orig_live = get_settings().live_execution_enabled
+    apply_runtime_overrides(trading_mode=TradingMode.PAPER, broker_adapter="mock", live_execution_enabled=False)
+    try:
+        ce_inst = await db_session.scalar(
+            select(Instrument)
+            .where(Instrument.underlying_name == "NIFTY", Instrument.option_type == "CE")
+            .limit(1)
+        )
+        pe_inst = await db_session.scalar(
+            select(Instrument)
+            .where(
+                Instrument.underlying_name == "NIFTY",
+                Instrument.option_type == "PE",
+                Instrument.strike_price == (ce_inst.strike_price if ce_inst else Decimal("24500")),
+            )
+            .limit(1)
+        )
+        assert ce_inst is not None and pe_inst is not None
+
+        straddle_legs = [
+            {"trading_symbol": ce_inst.trading_symbol, "side": "BUY"},
+            {"trading_symbol": pe_inst.trading_symbol, "side": "BUY"},
+        ]
+
+        # Without explicit SL, full expiry debit (~21k > 10k risk budget) rejects R07_POSITION_SIZE
+        with pytest.raises(SafetyViolationError) as exc_info:
+            await paper_engine.submit_basket(
+                db_session,
+                user_id=user.id,
+                legs=straddle_legs,
+                lots=1,
+                strategy_code="LOW_IV_BB_SQUEEZE_STRADDLE",
+                holding_mode="INTRADAY",
+            )
+        assert "R07_POSITION_SIZE" in str(exc_info.value)
+
+        # With explicit enforced basket SL (-7500 -> *1.10 = 8250 <= 10000), long debit straddle executes
+        res = await paper_engine.submit_basket(
+            db_session,
+            user_id=user.id,
+            legs=straddle_legs,
+            lots=1,
+            strategy_code="LOW_IV_BB_SQUEEZE_STRADDLE",
+            holding_mode="INTRADAY",
+            basket_stop_loss_inr=Decimal("-7500.00"),
+            basket_target_inr=Decimal("12000.00"),
+        )
+        assert res["basket_id"]
+        assert len(res["legs"]) == 2
+        assert res["lots"] == 1
+
+        # Verify midday chop blocks unhedged single-leg buy on SCANNER, but permits AI-approved 2-leg spread
+        ce_far = await db_session.scalar(
+            select(Instrument)
+            .where(
+                Instrument.underlying_name == "NIFTY",
+                Instrument.option_type == "CE",
+                Instrument.strike_price != ce_inst.strike_price,
+            )
+            .limit(1)
+        )
+        assert ce_far is not None
+
+        import app.core.config as config_mod
+
+        midday_dt = datetime(2026, 12, 8, 12, 30, tzinfo=IST).astimezone(auto_trader_mod.utc_now().tzinfo)
+        monkeypatch.setattr(auto_trader_mod, "utc_now", lambda: midday_dt)
+        monkeypatch.setitem(config_mod._runtime_overrides, "environment", "development")
+
+        from app.paper_trading.auto_trader import update_auto_trade_config
+
+        await update_auto_trade_config(
+            db_session,
+            user_id=user.id,
+            updates={
+                "enabled": True,
+                "min_confidence": 70.0,
+                "avoid_midday_chop_ist": True,
+                "require_ai_alignment": True,
+                "allow_strategy_signals": True,
+                "max_daily_auto_trades": 5,
+            },
+        )
+        await db_session.commit()
+
+        single_buy = {
+            "candidate_id": "midday-1leg",
+            "strategy_code": "LONG_CALL_MOMENTUM",
+            "direction": "BULLISH",
+            "trading_style": "INTRADAY",
+            "quality_score": "85.0",
+            "status": "CANDIDATE",
+            "capital_feasible": True,
+            "reward_to_risk": "1.6",
+            "expected_value_inr": "1200.00",
+            "max_loss_per_lot_inr": "5000.00",
+            "estimated_margin_per_lot_inr": "6000.00",
+            "score_breakdown": {"category": "BUYING", "min_leg_liquidity_score": 80},
+            "legs": [
+                {
+                    "trading_symbol": ce_inst.trading_symbol,
+                    "side": "BUY",
+                    "option_type": "CE",
+                    "strike_price": str(ce_inst.strike_price),
+                    "lot_size": ce_inst.lot_size,
+                    "entry_price": "140.00",
+                }
+            ],
+            "veto_reasons": [],
+        }
+        ai_bull = [
+            {
+                "analysis": {
+                    "instrument": "NIFTY",
+                    "decision": "CANDIDATE",
+                    "bias": "BULLISH",
+                    "confidence": 85,
+                    "data_quality": "VALID",
+                    "strategy_candidates": [{"strategy_code": "LONG_CALL_MOMENTUM"}],
+                },
+                "validation_verdict": "APPROVE_FOR_RISK_CHECK",
+            }
+        ]
+        res_1leg = await maybe_auto_trade_for_user(
+            db_session,
+            broker=broker,
+            user=user,
+            candidates_by_symbol={"NIFTY": [single_buy]},
+            ai_results=ai_bull,
+            trigger_source="SCANNER",
+        )
+        assert len(res_1leg["executed"]) == 0, res_1leg
+        assert any(s["status"] == "SKIPPED_MIDDAY_CHOP" for s in res_1leg["skipped"]), [
+            (s.get("status"), s.get("reason")) for s in res_1leg["skipped"]
+        ]
+
+        # Verify an AI-approved 2-leg spread on FINNIFTY bypasses midday chop while 1-leg NIFTY buy skips
+        fin_ces = (
+            await db_session.scalars(
+                select(Instrument)
+                .where(
+                    Instrument.underlying_name == "FINNIFTY",
+                    Instrument.option_type == "CE",
+                    Instrument.expiry_date == ce_inst.expiry_date,
+                    Instrument.strike_price >= Decimal("23800"),
+                )
+                .order_by(Instrument.strike_price.asc())
+                .limit(2)
+            )
+        ).all()
+        assert len(fin_ces) == 2
+        fin_ce_low, fin_ce_high = fin_ces[0], fin_ces[1]
+        assert fin_ce_low.strike_price < fin_ce_high.strike_price
+        spread_2leg = {
+            "candidate_id": "midday-2leg",
+            "strategy_code": "BULL_CALL_SPREAD",
+            "direction": "BULLISH",
+            "trading_style": "INTRADAY",
+            "quality_score": "86.0",
+            "status": "CANDIDATE",
+            "capital_feasible": True,
+            "reward_to_risk": "1.6",
+            "expected_value_inr": "1500.00",
+            "max_loss_per_lot_inr": "5000.00",
+            "estimated_margin_per_lot_inr": "6000.00",
+            "score_breakdown": {"category": "BUYING", "min_leg_liquidity_score": 80},
+            "legs": [
+                {
+                    "trading_symbol": fin_ce_low.trading_symbol,
+                    "side": "BUY",
+                    "option_type": "CE",
+                    "strike_price": str(fin_ce_low.strike_price),
+                    "lot_size": fin_ce_low.lot_size,
+                    "entry_price": "120.00",
+                },
+                {
+                    "trading_symbol": fin_ce_high.trading_symbol,
+                    "side": "SELL",
+                    "option_type": "CE",
+                    "strike_price": str(fin_ce_high.strike_price),
+                    "lot_size": fin_ce_high.lot_size,
+                    "entry_price": "60.00",
+                },
+            ],
+            "veto_reasons": [],
+        }
+        ai_fin_bull = [
+            {
+                "analysis": {
+                    "instrument": "FINNIFTY",
+                    "decision": "CANDIDATE",
+                    "bias": "BULLISH",
+                    "confidence": 86,
+                    "data_quality": "VALID",
+                    "strategy_candidates": [{"strategy_code": "BULL_CALL_SPREAD"}],
+                },
+                "validation_verdict": "APPROVE_FOR_RISK_CHECK",
+            }
+        ]
+        res_2leg = await maybe_auto_trade_for_user(
+            db_session,
+            broker=broker,
+            user=user,
+            candidates_by_symbol={"FINNIFTY": [spread_2leg]},
+            ai_results=ai_fin_bull,
+            trigger_source="SCANNER",
+        )
+        assert not any(s["status"] == "SKIPPED_MIDDAY_CHOP" for s in res_2leg["skipped"])
+        assert len(res_2leg["executed"]) == 1, [(s.get("status"), s.get("reason")) for s in res_2leg["skipped"]]
     finally:
         apply_runtime_overrides(
             trading_mode=orig_mode,

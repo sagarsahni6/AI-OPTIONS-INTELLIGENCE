@@ -15,6 +15,10 @@ from app.risk.kill_switch import get_or_create_risk_profile, record_daily_realiz
 from app.websocket.hub import ws_hub
 
 
+def _round_to_tick(price: Decimal, tick: Decimal = Decimal("0.05")) -> Decimal:
+    return ((price / tick).quantize(Decimal("1")) * tick).quantize(Decimal("0.01"))
+
+
 def _compute_initial_sl_target(
     *,
     fill_price: Decimal,
@@ -38,11 +42,11 @@ def _compute_initial_sl_target(
                 return Decimal(str(leg_sl)), Decimal(str(leg_tgt))
 
     if side.upper() == "BUY":
-        sl_px = max(Decimal("0.05"), (fill_price * Decimal("0.70")).quantize(Decimal("0.05")))
-        tgt_px = (fill_price * Decimal("1.50")).quantize(Decimal("0.05"))
+        sl_px = max(Decimal("0.05"), _round_to_tick(fill_price * Decimal("0.70")))
+        tgt_px = _round_to_tick(fill_price * Decimal("1.50"))
     else:
-        sl_px = (fill_price * Decimal("1.35")).quantize(Decimal("0.05"))
-        tgt_px = max(Decimal("0.05"), (fill_price * Decimal("0.50")).quantize(Decimal("0.05")))
+        sl_px = _round_to_tick(fill_price * Decimal("1.35"))
+        tgt_px = max(Decimal("0.05"), _round_to_tick(fill_price * Decimal("0.50")))
     return sl_px, tgt_px
 
 
@@ -178,15 +182,18 @@ async def reconcile_orders_and_trades(
                     strategy_code=str(snap_meta.get("strategy_code")) if snap_meta.get("strategy_code") else None,
                     exchange=order.exchange,
                     product_type=order.product_type,
-                    holding_mode=proposal.holding_mode
-                    if proposal
-                    else ("SWING" if order.product_type in {"CARRYFORWARD", "DELIVERY"} else "INTRADAY"),
+                    holding_mode=(
+                        proposal.holding_mode
+                        if proposal
+                        else ("SWING" if order.product_type in {"CARRYFORWARD", "DELIVERY"} else "INTRADAY")
+                    ),
                     trading_symbol=trd.trading_symbol,
                     symbol_token=order.symbol_token,
                     side=trd.side.upper(),
                     quantity=trd.quantity,
                     average_entry_price=trd.fill_price,
                     current_price=trd.fill_price,
+                    initial_stop_loss_price=sl_px,
                     stop_loss_price=sl_px,
                     target_price=tgt_px,
                     highest_favorable_price=trd.fill_price,
@@ -212,7 +219,7 @@ async def reconcile_orders_and_trades(
                     (pos.average_entry_price * Decimal(pos.quantity)) + (trd.fill_price * Decimal(trd.quantity))
                 ) / Decimal(max(1, new_qty))
                 pos.quantity = new_qty
-                pos.average_entry_price = weighted_px.quantize(Decimal("0.05"))
+                pos.average_entry_price = _round_to_tick(weighted_px)
                 pos.current_price = trd.fill_price
                 pos.status = "OPEN"
                 db.add(
@@ -265,6 +272,7 @@ async def reconcile_orders_and_trades(
 
                 if close_qty >= pos.quantity:
                     pos.status = "CLOSED"
+                    pos.exit_reason = pos.exit_reason or "RECONCILED_EXIT"
                     pos.closed_at = trd.executed_at_utc
                     pos.unrealized_pnl_inr = Decimal("0.00")
                     closed_positions += 1
@@ -285,11 +293,13 @@ async def reconcile_orders_and_trades(
                         db,
                         user_id=user_id,
                         execution_mode="LIVE",
-                        underlying_name=pos.underlying_name
-                        or (pos_prop.underlying_name if pos_prop else pos.trading_symbol[:6]),
+                        underlying_name=(
+                            pos.underlying_name
+                            or (pos_prop.underlying_name if pos_prop else pos.trading_symbol[:6])
+                        ),
                         trading_symbol=pos.trading_symbol,
                         strategy_code=pos.strategy_code or str(snap_meta.get("strategy_code") or "LIVE_APPROVED"),
-                        market_regime=str(snap_meta.get("regime") or "LIVE_SESSION"),
+                        market_regime=str(snap_meta.get("market_regime") or snap_meta.get("regime") or "LIVE_SESSION"),
                         outcome_status=outcome,
                         net_pnl_inr=net_pnl,
                         charges_inr=total_charges,

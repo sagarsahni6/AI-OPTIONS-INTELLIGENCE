@@ -14,7 +14,7 @@ from app.backtesting.data_loader import build_dataset_from_underlying_candles, l
 from app.backtesting.simulator import BacktestConfig, EventDrivenBacktester
 from app.brokers.angel_one.client import AngelOneAdapter
 from app.brokers.angel_one.mock_adapter import MockBrokerAdapter
-from app.brokers.base import BrokerCandle, BrokerOrderRequest, BrokerOrderResult, MarginEstimate
+from app.brokers.base import BrokerCandle, BrokerOrderRequest, BrokerOrderResult, BrokerQuote, MarginEstimate
 from app.compliance.service import REQUIRED_COMPLIANCE_CHECKS, attest_compliance_check
 from app.core.config import DataProvenance, Settings, TradingMode
 from app.core.security import hash_password
@@ -453,3 +453,163 @@ async def test_agent9_performance_review_and_dataset_upload(client: AsyncClient,
     listed = await client.get("/api/v1/backtests/datasets", headers=headers)
     assert listed.status_code == 200
     assert any(item["id"] == ds_id for item in listed.json())
+
+
+async def test_initial_sl_trailing_order_basket_margin_and_exit_reason(db_session, monkeypatch) -> None:
+    user = User(
+        email="lifecycle_fix@aioptions.in",
+        username="lifecycle_fixer",
+        full_name="Lifecycle Fixer",
+        password_hash=hash_password("StrongPass#2026"),
+        role="TRADER",
+    )
+    db_session.add(user)
+    await db_session.commit()
+
+    broker = MockBrokerAdapter()
+    engine = PaperTradingEngine(broker)
+    profile = await get_or_create_risk_profile(db_session, user.id)
+    profile.capital_inr = Decimal("500000.00")
+    profile.risk_per_trade_pct = Decimal("2.00")
+    acc = await engine.get_or_create_account(db_session, user.id)
+    acc.cash_balance_inr = Decimal("500000.00")
+    await db_session.commit()
+
+    await engine.market_svc.sync_instruments(db_session)
+    chain = await engine.market_svc.get_option_chain_raw(db_session, "NIFTY")
+    strikes = chain["strikes"]
+    atm_idx = min(range(len(strikes)), key=lambda i: abs(strikes[i]["strike_price"] - chain["atm_strike"]))
+    long_ce = strikes[atm_idx]["CE"]["trading_symbol"]
+    short_ce = strikes[min(len(strikes) - 1, atm_idx + 2)]["CE"]["trading_symbol"]
+
+    # 1. Verify basket margin does not double-release when SELL leg closes first
+    basket = await engine.submit_basket(
+        db_session,
+        user_id=user.id,
+        legs=[
+            {"trading_symbol": short_ce, "side": "SELL"},
+            {"trading_symbol": long_ce, "side": "BUY"},
+        ],
+        lots=1,
+        strategy_code="BULL_CALL_SPREAD",
+    )
+    await db_session.refresh(acc)
+    assert acc.reserved_margin_inr == Decimal(basket["reserved_margin_inr"])
+
+    closed_b = await engine.exit_basket(
+        db_session,
+        user_id=user.id,
+        basket_id=uuid.UUID(basket["basket_id"]),
+        exit_reason="BASKET_TARGET_REACHED",
+    )
+    assert closed_b["exit_reason"] == "BASKET_TARGET_REACHED"
+    await db_session.refresh(acc)
+    assert acc.reserved_margin_inr == Decimal("0.00")
+
+    # 2. Verify initial_stop_loss_price immutability & trailing SL only after +1R BE
+    entry_est = Decimal(str(strikes[atm_idx]["CE"]["ask_price"] or strikes[atm_idx]["CE"]["ltp"]))
+    sl_val = (entry_est * Decimal("0.80")).quantize(Decimal("0.01"))
+    tgt_val = (entry_est * Decimal("1.80")).quantize(Decimal("0.01"))
+    await engine.submit_order(
+        db_session,
+        user_id=user.id,
+        trading_symbol=long_ce,
+        side="BUY",
+        order_type="MARKET",
+        lots=1,
+        stop_loss_price=sl_val,
+        target_price=tgt_val,
+        trailing_sl_pct=Decimal("5.0"),
+        strategy_code="LONG_CALL_MOMENTUM",
+    )
+    pos = await db_session.scalar(
+        select(PaperPosition).where(
+            PaperPosition.paper_account_id == acc.id,
+            PaperPosition.trading_symbol == long_ce,
+            PaperPosition.status == "OPEN",
+        )
+    )
+    assert pos is not None
+    assert pos.initial_stop_loss_price == sl_val
+    assert pos.stop_loss_price == sl_val
+
+    from app.market_data.ingestion.service import MarketDataService
+
+    # Move up +5% (well below +1R = +20%) -> trailing SL must NOT activate prematurely before BE
+    mid_px = pos.average_entry_price * Decimal("1.05")
+
+    async def _mid_quotes(_self, instruments):
+        now_t = datetime.now(UTC)
+        return {
+            (i.exchange, i.token): BrokerQuote(
+                exchange=i.exchange,
+                token=i.token,
+                trading_symbol=i.trading_symbol,
+                ltp=mid_px,
+                open_price=mid_px,
+                high_price=mid_px,
+                low_price=mid_px,
+                prev_close=mid_px,
+                bid_price=mid_px,
+                ask_price=mid_px,
+                bid_qty=75,
+                ask_qty=75,
+                volume=1000,
+                open_interest=1000,
+                quote_ts_utc=now_t,
+                provenance=DataProvenance.PAPER,
+            )
+            for i in instruments
+        }
+
+    monkeypatch.setattr(MarketDataService, "_fetch_quotes_map", _mid_quotes)
+    await engine.monitor_open_positions(
+        db_session, user_id=user.id, now_override_utc=datetime(2026, 12, 7, 5, 30, tzinfo=UTC)
+    )
+    await db_session.refresh(pos)
+    assert pos.breakeven_triggered is False
+    assert pos.stop_loss_price == sl_val
+    assert pos.initial_stop_loss_price == sl_val
+
+    # Move up past +1R -> BE triggers at entry AND initial_stop_loss_price remains untouched
+    init_r = pos.average_entry_price - sl_val
+    be_px = pos.average_entry_price + init_r + Decimal("1.00")
+
+    async def _be_quotes(_self, instruments):
+        now_t = datetime.now(UTC)
+        return {
+            (i.exchange, i.token): BrokerQuote(
+                exchange=i.exchange,
+                token=i.token,
+                trading_symbol=i.trading_symbol,
+                ltp=be_px,
+                open_price=be_px,
+                high_price=be_px,
+                low_price=be_px,
+                prev_close=be_px,
+                bid_price=be_px,
+                ask_price=be_px,
+                bid_qty=75,
+                ask_qty=75,
+                volume=1000,
+                open_interest=1000,
+                quote_ts_utc=now_t,
+                provenance=DataProvenance.PAPER,
+            )
+            for i in instruments
+        }
+
+    monkeypatch.setattr(MarketDataService, "_fetch_quotes_map", _be_quotes)
+    await engine.monitor_open_positions(
+        db_session, user_id=user.id, now_override_utc=datetime(2026, 12, 7, 5, 35, tzinfo=UTC)
+    )
+    await db_session.refresh(pos)
+    assert pos.breakeven_triggered is True
+    assert pos.initial_stop_loss_price == sl_val
+    assert pos.stop_loss_price >= pos.average_entry_price
+
+    # Close and confirm exit_reason persists on PaperPosition
+    await engine.exit_position(db_session, user_id=user.id, position_id=pos.id, exit_reason="MANUAL_CHECK")
+    await db_session.refresh(pos)
+    assert pos.status == "CLOSED"
+    assert pos.exit_reason == "MANUAL_CHECK"

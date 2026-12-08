@@ -263,6 +263,9 @@ async def list_paper_positions(
                 "adjustment_count": r.adjustment_count,
                 "average_entry_price": str(r.average_entry_price),
                 "current_price": str(live_ltp),
+                "initial_stop_loss_price": str(r.initial_stop_loss_price)
+                if r.initial_stop_loss_price is not None
+                else None,
                 "stop_loss_price": str(r.stop_loss_price) if r.stop_loss_price else None,
                 "target_price": str(r.target_price) if r.target_price else None,
                 "trailing_sl_pct": str(r.trailing_sl_pct) if r.trailing_sl_pct else None,
@@ -272,8 +275,10 @@ async def list_paper_positions(
                 "realized_pnl_inr": str(r.realized_pnl_inr.quantize(Decimal("0.01"))),
                 "unrealized_pnl_inr": str(live_mtm.quantize(Decimal("0.01"))),
                 "status": r.status,
+                "exit_reason": r.exit_reason,
                 "provenance": "PAPER",
                 "opened_at": r.opened_at.isoformat(),
+                "closed_at": r.closed_at.isoformat() if r.closed_at else None,
             }
         )
     return out

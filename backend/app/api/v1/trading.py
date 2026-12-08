@@ -109,12 +109,16 @@ async def list_live_positions(
             "quantity": r.quantity,
             "average_entry_price": str(r.average_entry_price),
             "current_price": str(r.current_price),
+            "initial_stop_loss_price": str(r.initial_stop_loss_price)
+            if r.initial_stop_loss_price is not None
+            else None,
             "stop_loss_price": str(r.stop_loss_price),
             "target_price": str(r.target_price),
             "trailing_sl_pct": str(r.trailing_sl_pct) if r.trailing_sl_pct is not None else None,
             "realized_pnl_inr": str(r.realized_pnl_inr),
             "unrealized_pnl_inr": str(r.unrealized_pnl_inr),
             "status": r.status,
+            "exit_reason": r.exit_reason,
             "opened_at": r.opened_at.isoformat(),
             "closed_at": r.closed_at.isoformat() if r.closed_at else None,
         }

@@ -6,6 +6,7 @@ from decimal import Decimal
 import pytest
 
 from app.brokers.angel_one.instruments import parse_scrip_master_records
+from app.brokers.angel_one.mock_adapter import MockBrokerAdapter
 from app.brokers.angel_one.websocket import DuplicateTickFilter, normalize_smartapi_tick
 from app.brokers.base import BrokerQuote
 from app.brokers.factory import get_broker_adapter, reset_broker_adapter
@@ -137,3 +138,15 @@ def test_live_mode_forbids_mock_fallback() -> None:
     with pytest.raises(BrokerError):
         get_broker_adapter(live_cfg)
     reset_broker_adapter()
+
+
+@pytest.mark.asyncio
+async def test_mock_broker_unknown_token_parses_symbol_price() -> None:
+    broker = MockBrokerAdapter()
+    opt_q = await broker.get_quote("NFO", "999888777", "HDFCBANK29DEC261680CE")
+    fut_q = await broker.get_quote("NFO", "999888778", "NIFTY29DEC26FUT")
+    eq_q = await broker.get_quote("NSE", "999888779", "HDFCBANK-EQ")
+    assert eq_q.ltp == Decimal("1685.00")
+    assert opt_q.ltp != Decimal("150.00")
+    assert opt_q.ltp > Decimal("0")
+    assert fut_q.ltp > Decimal("24500.00")

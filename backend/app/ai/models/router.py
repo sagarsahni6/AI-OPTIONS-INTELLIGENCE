@@ -8,12 +8,12 @@ from app.core.config import Settings, get_settings
 from app.models.user import AIModelConfig
 
 
-async def resolve_model_for_profile(
+async def resolve_model_profile_full(
     db: AsyncSession,
     profile: ModelProfile,
     settings: Settings | None = None,
-) -> tuple[str, float, int]:
-    """Resolve active (model_id, temperature, max_tokens) from DB config, then env."""
+) -> tuple[str, float, int, int]:
+    """Resolve active (model_id, temperature, max_tokens, timeout_seconds) from DB config, then env."""
     cfg = settings or get_settings()
 
     db_row = await db.scalar(
@@ -23,7 +23,7 @@ async def resolve_model_for_profile(
         )
     )
     if db_row is not None and db_row.model_id:
-        return db_row.model_id, float(db_row.temperature), int(db_row.max_tokens)
+        return db_row.model_id, float(db_row.temperature), int(db_row.max_tokens), int(db_row.timeout_seconds)
 
     env_map = {
         ModelProfile.PRIMARY_REASONING: cfg.nim_model_primary_reasoning,
@@ -31,7 +31,41 @@ async def resolve_model_for_profile(
         ModelProfile.INDEPENDENT_REVIEWER: cfg.nim_model_independent_reviewer,
         ModelProfile.FALLBACK: cfg.nim_model_fallback,
     }
-    return env_map.get(profile, "").strip(), 0.1, 1200
+    return env_map.get(profile, "").strip(), 0.1, 2000, int(cfg.nvidia_request_timeout_seconds)
+
+
+async def resolve_all_model_profiles(
+    db: AsyncSession,
+    settings: Settings | None = None,
+) -> dict[ModelProfile, tuple[str, float, int, int]]:
+    """Batch-resolve all ModelProfiles in a single DB query."""
+    cfg = settings or get_settings()
+    rows = (await db.scalars(select(AIModelConfig).where(AIModelConfig.is_active.is_(True)))).all()
+    by_name = {r.profile_name: r for r in rows if r.model_id}
+    env_map = {
+        ModelProfile.PRIMARY_REASONING: cfg.nim_model_primary_reasoning,
+        ModelProfile.FAST_ANALYTICAL: cfg.nim_model_fast_analytical,
+        ModelProfile.INDEPENDENT_REVIEWER: cfg.nim_model_independent_reviewer,
+        ModelProfile.FALLBACK: cfg.nim_model_fallback,
+    }
+    out: dict[ModelProfile, tuple[str, float, int, int]] = {}
+    for prof in ModelProfile:
+        row = by_name.get(prof.value)
+        if row is not None:
+            out[prof] = (row.model_id, float(row.temperature), int(row.max_tokens), int(row.timeout_seconds))
+        else:
+            out[prof] = (env_map.get(prof, "").strip(), 0.1, 2000, int(cfg.nvidia_request_timeout_seconds))
+    return out
+
+
+async def resolve_model_for_profile(
+    db: AsyncSession,
+    profile: ModelProfile,
+    settings: Settings | None = None,
+) -> tuple[str, float, int]:
+    """Resolve active (model_id, temperature, max_tokens) from DB config, then env."""
+    model_id, temp, max_tok, _ = await resolve_model_profile_full(db, profile, settings)
+    return model_id, temp, max_tok
 
 
 async def upsert_model_profile_config(
@@ -40,8 +74,8 @@ async def upsert_model_profile_config(
     profile: ModelProfile,
     model_id: str,
     temperature: str = "0.10",
-    max_tokens: int = 1200,
-    timeout_seconds: int = 30,
+    max_tokens: int = 2000,
+    timeout_seconds: int = 35,
 ) -> AIModelConfig:
     existing = await db.scalar(select(AIModelConfig).where(AIModelConfig.profile_name == profile.value))
     if existing is None:

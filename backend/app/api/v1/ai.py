@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import uuid
+from datetime import timedelta
 from decimal import Decimal
 from typing import Annotated, Any
 
@@ -14,7 +15,7 @@ from app.ai.agents.definitions import ModelProfile
 from app.ai.learning import compute_learning_scoreboard
 from app.ai.models.router import upsert_model_profile_config
 from app.ai.nim.client import NvidiaNIMClient
-from app.ai.orchestration.pipeline import MultiAgentOrchestrator
+from app.ai.orchestration.pipeline import MultiAgentOrchestrator, _round_to_tick
 from app.ai.schemas.analysis import AgentOutputEnvelope
 from app.audit.service import record_audit_log
 from app.auth.dependencies import get_current_user, require_roles
@@ -79,6 +80,13 @@ async def analyze_instrument(
     broker = get_broker_adapter()
     profile = await get_or_create_risk_profile(db, current_user.id)
     eff_risk_pct = min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct)
+    strat_res = await StrategyEngine(broker).generate_candidates(
+        db,
+        underlying=payload.instrument,
+        timeframe=payload.timeframe,
+        capital_inr=profile.capital_inr,
+        risk_pct=eff_risk_pct,
+    )
     res = await MultiAgentOrchestrator(broker=broker).analyze_instrument(
         db,
         underlying=payload.instrument,
@@ -86,6 +94,7 @@ async def analyze_instrument(
         force=payload.force,
         capital_inr=profile.capital_inr,
         risk_pct=eff_risk_pct,
+        precomputed_strategy_out=strat_res,
     )
     await notify_from_analysis(
         db,
@@ -121,9 +130,23 @@ async def scan_instruments(
 ) -> dict[str, Any]:
     broker = get_broker_adapter()
     orch = MultiAgentOrchestrator(broker=broker)
+    strat_engine = StrategyEngine(broker)
     profile = await get_or_create_risk_profile(db, current_user.id)
     eff_risk_pct = min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct)
     bucket = utc_now().strftime("%Y%m%d%H%M%S")
+    strat_map: dict[str, dict[str, Any]] = {}
+    cands_map: dict[str, list[dict[str, Any]]] = {}
+    for inst in payload.instruments:
+        strat_res = await strat_engine.generate_candidates(
+            db,
+            underlying=inst,
+            timeframe=payload.timeframe,
+            capital_inr=profile.capital_inr,
+            risk_pct=eff_risk_pct,
+        )
+        strat_map[inst.upper()] = strat_res
+        cands_map[inst.upper()] = list(strat_res.get("candidates") or [])
+
     results = []
     for inst in payload.instruments:
         res = await orch.analyze_instrument(
@@ -133,6 +156,7 @@ async def scan_instruments(
             force=payload.force,
             capital_inr=profile.capital_inr,
             risk_pct=eff_risk_pct,
+            precomputed_strategy_out=strat_map.get(inst.upper()),
         )
         results.append(res)
         await notify_from_analysis(
@@ -142,17 +166,6 @@ async def scan_instruments(
             dedup_bucket=bucket,
         )
     if get_settings().trading_mode == TradingMode.PAPER:
-        strat_engine = StrategyEngine(broker)
-        cands_map: dict[str, list[dict[str, Any]]] = {}
-        for inst in payload.instruments:
-            strat_res = await strat_engine.generate_candidates(
-                db,
-                underlying=inst,
-                timeframe=payload.timeframe,
-                capital_inr=profile.capital_inr,
-                risk_pct=eff_risk_pct,
-            )
-            cands_map[inst.upper()] = list(strat_res.get("candidates") or [])
         await maybe_auto_trade_for_user(
             db,
             broker=broker,
@@ -179,6 +192,7 @@ async def _serialize_analysis_scan_item(
     *,
     nim_configured: bool,
     profile: RiskProfile | None = None,
+    adaptive_multipliers: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Reconstruct a ScanResultItem payload from persisted AIAnalysis, AIModelRun, and TradeSignal records."""
     run = await db.scalar(select(AIModelRun).where(AIModelRun.id == row.run_id))
@@ -208,12 +222,17 @@ async def _serialize_analysis_scan_item(
         _, consensus_summary = MultiAgentOrchestrator._compute_agent_consensus(
             agent_envelopes,
             {"regime": {"bias": row.bias}},
+            adaptive_multipliers=adaptive_multipliers,
         )
 
     signals = (
         await db.scalars(
             select(TradeSignal)
             .where(TradeSignal.underlying_name == row.instrument)
+            .where(
+                TradeSignal.underlying_name == row.instrument,
+                TradeSignal.created_at <= row.created_at + timedelta(seconds=10),
+            )
             .order_by(desc(TradeSignal.created_at))
             .limit(12)
         )
@@ -242,6 +261,8 @@ async def _serialize_analysis_scan_item(
             entry_range = (
                 f"₹{(entry_dec * Decimal('0.99')).quantize(Decimal('0.05'))} – "
                 f"₹{(entry_dec * Decimal('1.01')).quantize(Decimal('0.05'))}"
+                f"₹{_round_to_tick(entry_dec * Decimal('0.99'))} – "
+                f"₹{_round_to_tick(entry_dec * Decimal('1.01'))}"
             )
         except Exception:
             entry_range = str(entry_raw)
@@ -330,8 +351,20 @@ async def get_latest_analyses(
 
     profile = await get_or_create_risk_profile(db, current_user.id)
     nim_configured = NvidiaNIMClient(get_settings()).is_configured()
+    adaptive_mults: dict[str, float] = {}
+    if get_settings().adaptive_learning_enabled:
+        with contextlib.suppress(Exception):
+            sb = await compute_learning_scoreboard(db, lookback_days=45)
+            if sb.get("adaptive_ready"):
+                adaptive_mults = dict(sb.get("adaptive_agent_weights") or {})
     items = [
-        await _serialize_analysis_scan_item(db, r, nim_configured=nim_configured, profile=profile)
+        await _serialize_analysis_scan_item(
+            db,
+            r,
+            nim_configured=nim_configured,
+            profile=profile,
+            adaptive_multipliers=adaptive_mults,
+        )
         for r in latest_by_inst.values()
     ]
     decision_rank = {"CANDIDATE": 2, "WAIT": 1, "REJECT": 0}
@@ -358,6 +391,19 @@ async def get_analysis_by_id(
     profile = await get_or_create_risk_profile(db, current_user.id)
     nim_configured = NvidiaNIMClient(get_settings()).is_configured()
     return await _serialize_analysis_scan_item(db, row, nim_configured=nim_configured, profile=profile)
+    adaptive_mults: dict[str, float] = {}
+    if get_settings().adaptive_learning_enabled:
+        with contextlib.suppress(Exception):
+            sb = await compute_learning_scoreboard(db, lookback_days=45)
+            if sb.get("adaptive_ready"):
+                adaptive_mults = dict(sb.get("adaptive_agent_weights") or {})
+    return await _serialize_analysis_scan_item(
+        db,
+        row,
+        nim_configured=nim_configured,
+        profile=profile,
+        adaptive_multipliers=adaptive_mults,
+    )
 
 
 @router.get("/agents")
@@ -642,16 +688,32 @@ async def stage_proposal_from_ai_analysis(
     ]
     requested_code = payload.strategy_code if (payload and payload.strategy_code) else None
 
+    def _is_stageable(c: dict[str, Any]) -> bool:
+        return (
+            c.get("status") == "CANDIDATE"
+            and not c.get("veto_reasons")
+            and bool(c.get("capital_feasible", True))
+        )
+
     chosen = None
     if requested_code:
         chosen = next((c for c in candidates if c["strategy_code"] == requested_code), None)
+        req_cand = next((c for c in candidates if c["strategy_code"] == requested_code), None)
+        if req_cand is None or not _is_stageable(req_cand):
+            raise SafetyViolationError(
+                f"Requested strategy '{requested_code}' is not an eligible CANDIDATE",
+                code="REQUESTED_STRATEGY_NOT_ELIGIBLE",
+            )
+        chosen = req_cand
     if chosen is None:
         for ac in ai_codes:
             chosen = next((c for c in candidates if c["strategy_code"] == ac and c["status"] == "CANDIDATE"), None)
+            chosen = next((c for c in candidates if c["strategy_code"] == ac and _is_stageable(c)), None)
             if chosen is not None:
                 break
     if chosen is None:
         chosen = next((c for c in candidates if c["status"] == "CANDIDATE"), candidates[0] if candidates else None)
+        chosen = next((c for c in candidates if _is_stageable(c)), None)
     if chosen is None or not chosen.get("legs"):
         raise SafetyViolationError("No eligible defined-risk legs available to stage", code="NO_ELIGIBLE_LEGS")
 
