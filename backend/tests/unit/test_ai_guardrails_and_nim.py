@@ -284,3 +284,80 @@ async def test_ultra_model_selection_thinking_kwarg_and_payload_normalization() 
     assert len(calls) == 2
     assert res.parsed_json["summary"] == "Clean recovery"
     assert cli.circuit_breaker.is_open() is False
+
+
+def test_quorum_gate_guardian_schema_and_chop_guards() -> None:
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+
+    from app.ai.orchestration.pipeline import MultiAgentOrchestrator
+    from app.ai.schemas.analysis import AIBias, GuardianAction
+    from app.brokers.base import BrokerCandle
+    from app.indicators.engine import calculate_indicators
+    from app.regimes.classifier import classify_market_regime
+
+    # 1. GuardianAction validation
+    g_env = AgentOutputEnvelope(
+        agent_key="position_guardian",
+        summary="Spot broke below VWAP on falling delta; exit now.",
+        bias=AIBias.BEARISH,
+        confidence=84,
+        guardian_action=GuardianAction.EXIT_INVALIDATED,
+    )
+    assert g_env.guardian_action == GuardianAction.EXIT_INVALIDATED
+
+    # 2. Analytical quorum requires >=60% primary agents AND mandatory strategy/risk
+    primary_keys = [
+        "market_regime",
+        "technical",
+        "options_chain",
+        "greeks_volatility",
+        "scalping",
+        "microstructure_trap",
+        "portfolio_exposure",
+        "strategy",
+        "risk",
+    ]
+    ok_full, diag_full = MultiAgentOrchestrator._evaluate_analytical_quorum(
+        primary_keys,
+        {k: "COMPLETED" for k in [*primary_keys, "independent_validation"]},
+    )
+    assert ok_full is True and diag_full["quorum_pct"] == 100.0
+
+    # Degrade 5 primary agents -> quorum 4/9 = 44.4% < 60% => blocked
+    degraded_statuses = {k: ("DEGRADED_WAIT" if i < 5 else "COMPLETED") for i, k in enumerate(primary_keys)}
+    degraded_statuses["independent_validation"] = "COMPLETED"
+    ok_low, diag_low = MultiAgentOrchestrator._evaluate_analytical_quorum(
+        primary_keys,
+        degraded_statuses,
+    )
+    assert ok_low is False and diag_low["quorum_pct"] < 60.0
+
+    # Degrade mandatory risk agent even when 8/9 OK -> blocked
+    risk_deg_statuses = {**{k: "COMPLETED" for k in primary_keys}, "risk": "DEGRADED_WAIT"}
+    ok_no_risk, diag_no_risk = MultiAgentOrchestrator._evaluate_analytical_quorum(
+        primary_keys,
+        risk_deg_statuses,
+    )
+    assert ok_no_risk is False and "risk" in diag_no_risk["missing_mandatory"]
+
+    # 3. Chopping sideways candles around VWAP must force SIDEWAYS_RANGE
+    t0 = datetime(2026, 12, 9, 4, 0, tzinfo=UTC)
+    candles: list[BrokerCandle] = []
+    for i in range(45):
+        px = Decimal("24500") + Decimal(str((i % 2) * 30 - 15))
+        candles.append(
+            BrokerCandle(
+                candle_ts_utc=t0 + timedelta(minutes=5 * i),
+                open_price=px,
+                high_price=px + Decimal("20"),
+                low_price=px - Decimal("20"),
+                close_price=Decimal("24500") + Decimal(str(12 if i % 2 == 0 else -12)),
+                volume=10000,
+            )
+        )
+    ind = calculate_indicators(candles, timeframe="5m")
+    assert ind.vwap_cross_count_12 >= 3
+    assert ind.choppiness_index is not None and ind.choppiness_index >= Decimal("55")
+    regime_out = classify_market_regime(ind)
+    assert str(regime_out.regime) == "SIDEWAYS_RANGE"

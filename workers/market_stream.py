@@ -16,6 +16,7 @@ from app.brokers.angel_one.websocket import (
 from app.brokers.factory import get_broker_adapter
 from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
+from app.core.market_session import get_nse_market_status
 from app.core.time_utils import utc_now
 from app.database.redis_client import get_redis
 from app.database.session import get_session_factory
@@ -113,7 +114,7 @@ async def run_market_stream_loop(poll_interval_seconds: float = 2.0) -> None:
         token_pairs: list[tuple[int, str]] = [(1, item["token"]) for item in indices]
         logger.info("market_stream_instruments_ready", count=synced, adapter=broker.adapter_name)
 
-    if broker.adapter_name == "angel_one" and token_pairs:
+    if broker.adapter_name == "angel_one" and token_pairs and get_nse_market_status().streaming_active:
         ws_thread = await _start_smartapi_ws_feed(broker, token_pairs, loop, tick_queue, stop_event)
 
     async def _drain_live_ticks() -> None:
@@ -159,6 +160,16 @@ async def run_market_stream_loop(poll_interval_seconds: float = 2.0) -> None:
     try:
         while True:
             try:
+                if not get_nse_market_status().streaming_active:
+                    if ws_thread is not None:
+                        stop_event.set()
+                        ws_thread = None
+                    await asyncio.sleep(max(poll_interval_seconds, 10.0))
+                    continue
+                if broker.adapter_name == "angel_one" and token_pairs and ws_thread is None:
+                    stop_event.clear()
+                    ws_thread = await _start_smartapi_ws_feed(broker, token_pairs, loop, tick_queue, stop_event)
+
                 async with session_factory() as db:
                     indices = await svc.get_indices_quotes(db)
                     for item in indices:

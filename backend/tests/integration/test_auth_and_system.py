@@ -159,3 +159,54 @@ def test_alembic_upgrade_and_downgrade_on_sqlite(tmp_path) -> None:
     command.upgrade(alembic_cfg, "head")
     command.downgrade(alembic_cfg, "base")
     command.upgrade(alembic_cfg, "head")
+
+
+async def test_market_status_controls_and_health_session_payload(client: AsyncClient) -> None:
+    from app.core.config import apply_runtime_overrides, get_settings
+
+    orig = get_settings()
+    orig_ovr = orig.after_hours_testing_override
+    orig_hol = orig.nse_custom_holidays
+    try:
+        health = await client.get("/api/v1/system/health")
+        assert health.status_code == 200
+        assert "market_session" in health.json()
+        assert health.json()["market_session"]["state"] in {"OPEN", "PRE_OPEN", "CLOSED", "WEEKEND", "HOLIDAY"}
+
+        await client.post(
+            "/api/v1/auth/bootstrap",
+            json={
+                "email": "mkt_ctrl@aioptions.in",
+                "username": "mkt_ctrl_admin",
+                "full_name": "Market Controls Admin",
+                "password": "AdminStrongPassword#2026",
+            },
+        )
+        login = await client.post(
+            "/api/v1/auth/login",
+            json={"identifier": "mkt_ctrl_admin", "password": "AdminStrongPassword#2026"},
+        )
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+        put_res = await client.put(
+            "/api/v1/system/market-controls",
+            headers=headers,
+            json={
+                "after_hours_testing_override": True,
+                "custom_holidays": ["2026-12-31", "bad-date", "2027-01-01"],
+            },
+        )
+        assert put_res.status_code == 200
+        data = put_res.json()
+        assert data["after_hours_override"] is True
+        assert data["custom_holidays"] == ["2026-12-31", "2027-01-01"]
+        assert data["workers_active"] is True
+
+        status_res = await client.get("/api/v1/system/market-status")
+        assert status_res.status_code == 200
+        assert status_res.json()["after_hours_override"] is True
+    finally:
+        apply_runtime_overrides(
+            after_hours_testing_override=orig_ovr,
+            nse_custom_holidays=orig_hol,
+        )

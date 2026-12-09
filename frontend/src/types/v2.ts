@@ -49,6 +49,45 @@ export interface OrderFlowData {
   ask_wall_price?: string | null;
 }
 
+export interface GammaBlastSignal {
+  active: boolean;
+  status: "ACTIVE" | "WATCHING" | "INACTIVE" | string;
+  score: number;
+  direction: string;
+  dte: number;
+  dte_eligible: boolean;
+  time_window_ok: boolean;
+  window_label: string;
+  in_afternoon_expiry_window: boolean;
+  exempt_midday_chop: boolean;
+  has_breakout: boolean;
+  volume_ok: boolean;
+  volume_ratio: number | null;
+  accelerators_met: string[];
+  accelerators_count: number;
+  wall_short_covering_count: number;
+  call_short_covering_count: number;
+  put_short_covering_count: number;
+  rolling_short_covering_count?: number;
+  rolling_oi_velocity_ok?: boolean | null;
+  strike_gex_aligned?: boolean;
+  next_wall_clear?: boolean;
+  convexity_efficiency?: number | null;
+  convexity_ok?: boolean;
+  synthetic_basis_pct?: number | null;
+  skew_aligned?: boolean | null;
+  adx_rising?: boolean | null;
+  vwap_stretch_ok?: boolean;
+  mtf_aligned?: boolean | null;
+  breadth_aligned?: boolean | null;
+  accuracy_tier?: string;
+  confirmations_passed?: number;
+  peak_atm_gamma: number;
+  structure_mode: string;
+  use_debit_spread_upgrade: boolean;
+  trigger_reason: string;
+}
+
 export interface ScreenerItem {
   underlying_name: string;
   spot_price: string;
@@ -68,6 +107,7 @@ export interface ScreenerItem {
   top_reward_to_risk: string | null;
   top_max_loss_inr: string | null;
   capital_feasible: boolean;
+  gamma_blast?: GammaBlastSignal | null;
   composite_score: number;
   status: string;
   provenance: DataProvenance;
@@ -152,6 +192,7 @@ export interface FiiDiiSnapshotItem {
   fii_index_opt_net_inr: string;
   combined_net_inr?: string;
   net_bias: string;
+  source?: "NSE_AUTO" | "MANUAL";
   notes: string | null;
 }
 

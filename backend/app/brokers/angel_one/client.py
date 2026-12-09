@@ -115,9 +115,14 @@ class AngelOneAdapter(BrokerAdapter):
                     refreshed_auth = True
                     await self.refresh_session()
                     continue
-                if response.status_code in {403, 429, 500, 502, 503, 504}:
+                if response.status_code == 403:
+                    if retry_safe and attempt == 0:
+                        await asyncio.sleep(0.25)
+                        continue
+                    raise BrokerError(f"SmartAPI HTTP {response.status_code}", code="HTTP_403")
+                if response.status_code in {429, 500, 502, 503, 504}:
                     if retry_safe and attempt < attempts - 1:
-                        wait_s = (1.0 if response.status_code in {403, 429} else 0.6) * (2**attempt)
+                        wait_s = (1.0 if response.status_code == 429 else 0.6) * (2**attempt)
                         await asyncio.sleep(wait_s)
                         continue
                     raise BrokerError(f"SmartAPI HTTP {response.status_code}", code=f"HTTP_{response.status_code}")

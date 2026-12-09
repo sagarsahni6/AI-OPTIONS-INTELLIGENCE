@@ -11,7 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user, require_roles
 from app.brokers.factory import get_broker_adapter
-from app.core.config import UserRole
+from app.core.config import UserRole, get_settings
+from app.core.market_session import get_nse_market_status
 from app.database.session import get_db_session
 from app.models.paper import PaperAccount, PaperOrder, PaperPosition
 from app.models.user import User
@@ -81,11 +82,11 @@ class AutoTradeConfigRequest(BaseModel):
     avoid_midday_chop_ist: bool | None = None
     max_correlated_positions: int | None = Field(default=None, ge=1, le=5)
     enable_vix_kelly_sizing: bool | None = None
-    scan_watchlist: list[str] | None = Field(default=None, min_length=1, max_length=12)
+    scan_watchlist: list[str] | None = Field(default=None, min_length=1, max_length=75)
 
 
 class AutoTradeRunRequest(BaseModel):
-    instruments: list[str] | None = Field(default=None, max_length=10)
+    instruments: list[str] | None = Field(default=None, max_length=75)
     timeframe: str = Field(default="5m")
     force: bool = True
 
@@ -360,6 +361,28 @@ async def trigger_paper_auto_trade_run(
 ) -> dict[str, Any]:
     uid = current_user.id
     req = payload or AutoTradeRunRequest()
+    settings = get_settings()
+    mkt_status = get_nse_market_status()
+    if settings.environment != "test" and not mkt_status.scanner_active:
+        status = await get_auto_trade_status(db, uid)
+        warning_msg = (
+            f"NSE Market is CLOSED ({mkt_status.reason}). Automated scanning and execution are paused "
+            f"until next open ({mkt_status.next_open_ist}). Enable 'After-Hours Testing Override' "
+            "to run offline simulation scans."
+        )
+        return {
+            "market_closed_warning": warning_msg,
+            "scan_summary": {
+                "scanned_instruments": [],
+                "ai_analyzed_count": 0,
+                "notifications_emitted": 0,
+                "auto_traded_count": 0,
+                "auto_trade_results": [],
+                "paused_reason": warning_msg,
+            },
+            **status,
+        }
+
     out = await run_trade_suggestion_scan(
         instruments=req.instruments,
         timeframe=req.timeframe,

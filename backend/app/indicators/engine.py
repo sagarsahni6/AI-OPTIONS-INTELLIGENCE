@@ -134,16 +134,16 @@ def compute_atr_wilder(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, 
     return out
 
 
-def compute_adx_with_di(
+def compute_adx_bundle(
     highs: np.ndarray,
     lows: np.ndarray,
     closes: np.ndarray,
     period: int = 14,
-) -> tuple[float | None, float | None, float | None]:
-    """Compute Wilder ADX(14), +DI(14), and -DI(14)."""
+) -> tuple[float | None, float | None, float | None, bool | None]:
+    """Compute Wilder ADX(14), +DI(14), -DI(14), and 3-bar ADX rising slope."""
     n = len(closes)
     if n < period * 2:
-        return None, None, None
+        return None, None, None, None
     up_move = highs[1:] - highs[:-1]
     down_move = lows[:-1] - lows[1:]
     plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
@@ -160,11 +160,26 @@ def compute_adx_with_di(
     adx_val = adx_series.iloc[-1]
     pdi_val = plus_di_s.iloc[-1]
     mdi_val = minus_di_s.iloc[-1]
+    adx_rising: bool | None = None
+    if len(adx_series) >= 4 and np.isfinite(adx_val) and np.isfinite(adx_series.iloc[-4]):
+        adx_rising = bool(float(adx_val) > float(adx_series.iloc[-4]))
     return (
         float(round(adx_val, 4)) if np.isfinite(adx_val) else None,
         float(round(pdi_val, 4)) if np.isfinite(pdi_val) else None,
         float(round(mdi_val, 4)) if np.isfinite(mdi_val) else None,
+        adx_rising,
     )
+
+
+def compute_adx_with_di(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    period: int = 14,
+) -> tuple[float | None, float | None, float | None]:
+    """Compute Wilder ADX(14), +DI(14), and -DI(14)."""
+    adx_val, pdi_val, mdi_val, _ = compute_adx_bundle(highs, lows, closes, period=period)
+    return adx_val, pdi_val, mdi_val
 
 
 def compute_adx(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, period: int = 14) -> float | None:
@@ -220,17 +235,11 @@ def compute_supertrend(
 
 
 def compute_cpr_and_pivots(bars: list[BrokerCandle]) -> dict[str, str]:
-    """Compute Central Pivot Range (PP, BC, TC) & R1/S1 from prior session (or available range)."""
     """Compute Central Pivot Range (PP, BC, TC) & R1/S1 strictly from prior IST session."""
     if not bars:
         return {}
     latest_date = to_ist(bars[-1].candle_ts_utc).date()
     prior_bars = [b for b in bars if to_ist(b.candle_ts_utc).date() < latest_date]
-    if prior_bars:
-        prev_day = to_ist(prior_bars[-1].candle_ts_utc).date()
-        ref = [b for b in prior_bars if to_ist(b.candle_ts_utc).date() == prev_day]
-    else:
-        ref = bars[:-1] if len(bars) > 1 else bars
     if not prior_bars:
         return {}
     prev_day = to_ist(prior_bars[-1].candle_ts_utc).date()
@@ -473,6 +482,59 @@ class IndicatorBundle:
     plus_di_14: Decimal | None = None
     minus_di_14: Decimal | None = None
     bb_width_pct: Decimal | None = None
+    adx_rising: bool | None = None
+    vwap_cross_count_12: int = 0
+    choppiness_index: Decimal | None = None
+    candle_body_ratio: Decimal | None = None
+
+
+def compute_choppiness_index(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    period: int = 14,
+) -> float | None:
+    """Compute 14-bar Choppiness Index (0..100; > 61.8 indicates rangebound chop)."""
+    n = len(closes)
+    if n < period + 1 or period <= 1:
+        return None
+    prev_close = closes[-period - 1 : -1]
+    hi_win = highs[-period:]
+    lo_win = lows[-period:]
+    tr = np.maximum(
+        hi_win - lo_win,
+        np.maximum(np.abs(hi_win - prev_close), np.abs(lo_win - prev_close)),
+    )
+    atr_sum = float(np.sum(tr))
+    highest_hi = float(np.max(hi_win))
+    lowest_lo = float(np.min(lo_win))
+    hl_range = highest_hi - lowest_lo
+    if hl_range <= 0.0 or atr_sum <= 0.0:
+        return None
+    raw_ci = 100.0 * math.log10(atr_sum / hl_range) / math.log10(float(period))
+    return round(max(0.0, min(100.0, raw_ci)), 2)
+
+
+def compute_vwap_cross_count(closes: np.ndarray, vwap_arr: np.ndarray, lookback: int = 12) -> int:
+    """Count meaningful VWAP crossovers over the trailing lookback window to detect whipsaw chop."""
+    n = min(len(closes), len(vwap_arr), max(2, lookback))
+    if n < 2:
+        return 0
+    c_slice = closes[-n:]
+    v_slice = vwap_arr[-n:]
+    prev_side = 0
+    crosses = 0
+    for c, v in zip(c_slice, v_slice, strict=True):
+        if not (np.isfinite(c) and np.isfinite(v)) or v <= 0.0:
+            continue
+        rel = (float(c) - float(v)) / float(v)
+        if abs(rel) < 0.0002:
+            continue
+        side = 1 if rel > 0 else -1
+        if prev_side != 0 and side != prev_side:
+            crosses += 1
+        prev_side = side
+    return crosses
 
 
 def _to_dec(val: float, places: str = "0.0001") -> Decimal | None:
@@ -562,8 +624,7 @@ def calculate_indicators(
 
     rsi_arr = compute_rsi_wilder(closes, 14)
     atr_arr = compute_atr_wilder(highs, lows, closes, 14)
-    adx_val = compute_adx(highs, lows, closes, 14)
-    adx_val, plus_di_val, minus_di_val = compute_adx_with_di(highs, lows, closes, 14)
+    adx_val, plus_di_val, minus_di_val, adx_rising = compute_adx_bundle(highs, lows, closes, 14)
 
     ema12 = compute_ema_series(closes, 12)
     ema26 = compute_ema_series(closes, 26)
@@ -584,6 +645,12 @@ def calculate_indicators(
 
     vol_sma = float(np.mean(volumes[-20:])) if len(volumes) >= 5 else float(np.mean(volumes))
     vol_ratio = (volumes[-1] / vol_sma) if vol_sma > 0 else 1.0
+    chop_idx = compute_choppiness_index(highs, lows, closes, period=14)
+    vwap_crosses = compute_vwap_cross_count(closes, vwap_arr, lookback=12)
+    latest_range = float(highs[-1] - lows[-1])
+    body_ratio = (
+        abs(float(closes[-1] - opens[-1])) / latest_range if latest_range > 0.0 else 0.0
+    )
 
     # Swing highs & lows (window k=2)
     swing_highs: list[Decimal] = []
@@ -662,4 +729,8 @@ def calculate_indicators(
         plus_di_14=Decimal(str(plus_di_val)).quantize(Decimal("0.01")) if plus_di_val is not None else None,
         minus_di_14=Decimal(str(minus_di_val)).quantize(Decimal("0.01")) if minus_di_val is not None else None,
         bb_width_pct=bb_width_pct,
+        adx_rising=adx_rising,
+        vwap_cross_count_12=vwap_crosses,
+        choppiness_index=_to_dec(chop_idx, "0.01") if chop_idx is not None else None,
+        candle_body_ratio=_to_dec(body_ratio, "0.001"),
     )

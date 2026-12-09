@@ -5,6 +5,7 @@ from decimal import Decimal
 from typing import Any
 
 from app.greeks.bsm import compute_option_greeks, compute_synthetic_forward, time_to_expiry_years
+from app.strategies.gamma_blast import evaluate_gamma_blast
 from app.volatility.metrics import compute_expected_move
 
 
@@ -94,6 +95,7 @@ def enrich_option_chain(
     raw_chain: dict[str, Any],
     *,
     prev_oi_map: dict[str, int] | None = None,
+    rolling_oi_map: dict[str, int] | None = None,
     next_expiry_atm_iv: Decimal | None = None,
 ) -> dict[str, Any]:
     """Attach forward-adjusted BSM Greeks, IV skew, GEX, ΔOI, liquidity scores, max pain, and 1-SD move."""
@@ -141,6 +143,7 @@ def enrich_option_chain(
     call_delta_flow = Decimal("0.00")
     put_delta_flow = Decimal("0.00")
     buildup_counts: dict[str, dict[str, int]] = {"CE": {}, "PE": {}}
+    rolling_sc_strikes: dict[str, list[str]] = {"CE": [], "PE": []}
 
     for row in strikes:
         strike = Decimal(str(row["strike_price"]))
@@ -219,10 +222,19 @@ def enrich_option_chain(
                 gex_val = -gex_val
             strike_gex += gex_val
 
-            prev_oi = (prev_oi_map or {}).get(str(leg.get("trading_symbol")))
+            sym_key = str(leg.get("trading_symbol"))
+            prev_oi = (prev_oi_map or {}).get(sym_key)
             oi_change = (oi - prev_oi) if prev_oi is not None else leg.get("oi_change")
+            rolling_prev_oi = (rolling_oi_map or {}).get(sym_key)
+            rolling_oi_change = (oi - rolling_prev_oi) if rolling_prev_oi is not None else None
             prev_close = Decimal(str(leg["prev_close"])) if leg.get("prev_close") is not None else None
             oi_buildup = _classify_oi_buildup(ltp=ltp, prev_close=prev_close, oi_change=oi_change)
+            if (
+                rolling_oi_change is not None
+                and rolling_oi_change < 0
+                and (prev_close is None or ltp >= prev_close)
+            ):
+                rolling_sc_strikes[opt_type].append(str(strike))
             buildup_counts[opt_type][oi_buildup] = buildup_counts[opt_type].get(oi_buildup, 0) + 1
             if oi_change is not None:
                 abs_d = abs(float(greeks.delta))
@@ -255,6 +267,7 @@ def enrich_option_chain(
                 "ask_price": str(ask) if ask is not None else None,
                 "spread_pct": str(leg["spread_pct"]) if leg.get("spread_pct") is not None else None,
                 "oi_change": oi_change,
+                "rolling_oi_change": rolling_oi_change,
                 "oi_buildup": oi_buildup,
                 "theoretical_price": str(greeks.theoretical_price),
                 "iv": str(greeks.implied_volatility) if greeks.implied_volatility is not None else None,
@@ -330,7 +343,50 @@ def enrich_option_chain(
     oi_resistance_walls = [k for _, k in call_oi_ranked[:3]]
     oi_support_walls = [k for _, k in put_oi_ranked[:3]]
 
-    return {
+    # Evaluate directional OI-wall headroom above/below spot
+    above_calls = [(k, oi_val) for oi_val, k in call_oi_ranked if Decimal(k) > spot]
+    above_calls.sort(key=lambda x: Decimal(x[0]))
+    below_puts = [(k, oi_val) for oi_val, k in put_oi_ranked if Decimal(k) < spot]
+    below_puts.sort(key=lambda x: Decimal(x[0]), reverse=True)
+
+    call_wall_k = above_calls[0][0] if above_calls else None
+    put_wall_k = below_puts[0][0] if below_puts else None
+    call_dist_pct = (
+        round(float((Decimal(call_wall_k) - spot) / spot * Decimal("100")), 3)
+        if (call_wall_k is not None and spot > 0)
+        else None
+    )
+    put_dist_pct = (
+        round(float((spot - Decimal(put_wall_k)) / spot * Decimal("100")), 3)
+        if (put_wall_k is not None and spot > 0)
+        else None
+    )
+    call_wall_row = next((r for r in enriched_strikes if r.get("strike_price") == call_wall_k), None)
+    put_wall_row = next((r for r in enriched_strikes if r.get("strike_price") == put_wall_k), None)
+    call_wall_sc = bool(
+        call_wall_row
+        and call_wall_row.get("CE")
+        and (
+            call_wall_row["CE"].get("oi_buildup") == "SHORT_COVERING"
+            or (
+                call_wall_row["CE"].get("rolling_oi_change") is not None
+                and int(call_wall_row["CE"]["rolling_oi_change"]) < 0
+            )
+        )
+    )
+    put_wall_sc = bool(
+        put_wall_row
+        and put_wall_row.get("PE")
+        and (
+            put_wall_row["PE"].get("oi_buildup") == "SHORT_COVERING"
+            or (
+                put_wall_row["PE"].get("rolling_oi_change") is not None
+                and int(put_wall_row["PE"]["rolling_oi_change"]) < 0
+            )
+        )
+    )
+
+    payload = {
         "underlying_name": raw_chain["underlying_name"],
         "expiry_date": expiry_dt.isoformat(),
         "available_expiries": [e.isoformat() for e in raw_chain.get("available_expiries", [])],
@@ -352,6 +408,14 @@ def enrich_option_chain(
         "oi_support_strike": highest_put_oi[1],
         "oi_resistance_walls": oi_resistance_walls,
         "oi_support_walls": oi_support_walls,
+        "wall_headroom": {
+            "call_wall_strike": call_wall_k,
+            "call_dist_pct": call_dist_pct,
+            "call_wall_clear": True if (call_dist_pct is None or call_dist_pct >= 0.30 or call_wall_sc) else False,
+            "put_wall_strike": put_wall_k,
+            "put_dist_pct": put_dist_pct,
+            "put_wall_clear": True if (put_dist_pct is None or put_dist_pct >= 0.30 or put_wall_sc) else False,
+        },
         "fallback_iv_ratio": fallback_iv_ratio,
         "greeks_flow": {
             "net_call_oi_change": net_call_oi_chg,
@@ -359,12 +423,15 @@ def enrich_option_chain(
             "call_delta_flow": str(call_delta_flow.quantize(Decimal("0.01"))),
             "put_delta_flow": str(put_delta_flow.quantize(Decimal("0.01"))),
             "buildup_counts": buildup_counts,
+            "rolling_short_covering": rolling_sc_strikes,
             "dominant_positioning": dominant_pos,
         },
         "snapshot_ts_utc": raw_chain["snapshot_ts_utc"].isoformat(),
         "provenance": provenance,
         "strikes": enriched_strikes,
     }
+    payload["gamma_blast"] = evaluate_gamma_blast(chain=payload)
+    return payload
 
 
 def _leg_mid_price(leg: dict[str, Any]) -> float:

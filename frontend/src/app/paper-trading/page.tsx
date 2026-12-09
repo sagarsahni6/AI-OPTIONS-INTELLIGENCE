@@ -9,6 +9,7 @@ import { NoticeBanner, PageHeader, pnlTone } from "@/components/common/TerminalU
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
 import { formatInr } from "@/lib/format";
+import type { MarketSessionStatus } from "@/types/trading";
 
 interface PaperAccount {
   initial_capital_inr: string;
@@ -99,6 +100,44 @@ interface AutoTradeConfigPayload {
   scan_watchlist: string[];
 }
 
+const CORE_DEFAULT_WATCHLIST = [
+  "NIFTY",
+  "BANKNIFTY",
+  "FINNIFTY",
+  "RELIANCE",
+  "TCS",
+  "HDFCBANK",
+  "INFY",
+  "ICICIBANK",
+] as const;
+
+const NIFTY_50_STOCKS = [
+  "ADANIENT", "ADANIPORTS", "APOLLOHOSP", "ASIANPAINT", "AXISBANK",
+  "BAJAJ-AUTO", "BAJFINANCE", "BAJAJFINSV", "BEL", "BHARTIARTL",
+  "CIPLA", "COALINDIA", "DRREDDY", "EICHERMOT", "ETERNAL",
+  "GRASIM", "HCLTECH", "HDFCBANK", "HDFCLIFE", "HINDALCO",
+  "HINDUNILVR", "ICICIBANK", "ITC", "INFY", "INDIGO",
+  "JSWSTEEL", "JIOFIN", "KOTAKBANK", "LT", "M&M",
+  "MARUTI", "MAXHEALTH", "NTPC", "NESTLEIND", "ONGC",
+  "POWERGRID", "RELIANCE", "SBILIFE", "SHRIRAMFIN", "SBIN",
+  "SUNPHARMA", "TCS", "TATACONSUM", "TMPV", "TATASTEEL",
+  "TECHM", "TITAN", "TRENT", "ULTRACEMCO", "WIPRO",
+] as const;
+
+function parseWatchlistText(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const token of raw.split(/[\s,]+/)) {
+    const sym = token.trim().toUpperCase();
+    if (sym && !seen.has(sym)) {
+      seen.add(sym);
+      out.push(sym);
+      if (out.length >= 75) break;
+    }
+  }
+  return out;
+}
+
 interface AutoTradeDiagnostics {
   open_positions: number;
   max_positions: number;
@@ -119,6 +158,7 @@ interface AutoTradeStatus {
   live_execution_enabled: boolean;
   broker_adapter: string;
   paper_mode_active: boolean;
+  market_session?: MarketSessionStatus;
   config: AutoTradeConfigPayload;
   last_run_ist?: string | null;
   last_summary?: string | null;
@@ -407,11 +447,7 @@ export default function PaperTradingPage() {
     setAutoBusy(true);
     try {
       const threshold = Math.max(50, Math.min(99, Number(autoMinConf) || 80));
-      const parsedWatchlist = autoWatchlistText
-        .split(",")
-        .map((s) => s.trim().toUpperCase())
-        .filter((s) => s.length > 0)
-        .slice(0, 12);
+      const parsedWatchlist = parseWatchlistText(autoWatchlistText);
       const res = await apiRequest<AutoTradeStatus>("/paper/auto-trade/config", {
         method: "PUT",
         body: JSON.stringify({
@@ -461,6 +497,7 @@ export default function PaperTradingPage() {
     try {
       const res = await apiRequest<
         AutoTradeStatus & {
+          market_closed_warning?: string;
           scan_summary?: { auto_traded_count?: number; scanned_instruments?: string[] };
         }
       >("/paper/auto-trade/run", {
@@ -468,14 +505,39 @@ export default function PaperTradingPage() {
         body: JSON.stringify({ force: true }),
       });
       setAutoStatus(res);
-      const count = res.scan_summary?.auto_traded_count ?? 0;
-      setNotice(
-        `Auto-trade scan complete (${count} new paper trade(s) placed${res.last_summary ? ` · ${res.last_summary}` : ""
-        }).`
-      );
+      if (res.market_closed_warning) {
+        setNotice(res.market_closed_warning);
+      } else {
+        const count = res.scan_summary?.auto_traded_count ?? 0;
+        setNotice(
+          `Auto-trade scan complete (${count} new paper trade(s) placed${res.last_summary ? ` · ${res.last_summary}` : ""
+          }).`
+        );
+      }
       await refresh();
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "Auto-trade scan failed");
+    } finally {
+      setAutoBusy(false);
+    }
+  }
+
+  async function toggleAfterHoursOverride(nextOverride: boolean) {
+    setNotice(null);
+    setAutoBusy(true);
+    try {
+      await apiRequest<MarketSessionStatus>("/system/market-controls", {
+        method: "PUT",
+        body: JSON.stringify({ after_hours_testing_override: nextOverride }),
+      });
+      setNotice(
+        nextOverride
+          ? "After-Hours Testing Override enabled — simulated PAPER scanner & streaming resumed."
+          : "Strict NSE Market-Closed Stop-All restored."
+      );
+      await refresh();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Failed to update after-hours override");
     } finally {
       setAutoBusy(false);
     }
@@ -580,10 +642,10 @@ export default function PaperTradingPage() {
                 </span>
                 <span
                   className={`px-2 py-0.5 rounded border text-[10px] font-mono font-semibold ${!autoStatus.paper_mode_active
-                      ? "bg-amber-50 border-amber-200 text-amber-800"
-                      : autoStatus.config.enabled
-                        ? "bg-emerald-50 border-emerald-200 text-emerald-800"
-                        : "bg-slate-100 border-slate-300 text-slate-700"
+                    ? "bg-amber-50 border-amber-200 text-amber-800"
+                    : autoStatus.config.enabled
+                      ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                      : "bg-slate-100 border-slate-300 text-slate-700"
                     }`}
                 >
                   {!autoStatus.paper_mode_active
@@ -627,14 +689,51 @@ export default function PaperTradingPage() {
               </div>
             </div>
 
+            {autoStatus.market_session && !autoStatus.market_session.workers_active && (
+              <div className="rounded-md border border-rose-200 bg-rose-50/90 dark:bg-rose-950/40 dark:border-rose-800/60 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="space-y-0.5">
+                  <div className="font-mono font-semibold text-rose-800 dark:text-rose-300">
+                    STOP ALL · MARKET CLOSED ({autoStatus.market_session.state})
+                  </div>
+                  <div className="text-rose-700 dark:text-rose-300/90">
+                    {autoStatus.market_session.reason}. Auto-scanner, auto-trader, position monitors, SmartWebSocketV2 &amp; Celery polling are paused until {autoStatus.market_session.next_open_ist}.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={autoBusy || autoStatus.live_execution_enabled}
+                  onClick={() => void toggleAfterHoursOverride(true)}
+                  className="px-2.5 py-1 rounded border border-rose-300 bg-white dark:bg-terminal-panel hover:bg-rose-100 text-rose-800 dark:text-rose-200 font-mono font-semibold transition-colors disabled:opacity-50"
+                >
+                  Enable After-Hours Override
+                </button>
+              </div>
+            )}
+
+            {autoStatus.market_session && !autoStatus.market_session.is_open && autoStatus.market_session.after_hours_override && (
+              <div className="rounded-md border border-sky-200 bg-sky-50/90 dark:bg-sky-950/40 dark:border-sky-800/60 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="font-mono text-sky-800 dark:text-sky-300">
+                  AFTER-HOURS TESTING OVERRIDE ACTIVE · Market is {autoStatus.market_session.state}, simulated PAPER loops unlocked.
+                </div>
+                <button
+                  type="button"
+                  disabled={autoBusy}
+                  onClick={() => void toggleAfterHoursOverride(false)}
+                  className="px-2.5 py-1 rounded border border-sky-300 bg-white dark:bg-terminal-panel hover:bg-sky-100 text-sky-800 dark:text-sky-200 font-mono font-semibold transition-colors disabled:opacity-50"
+                >
+                  Restore Stop-All
+                </button>
+              </div>
+            )}
+
             {autoStatus.diagnostics && (
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 rounded-md border border-terminal-border bg-terminal-bg/60 px-3 py-2 text-[11px] font-mono tabular-nums">
                 <div>
                   <span className="text-terminal-muted block font-sans text-[10px]">Open Slots</span>
                   <span
                     className={`font-semibold ${autoStatus.diagnostics.open_positions >= autoStatus.diagnostics.max_positions
-                        ? "text-amber-700"
-                        : "text-emerald-700"
+                      ? "text-amber-700"
+                      : "text-emerald-700"
                       }`}
                   >
                     {autoStatus.diagnostics.open_positions}/{autoStatus.diagnostics.max_positions}
@@ -661,8 +760,8 @@ export default function PaperTradingPage() {
                   <span className="text-terminal-muted block font-sans text-[10px]">Drawdown Pause</span>
                   <span
                     className={`font-semibold ${autoStatus.diagnostics.drawdown_used_pct >= autoStatus.diagnostics.drawdown_pause_pct
-                        ? "text-rose-700"
-                        : "text-terminal-text"
+                      ? "text-rose-700"
+                      : "text-terminal-text"
                       }`}
                   >
                     {autoStatus.diagnostics.drawdown_used_pct.toFixed(1)}% /{" "}
@@ -860,17 +959,47 @@ export default function PaperTradingPage() {
                         className="terminal-input w-full tabular-nums"
                       />
                     </label>
-                    <label className="sm:col-span-2 lg:col-span-4 space-y-1 font-mono">
-                      <span className="text-[11px] text-terminal-muted block font-sans">
-                        Auto-Scan Watchlist (comma-separated F&amp;O / EQ underlyings)
-                      </span>
-                      <input
-                        type="text"
+                    <div className="sm:col-span-2 lg:col-span-4 space-y-1 font-mono">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 font-sans">
+                        <span className="text-[11px] text-terminal-muted">
+                          Auto-Scan Watchlist ({parseWatchlistText(autoWatchlistText).length}/75 F&amp;O / EQ underlyings)
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setAutoWatchlistText(NIFTY_50_STOCKS.join(", "))}
+                            className="px-2 py-0.5 rounded border border-terminal-border bg-terminal-panel hover:bg-terminal-surface text-[10px] text-terminal-secondary hover:text-terminal-text transition-colors"
+                          >
+                            Nifty 50 (50)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setAutoWatchlistText(
+                                Array.from(new Set(["NIFTY", "BANKNIFTY", "FINNIFTY", ...NIFTY_50_STOCKS])).join(", ")
+                              )
+                            }
+                            className="px-2 py-0.5 rounded border border-terminal-border bg-terminal-panel hover:bg-terminal-surface text-[10px] text-terminal-secondary hover:text-terminal-text transition-colors"
+                          >
+                            Indices + Nifty 50 (53)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setAutoWatchlistText(CORE_DEFAULT_WATCHLIST.join(", "))}
+                            className="px-2 py-0.5 rounded border border-terminal-border bg-terminal-panel hover:bg-terminal-surface text-[10px] text-terminal-muted hover:text-terminal-text transition-colors"
+                          >
+                            Core 8
+                          </button>
+                        </div>
+                      </div>
+                      <textarea
+                        rows={3}
+                        aria-label="Auto-Scan Watchlist"
                         value={autoWatchlistText}
                         onChange={(e) => setAutoWatchlistText(e.target.value)}
-                        className="terminal-input w-full uppercase"
+                        className="terminal-input w-full uppercase text-[11px] leading-relaxed"
                       />
-                    </label>
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap gap-4 pt-1 text-[11px] text-terminal-secondary">
@@ -949,6 +1078,18 @@ export default function PaperTradingPage() {
                         className="terminal-input w-12 py-0.5 text-center"
                       />
                     </label>
+                    <button
+                      type="button"
+                      disabled={autoBusy || autoStatus.live_execution_enabled}
+                      onClick={() =>
+                        void toggleAfterHoursOverride(!Boolean(autoStatus.market_session?.after_hours_override))
+                      }
+                      className="px-2 py-0.5 rounded border border-terminal-border bg-terminal-panel hover:bg-terminal-surface text-terminal-secondary font-mono text-[10px] disabled:opacity-50"
+                    >
+                      {autoStatus.market_session?.after_hours_override
+                        ? "After-Hours Override: ON"
+                        : "After-Hours Override: OFF"}
+                    </button>
                   </div>
                 </div>
               )}

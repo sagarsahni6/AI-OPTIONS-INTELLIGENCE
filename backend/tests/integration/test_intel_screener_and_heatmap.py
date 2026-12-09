@@ -146,3 +146,104 @@ async def test_intel_event_blocking_screener_heatmap_and_compare(client: AsyncCl
     read_all = await client.post("/api/v1/notifications/read-all", headers=headers)
     assert read_all.status_code == 200
     _ = datetime.now(UTC)
+
+
+async def test_nse_fii_dii_auto_sync_and_manual_override_preservation(
+    client: AsyncClient,
+    db_session,
+) -> None:
+    import json
+    from datetime import date
+    from decimal import Decimal
+
+    import httpx
+
+    from app.intel.service import sync_nse_fii_dii
+
+    await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "nse_auto@aioptions.in",
+            "username": "nse_auto",
+            "full_name": "NSE Auto User",
+            "password": "StrongPassword#2026",
+        },
+    )
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "nse_auto", "password": "StrongPassword#2026"},
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    def nse_handler(request: httpx.Request) -> httpx.Response:
+        if "fiidiiTradeReact" in str(request.url):
+            return httpx.Response(
+                200,
+                content=json.dumps(
+                    [
+                        {
+                            "buyValue": "30565.22",
+                            "category": "DII",
+                            "date": "08-Dec-2026",
+                            "netValue": "14879.4",
+                            "sellValue": "15685.82",
+                        },
+                        {
+                            "buyValue": "18907.62",
+                            "category": "FII/FPI",
+                            "date": "08-Dec-2026",
+                            "netValue": "-10230.39",
+                            "sellValue": "29138.01",
+                        },
+                    ]
+                ).encode("utf-8"),
+            )
+        if "fao_participant_oi_08122026.csv" in str(request.url):
+            csv_body = (
+                '"Participant wise Open Interest in Equity Derivatives as on Dec 08, 2026"\n'
+                "Client Type,Future Index Long,Future Index Short,Future Stock Long,Future Stock Short,"
+                "Option Index Call Long,Option Index Put Long,Option Index Call Short,Option Index Put Short\n"
+                "FII,45046,131534,3514719,2562148,508221,679632,545489,428531\n"
+            )
+            return httpx.Response(200, text=csv_body)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(nse_handler)
+    sync_out = await sync_nse_fii_dii(db_session, overwrite_manual=False, transport=transport)
+    assert sync_out["synced"] is True
+    assert sync_out["updated"] is True
+    assert sync_out["trade_date"] == "2026-12-08"
+    assert Decimal(sync_out["fii_net_cash_inr"]) == Decimal("-10230.39")
+    assert Decimal(sync_out["dii_net_cash_inr"]) == Decimal("14879.40")
+    assert sync_out["net_bias"] == "BULLISH"
+    assert sync_out["participant_oi"]["fii_idx_fut_net_contracts"] == -86488
+    assert "NSE Auto-Sync" in sync_out["notes"]
+
+    # Manual override should be preserved when background overwrite_manual=False runs
+    man = await client.post(
+        "/api/v1/intel/fii-dii",
+        headers=headers,
+        json={
+            "trade_date": date(2026, 12, 8).isoformat(),
+            "fii_net_cash_inr": "-3500.00",
+            "dii_net_cash_inr": "1200.00",
+            "fii_index_fut_net_inr": "-400.00",
+            "notes": "Custom trader figure",
+        },
+    )
+    assert man.status_code == 200
+    assert man.json()["source"] == "MANUAL"
+
+    bg_skip = await sync_nse_fii_dii(db_session, overwrite_manual=False, transport=transport)
+    assert bg_skip["synced"] is True
+    assert bg_skip["updated"] is False
+    assert bg_skip["skipped_manual_override"] is True
+    assert Decimal(bg_skip["fii_net_cash_inr"]) == Decimal("-3500.00")
+
+    # Forced sync replaces manual entry with official NSE numbers
+    forced = await sync_nse_fii_dii(db_session, overwrite_manual=True, transport=transport)
+    assert forced["updated"] is True
+    assert Decimal(forced["fii_net_cash_inr"]) == Decimal("-10230.39")
+    rows = await client.get("/api/v1/intel/fii-dii", headers=headers)
+    assert rows.status_code == 200
+    assert rows.json()[0]["source"] == "NSE_AUTO"

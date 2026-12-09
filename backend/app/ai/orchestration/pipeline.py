@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import uuid
 from datetime import datetime
 from decimal import Decimal
@@ -11,7 +12,13 @@ from typing import Any
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.ai.agents.definitions import AGENT_BY_KEY, NINE_AGENTS, AgentDefinition, ModelProfile
+from app.ai.agents.definitions import (
+    AGENT_BY_KEY,
+    ALL_AGENTS,
+    CORE_LOCKED_AGENT_KEYS,
+    AgentDefinition,
+    ModelProfile,
+)
 from app.ai.learning import compute_learning_scoreboard
 from app.ai.models.router import (
     resolve_all_model_profiles,
@@ -27,6 +34,7 @@ from app.ai.schemas.analysis import (
     AIDecision,
     AIMarketRegime,
     AIStrategyCandidate,
+    GuardianAction,
     ValidationVerdict,
     _reject_prompt_injection,
 )
@@ -35,7 +43,7 @@ from app.brokers.base import BrokerAdapter
 from app.core.cache import shared_cache
 from app.core.config import Settings, UserRole, get_settings
 from app.core.logging import correlation_id_ctx, get_logger
-from app.core.time_utils import utc_now
+from app.core.time_utils import to_ist, utc_now
 from app.intel.market_pulse import get_market_pulse
 from app.intel.service import get_intel_context
 from app.models.ai import (
@@ -48,10 +56,12 @@ from app.models.ai import (
     AIPromptVersion,
 )
 from app.models.backtest import BacktestMetric
-from app.models.risk import RiskProfile
+from app.models.paper import PaperAccount, PaperPosition
+from app.models.risk import DailyRiskSnapshot, RiskProfile
 from app.models.trading import TradeJournal
 from app.models.user import AIModelConfig, User
 from app.notifications.service import NotificationService, NotificationType
+from app.risk.portfolio_guard import infer_position_direction
 from app.strategies.engine import StrategyEngine
 
 logger = get_logger(__name__)
@@ -64,6 +74,7 @@ _AGENT_SCHEMA_INSTRUCTIONS = (
     "confidence (integer 0-100), observations (array of <=10 short strings), "
     "warnings (array of <=10 short strings), invalidating_conditions (array of <=10 short strings), "
     "validation_verdict (null, or APPROVE_FOR_RISK_CHECK|REJECT|INSUFFICIENT_DATA for independent_validation), "
+    "guardian_action (null, or HOLD|TIGHTEN_TRAIL|PARTIAL_SCALE_OUT|EXIT_INVALIDATED for position_guardian), "
     "recommended_strategy_code (null or exact strategy_code string from scored_strategy_candidates), "
     "vetoed_strategy_codes (array of <=10 strategy_code strings to block)."
 )
@@ -127,6 +138,14 @@ def _normalize_agent_payload(raw: dict[str, Any], agent_key: str) -> dict[str, A
         else:
             verdict = "INSUFFICIENT_DATA"
 
+    guardian_act: str | None = None
+    if agent_key == "position_guardian":
+        raw_g = str(raw.get("guardian_action") or "").strip().upper()
+        if raw_g in {"HOLD", "TIGHTEN_TRAIL", "PARTIAL_SCALE_OUT", "EXIT_INVALIDATED"}:
+            guardian_act = raw_g
+        else:
+            guardian_act = "HOLD"
+
     rec_code = raw.get("recommended_strategy_code")
     rec_str = str(rec_code).strip()[:64] if rec_code else None
     return {
@@ -138,6 +157,7 @@ def _normalize_agent_payload(raw: dict[str, Any], agent_key: str) -> dict[str, A
         "warnings": _str_list(raw.get("warnings")),
         "invalidating_conditions": _str_list(raw.get("invalidating_conditions")),
         "validation_verdict": verdict,
+        "guardian_action": guardian_act,
         "recommended_strategy_code": rec_str,
         "vetoed_strategy_codes": [s[:64] for s in _str_list(raw.get("vetoed_strategy_codes"))],
     }
@@ -190,10 +210,11 @@ class MultiAgentOrchestrator:
         self.nim_client = nim_client or NvidiaNIMClient(self.settings)
 
     async def ensure_agent_metadata(self, db: AsyncSession) -> None:
-        existing_agents = {a.agent_key for a in (await db.scalars(select(AIAgent))).all()}
+        existing_rows = {a.agent_key: a for a in (await db.scalars(select(AIAgent))).all()}
         existing_prompts = {(p.agent_key, p.version) for p in (await db.scalars(select(AIPromptVersion))).all()}
-        for agent in NINE_AGENTS:
-            if agent.agent_key not in existing_agents:
+        for agent in ALL_AGENTS:
+            existing_row = existing_rows.get(agent.agent_key)
+            if existing_row is None:
                 db.add(
                     AIAgent(
                         agent_key=agent.agent_key,
@@ -203,6 +224,12 @@ class MultiAgentOrchestrator:
                         is_enabled=True,
                     )
                 )
+            else:
+                existing_row.name = agent.name
+                existing_row.role_description = agent.role_description
+                existing_row.model_profile = agent.model_profile.value
+                if agent.agent_key in CORE_LOCKED_AGENT_KEYS and not existing_row.is_enabled:
+                    existing_row.is_enabled = True
             if (agent.agent_key, agent.prompt_version) not in existing_prompts:
                 db.add(
                     AIPromptVersion(
@@ -261,6 +288,124 @@ class MultiAgentOrchestrator:
         risk_budget_inr = (eff_capital * eff_risk_pct / Decimal("100")).quantize(Decimal("0.01"))
         max_exposure_inr = (eff_capital * eff_max_exposure_pct / Decimal("100")).quantize(Decimal("0.01"))
 
+        # Live portfolio exposure & drawdown context for Portfolio Exposure / Risk / Validator agents
+        portfolio_context: dict[str, Any] = {
+            "open_baskets_count": 0,
+            "max_positions": int(profile.max_simultaneous_positions) if profile else 2,
+            "open_underlyings": [],
+            "open_positions": [],
+            "estimated_net_delta": 0.0,
+            "daily_drawdown_used_pct": 0.0,
+            "consecutive_losses": 0,
+            "daily_lockout": False,
+        }
+        try:
+            paper_acc = (
+                await db.scalar(select(PaperAccount).where(PaperAccount.user_id == profile.user_id))
+                if profile is not None
+                else await db.scalar(select(PaperAccount).limit(1))
+            )
+            if paper_acc is not None:
+                open_pos_rows = list(
+                    (
+                        await db.scalars(
+                            select(PaperPosition).where(
+                                PaperPosition.paper_account_id == paper_acc.id,
+                                PaperPosition.status == "OPEN",
+                            )
+                        )
+                    ).all()
+                )
+                logical_baskets: set[str] = set()
+                open_syms: set[str] = set()
+                est_delta = 0.0
+                pos_summaries: list[dict[str, Any]] = []
+                for p in open_pos_rows:
+                    logical_baskets.add(str(p.basket_id or p.id))
+                    if p.underlying_name:
+                        open_syms.add(p.underlying_name.upper())
+                    p_dir = infer_position_direction(str(p.side), trading_symbol=str(p.trading_symbol))
+                    is_neutral = any(
+                        tag in (p.strategy_code or "").upper()
+                        for tag in ("CONDOR", "BUTTERFLY", "STRANGLE", "IRON_FLY")
+                    )
+                    if not is_neutral:
+                        est_delta += (1.0 if p_dir == "BULLISH" else -1.0) * float(p.quantity) * 0.45
+                    if len(pos_summaries) < 8:
+                        pos_summaries.append(
+                            {
+                                "underlying": p.underlying_name,
+                                "symbol": p.trading_symbol,
+                                "strategy": p.strategy_code,
+                                "side": p.side,
+                                "direction": "NEUTRAL" if is_neutral else p_dir,
+                                "unrealized_pnl_inr": str(p.unrealized_pnl_inr),
+                            }
+                        )
+                today_ist = to_ist(utc_now()).date()
+                d_snap = (
+                    await db.scalar(
+                        select(DailyRiskSnapshot).where(
+                            DailyRiskSnapshot.user_id == profile.user_id,
+                            DailyRiskSnapshot.trading_date == today_ist,
+                            DailyRiskSnapshot.execution_mode == "PAPER",
+                        )
+                    )
+                    if profile is not None
+                    else None
+                )
+                daily_limit_pct = profile.daily_loss_limit_pct if profile else Decimal("2.00")
+                daily_limit_inr = max(Decimal("1.00"), eff_capital * daily_limit_pct / Decimal("100"))
+                realized_today = d_snap.realized_pnl_inr if d_snap is not None else Decimal("0.00")
+                open_mtm_sum = sum((p.unrealized_pnl_inr for p in open_pos_rows), Decimal("0.00"))
+                day_loss = max(Decimal("0.00"), -(realized_today + open_mtm_sum))
+                dd_used_pct = round(float(day_loss / daily_limit_inr * Decimal("100")), 1)
+                portfolio_context = {
+                    "open_baskets_count": len(logical_baskets),
+                    "max_positions": int(profile.max_simultaneous_positions) if profile else 2,
+                    "open_underlyings": sorted(open_syms),
+                    "open_positions": pos_summaries,
+                    "estimated_net_delta": round(est_delta, 2),
+                    "daily_drawdown_used_pct": dd_used_pct,
+                    "consecutive_losses": int(d_snap.consecutive_losses) if d_snap is not None else 0,
+                    "daily_lockout": bool(d_snap.daily_lockout_triggered) if d_snap is not None else False,
+                }
+        except Exception:
+            pass
+
+        learning_context: dict[str, Any] = {
+            "adaptive_ready": False,
+            "sample_trades": 0,
+            "quarantined_pairs": [],
+            "weak_strategies": [],
+            "top_strategies": [],
+            "adaptive_agent_weights": {},
+        }
+        if self.settings.adaptive_learning_enabled:
+            try:
+                sb = await compute_learning_scoreboard(db, lookback_days=45)
+                strats_sb = list(sb.get("strategies") or [])
+                learning_context = {
+                    "adaptive_ready": bool(sb.get("adaptive_ready")),
+                    "sample_trades": int(sb.get("sample_trades") or 0),
+                    "quarantined_pairs": [
+                        f"{q['strategy_code']}@{q['market_regime']}" for q in (sb.get("quarantined_pairs") or [])[:6]
+                    ],
+                    "weak_strategies": [
+                        s["strategy_code"]
+                        for s in strats_sb
+                        if int(s.get("trades") or 0) >= 5 and float(s.get("profit_factor") or 1.0) < 0.90
+                    ][:5],
+                    "top_strategies": [
+                        s["strategy_code"]
+                        for s in strats_sb
+                        if int(s.get("trades") or 0) >= 5 and float(s.get("profit_factor") or 0.0) >= 1.25
+                    ][:5],
+                    "adaptive_agent_weights": dict(sb.get("adaptive_agent_weights") or {}),
+                }
+            except Exception:
+                pass
+
         strat_bundle = (
             precomputed_strategy_out
             if precomputed_strategy_out is not None
@@ -310,6 +455,10 @@ class MultiAgentOrchestrator:
                 "gex_regime": (c.get("score_breakdown") or {}).get("gex_regime"),
                 "oi_flow_bias": (c.get("score_breakdown") or {}).get("oi_flow_bias"),
                 "vrp_pct": (c.get("score_breakdown") or {}).get("vrp_pct"),
+                "hedge_upgrade_recommended": bool(
+                    (c.get("score_breakdown") or {}).get("hedge_upgrade_recommended")
+                ),
+                "hedge_upgrade_reason": (c.get("score_breakdown") or {}).get("hedge_upgrade_reason"),
                 "entry_rule_failures": c.get("entry_rule_failures") or [],
                 "veto_reasons": c.get("veto_reasons")
                 or (c.get("score_breakdown") or {}).get("veto_reasons")
@@ -331,11 +480,15 @@ class MultiAgentOrchestrator:
         atm_iv_raw = vol.get("atm_iv_pct")
         ref_hv_raw = vol.get("parkinson_hv_pct") or vol.get("hv_20_pct")
         vrp_proxy_str: str | None = None
+        vrp_signal = "NEUTRAL_VRP_BALANCED"
         if atm_iv_raw is not None and ref_hv_raw is not None:
             try:
-                vrp_proxy_str = str(
-                    (Decimal(str(atm_iv_raw)) - Decimal(str(ref_hv_raw))).quantize(Decimal("0.01"))
-                )
+                vrp_dec = (Decimal(str(atm_iv_raw)) - Decimal(str(ref_hv_raw))).quantize(Decimal("0.01"))
+                vrp_proxy_str = str(vrp_dec)
+                if vrp_dec <= Decimal("-1.00"):
+                    vrp_signal = "NEGATIVE_VRP_CHEAP_OPTIONS_FAVORS_DEBIT_OR_LONG_VOL_BLOCK_CREDIT"
+                elif vrp_dec >= Decimal("2.00"):
+                    vrp_signal = "POSITIVE_VRP_RICH_OPTIONS_FAVORS_CREDIT_SELLING"
             except Exception:
                 vrp_proxy_str = None
 
@@ -349,6 +502,8 @@ class MultiAgentOrchestrator:
                 "risk_budget_inr": str(risk_budget_inr),
                 "max_exposure_inr": str(max_exposure_inr),
             },
+            "portfolio_context": portfolio_context,
+            "learning_context": learning_context,
             "indicators": {
                 "candle_count": ind.candle_count,
                 "latest_close": str(ind.latest_close) if ind.latest_close else None,
@@ -374,6 +529,9 @@ class MultiAgentOrchestrator:
                 "supertrend_direction": ind.supertrend_direction,
                 "vwap_upper_1sd": str(ind.vwap_upper_1sd) if ind.vwap_upper_1sd else None,
                 "vwap_lower_1sd": str(ind.vwap_lower_1sd) if ind.vwap_lower_1sd else None,
+                "vwap_cross_count_12": getattr(ind, "vwap_cross_count_12", 0),
+                "choppiness_index": str(ind.choppiness_index) if getattr(ind, "choppiness_index", None) else None,
+                "candle_body_ratio": str(ind.candle_body_ratio) if getattr(ind, "candle_body_ratio", None) else None,
                 "cpr": ind.cpr,
                 "orb": ind.orb,
                 "volume_profile": ind.volume_profile,
@@ -400,6 +558,7 @@ class MultiAgentOrchestrator:
                 "parkinson_hv_pct": vol.get("parkinson_hv_pct"),
                 "iv_hv_spread": vol.get("iv_hv_spread"),
                 "vrp_proxy_pct": vrp_proxy_str,
+                "vrp_signal": vrp_signal,
                 "iv_percentile": vol.get("iv_percentile"),
                 "iv_rank": vol.get("iv_rank"),
                 "expected_move_points": vol.get("expected_move_points"),
@@ -421,6 +580,7 @@ class MultiAgentOrchestrator:
                 "oi_support_strike": chain.get("oi_support_strike"),
                 "oi_resistance_walls": chain.get("oi_resistance_walls") or [],
                 "oi_support_walls": chain.get("oi_support_walls") or [],
+                "wall_headroom": chain.get("wall_headroom"),
                 "fallback_iv_ratio": chain.get("fallback_iv_ratio"),
                 "greeks_flow": chain.get("greeks_flow"),
                 "provenance": chain.get("provenance"),
@@ -556,10 +716,68 @@ class MultiAgentOrchestrator:
                     "oi_support_strike": chain.get("oi_support_strike"),
                 },
             }
+        if agent_key == "microstructure_trap":
+            return {
+                **base,
+                "mtf_confluence": mtf,
+                "indicators_trap": {
+                    k: ind.get(k)
+                    for k in (
+                        "latest_close",
+                        "vwap",
+                        "vwap_upper_1sd",
+                        "vwap_lower_1sd",
+                        "vwap_cross_count_12",
+                        "choppiness_index",
+                        "candle_body_ratio",
+                        "volume_ratio",
+                        "breakout_signal",
+                        "order_flow",
+                        "adx_14",
+                    )
+                },
+                "option_flow": {
+                    "pcr_oi": chain.get("pcr_oi"),
+                    "total_net_gex": chain.get("total_net_gex"),
+                    "gamma_flip_strike": chain.get("gamma_flip_strike"),
+                    "wall_headroom": chain.get("wall_headroom"),
+                    "greeks_flow": chain.get("greeks_flow"),
+                },
+                "market_pulse": intel.get("market_pulse") or {},
+            }
+        if agent_key == "portfolio_exposure":
+            return {
+                **base,
+                "account_context": snapshot.get("account_context") or {},
+                "portfolio_context": snapshot.get("portfolio_context") or {},
+                "learning_context": snapshot.get("learning_context") or {},
+                "market_pulse": intel.get("market_pulse") or {},
+                "scored_strategy_candidates": [
+                    {
+                        k: c.get(k)
+                        for k in (
+                            "strategy_code",
+                            "direction",
+                            "trading_style",
+                            "status",
+                            "quality_score",
+                            "max_loss_per_lot_inr",
+                            "expected_value_inr",
+                            "capital_feasible",
+                            "hedge_upgrade_recommended",
+                            "veto_reasons",
+                            "net_greeks",
+                        )
+                    }
+                    for c in (snapshot.get("scored_strategy_candidates") or [])
+                ],
+            }
         if agent_key == "strategy":
             return {
                 **base,
                 "account_context": snapshot.get("account_context") or {},
+                "portfolio_context": snapshot.get("portfolio_context") or {},
+                "learning_context": snapshot.get("learning_context") or {},
                 "volatility": vol,
                 "mtf_confluence": mtf,
                 "option_chain": chain,
@@ -570,6 +788,8 @@ class MultiAgentOrchestrator:
             return {
                 **base,
                 "account_context": snapshot.get("account_context") or {},
+                "portfolio_context": snapshot.get("portfolio_context") or {},
+                "learning_context": snapshot.get("learning_context") or {},
                 "volatility": vol,
                 "market_intel": intel,
                 "scored_strategy_candidates": [
@@ -587,6 +807,7 @@ class MultiAgentOrchestrator:
                             "reward_to_risk",
                             "capital_feasible",
                             "min_liquidity_score",
+                            "hedge_upgrade_recommended",
                             "veto_reasons",
                             "net_greeks",
                         )
@@ -594,10 +815,12 @@ class MultiAgentOrchestrator:
                     for c in (snapshot.get("scored_strategy_candidates") or [])
                 ],
             }
-        # Independent validation (or unknown): receive complete compact decision view + agent outputs
+        # Independent validation (or position_guardian): receive complete compact decision view + agent outputs
         out = {
             **base,
             "account_context": snapshot.get("account_context") or {},
+            "portfolio_context": snapshot.get("portfolio_context") or {},
+            "learning_context": snapshot.get("learning_context") or {},
             "mtf_confluence": mtf,
             "volatility": vol,
             "option_chain": chain,
@@ -617,6 +840,8 @@ class MultiAgentOrchestrator:
                     "minus_di_14",
                     "atr_14",
                     "bb_width_pct",
+                    "vwap_cross_count_12",
+                    "choppiness_index",
                     "breakout_signal",
                     "supertrend_direction",
                 )
@@ -755,6 +980,9 @@ class MultiAgentOrchestrator:
         verdict: ValidationVerdict | None = None
         if agent.agent_key == "independent_validation":
             verdict = ValidationVerdict.INSUFFICIENT_DATA
+        guardian_act: GuardianAction | None = None
+        if agent.agent_key == "position_guardian":
+            guardian_act = GuardianAction.HOLD
 
         return AgentOutputEnvelope(
             agent_key=agent.agent_key,
@@ -774,6 +1002,7 @@ class MultiAgentOrchestrator:
             warnings=[warning],
             invalidating_conditions=list(regime.get("invalidating_conditions") or ["Data becomes stale"]),
             validation_verdict=verdict,
+            guardian_action=guardian_act,
         )
 
     @staticmethod
@@ -784,17 +1013,20 @@ class MultiAgentOrchestrator:
         adaptive_multipliers: dict[str, float] | None = None,
     ) -> tuple[AIBias, dict[str, Any]]:
         base_weights = {
-            "strategy": 0.22,
-            "technical": 0.20,
-            "options_chain": 0.18,
-            "greeks_volatility": 0.15,
-            "scalping": 0.10,
-            "market_regime": 0.10,
-            "risk": 0.05,
+            "strategy": 0.18,
+            "technical": 0.16,
+            "options_chain": 0.14,
+            "microstructure_trap": 0.14,
+            "greeks_volatility": 0.12,
+            "portfolio_exposure": 0.10,
+            "scalping": 0.06,
+            "market_regime": 0.06,
+            "risk": 0.04,
         }
         mults = adaptive_multipliers or {}
         weights = {k: round(v * float(mults.get(k, 1.0)), 4) for k, v in base_weights.items()}
         weighted_sum = 0.0
+        weighted_conf_sum = 0.0
         total_weight = 0.0
         bull_weight = 0.0
         bear_weight = 0.0
@@ -807,6 +1039,7 @@ class MultiAgentOrchestrator:
                 continue
             total_weight += w
             conf = max(0, min(100, int(env.confidence)))
+            weighted_conf_sum += w * conf
             if env.bias == AIBias.BULLISH:
                 weighted_sum += w * conf
                 bull_weight += w
@@ -817,18 +1050,14 @@ class MultiAgentOrchestrator:
                 neut_weight += w
 
         weighted_score = round(weighted_sum / total_weight, 2) if total_weight > 0 else 0.0
+        weighted_confidence = round(weighted_conf_sum / total_weight, 1) if total_weight > 0 else 0.0
         max_side = max(bull_weight, bear_weight, neut_weight)
         agreement_pct = round((max_side / total_weight) * 100, 1) if total_weight > 0 else 0.0
 
-        regime_bias_str = str((snapshot.get("regime") or {}).get("bias") or "NEUTRAL")
-        regime_bias = AIBias(regime_bias_str) if regime_bias_str in AIBias.__members__ else AIBias.NEUTRAL
-
-        if weighted_score >= 12.0:
+        if weighted_score >= 22.0 and bull_weight > bear_weight:
             consensus_bias = AIBias.BULLISH
-        elif weighted_score <= -12.0:
+        elif weighted_score <= -22.0 and bear_weight > bull_weight:
             consensus_bias = AIBias.BEARISH
-        elif bull_weight == 0 and bear_weight == 0 and regime_bias != AIBias.NEUTRAL:
-            consensus_bias = regime_bias
         else:
             consensus_bias = AIBias.NEUTRAL
 
@@ -845,6 +1074,7 @@ class MultiAgentOrchestrator:
         return consensus_bias, {
             "consensus_bias": consensus_bias.value,
             "weighted_score": weighted_score,
+            "weighted_confidence": weighted_confidence,
             "agreement_pct": agreement_pct,
             "bullish_weight_pct": round((bull_weight / max(1e-9, total_weight)) * 100, 1),
             "bearish_weight_pct": round((bear_weight / max(1e-9, total_weight)) * 100, 1),
@@ -910,6 +1140,33 @@ class MultiAgentOrchestrator:
 
         return matching
 
+    @staticmethod
+    def _evaluate_analytical_quorum(
+        primary_agent_keys: list[str] | set[str],
+        status_by_agent: dict[str, str],
+    ) -> tuple[bool, dict[str, Any]]:
+        """Require >=60% primary analytical quorum and zero degraded mandatory safety/strategy agents."""
+        degraded_states = {"DEGRADED_WAIT", "UNCONFIGURED_PLACEHOLDER"}
+        missing_mandatory = [
+            key
+            for key in ("strategy", "risk", "independent_validation")
+            if status_by_agent.get(key) in degraded_states
+        ]
+        non_degraded_primary = sum(
+            1 for key in primary_agent_keys if status_by_agent.get(key) not in degraded_states
+        )
+        total_primary = max(1, len(primary_agent_keys))
+        min_quorum = max(3, math.ceil(total_primary * 0.6))
+        quorum_ok = (len(missing_mandatory) == 0) and (non_degraded_primary >= min_quorum)
+        return quorum_ok, {
+            "quorum_ok": quorum_ok,
+            "quorum_pct": round((non_degraded_primary / total_primary) * 100.0, 1),
+            "non_degraded_count": non_degraded_primary,
+            "primary_count": len(primary_agent_keys),
+            "min_quorum": min_quorum,
+            "missing_mandatory": missing_mandatory,
+        }
+
     async def analyze_instrument(
         self,
         db: AsyncSession,
@@ -932,8 +1189,15 @@ class MultiAgentOrchestrator:
         )
         triggered, trigger_reason = should_trigger_ai_analysis(snapshot)
 
-        snapshot_hash = hashlib.sha256(json.dumps(snapshot, sort_keys=True, default=str).encode("utf-8")).hexdigest()
-        hashable_snapshot = {k: v for k, v in snapshot.items() if k != "snapshot_ts_utc"}
+        hashable_vol = {
+            k: v
+            for k, v in (snapshot.get("volatility") or {}).items()
+            if k != "expected_move_points"
+        }
+        hashable_snapshot = {
+            **{k: v for k, v in snapshot.items() if k != "snapshot_ts_utc"},
+            "volatility": hashable_vol,
+        }
         snapshot_hash = hashlib.sha256(
             json.dumps(hashable_snapshot, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
@@ -960,9 +1224,19 @@ class MultiAgentOrchestrator:
                 "snapshot": snapshot,
             }
 
-        # Batch-resolve all DB model configs in one query before concurrent HTTP inference,
+        # Batch-resolve all DB model configs & enabled agent toggles before concurrent HTTP inference,
         # and commit AIModelRun before network calls so SQLite never holds a write lock during NIM latency.
-        primary_agents = [a for a in NINE_AGENTS if a.agent_key not in {"independent_validation", "performance"}]
+        enabled_map = {
+            row.agent_key: bool(row.is_enabled)
+            for row in (await db.scalars(select(AIAgent))).all()
+        }
+        entry_excluded = {"independent_validation", "performance", "position_guardian"}
+        primary_agents = [
+            a
+            for a in ALL_AGENTS
+            if a.agent_key not in entry_excluded
+            and (a.agent_key in CORE_LOCKED_AGENT_KEYS or enabled_map.get(a.agent_key, True))
+        ]
         validator_agent = AGENT_BY_KEY["independent_validation"]
         profiles_map = await resolve_all_model_profiles(db, self.settings)
         fb_model, fb_temp, fb_max_tok, fb_timeout = profiles_map[ModelProfile.FALLBACK]
@@ -1086,14 +1360,12 @@ class MultiAgentOrchestrator:
         regime_enum = (
             AIMarketRegime(regime_str) if regime_str in AIMarketRegime.__members__ else AIMarketRegime.INSUFFICIENT_DATA
         )
-        adaptive_mults: dict[str, float] = {}
-        if self.settings.adaptive_learning_enabled:
-            try:
-                sb = await compute_learning_scoreboard(db, lookback_days=45)
-                if sb.get("adaptive_ready"):
-                    adaptive_mults = dict(sb.get("adaptive_agent_weights") or {})
-            except Exception:
-                adaptive_mults = {}
+        learn_ctx = snapshot.get("learning_context") or {}
+        adaptive_mults: dict[str, float] = (
+            dict(learn_ctx.get("adaptive_agent_weights") or {})
+            if self.settings.adaptive_learning_enabled and learn_ctx.get("adaptive_ready")
+            else {}
+        )
         bias_enum, consensus_summary = self._compute_agent_consensus(
             agent_outputs,
             snapshot,
@@ -1108,13 +1380,36 @@ class MultiAgentOrchestrator:
             )
         )
 
-        preferred_strat = (
-            agent_outputs["strategy"].recommended_strategy_code
-            if "strategy" in agent_outputs
-            else None
-        )
+        val_vetoed = set(val_env.vetoed_strategy_codes or [])
         strat_vetoed = set(agent_outputs["strategy"].vetoed_strategy_codes) if "strategy" in agent_outputs else set()
-        agent_vetoed = strat_vetoed | set(val_env.vetoed_strategy_codes or [])
+        risk_vetoed = set(agent_outputs["risk"].vetoed_strategy_codes) if "risk" in agent_outputs else set()
+        trap_vetoed = (
+            set(agent_outputs["microstructure_trap"].vetoed_strategy_codes)
+            if "microstructure_trap" in agent_outputs
+            else set()
+        )
+        port_vetoed = (
+            set(agent_outputs["portfolio_exposure"].vetoed_strategy_codes)
+            if "portfolio_exposure" in agent_outputs
+            else set()
+        )
+        val_rec = val_env.recommended_strategy_code
+        preferred_strat: str | None
+        if val_rec and val_rec not in val_vetoed:
+            preferred_strat = val_rec
+        else:
+            preferred_strat = (
+                agent_outputs["strategy"].recommended_strategy_code
+                if "strategy" in agent_outputs
+                else None
+            )
+        agent_vetoed = (
+            val_vetoed
+            | strat_vetoed
+            | trap_vetoed
+            | port_vetoed
+            | (risk_vetoed - ({val_rec} if val_rec else set()))
+        )
         candidates = self._build_strategy_candidates(
             snapshot,
             bias_enum,
@@ -1127,16 +1422,23 @@ class MultiAgentOrchestrator:
             w
             for env in agent_outputs.values()
             for w in env.warnings
-            if "WAIT" in w or "SPREAD" in w or "UNCONFIGURED" in w or "DEGRADED" in w
+            if any(
+                tag in w.upper()
+                for tag in ("WAIT", "SPREAD", "UNCONFIGURED", "DEGRADED", "TRAP", "DRAWDOWN", "WALL", "CHOP")
+            )
         ]
-        degraded_states = {"DEGRADED_WAIT", "UNCONFIGURED_PLACEHOLDER"}
-        critical_degraded = (
-            status_by_agent.get("strategy") in degraded_states
-            or status_by_agent.get("independent_validation") in degraded_states
+        quorum_ok, quorum_diag = self._evaluate_analytical_quorum(
+            [a.agent_key for a in primary_agents],
+            status_by_agent,
+        )
+        critical_degraded = bool(quorum_diag["missing_mandatory"]) and any(
+            status_by_agent.get(k) == "DEGRADED_WAIT" for k in quorum_diag["missing_mandatory"]
         )
         any_nim_degraded = any(s == "DEGRADED_WAIT" for s in status_by_agent.values())
         if critical_degraded:
             risk_flags.append("NIM_OFFLINE_DEGRADED")
+        elif not quorum_ok:
+            risk_flags.append("INSUFFICIENT_AGENT_QUORUM")
 
         intel_ctx = snapshot.get("market_intel") or {}
         event_blocked = bool(intel_ctx.get("event_risk_active"))
@@ -1145,21 +1447,63 @@ class MultiAgentOrchestrator:
 
         verdict = val_env.validation_verdict or ValidationVerdict.INSUFFICIENT_DATA
         agreement_pct = float(consensus_summary.get("agreement_pct") or 0.0)
+        weighted_score_val = float(consensus_summary.get("weighted_score") or 0.0)
+        top_cand_dir = candidates[0].direction.value if candidates else bias_enum.value
+        is_neutral_setup = top_cand_dir == AIBias.NEUTRAL.value
+        min_agree_req = 55.0 if is_neutral_setup else 62.5
+        consensus_strong = (
+            agreement_pct >= min_agree_req
+            if is_neutral_setup
+            else (agreement_pct >= min_agree_req and abs(weighted_score_val) >= 22.0)
+        )
+
+        hard_blockers: list[str] = []
+        if data_quality != AIDataQuality.VALID:
+            hard_blockers.append(f"DATA_QUALITY_{data_quality.value}")
+        if event_blocked:
+            hard_blockers.append("ACTIVE_BLOCKING_MARKET_EVENT")
+        if not quorum_ok:
+            hard_blockers.append("INSUFFICIENT_AGENT_QUORUM")
+        if verdict == ValidationVerdict.REJECT:
+            hard_blockers.append("INDEPENDENT_VALIDATION_REJECT")
+        elif verdict == ValidationVerdict.INSUFFICIENT_DATA:
+            hard_blockers.append("INDEPENDENT_VALIDATION_INSUFFICIENT")
+        if not candidates and verdict == ValidationVerdict.APPROVE_FOR_RISK_CHECK:
+            hard_blockers.append("NO_NON_VETOED_CANDIDATES")
+        if candidates and not consensus_strong:
+            hard_blockers.append(
+                f"LOW_CONSENSUS_AGREEMENT ({agreement_pct:.1f}% < {min_agree_req:.1f}%)"
+            )
+
         if data_quality != AIDataQuality.VALID or event_blocked:
             decision = AIDecision.WAIT
         elif verdict == ValidationVerdict.REJECT:
             decision = AIDecision.REJECT
-        elif critical_degraded:
+        elif not quorum_ok:
             decision = AIDecision.WAIT
-        elif regime_enum == AIMarketRegime.HIGH_VOLATILITY and agreement_pct < 40.0:
+        elif regime_enum == AIMarketRegime.HIGH_VOLATILITY and agreement_pct < 55.0:
             decision = AIDecision.WAIT
             risk_flags.append("LOW_AGENT_CONSENSUS_IN_HIGH_VOL")
         elif verdict == ValidationVerdict.INSUFFICIENT_DATA or not candidates:
             decision = AIDecision.WAIT
+        elif not consensus_strong:
+            decision = AIDecision.WAIT
+            risk_flags.append("LOW_CONSENSUS_AGREEMENT")
         else:
             decision = AIDecision.CANDIDATE
 
-        avg_conf = int(sum(e.confidence for e in agent_outputs.values()) / max(1, len(agent_outputs)))
+        base_conf = float(consensus_summary.get("weighted_confidence") or 0.0)
+        if base_conf <= 0.0:
+            base_conf = float(sum(e.confidence for e in agent_outputs.values()) / max(1, len(agent_outputs)))
+        disagreement_cnt = len(consensus_summary.get("disagreements") or [])
+        severe_warn_cnt = sum(
+            1
+            for env in agent_outputs.values()
+            for w in env.warnings
+            if any(tag in w.upper() for tag in ("TRAP", "SPREAD", "WALL", "DRAWDOWN", "CONFLICT", "CHOP"))
+        )
+        avg_conf = int(round(base_conf)) - min(24, disagreement_cnt * 8) - min(15, severe_warn_cnt * 4)
+        avg_conf = max(0, min(100, avg_conf))
         if decision == AIDecision.CANDIDATE:
             non_vetoed_top = next(
                 (c for c in snapshot.get("scored_strategy_candidates") or [] if not c.get("veto_reasons")),
@@ -1174,11 +1518,24 @@ class MultiAgentOrchestrator:
                 and non_vetoed_top.get("capital_feasible")
                 and float(non_vetoed_top.get("quality_score") or 0) >= 75.0
                 and agreement_pct >= 75.0
-                and mtf_aligned
+                and (mtf_aligned or is_neutral_setup)
             ):
-                avg_conf = min(96, avg_conf + 5)
+                avg_conf = min(96, avg_conf + 4)
             elif any(c.get("veto_reasons") for c in (snapshot.get("scored_strategy_candidates") or [])[:2]):
                 avg_conf = max(0, avg_conf - 6)
+
+        gate_diagnostics = {
+            **quorum_diag,
+            "consensus_strong": consensus_strong,
+            "min_agreement_required": min_agree_req,
+            "agreement_pct": agreement_pct,
+            "weighted_score": weighted_score_val,
+            "disagreements": list(consensus_summary.get("disagreements") or []),
+            "hard_blockers": hard_blockers,
+            "agent_vetoed_codes": sorted(agent_vetoed),
+            "preferred_strategy_code": preferred_strat,
+            "portfolio_context": snapshot.get("portfolio_context") or {},
+        }
         analysis = AIAnalysisResponse(
             analysis_id=uuid.uuid4(),
             timestamp=utc_now(),
@@ -1212,7 +1569,10 @@ class MultiAgentOrchestrator:
             data_quality=analysis.data_quality.value,
             decision=analysis.decision.value,
             explanation=analysis.explanation,
-            structured_payload=analysis.model_dump(mode="json"),
+            structured_payload={
+                **analysis.model_dump(mode="json"),
+                "gate_diagnostics": gate_diagnostics,
+            },
             input_data_ts=datetime.fromisoformat(snapshot["snapshot_ts_utc"]),
         )
         run_row = await db.get(AIModelRun, run_id)
@@ -1256,6 +1616,7 @@ class MultiAgentOrchestrator:
         scored_list = list(snapshot["scored_strategy_candidates"])
         scored_list.sort(
             key=lambda c: (
+                1 if c.get("strategy_code") not in agent_vetoed else 0,
                 1 if (preferred_code and c.get("strategy_code") == preferred_code) else 0,
                 1 if c.get("capital_feasible") else 0,
                 1 if c.get("status") == "CANDIDATE" else 0,
@@ -1309,6 +1670,7 @@ class MultiAgentOrchestrator:
             "trigger_reason": trigger_reason,
             "validation_verdict": verdict.value,
             "consensus": consensus_summary,
+            "gate_diagnostics": gate_diagnostics,
             "opportunity": opportunity_meta,
             "analysis": analysis.model_dump(mode="json"),
             "agent_outputs": {k: v.model_dump(mode="json") for k, v in agent_outputs.items()},
@@ -1317,6 +1679,74 @@ class MultiAgentOrchestrator:
         }
         await shared_cache.set_json(cache_key, result_payload, ttl_seconds=60)
         return result_payload
+
+    async def run_position_guardian(
+        self,
+        db: AsyncSession,
+        *,
+        open_position_context: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Event-triggered evaluation of Agent 12 (Active Position Guardian) for open trade protection."""
+        await self.ensure_agent_metadata(db)
+        sym = str(open_position_context.get("underlying") or "PORTFOLIO").upper()
+        run = AIModelRun(
+            correlation_id=correlation_id_ctx.get() or str(uuid.uuid4()),
+            underlying_name=sym,
+            trigger_reason=str(open_position_context.get("trigger_reason") or "POSITION_GUARDIAN_CHECK")[:120],
+            status="RUNNING",
+        )
+        db.add(run)
+        await db.flush()
+        g_run_id = run.id
+        await db.commit()
+
+        guardian_agent = AGENT_BY_KEY["position_guardian"]
+        env, m_id, latency_ms, p_tok, c_tok, cost, val_status = await self._invoke_single_agent(
+            db,
+            guardian_agent,
+            {
+                "instrument": sym,
+                "open_position_context": open_position_context,
+            },
+        )
+        db.add(
+            AIAgentOutput(
+                run_id=g_run_id,
+                agent_key=guardian_agent.agent_key,
+                model_id=m_id,
+                prompt_version=guardian_agent.prompt_version,
+                status="DEGRADED" if val_status in {"DEGRADED_WAIT", "UNCONFIGURED_PLACEHOLDER"} else "COMPLETED",
+                latency_ms=latency_ms,
+                validation_status=val_status,
+                output_payload=env.model_dump(mode="json"),
+            )
+        )
+        if p_tok or c_tok:
+            db.add(
+                AICostRecord(
+                    run_id=g_run_id,
+                    agent_key=guardian_agent.agent_key,
+                    model_id=m_id,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    total_tokens=p_tok + c_tok,
+                    estimated_cost_usd=cost,
+                )
+            )
+        g_run_row = await db.get(AIModelRun, g_run_id)
+        if g_run_row is not None:
+            g_run_row.status = "COMPLETED"
+            g_run_row.completed_at = utc_now()
+        await db.commit()
+        return {
+            "run_id": str(g_run_id),
+            "underlying": sym,
+            "guardian_action": env.guardian_action.value if env.guardian_action else GuardianAction.HOLD.value,
+            "confidence": env.confidence,
+            "summary": env.summary,
+            "warnings": env.warnings,
+            "validation_status": val_status,
+        }
 
     async def run_performance_review(
         self,

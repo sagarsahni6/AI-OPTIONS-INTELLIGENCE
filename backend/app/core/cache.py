@@ -10,7 +10,7 @@ from app.database.redis_client import get_redis, invalidate_redis
 class SharedTTLCache:
     """Redis-backed TTL cache with automatic local in-memory fallback when Redis is unavailable."""
 
-    def __init__(self, max_local_entries: int = 512) -> None:
+    def __init__(self, max_local_entries: int = 4096) -> None:
         self._max_local = max_local_entries
         self._local: dict[str, tuple[float, str]] = {}
 

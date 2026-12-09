@@ -162,7 +162,8 @@ class ProposalApprovalService:
                 leg_quote = await self.broker.get_quote(leg_inst.exchange, leg_inst.token, leg_inst.trading_symbol)
                 leg_side = str(raw_leg["side"]).upper()
                 leg_px = (leg_quote.ask_price if leg_side == "BUY" else leg_quote.bid_price) or leg_quote.ltp
-                leg_qty = int(raw_leg.get("lot_size") or leg_inst.lot_size)
+                leg_lots = max(1, int(raw_leg.get("lots") or 1))
+                leg_qty = int(raw_leg.get("lot_size") or leg_inst.lot_size) * leg_lots
                 resolved_legs.append(
                     {
                         "exchange": leg_inst.exchange,
@@ -172,6 +173,7 @@ class ProposalApprovalService:
                         "strike_price": str(leg_inst.strike_price),
                         "side": leg_side,
                         "lot_size": leg_inst.lot_size,
+                        "lots": leg_lots,
                         "quantity": leg_qty,
                         "price": str(leg_px),
                     }
@@ -205,7 +207,12 @@ class ProposalApprovalService:
             multi_leg_max_profit = payoff.max_profit_inr
             defined_risk = payoff.is_defined_risk
             signed_net = sum(
-                (Decimal(leg["price"]) * (1 if leg["side"] == "BUY" else -1) for leg in resolved_legs),
+                (
+                    Decimal(leg["price"])
+                    * Decimal(max(1, int(leg.get("lots") or 1)))
+                    * (1 if leg["side"] == "BUY" else -1)
+                    for leg in resolved_legs
+                ),
                 Decimal("0.00"),
             )
             net_entry = max(Decimal("0.05"), _round_to_tick(abs(signed_net)))

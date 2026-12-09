@@ -245,13 +245,15 @@ def test_orchestrator_consensus_counts_market_regime_and_excludes_vetoed() -> No
             invalidating_conditions=["Invalidate"],
         )
 
-    # market_regime alone (0.10 * 90 = +9.0) + risk (0.05 * 80 = +4.0) => +13.0 >= 12.0 => BULLISH
+    # Minority signal only: market_regime (0.11 * 90 = +9.9) + risk (0.06 * 80 = +4.8) = +14.7 < 22.0 => NEUTRAL
     outputs = {
         "strategy": _env("strategy", AIBias.NEUTRAL, 50),
         "technical": _env("technical", AIBias.NEUTRAL, 50),
         "options_chain": _env("options_chain", AIBias.NEUTRAL, 50),
         "greeks_volatility": _env("greeks_volatility", AIBias.NEUTRAL, 50),
         "scalping": _env("scalping", AIBias.NEUTRAL, 50),
+        "microstructure_trap": _env("microstructure_trap", AIBias.NEUTRAL, 50),
+        "portfolio_exposure": _env("portfolio_exposure", AIBias.NEUTRAL, 50),
         "market_regime": _env("market_regime", AIBias.BULLISH, 90),
         "risk": _env("risk", AIBias.BULLISH, 80),
     }
@@ -280,9 +282,26 @@ def test_orchestrator_consensus_counts_market_regime_and_excludes_vetoed() -> No
             },
         ],
     }
-    bias, summary = MultiAgentOrchestrator._compute_agent_consensus(outputs, snap)
+    weak_bias, weak_summary = MultiAgentOrchestrator._compute_agent_consensus(outputs, snap)
+    assert weak_bias == AIBias.NEUTRAL
+    assert weak_summary["weighted_score"] < 22.0
+
+    # Full core consensus (>= 62.5% agreement + >= 22.0 weighted score) => BULLISH
+    strong_outputs = {
+        "strategy": _env("strategy", AIBias.BULLISH, 85),
+        "technical": _env("technical", AIBias.BULLISH, 82),
+        "options_chain": _env("options_chain", AIBias.BULLISH, 78),
+        "greeks_volatility": _env("greeks_volatility", AIBias.BULLISH, 75),
+        "scalping": _env("scalping", AIBias.BULLISH, 76),
+        "microstructure_trap": _env("microstructure_trap", AIBias.BULLISH, 74),
+        "portfolio_exposure": _env("portfolio_exposure", AIBias.NEUTRAL, 60),
+        "market_regime": _env("market_regime", AIBias.BULLISH, 88),
+        "risk": _env("risk", AIBias.NEUTRAL, 70),
+    }
+    bias, summary = MultiAgentOrchestrator._compute_agent_consensus(strong_outputs, snap)
     assert bias == AIBias.BULLISH
-    assert summary["weighted_score"] >= 12.0
+    assert summary["weighted_score"] >= 22.0
+    assert summary["agreement_pct"] >= 62.5
 
     # Must skip vetoed candidate and select non-vetoed VWAP_CPR_PULLBACK
     picked = MultiAgentOrchestrator._build_strategy_candidates(snap, AIBias.BULLISH)
@@ -309,6 +328,9 @@ def test_backtester_new_strategies_and_quant_filter_parity() -> None:
         "OI_WALL_CREDIT_SPREAD",
         "MAX_PAIN_IRON_FLY",
         "LOW_IV_BB_SQUEEZE_STRADDLE",
+        "BROKEN_WING_BUTTERFLY",
+        "SKEWED_IV_CREDIT_SPREAD",
+        "MEAN_REVERSION_VWAP_CONDOR",
     ):
         trades, metrics, _ = bt.simulate(
             ds,

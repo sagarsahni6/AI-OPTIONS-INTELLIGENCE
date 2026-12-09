@@ -1,23 +1,27 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
+from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.orchestration.pipeline import MultiAgentOrchestrator
 from app.brokers.factory import get_broker_adapter
 from app.core.config import TradingMode, get_settings
 from app.core.logging import get_logger
-from app.core.time_utils import utc_now
+from app.core.time_utils import IST, to_utc, utc_now
 from app.database.session import get_session_factory
-from app.models.market import Instrument
+from app.models.ai import AIAnalysis
+from app.models.market import Instrument, InstrumentExpiry
 from app.models.user import User
 from app.notifications.service import NotificationEvent, NotificationService, NotificationType
 from app.paper_trading.auto_trader import DEFAULT_AUTO_WATCHLIST, get_auto_trade_config, maybe_auto_trade_for_user
 from app.risk.kill_switch import get_or_create_risk_profile
 from app.strategies.engine import StrategyEngine
+from app.strategies.gamma_blast import rank_symbols_by_expiry_dte
 
 logger = get_logger(__name__)
 
@@ -146,64 +150,93 @@ async def notify_from_strategy_candidates(
     if require_feasible and not feasible_ready:
         return emitted
     top = feasible_ready[0] if feasible_ready else ready[0]
-    strat = str(top.get("strategy_code") or "SETUP")
-    strat_name = str(top.get("strategy_name") or strat.replace("_", " ").title())
-    score = float(top.get("quality_score") or 0.0)
-    cap_ok = bool(top.get("capital_feasible"))
-    cap_tag = "" if cap_ok else " · Exceeds Risk/Exposure Cap"
-    legs = list(top.get("legs") or [])
-    legs_summary = ", ".join(
-        f"{leg.get('side')} {leg.get('trading_symbol')}" for leg in legs[:2] if leg.get("trading_symbol")
-    )
-    if len(legs) > 2:
-        legs_summary += f" (+{len(legs) - 2} legs)"
+    pool = feasible_ready if require_feasible else ready
+    gb_cand = next((c for c in pool if str(c.get("strategy_code") or "") == "EXPIRY_GAMMA_BLAST"), None)
+
+    to_emit: list[tuple[NotificationType, dict[str, Any]]] = []
+    if gb_cand is not None:
+        to_emit.append((NotificationType.GAMMA_BLAST_ALERT, gb_cand))
+    if top is not None and top is not gb_cand:
+        to_emit.append((NotificationType.NEW_OPPORTUNITY, top))
+
     regime_label = (regime or "WAIT").replace("_", " ")
-    msg = (
-        f"{top.get('direction')} · {regime_label}"
-        f"{f' · {legs_summary}' if legs_summary else ''} · "
-        f"Entry ₹{top.get('proposed_entry_price')} · SL ₹{top.get('stop_loss_price')} · "
-        f"Target ₹{top.get('target_price')} · R:R {top.get('reward_to_risk')} · Score {score:.1f}/100{cap_tag}"
-    )
-    for uid in user_ids:
-        ev = await notifier.emit(
-            db,
-            user_id=uid,
-            event_type=NotificationType.NEW_OPPORTUNITY,
-            severity="INFO",
-            title=f"Strategy Setup: {underlying.upper()} ({strat_name})",
-            message=msg,
-            dedup_key=f"strat-opp-{underlying.upper()}-{strat}-{dedup_bucket}",
-            payload={
-                "instrument": underlying.upper(),
-                "strategy_code": strat,
-                "strategy_name": strat_name,
-                "direction": top.get("direction"),
-                "regime": regime,
-                "market_regime": regime,
-                "spot_price": spot_price,
-                "score": score,
-                "holding_mode": top.get("holding_mode"),
-                "trading_style": top.get("trading_style"),
-                "proposed_entry_price": top.get("proposed_entry_price"),
-                "stop_loss_price": top.get("stop_loss_price"),
-                "target_price": top.get("target_price"),
-                "reward_to_risk": top.get("reward_to_risk"),
-                "suggested_lots": top.get("suggested_lots"),
-                "max_loss_per_lot_inr": top.get("max_loss_per_lot_inr"),
-                "max_profit_per_lot_inr": top.get("max_profit_per_lot_inr"),
-                "estimated_margin_per_lot_inr": top.get("estimated_margin_per_lot_inr"),
-                "prob_of_profit_pct": top.get("prob_of_profit_pct"),
-                "breakevens": top.get("breakevens") or [],
-                "legs": legs,
-                "capital_feasible": cap_ok,
-                "sizing_note": top.get("sizing_note"),
-                "candidate_id": top.get("candidate_id"),
-                "signal_id": top.get("signal_id"),
-                "source": "strategy_engine",
-            },
+    for ev_type, cand in to_emit:
+        strat = str(cand.get("strategy_code") or "SETUP")
+        strat_name = str(cand.get("strategy_name") or strat.replace("_", " ").title())
+        score = float(cand.get("quality_score") or 0.0)
+        cap_ok = bool(cand.get("capital_feasible"))
+        cap_tag = "" if cap_ok else " · Exceeds Risk/Exposure Cap"
+        legs = list(cand.get("legs") or [])
+        legs_summary = ", ".join(
+            f"{leg.get('side')} {leg.get('trading_symbol')}" for leg in legs[:2] if leg.get("trading_symbol")
         )
-        if ev is not None:
-            emitted.append(ev)
+        if len(legs) > 2:
+            legs_summary += f" (+{len(legs) - 2} legs)"
+        sb = cand.get("score_breakdown") or {}
+        gb_data = sb.get("gamma_blast") if isinstance(sb, dict) else None
+        acc_str = ""
+        if ev_type == NotificationType.GAMMA_BLAST_ALERT and isinstance(gb_data, dict):
+            accs = gb_data.get("accelerators_met") or []
+            if accs:
+                acc_str = f" · {'+'.join(accs)}"
+        msg = (
+            f"{cand.get('direction')} · {regime_label}"
+            f"{acc_str}"
+            f"{f' · {legs_summary}' if legs_summary else ''} · "
+            f"Entry ₹{cand.get('proposed_entry_price')} · SL ₹{cand.get('stop_loss_price')} · "
+            f"Target ₹{cand.get('target_price')} · R:R {cand.get('reward_to_risk')} · Score {score:.1f}/100{cap_tag}"
+        )
+        title = (
+            f"Gamma Blast Alert: {underlying.upper()} ({cand.get('direction')})"
+            if ev_type == NotificationType.GAMMA_BLAST_ALERT
+            else f"Strategy Setup: {underlying.upper()} ({strat_name})"
+        )
+        dedup_prefix = "gamma-blast" if ev_type == NotificationType.GAMMA_BLAST_ALERT else "strat-opp"
+        for uid in user_ids:
+            ev = await notifier.emit(
+                db,
+                user_id=uid,
+                event_type=ev_type,
+                severity="WARNING" if ev_type == NotificationType.GAMMA_BLAST_ALERT else "INFO",
+                title=title,
+                message=msg,
+                dedup_key=f"{dedup_prefix}-{underlying.upper()}-{strat}-{dedup_bucket}",
+                payload={
+                    "instrument": underlying.upper(),
+                    "strategy_code": strat,
+                    "strategy_name": strat_name,
+                    "direction": cand.get("direction"),
+                    "regime": regime,
+                    "market_regime": regime,
+                    "spot_price": spot_price,
+                    "score": score,
+                    "holding_mode": cand.get("holding_mode"),
+                    "trading_style": cand.get("trading_style"),
+                    "proposed_entry_price": cand.get("proposed_entry_price"),
+                    "stop_loss_price": cand.get("stop_loss_price"),
+                    "target_price": cand.get("target_price"),
+                    "reward_to_risk": cand.get("reward_to_risk"),
+                    "suggested_lots": cand.get("suggested_lots"),
+                    "max_loss_per_lot_inr": cand.get("max_loss_per_lot_inr"),
+                    "max_profit_per_lot_inr": cand.get("max_profit_per_lot_inr"),
+                    "estimated_margin_per_lot_inr": cand.get("estimated_margin_per_lot_inr"),
+                    "prob_of_profit_pct": cand.get("prob_of_profit_pct"),
+                    "breakevens": cand.get("breakevens") or [],
+                    "legs": legs,
+                    "gamma_blast": gb_data,
+                    "capital_feasible": cap_ok,
+                    "sizing_note": cand.get("sizing_note"),
+                    "candidate_id": cand.get("candidate_id"),
+                    "signal_id": cand.get("signal_id"),
+                    "source": (
+                        "gamma_blast_radar"
+                        if ev_type == NotificationType.GAMMA_BLAST_ALERT
+                        else "strategy_engine"
+                    ),
+                },
+            )
+            if ev is not None:
+                emitted.append(ev)
     return emitted
 
 
@@ -236,11 +269,14 @@ async def _execute_scan_with_session(
         )
 
     effective_targets = list(targets) if targets else None
-    if effective_targets is None and user_ids:
+    user_cfg: dict[str, Any] = {}
+    if user_ids:
         user_cfg = await get_auto_trade_config(db, user_ids[0])
+    if effective_targets is None and user_ids:
         effective_targets = list(user_cfg.get("scan_watchlist") or DEFAULT_SCAN_WATCHLIST)
     if not effective_targets:
         effective_targets = list(DEFAULT_SCAN_WATCHLIST)
+    ai_min_conf = max(60.0, float(user_cfg.get("min_confidence") or 60.0))
 
     active_underlyings = set(
         (
@@ -254,6 +290,23 @@ async def _execute_scan_with_session(
     )
     if active_underlyings:
         effective_targets = [s for s in effective_targets if s in active_underlyings]
+
+    # Fast-lane priority: scan 0-2 DTE symbols ahead of far-dated expiries
+    today_ist = now.astimezone(IST).date()
+    exp_rows = (
+        await db.execute(
+            select(InstrumentExpiry.underlying_name, func.min(InstrumentExpiry.expiry_date))
+            .where(
+                InstrumentExpiry.underlying_name.in_(effective_targets),
+                InstrumentExpiry.instrument_type.in_(["OPTIDX", "OPTSTK"]),
+                InstrumentExpiry.is_active.is_(True),
+                InstrumentExpiry.expiry_date >= today_ist,
+            )
+            .group_by(InstrumentExpiry.underlying_name)
+        )
+    ).all()
+    min_exp_map = {str(sym).upper(): exp_dt for sym, exp_dt in exp_rows if exp_dt is not None}
+    effective_targets = rank_symbols_by_expiry_dte(effective_targets, min_exp_map, today_ist=today_ist)
 
     profile = await get_or_create_risk_profile(db, user_ids[0]) if user_ids else None
     eff_cap = profile.capital_inr if profile is not None else None
@@ -270,6 +323,7 @@ async def _execute_scan_with_session(
                 timeframe=timeframe,
                 capital_inr=eff_cap,
                 risk_pct=eff_risk_pct,
+                use_fast_cost_estimate=True,
             )
             cands = list(strat_out.get("candidates") or [])
             candidates_by_sym[sym.upper()] = cands
@@ -293,45 +347,118 @@ async def _execute_scan_with_session(
             await db.rollback()
             logger.warning("strategy_scan_symbol_failed", symbol=sym, error=str(exc))
 
-    qualifying_ai_targets: list[str] = [
-        sym
-        for sym in effective_targets
-        if any(
-            c.get("status") == "CANDIDATE"
-            and not c.get("veto_reasons")
-            and bool(c.get("capital_feasible", True))
-            and float(c.get("quality_score") or 0.0) >= 60.0
+    fresh_ai_syms: set[str] = set()
+    if not force:
+        fresh_cutoff = to_utc(now) - timedelta(minutes=12)
+        fresh_ai_syms = {
+            str(s).upper()
+            for s in (
+                await db.scalars(
+                    select(AIAnalysis.instrument)
+                    .where(
+                        AIAnalysis.instrument.in_(effective_targets),
+                        AIAnalysis.created_at >= fresh_cutoff,
+                    )
+                    .order_by(desc(AIAnalysis.created_at))
+                )
+            ).all()
+            if s
+        }
+
+    scored_ai_targets: list[tuple[float, int, str]] = []
+    for sym in effective_targets:
+        tradable_cands = [
+            c
             for c in (candidates_by_sym.get(sym.upper()) or [])
-        )
-    ]
-    ai_targets = qualifying_ai_targets if qualifying_ai_targets else (effective_targets[:3] if force else [])
-    for sym in ai_targets:
-        try:
-            res = await orch.analyze_instrument(
-                db,
-                underlying=sym,
-                timeframe=timeframe,
-                force=force,
-                capital_inr=eff_cap,
-                risk_pct=eff_risk_pct,
-                precomputed_strategy_out=strategy_out_by_sym.get(sym.upper()),
+            if (
+                c.get("status") == "CANDIDATE"
+                and c.get("asset_class") != "FUTURES"
+                and bool(c.get("legs"))
+                and not c.get("veto_reasons")
+                and bool(c.get("capital_feasible", True))
+                and (c.get("expected_value_inr") is None or float(c["expected_value_inr"]) > 0.0)
+                and float(c.get("quality_score") or 0.0) > ai_min_conf
             )
-            results.append(res)
-            opp_strat = str((res.get("opportunity") or {}).get("strategy_code") or "")
-            opp_decision = str((res.get("analysis") or {}).get("decision") or "")
-            if opp_decision == "CANDIDATE" and (sym.upper(), opp_strat) in notified_pairs:
-                continue
+        ]
+        if not tradable_cands:
+            continue
+        is_idx = 1 if sym.upper() in {"NIFTY", "BANKNIFTY", "FINNIFTY"} else 0
+        has_gamma = 1 if any(c.get("strategy_code") == "EXPIRY_GAMMA_BLAST" for c in tradable_cands) else 0
+        best_score = max(float(c.get("quality_score") or 0.0) for c in tradable_cands)
+        freshness_bonus = -8.0 if (sym.upper() in fresh_ai_syms and not has_gamma) else 0.0
+        rank_score = best_score + (15.0 * has_gamma) + (4.0 * is_idx) + freshness_bonus
+        scored_ai_targets.append((rank_score, is_idx, sym))
+
+    scored_ai_targets.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    qualifying_ai_targets = [sym for _, _, sym in scored_ai_targets]
+    if len(effective_targets) > 12:
+        max_ai_targets = 15 if force else 10
+        qualifying_ai_targets = qualifying_ai_targets[:max_ai_targets]
+    if force and len(qualifying_ai_targets) < min(3, len(effective_targets)):
+        for sym in effective_targets:
+            if sym not in qualifying_ai_targets:
+                qualifying_ai_targets.append(sym)
+            if len(qualifying_ai_targets) >= min(3, len(effective_targets)):
+                break
+    ai_targets = qualifying_ai_targets
+
+    async def _run_ai_symbol_single(
+        session: AsyncSession,
+        sym: str,
+    ) -> tuple[dict[str, Any] | None, int]:
+        res = await orch.analyze_instrument(
+            session,
+            underlying=sym,
+            timeframe=timeframe,
+            force=force,
+            capital_inr=eff_cap,
+            risk_pct=eff_risk_pct,
+            precomputed_strategy_out=strategy_out_by_sym.get(sym.upper()),
+        )
+        opp_strat = str((res.get("opportunity") or {}).get("strategy_code") or "")
+        opp_decision = str((res.get("analysis") or {}).get("decision") or "")
+        new_evs = 0
+        if not (opp_decision == "CANDIDATE" and (sym.upper(), opp_strat) in notified_pairs):
             evs_ai = await notify_from_analysis(
-                db,
+                session,
                 result=res,
                 user_ids=user_ids,
                 dedup_bucket=bucket,
             )
-            emitted_count += len(evs_ai)
-            await db.commit()
-        except Exception as exc:
-            await db.rollback()
-            logger.warning("ai_scan_symbol_failed", symbol=sym, error=str(exc))
+            new_evs = len(evs_ai)
+        await session.commit()
+        return res, new_evs
+
+    if len(ai_targets) > 1 and get_settings().environment != "test":
+        await orch.ensure_agent_metadata(db)
+        sem = asyncio.Semaphore(3)
+        session_factory = get_session_factory()
+
+        async def _run_concurrent(sym: str) -> tuple[dict[str, Any] | None, int]:
+            async with sem:
+                async with session_factory() as task_db:
+                    try:
+                        return await _run_ai_symbol_single(task_db, sym)
+                    except Exception as exc:
+                        await task_db.rollback()
+                        logger.warning("ai_scan_symbol_failed", symbol=sym, error=str(exc))
+                        return None, 0
+
+        gather_out = await asyncio.gather(*(_run_concurrent(sym) for sym in ai_targets))
+        for res_item, ev_cnt in gather_out:
+            if res_item is not None:
+                results.append(res_item)
+                emitted_count += ev_cnt
+    else:
+        for sym in ai_targets:
+            try:
+                res_item, ev_cnt = await _run_ai_symbol_single(db, sym)
+                if res_item is not None:
+                    results.append(res_item)
+                    emitted_count += ev_cnt
+            except Exception as exc:
+                await db.rollback()
+                logger.warning("ai_scan_symbol_failed", symbol=sym, error=str(exc))
 
     auto_trade_results: list[dict[str, Any]] = []
     auto_traded_count = 0

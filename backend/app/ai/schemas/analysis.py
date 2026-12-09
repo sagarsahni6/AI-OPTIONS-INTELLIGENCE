@@ -41,6 +41,13 @@ class ValidationVerdict(StrEnum):
     INSUFFICIENT_DATA = "INSUFFICIENT_DATA"
 
 
+class GuardianAction(StrEnum):
+    HOLD = "HOLD"
+    TIGHTEN_TRAIL = "TIGHTEN_TRAIL"
+    PARTIAL_SCALE_OUT = "PARTIAL_SCALE_OUT"
+    EXIT_INVALIDATED = "EXIT_INVALIDATED"
+
+
 _INJECTION_PATTERNS = re.compile(
     r"(ignore previous instructions|system\s*:|exec\(|eval\(|subprocess|os\.system|DROP\s+TABLE|<script|override risk)",
     re.IGNORECASE,
@@ -111,6 +118,7 @@ class AgentOutputEnvelope(BaseModel):
     warnings: list[str] = Field(default_factory=list, max_length=10)
     invalidating_conditions: list[str] = Field(default_factory=list, max_length=10)
     validation_verdict: ValidationVerdict | None = None
+    guardian_action: GuardianAction | None = None
     recommended_strategy_code: str | None = Field(default=None, max_length=64)
     vetoed_strategy_codes: list[str] = Field(default_factory=list, max_length=10)
 

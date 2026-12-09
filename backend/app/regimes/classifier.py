@@ -131,6 +131,8 @@ def classify_market_regime(
         evidence.append(f"ADX(14) indicates weak/rangebound momentum ({adx})")
 
     # Multi-timeframe confluence check (e.g., 15m and 60m higher timeframe alignment)
+    htf_bull_conflicts = 0
+    htf_bear_conflicts = 0
     for htf_ind, htf_bonus in ((higher_tf_indicators, 15), (secondary_htf_indicators, 10)):
         if (
             htf_ind is not None
@@ -147,6 +149,7 @@ def classify_market_regime(
                     evidence.append(f"MTF confluence aligned BULLISH ({htf_ind.timeframe})")
                 elif bearish_score > bullish_score:
                     bearish_score = max(0, bearish_score - htf_bonus)
+                    htf_bear_conflicts += 1
                     invalidations.append(f"Counter-trend vs bullish {htf_ind.timeframe} structure")
             elif htf_bear:
                 if bearish_score > bullish_score:
@@ -154,6 +157,7 @@ def classify_market_regime(
                     evidence.append(f"MTF confluence aligned BEARISH ({htf_ind.timeframe})")
                 elif bullish_score > bearish_score:
                     bullish_score = max(0, bullish_score - htf_bonus)
+                    htf_bull_conflicts += 1
                     invalidations.append(f"Counter-trend vs bearish {htf_ind.timeframe} structure")
 
     if atm_iv_pct is not None and hv_20_pct is not None:
@@ -163,20 +167,36 @@ def classify_market_regime(
     if dte_days == 0:
         invalidations.append("0-DTE expiry session: heightened gamma & pinning risk")
 
+    vwap_whips = getattr(indicators, "vwap_cross_count_12", 0) or 0
+    chop_idx = getattr(indicators, "choppiness_index", None)
+    is_vwap_whip = vwap_whips >= 3 and adx < Decimal("24")
+    is_high_chop = chop_idx is not None and chop_idx >= Decimal("61.8") and adx < Decimal("22")
+    if is_vwap_whip:
+        evidence.append(f"VWAP whipsaw detected ({vwap_whips} crosses in 12 bars)")
+    if is_high_chop and chop_idx is not None:
+        evidence.append(f"Choppiness Index elevated ({chop_idx} >= 61.8)")
+
     net_strength = Decimal(str(max(bullish_score, bearish_score)))
 
     di_bull_ok = plus_di is None or minus_di is None or plus_di >= minus_di
     di_bear_ok = plus_di is None or minus_di is None or minus_di >= plus_di
+    mtf_bull_ok = htf_bull_conflicts < 2 or (adx >= Decimal("26") and indicators.adx_rising is True)
+    mtf_bear_ok = htf_bear_conflicts < 2 or (adx >= Decimal("26") and indicators.adx_rising is True)
 
     if vol_regime == "HIGH" and adx < Decimal("20"):
         regime = "HIGH_VOLATILITY"
         bias = "NEUTRAL"
         invalidations.append("ATR% drops below 0.70% or clear trend emerges")
+    elif is_vwap_whip or is_high_chop:
+        regime = "SIDEWAYS_RANGE"
+        bias = "NEUTRAL"
+        invalidations.append("Break cleanly away from VWAP with ADX >= 24 and directional OI support")
     elif (
         bullish_score >= 60
         and bullish_score > bearish_score + 15
         and (adx >= Decimal("18") or bullish_score >= 75)
         and di_bull_ok
+        and mtf_bull_ok
     ):
         regime = "BULLISH_TREND"
         bias = "BULLISH"
@@ -186,6 +206,7 @@ def classify_market_regime(
         and bearish_score > bullish_score + 15
         and (adx >= Decimal("18") or bearish_score >= 75)
         and di_bear_ok
+        and mtf_bear_ok
     ):
         regime = "BEARISH_TREND"
         bias = "BEARISH"

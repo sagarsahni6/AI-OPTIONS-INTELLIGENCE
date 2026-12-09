@@ -38,10 +38,16 @@ def is_nse_market_open(
     holidays: set[date] | None = None,
 ) -> bool:
     """Determine if NSE F&O normal trading session is currently open."""
+    if holidays is None:
+        from app.core.market_session import get_holiday_map
+
+        holiday_dates = set(get_holiday_map().keys())
+    else:
+        holiday_dates = holidays
     now_ist = to_ist(dt or utc_now())
     if now_ist.weekday() >= 5:
         return False
-    if holidays and now_ist.date() in holidays:
+    if now_ist.date() in holiday_dates:
         return False
     current_t = now_ist.time()
-    return NSE_MARKET_OPEN <= current_t <= NSE_MARKET_CLOSE
+    return NSE_MARKET_OPEN <= current_t < NSE_MARKET_CLOSE

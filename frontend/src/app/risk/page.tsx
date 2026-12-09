@@ -55,9 +55,10 @@ export default function RiskPage() {
   const [confirmEdit, setConfirmEdit] = useState(false);
   const [fiiList, setFiiList] = useState<FiiDiiSnapshotItem[]>([]);
   const [marketEvents, setMarketEvents] = useState<MarketEventsResponse | null>(null);
-  const [fiiCash, setFiiCash] = useState("1250.00");
-  const [diiCash, setDiiCash] = useState("850.00");
-  const [fiiFut, setFiiFut] = useState("400.00");
+  const [fiiCash, setFiiCash] = useState("0.00");
+  const [diiCash, setDiiCash] = useState("0.00");
+  const [fiiFut, setFiiFut] = useState("0.00");
+  const [fiiSyncing, setFiiSyncing] = useState(false);
   const [eventTitle, setEventTitle] = useState("");
   const [eventCategory, setEventCategory] = useState("MACRO");
   const [eventImpact, setEventImpact] = useState<"HIGH" | "MEDIUM" | "LOW">("HIGH");
@@ -82,8 +83,39 @@ export default function RiskPage() {
       setEvents(e);
       setFiiList(fii);
       setMarketEvents(evs);
+      if (fii.length > 0) {
+        setFiiCash(fii[0].fii_net_cash_inr);
+        setDiiCash(fii[0].dii_net_cash_inr);
+        setFiiFut(fii[0].fii_index_fut_net_inr);
+      }
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "Failed to load risk status");
+    }
+  }
+
+  async function syncFiiDiiFromNse() {
+    setFiiSyncing(true);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        synced: boolean;
+        updated?: boolean;
+        trade_date?: string;
+        net_bias?: string;
+        reason?: string;
+      }>("/intel/fii-dii/sync-nse?force=true", { method: "POST" });
+      await refreshAll();
+      if (res.synced) {
+        setNotice(
+          `Synced live NSE FII/DII data for ${res.trade_date ?? "latest session"} (${res.net_bias ?? "NEUTRAL"}).`
+        );
+      } else {
+        setNotice(res.reason ?? "NSE feed unavailable; manual override remains available.");
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Failed to auto-sync FII/DII from NSE");
+    } finally {
+      setFiiSyncing(false);
     }
   }
 
@@ -446,9 +478,38 @@ export default function RiskPage() {
           </div>
 
           <div className="terminal-card p-4 space-y-3 text-xs">
-            <h2 className="text-sm font-semibold text-terminal-text">
-              Manual FII / DII Institutional Flow (Cr INR)
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-terminal-text">
+                  FII / DII Institutional Flow (Cr INR)
+                </h2>
+                {fiiList[0] && (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold border ${
+                      fiiList[0].source === "NSE_AUTO" || (fiiList[0].notes ?? "").startsWith("NSE Auto-Sync")
+                        ? "border-sky-200 bg-sky-50 text-sky-700"
+                        : "border-slate-200 bg-slate-50 text-slate-600"
+                    }`}
+                  >
+                    {fiiList[0].source === "NSE_AUTO" || (fiiList[0].notes ?? "").startsWith("NSE Auto-Sync")
+                      ? "NSE AUTO-SYNC"
+                      : "MANUAL"}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={syncFiiDiiFromNse}
+                disabled={fiiSyncing}
+                className="px-2.5 py-1 rounded border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-800 text-[11px] font-semibold disabled:opacity-60"
+              >
+                {fiiSyncing ? "Syncing NSE..." : "Sync Live from NSE"}
+              </button>
+            </div>
+            <p className="text-[11px] text-terminal-muted">
+              Auto-syncs official NSE Cash FII/DII &amp; Index Futures OI on startup and hourly (EOD published
+              ~18:30 IST). Use the inputs below only for a manual override.
+            </p>
             <form onSubmit={saveFiiDii} className="grid grid-cols-3 gap-2 font-mono">
               <label className="space-y-1">
                 <span className="text-terminal-muted block">FII Cash</span>
@@ -484,29 +545,32 @@ export default function RiskPage() {
                 type="submit"
                 className="col-span-3 px-3 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white font-sans font-semibold"
               >
-                Save Today&apos;s FII/DII Flow
+                Save Manual Override
               </button>
             </form>
             <div className="space-y-1.5 font-mono">
               {fiiList.slice(0, 4).map((f) => (
                 <div
                   key={f.id}
-                  className="rounded-md border border-terminal-border bg-terminal-bg px-2.5 py-1.5 flex items-center justify-between"
+                  className="rounded-md border border-terminal-border bg-terminal-bg px-2.5 py-1.5 space-y-0.5"
                 >
-                  <span className="text-terminal-secondary">
-                    {f.trade_date} · FII ₹{f.fii_net_cash_inr} · DII ₹{f.dii_net_cash_inr}
-                  </span>
-                  <span
-                    className={`font-semibold ${
-                      f.net_bias === "BULLISH"
-                        ? "text-emerald-700"
-                        : f.net_bias === "BEARISH"
-                          ? "text-rose-700"
-                          : "text-terminal-muted"
-                    }`}
-                  >
-                    {f.net_bias}
-                  </span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-terminal-secondary">
+                      {f.trade_date} · FII ₹{f.fii_net_cash_inr} · DII ₹{f.dii_net_cash_inr}
+                    </span>
+                    <span
+                      className={`font-semibold ${
+                        f.net_bias === "BULLISH"
+                          ? "text-emerald-700"
+                          : f.net_bias === "BEARISH"
+                            ? "text-rose-700"
+                            : "text-terminal-muted"
+                      }`}
+                    >
+                      {f.net_bias}
+                    </span>
+                  </div>
+                  {f.notes && <div className="text-[10px] font-sans text-terminal-muted truncate">{f.notes}</div>}
                 </div>
               ))}
             </div>

@@ -33,16 +33,59 @@ async def compute_learning_scoreboard(
     by_strat: dict[str, dict[str, Any]] = {}
     by_pair: dict[tuple[str, str], dict[str, Any]] = {}
 
+    # Aggregate multi-leg basket journal rows into single logical trades
+    grouped_trades: dict[str, list[TradeJournal]] = {}
     for j in journals:
-        code = (j.strategy_code or "UNKNOWN").upper()
-        reg = (j.market_regime or "UNKNOWN").upper()
-        pnl = float(j.net_pnl_inr)
+        snap = j.decision_snapshot or {}
+        b_key = str(snap.get("basket_id") or "").strip()
+        if b_key:
+            group_id = f"basket:{b_key}"
+        elif j.entry_ts is not None and any(
+            tag in (j.strategy_code or "").upper()
+            for tag in ("SPREAD", "CONDOR", "BUTTERFLY", "STRANGLE", "STRADDLE", "IRON_FLY", "DECAY")
+        ):
+            # Legacy multi-leg rows without basket_id share (user, underlying, strategy, 5s entry bucket)
+            bucket_ts = int(j.entry_ts.timestamp() // 5)
+            group_id = f"legacy:{j.user_id}:{j.underlying_name}:{(j.strategy_code or '').upper()}:{bucket_ts}"
+        else:
+            group_id = f"single:{j.id}"
+        grouped_trades.setdefault(group_id, []).append(j)
+
+    logical_trades: list[dict[str, Any]] = []
+    for _gid, legs in grouped_trades.items():
+        head = legs[0]
+        code = (head.strategy_code or "UNKNOWN").upper()
+        reg = (head.market_regime or "UNKNOWN").upper()
+        pnl = sum(float(row.net_pnl_inr) for row in legs)
+        entry_candidates = [row.entry_ts for row in legs if row.entry_ts is not None]
+        exit_candidates = [row.exit_ts for row in legs if row.exit_ts is not None]
+        entry_ts = min(entry_candidates) if entry_candidates else None
+        exit_ts = max(exit_candidates) if exit_candidates else None
         hold_m = (
-            max(0.0, (j.exit_ts - j.entry_ts).total_seconds() / 60.0)
-            if (j.exit_ts is not None and j.entry_ts is not None)
+            max(0.0, (exit_ts - entry_ts).total_seconds() / 60.0)
+            if (exit_ts is not None and entry_ts is not None)
             else 0.0
         )
-        is_win = j.outcome_status == "WIN" or pnl > 0
+        is_win = pnl > 0 or (pnl == 0 and head.outcome_status == "WIN")
+        logical_trades.append(
+            {
+                "underlying": head.underlying_name.upper(),
+                "strategy_code": code,
+                "market_regime": reg,
+                "net_pnl": pnl,
+                "hold_m": hold_m,
+                "is_win": is_win,
+                "entry_ts": entry_ts,
+                "legs": legs,
+            }
+        )
+
+    for tr in logical_trades:
+        code = tr["strategy_code"]
+        reg = tr["market_regime"]
+        pnl = tr["net_pnl"]
+        hold_m = tr["hold_m"]
+        is_win = tr["is_win"]
 
         for key, store in ((code, by_strat), ((code, reg), by_pair)):
             bucket = store.setdefault(
@@ -128,7 +171,7 @@ async def compute_learning_scoreboard(
             quarantined_pairs.append(row_obj)
     pair_rows.sort(key=lambda r: (r["trades"], float(r["net_pnl_inr"])), reverse=True)
 
-    # Evaluate agent directional alignment causally (post-analysis entries only, excluding degraded placeholders)
+    # Evaluate agent directional alignment + veto precision causally across logical trades
     analyses = list(
         (await db.scalars(select(AIAnalysis).where(AIAnalysis.created_at >= cutoff).limit(200))).all()
     )
@@ -147,26 +190,31 @@ async def compute_learning_scoreboard(
         if run_ids
         else []
     )
-    journal_by_sym_day: dict[str, list[TradeJournal]] = {}
-    for j in journals:
-        journal_by_sym_day.setdefault(j.underlying_name.upper(), []).append(j)
+    trades_by_sym: dict[str, list[dict[str, Any]]] = {}
+    for tr in logical_trades:
+        trades_by_sym.setdefault(tr["underlying"], []).append(tr)
 
-    def _infer_journal_direction(j: TradeJournal) -> str | None:
-        snap = j.decision_snapshot or {}
+    def _infer_trade_direction(tr: dict[str, Any]) -> str:
+        legs: list[TradeJournal] = tr["legs"]
+        head = legs[0]
+        snap = head.decision_snapshot or {}
         d_snap = str(snap.get("direction") or "").upper()
-        if d_snap in {"BULLISH", "BEARISH"}:
+        if d_snap in {"BULLISH", "BEARISH", "NEUTRAL"}:
             return d_snap
-        sym_u = j.trading_symbol.upper()
-        code_u = (j.strategy_code or "").upper()
-        if "BULL" in code_u or "CALL" in code_u:
+        code_u = tr["strategy_code"]
+        if any(tag in code_u for tag in ("CONDOR", "BUTTERFLY", "STRANGLE", "STRADDLE", "IRON_FLY", "DECAY")):
+            return "NEUTRAL"
+        if "BULL" in code_u or "LONG_CALL" in code_u:
             return "BULLISH"
-        if "BEAR" in code_u or "PUT" in code_u:
+        if "BEAR" in code_u or "LONG_PUT" in code_u:
             return "BEARISH"
+        sym_u = head.trading_symbol.upper()
+        side_u = str(snap.get("side") or "BUY").upper()
         if sym_u.endswith("CE"):
-            return "BULLISH"
+            return "BULLISH" if side_u == "BUY" else "BEARISH"
         if sym_u.endswith("PE"):
-            return "BEARISH"
-        return None
+            return "BEARISH" if side_u == "BUY" else "BULLISH"
+        return "NEUTRAL"
 
     analysis_by_run = {a.run_id: a for a in analyses}
     agent_stats: dict[str, dict[str, int]] = {}
@@ -178,36 +226,46 @@ async def compute_learning_scoreboard(
             continue
         payload = ao.output_payload or {}
         bias = str(payload.get("bias") or "NEUTRAL").upper()
-        if bias not in {"BULLISH", "BEARISH"}:
-            continue
-        matched_j = next(
+        matched_tr = next(
             (
-                j
-                for j in journal_by_sym_day.get(an.instrument.upper(), [])
-                if j.entry_ts is not None
-                and 0.0 <= (j.entry_ts - an.created_at).total_seconds() <= 3600.0
+                tr
+                for tr in trades_by_sym.get(an.instrument.upper(), [])
+                if tr["entry_ts"] is not None
+                and 0.0 <= (tr["entry_ts"] - an.created_at).total_seconds() <= 3600.0
             ),
             None,
         )
-        if matched_j is None:
+        if matched_tr is None:
             continue
-        trade_dir = _infer_journal_direction(matched_j)
-        if trade_dir not in {"BULLISH", "BEARISH"}:
-            continue
-        pnl_val = float(matched_j.net_pnl_inr)
+        trade_dir = _infer_trade_direction(matched_tr)
+        pnl_val = float(matched_tr["net_pnl"])
         if pnl_val == 0.0:
             continue
-        is_hit = (bias == trade_dir and pnl_val > 0.0) or (bias != trade_dir and pnl_val < 0.0)
-        bucket = agent_stats.setdefault(ao.agent_key, {"calls": 0, "hits": 0})
-        bucket["calls"] += 1
-        if is_hit:
-            bucket["hits"] += 1
+
+        bucket = agent_stats.setdefault(ao.agent_key, {"calls": 0, "hits": 0, "vetoes": 0, "veto_saves": 0})
+        vetoed_codes = {str(c).upper() for c in (payload.get("vetoed_strategy_codes") or []) if c}
+        verdict = str(payload.get("validation_verdict") or "").upper()
+        if matched_tr["strategy_code"] in vetoed_codes or verdict == "REJECT":
+            bucket["vetoes"] += 1
+            if pnl_val < 0.0:
+                bucket["veto_saves"] += 1
+
+        if bias in {"BULLISH", "BEARISH"} and trade_dir in {"BULLISH", "BEARISH"}:
+            is_hit = (bias == trade_dir and pnl_val > 0.0) or (bias != trade_dir and pnl_val < 0.0)
+            bucket["calls"] += 1
+            if is_hit:
+                bucket["hits"] += 1
+        elif bias == "NEUTRAL" and trade_dir == "NEUTRAL":
+            bucket["calls"] += 1
+            if pnl_val > 0.0:
+                bucket["hits"] += 1
 
     agent_rows: list[dict[str, Any]] = []
     adaptive_agent_weights: dict[str, float] = {}
     for agent_key, st in sorted(agent_stats.items()):
         calls = st["calls"]
         hit_rate = round((st["hits"] / calls) * 100.0, 1) if calls > 0 else 50.0
+        veto_prec = round((st["veto_saves"] / st["vetoes"]) * 100.0, 1) if st["vetoes"] > 0 else None
         mult = 1.0
         if calls >= 15:
             mult = round(max(0.60, min(1.40, 1.0 + ((hit_rate - 50.0) / 100.0))), 2)
@@ -218,14 +276,17 @@ async def compute_learning_scoreboard(
                 "directional_calls": calls,
                 "winning_calls": st["hits"],
                 "hit_rate_pct": hit_rate,
+                "vetoes_issued": st["vetoes"],
+                "veto_saves": st["veto_saves"],
+                "veto_precision_pct": veto_prec,
                 "adaptive_weight_multiplier": mult,
             }
         )
 
     return {
         "lookback_days": lookback_days,
-        "sample_trades": len(journals),
-        "adaptive_ready": len(journals) >= 8,
+        "sample_trades": len(logical_trades),
+        "adaptive_ready": len(logical_trades) >= 8,
         "strategies": strategy_rows,
         "by_strategy_regime": pair_rows[:25],
         "quarantined_pairs": quarantined_pairs,

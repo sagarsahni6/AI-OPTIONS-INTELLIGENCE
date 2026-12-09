@@ -3,8 +3,9 @@
 import React, { Suspense, useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Filter, Radar } from "lucide-react";
+import { Filter, Radar, Zap } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
+import { GammaBlastBadge } from "@/components/common/GammaBlastBadge";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { EmptyState, NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
 import { useTerminal } from "@/components/common/TerminalProvider";
@@ -458,7 +459,10 @@ function AIScannerContent() {
                       <tr key={it.underlying_name} className="hover:bg-terminal-surface/60">
                         <td className="px-3 py-2.5 font-bold text-terminal-text">
                           <div>{it.underlying_name}</div>
-                          <ProvenanceBadge label={it.provenance} />
+                          <div className="flex flex-wrap items-center gap-1 mt-0.5">
+                            <ProvenanceBadge label={it.provenance} />
+                            <GammaBlastBadge signal={it.gamma_blast} compact />
+                          </div>
                         </td>
                         <td className="px-3 py-2.5 text-terminal-secondary">
                           <div>₹{it.spot_price}</div>
@@ -787,7 +791,12 @@ function AIScannerContent() {
                               className="rounded-md border border-terminal-border bg-terminal-bg p-2.5 text-xs space-y-1"
                             >
                               <div className="flex justify-between gap-2 font-mono font-semibold text-sky-800">
-                                <span>{c.strategy_code}</span>
+                                <span className="inline-flex items-center gap-1">
+                                  {c.strategy_code === "EXPIRY_GAMMA_BLAST" && (
+                                    <Zap className="w-3.5 h-3.5 text-violet-700 shrink-0" aria-hidden="true" />
+                                  )}
+                                  {c.strategy_code}
+                                </span>
                                 <span>
                                   {c.trading_style} · TTL {c.ttl_seconds}s
                                 </span>

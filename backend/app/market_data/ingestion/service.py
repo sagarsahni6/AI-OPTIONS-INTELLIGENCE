@@ -369,6 +369,21 @@ class MarketDataService:
         is_live_broker = getattr(self.broker, "adapter_name", "mock") == "angel_one"
         cache_key = f"candles:{inst.exchange}:{inst.token}:{timeframe}"
 
+        def _serialize_candles(bars_list: list[BrokerCandle]) -> list[dict[str, Any]]:
+            return [
+                {
+                    "candle_ts_utc": c.candle_ts_utc.isoformat(),
+                    "open_price": str(c.open_price),
+                    "high_price": str(c.high_price),
+                    "low_price": str(c.low_price),
+                    "close_price": str(c.close_price),
+                    "volume": c.volume,
+                    "open_interest": c.open_interest,
+                    "provenance": c.provenance.value,
+                }
+                for c in bars_list
+            ]
+
         def _deserialize_candles(raw_list: Any) -> list[BrokerCandle] | None:
             if not isinstance(raw_list, list) or not raw_list:
                 return None
@@ -420,7 +435,7 @@ class MarketDataService:
                 ).all()
                 if len(db_rows) >= 5:
                     ordered_rows = list(reversed(db_rows))
-                    return inst, [
+                    fallback_bars = [
                         BrokerCandle(
                             candle_ts_utc=to_utc(r.candle_ts),
                             open_price=r.open_price,
@@ -433,31 +448,18 @@ class MarketDataService:
                         )
                         for r in ordered_rows
                     ]
+                    if is_live_broker:
+                        await shared_cache.set_json(cache_key, _serialize_candles(fallback_bars), 30)
+                    return inst, fallback_bars
                 raise
 
             cache_ttl_s = (
-                300
+                1800
                 if timeframe == "1D"
-                else (180 if timeframe == "60m" else (90 if timeframe in {"15m", "30m"} else 20))
+                else (600 if timeframe == "60m" else (300 if timeframe in {"15m", "30m"} else 45))
             )
             if is_live_broker and candles:
-                await shared_cache.set_json(
-                    cache_key,
-                    [
-                        {
-                            "candle_ts_utc": c.candle_ts_utc.isoformat(),
-                            "open_price": str(c.open_price),
-                            "high_price": str(c.high_price),
-                            "low_price": str(c.low_price),
-                            "close_price": str(c.close_price),
-                            "volume": c.volume,
-                            "open_interest": c.open_interest,
-                            "provenance": c.provenance.value,
-                        }
-                        for c in candles
-                    ],
-                    cache_ttl_s,
-                )
+                await shared_cache.set_json(cache_key, _serialize_candles(candles), cache_ttl_s)
 
             if candles:
                 async with _CANDLE_WRITE_LOCK:

@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.ai.agents.definitions import ModelProfile
+from app.ai.agents.definitions import CORE_LOCKED_AGENT_KEYS, ModelProfile
 from app.ai.learning import compute_learning_scoreboard
 from app.ai.models.router import upsert_model_profile_config
 from app.ai.nim.client import NvidiaNIMClient
@@ -22,18 +22,20 @@ from app.auth.dependencies import get_current_user, require_roles
 from app.brokers.factory import get_broker_adapter
 from app.core.config import TradingMode, UserRole, get_settings
 from app.core.exceptions import NotFoundError, SafetyViolationError
-from app.core.time_utils import utc_now
+from app.core.time_utils import to_utc, utc_now
 from app.database.session import get_db_session
 from app.execution.approval_service import ProposalApprovalService
-from app.models.ai import AIAgent, AIAgentOutput, AIAnalysis, AICostRecord, AIModelRegistry, AIModelRun
+from app.models.ai import AIAgent, AIAgentOutput, AIAnalysis, AICostRecord, AIModelRegistry, AIModelRun, AIPromptVersion
 from app.models.market import OptionChainSnapshot
+from app.models.paper import PaperAccount, PaperPosition
 from app.models.risk import RiskProfile
-from app.models.trading import TradeSignal
+from app.models.trading import Position, TradeSignal
 from app.models.user import AIModelConfig, User
 from app.notifications.scanner import notify_from_analysis
 from app.paper_trading.auto_trader import maybe_auto_trade_for_user
 from app.risk.kill_switch import get_or_create_risk_profile
 from app.strategies.engine import StrategyEngine, evaluate_budget_fit
+from app.websocket.hub import ws_hub
 
 router = APIRouter(prefix="/ai", tags=["AI"])
 
@@ -56,6 +58,14 @@ class ModelConfigUpdateRequest(BaseModel):
     temperature: str = Field(default="0.10")
     max_tokens: int = Field(default=1200, ge=128, le=8192)
     timeout_seconds: int = Field(default=30, ge=5, le=120)
+
+
+class AgentToggleRequest(BaseModel):
+    is_enabled: bool
+
+
+class GuardianCheckRequest(BaseModel):
+    underlying: str | None = Field(default=None, max_length=64)
 
 
 def _orchestrator() -> MultiAgentOrchestrator:
@@ -209,10 +219,11 @@ async def _serialize_analysis_scan_item(
         else ("REJECT" if row.decision == "REJECT" else "INSUFFICIENT_DATA")
     )
     for out in outputs:
-        if out.agent_key == "independent_validation":
-            v = (out.output_payload or {}).get("validation_verdict")
-            if v:
-                val_verdict = str(v)
+        if out.agent_key in {"independent_validation", "position_guardian"}:
+            if out.agent_key == "independent_validation":
+                v = (out.output_payload or {}).get("validation_verdict")
+                if v:
+                    val_verdict = str(v)
             continue
         with contextlib.suppress(Exception):
             agent_envelopes[out.agent_key] = AgentOutputEnvelope.model_validate(out.output_payload)
@@ -228,7 +239,6 @@ async def _serialize_analysis_scan_item(
     signals = (
         await db.scalars(
             select(TradeSignal)
-            .where(TradeSignal.underlying_name == row.instrument)
             .where(
                 TradeSignal.underlying_name == row.instrument,
                 TradeSignal.created_at <= row.created_at + timedelta(seconds=10),
@@ -259,8 +269,6 @@ async def _serialize_analysis_scan_item(
         try:
             entry_dec = Decimal(str(entry_raw))
             entry_range = (
-                f"₹{(entry_dec * Decimal('0.99')).quantize(Decimal('0.05'))} – "
-                f"₹{(entry_dec * Decimal('1.01')).quantize(Decimal('0.05'))}"
                 f"₹{_round_to_tick(entry_dec * Decimal('0.99'))} – "
                 f"₹{_round_to_tick(entry_dec * Decimal('1.01'))}"
             )
@@ -390,7 +398,6 @@ async def get_analysis_by_id(
         raise NotFoundError("AIAnalysis", str(analysis_id))
     profile = await get_or_create_risk_profile(db, current_user.id)
     nim_configured = NvidiaNIMClient(get_settings()).is_configured()
-    return await _serialize_analysis_scan_item(db, row, nim_configured=nim_configured, profile=profile)
     adaptive_mults: dict[str, float] = {}
     if get_settings().adaptive_learning_enabled:
         with contextlib.suppress(Exception):
@@ -414,6 +421,16 @@ async def list_agents(
     orch = _orchestrator()
     await orch.ensure_agent_metadata(db)
     agents = (await db.scalars(select(AIAgent).order_by(AIAgent.agent_key))).all()
+    agent_stats: dict[str, dict[str, Any]] = {}
+    with contextlib.suppress(Exception):
+        scoreboard = await compute_learning_scoreboard(db, lookback_days=45)
+        for item in scoreboard.get("agents") or []:
+            if isinstance(item, dict) and item.get("agent_key"):
+                agent_stats[str(item["agent_key"])] = item
+    active_prompts = {
+        p.agent_key: p.version
+        for p in (await db.scalars(select(AIPromptVersion).where(AIPromptVersion.is_active.is_(True)))).all()
+    }
     out: list[dict[str, Any]] = []
     for a in agents:
         latest = await db.scalar(
@@ -429,6 +446,7 @@ async def list_agents(
                 )
             )
             analysis_ts = await db.scalar(select(AIAnalysis.input_data_ts).where(AIAnalysis.run_id == latest.run_id))
+        stats = agent_stats.get(a.agent_key) or {}
         out.append(
             {
                 "id": str(a.id),
@@ -437,6 +455,15 @@ async def list_agents(
                 "role_description": a.role_description,
                 "model_profile": a.model_profile,
                 "is_enabled": a.is_enabled,
+                "is_core_locked": a.agent_key in CORE_LOCKED_AGENT_KEYS,
+                "prompt_version": active_prompts.get(a.agent_key, "v1"),
+                "hit_rate_pct": stats.get("hit_rate_pct", 0.0),
+                "directional_calls": stats.get("directional_calls", 0),
+                "winning_calls": stats.get("winning_calls", 0),
+                "vetoes_issued": stats.get("vetoes_issued", 0),
+                "veto_saves": stats.get("veto_saves", 0),
+                "veto_precision_pct": stats.get("veto_precision_pct", 0.0),
+                "adaptive_weight_multiplier": stats.get("adaptive_weight_multiplier", 1.0),
                 "latest_status": latest.status if latest else "IDLE",
                 "latest_model_id": latest.model_id if latest else None,
                 "latest_latency_ms": latest.latency_ms if latest else None,
@@ -452,6 +479,254 @@ async def list_agents(
             }
         )
     return out
+
+
+@router.patch("/agents/{agent_key}")
+async def toggle_agent_status(
+    agent_key: str,
+    payload: AgentToggleRequest,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    orch = _orchestrator()
+    await orch.ensure_agent_metadata(db)
+    agent = await db.scalar(select(AIAgent).where(AIAgent.agent_key == agent_key))
+    if agent is None:
+        raise NotFoundError("AI Agent", agent_key)
+    if not payload.is_enabled and agent.agent_key in CORE_LOCKED_AGENT_KEYS:
+        raise SafetyViolationError(
+            f"Core safety agent '{agent.agent_key}' is mandatory and cannot be disabled.",
+            code="CORE_AGENT_LOCKED",
+        )
+    agent.is_enabled = payload.is_enabled
+    await record_audit_log(
+        db,
+        action="AI_AGENT_TOGGLED",
+        resource_type="ai_agent",
+        actor_user_id=current_user.id,
+        resource_id=str(agent.id),
+        details={"agent_key": agent.agent_key, "is_enabled": agent.is_enabled},
+    )
+    await db.commit()
+    with contextlib.suppress(Exception):
+        await ws_hub.broadcast(
+            "ai:status",
+            "AGENT_UPDATED",
+            {"agent_key": agent.agent_key, "is_enabled": agent.is_enabled},
+        )
+    return {
+        "agent_key": agent.agent_key,
+        "name": agent.name,
+        "is_enabled": agent.is_enabled,
+        "is_core_locked": agent.agent_key in CORE_LOCKED_AGENT_KEYS,
+    }
+
+
+def _group_open_positions(
+    paper_rows: list[PaperPosition],
+    live_rows: list[Position],
+    *,
+    underlying_filter: str | None = None,
+) -> list[dict[str, Any]]:
+    grouped: dict[str, list[tuple[str, Any]]] = {}
+    for p in paper_rows:
+        sym = str(p.underlying_name or p.trading_symbol[:6]).upper()
+        if underlying_filter and sym != underlying_filter:
+            continue
+        key = f"PAPER:{p.basket_id or p.id}"
+        grouped.setdefault(key, []).append(("PAPER", p))
+    for lp in live_rows:
+        sym = str(lp.underlying_name or lp.trading_symbol[:6]).upper()
+        if underlying_filter and sym != underlying_filter:
+            continue
+        key = f"LIVE:{lp.basket_id or lp.id}"
+        grouped.setdefault(key, []).append(("LIVE", lp))
+
+    out: list[dict[str, Any]] = []
+    now = utc_now()
+    for key, entries in grouped.items():
+        mode, head = entries[0]
+        sym = str(head.underlying_name or head.trading_symbol[:6]).upper()
+        net_mtm = sum((Decimal(str(item.unrealized_pnl_inr or 0)) for _, item in entries), Decimal("0.00"))
+        age_mins = max(0.0, (to_utc(now) - to_utc(head.opened_at)).total_seconds() / 60.0) if head.opened_at else 0.0
+        b_sl = getattr(head, "basket_stop_loss_inr", None)
+        b_tgt = getattr(head, "basket_target_inr", None)
+        out.append(
+            {
+                "group_key": key,
+                "mode": mode,
+                "underlying": sym,
+                "strategy_code": str(head.strategy_code or "MANUAL"),
+                "holding_mode": str(head.holding_mode or "INTRADAY"),
+                "age_minutes": round(age_mins, 1),
+                "net_mtm_inr": float(net_mtm),
+                "basket_stop_loss_inr": float(b_sl) if b_sl is not None else None,
+                "basket_target_inr": float(b_tgt) if b_tgt is not None else None,
+                "legs": [
+                    {
+                        "symbol": item.trading_symbol,
+                        "side": item.side,
+                        "quantity": item.quantity,
+                        "entry": float(item.average_entry_price),
+                        "current": float(item.current_price),
+                        "mtm_inr": float(item.unrealized_pnl_inr),
+                    }
+                    for _, item in entries
+                ],
+            }
+        )
+    return out
+
+
+@router.get("/monitor/overview")
+async def get_ai_monitor_overview(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Return aggregated live gate diagnostics, active position telemetry, and guardian status."""
+    rows = (await db.scalars(select(AIAnalysis).order_by(desc(AIAnalysis.created_at)).limit(40))).all()
+    latest_by_inst: dict[str, AIAnalysis] = {}
+    for r in rows:
+        if r.instrument not in latest_by_inst:
+            latest_by_inst[r.instrument] = r
+            if len(latest_by_inst) >= 10:
+                break
+
+    latest_guardian = await db.scalar(
+        select(AIAgentOutput)
+        .where(AIAgentOutput.agent_key == "position_guardian")
+        .order_by(desc(AIAgentOutput.created_at))
+        .limit(1)
+    )
+    paper_acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == current_user.id))
+    paper_open: list[PaperPosition] = []
+    if paper_acc is not None:
+        paper_open = list(
+            (
+                await db.scalars(
+                    select(PaperPosition).where(
+                        PaperPosition.paper_account_id == paper_acc.id,
+                        PaperPosition.status == "OPEN",
+                    )
+                )
+            ).all()
+        )
+    live_open = list(
+        (
+            await db.scalars(
+                select(Position).where(Position.user_id == current_user.id, Position.status == "OPEN")
+            )
+        ).all()
+    )
+    baskets = _group_open_positions(paper_open, live_open)
+    net_open_mtm = sum((Decimal(str(b["net_mtm_inr"])) for b in baskets), Decimal("0.00"))
+
+    scoreboard: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        scoreboard = await compute_learning_scoreboard(db, lookback_days=45)
+
+    return {
+        "latest_analyses": [
+            {
+                "id": str(r.id),
+                "run_id": str(r.run_id),
+                "instrument": r.instrument,
+                "market_regime": r.market_regime,
+                "bias": r.bias,
+                "confidence": r.confidence,
+                "data_quality": r.data_quality,
+                "decision": r.decision,
+                "explanation": r.explanation,
+                "gate_diagnostics": dict((r.structured_payload or {}).get("gate_diagnostics") or {}),
+                "risk_flags": list((r.structured_payload or {}).get("risk_flags") or []),
+                "input_data_ts": r.input_data_ts.isoformat(),
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in latest_by_inst.values()
+        ],
+        "latest_guardian": (
+            {
+                "run_id": str(latest_guardian.run_id),
+                "status": latest_guardian.status,
+                "validation_status": latest_guardian.validation_status,
+                "model_id": latest_guardian.model_id,
+                "latency_ms": latest_guardian.latency_ms,
+                "output_payload": latest_guardian.output_payload,
+                "created_at": latest_guardian.created_at.isoformat(),
+            }
+            if latest_guardian is not None
+            else None
+        ),
+        "open_positions_summary": {
+            "open_paper_legs": len(paper_open),
+            "open_live_legs": len(live_open),
+            "open_baskets_count": len(baskets),
+            "net_unrealized_pnl_inr": str(net_open_mtm.quantize(Decimal("0.01"))),
+            "baskets": baskets,
+        },
+        "quarantined_pairs": list(scoreboard.get("quarantined_pairs") or []),
+        "adaptive_ready": bool(scoreboard.get("adaptive_ready", False)),
+        "nim_configured": NvidiaNIMClient(get_settings()).is_configured(),
+    }
+
+
+@router.post("/guardian/check")
+async def run_guardian_check(
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    payload: GuardianCheckRequest | None = None,
+) -> dict[str, Any]:
+    """Manually invoke the Position Guardian agent against currently open positions."""
+    sym_filter = payload.underlying.strip().upper() if (payload and payload.underlying) else None
+    paper_acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == current_user.id))
+    paper_open: list[PaperPosition] = []
+    if paper_acc is not None:
+        paper_open = list(
+            (
+                await db.scalars(
+                    select(PaperPosition).where(
+                        PaperPosition.paper_account_id == paper_acc.id,
+                        PaperPosition.status == "OPEN",
+                    )
+                )
+            ).all()
+        )
+    live_open = list(
+        (
+            await db.scalars(
+                select(Position).where(Position.user_id == current_user.id, Position.status == "OPEN")
+            )
+        ).all()
+    )
+    baskets = _group_open_positions(paper_open, live_open, underlying_filter=sym_filter)
+    if not baskets:
+        return {
+            "checked_positions": 0,
+            "results": [],
+            "message": "No open positions requiring Position Guardian evaluation.",
+        }
+
+    orch = _orchestrator()
+    results: list[dict[str, Any]] = []
+    for b in baskets[:4]:
+        res = await orch.run_position_guardian(db, open_position_context=b)
+        results.append({**res, "group_key": b["group_key"], "mode": b["mode"], "strategy_code": b["strategy_code"]})
+
+    await record_audit_log(
+        db,
+        action="AI_POSITION_GUARDIAN_CHECK",
+        resource_type="ai_agent",
+        actor_user_id=current_user.id,
+        details={"checked_positions": len(results), "underlying_filter": sym_filter},
+    )
+    await db.commit()
+    with contextlib.suppress(Exception):
+        await ws_hub.broadcast(
+            "ai:status",
+            "GUARDIAN_CHECK_COMPLETED",
+            {"checked_positions": len(results), "results": results},
+        )
+    return {"checked_positions": len(results), "results": results}
 
 
 @router.get("/agents/{agent_id}")
@@ -697,7 +972,6 @@ async def stage_proposal_from_ai_analysis(
 
     chosen = None
     if requested_code:
-        chosen = next((c for c in candidates if c["strategy_code"] == requested_code), None)
         req_cand = next((c for c in candidates if c["strategy_code"] == requested_code), None)
         if req_cand is None or not _is_stageable(req_cand):
             raise SafetyViolationError(
@@ -707,12 +981,10 @@ async def stage_proposal_from_ai_analysis(
         chosen = req_cand
     if chosen is None:
         for ac in ai_codes:
-            chosen = next((c for c in candidates if c["strategy_code"] == ac and c["status"] == "CANDIDATE"), None)
             chosen = next((c for c in candidates if c["strategy_code"] == ac and _is_stageable(c)), None)
             if chosen is not None:
                 break
     if chosen is None:
-        chosen = next((c for c in candidates if c["status"] == "CANDIDATE"), candidates[0] if candidates else None)
         chosen = next((c for c in candidates if _is_stageable(c)), None)
     if chosen is None or not chosen.get("legs"):
         raise SafetyViolationError("No eligible defined-risk legs available to stage", code="NO_ELIGIBLE_LEGS")

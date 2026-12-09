@@ -10,15 +10,19 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.learning import compute_learning_scoreboard
+from app.ai.orchestration.pipeline import MultiAgentOrchestrator
+from app.analytics.service import AnalyticsService
 from app.audit.service import record_audit_log
 from app.brokers.base import BrokerAdapter
+from app.core.cache import shared_cache
 from app.core.config import TradingMode, get_settings
 from app.core.exceptions import SafetyViolationError
 from app.core.logging import get_logger
+from app.core.market_session import get_nse_market_status
 from app.core.time_utils import IST, format_ist_iso, to_ist, to_utc, utc_now
 from app.intel.market_pulse import get_market_pulse
 from app.intel.service import is_event_risk_active
-from app.models.ai import AIAnalysis
+from app.models.ai import AIAgentOutput, AIAnalysis
 from app.models.paper import PaperAccount, PaperPosition
 from app.models.risk import DailyRiskSnapshot, RiskProfile
 from app.models.strategy import StrategyTemplate, StrategyVersion
@@ -59,6 +63,8 @@ CREDIT_STRATEGY_CODES = {
     "MAX_PAIN_IRON_FLY",
     "EXPIRY_ZERO_DTE_DECAY",
     "DEFINED_RISK_STRANGLE",
+    "SKEWED_IV_CREDIT_SPREAD",
+    "MEAN_REVERSION_VWAP_CONDOR",
 }
 
 AUTO_TRADE_CONFIG_KEY = "paper_auto_trade_config"
@@ -129,7 +135,7 @@ def _normalize_watchlist(raw_list: Any) -> list[str]:
         if sym and sym.replace("-", "").replace("&", "").isalnum() and sym not in seen:
             seen.add(sym)
             cleaned.append(sym)
-    return cleaned[:12] if cleaned else list(DEFAULT_AUTO_WATCHLIST)
+    return cleaned[:75] if cleaned else list(DEFAULT_AUTO_WATCHLIST)
 
 
 def _normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -305,11 +311,44 @@ async def _load_strategy_holding_limits(db: AsyncSession) -> dict[str, int]:
     return {str(code).upper(): int(mins) for code, mins in rows if mins and int(mins) > 0}
 
 
+def _extract_ai_strategy_preferences(
+    agent_outputs: dict[str, Any] | None,
+    analysis_cands: list[Any],
+    opp: dict[str, Any] | None = None,
+) -> tuple[set[str], list[str]]:
+    """Extract AI-vetoed strategy codes and ordered preferred strategy codes."""
+    outputs = agent_outputs or {}
+    val_out = outputs.get("independent_validation") or {}
+    strat_out = outputs.get("strategy") or {}
+    risk_out = outputs.get("risk") or {}
+
+    val_rec = str(val_out.get("recommended_strategy_code") or "").strip()
+    strat_rec = str(strat_out.get("recommended_strategy_code") or "").strip()
+    opp_rec = str((opp or {}).get("strategy_code") or "").strip()
+
+    val_vetoed = {str(c).strip() for c in (val_out.get("vetoed_strategy_codes") or []) if c}
+    strat_vetoed = {str(c).strip() for c in (strat_out.get("vetoed_strategy_codes") or []) if c}
+    risk_vetoed = {str(c).strip() for c in (risk_out.get("vetoed_strategy_codes") or []) if c}
+    vetoed = val_vetoed | strat_vetoed | (risk_vetoed - ({val_rec} if val_rec else set()))
+
+    ordered: list[str] = []
+    for code in (val_rec, strat_rec, opp_rec):
+        if code and code not in vetoed and code not in ordered:
+            ordered.append(code)
+    for item in analysis_cands or []:
+        if isinstance(item, dict):
+            code = str(item.get("strategy_code") or "").strip()
+            if code and code not in vetoed and code not in ordered:
+                ordered.append(code)
+    return vetoed, ordered
+
+
 async def _load_recent_ai_map(
     db: AsyncSession,
     *,
     ai_results: list[dict[str, Any]] | None,
     now: datetime,
+    max_age_minutes: int = 30,
 ) -> dict[str, dict[str, Any]]:
     ai_map: dict[str, dict[str, Any]] = {}
     for item in ai_results or []:
@@ -320,6 +359,11 @@ async def _load_recent_ai_map(
         risk_flags = [str(f).upper() for f in (analysis.get("risk_flags") or [])]
         verdict = str(item.get("validation_verdict") or "").upper()
         is_degraded = "NIM_OFFLINE_DEGRADED" in risk_flags
+        strat_cands = list(analysis.get("strategy_candidates") or [])
+        opp = dict(item.get("opportunity") or {})
+        vetoed_codes, rec_codes = _extract_ai_strategy_preferences(
+            item.get("agent_outputs"), strat_cands, opp
+        )
         ai_map[sym] = {
             "decision": str(analysis.get("decision") or "WAIT").upper(),
             "bias": str(analysis.get("bias") or "NEUTRAL").upper(),
@@ -328,36 +372,62 @@ async def _load_recent_ai_map(
             "data_quality": str(analysis.get("data_quality") or "VALID").upper(),
             "validation_verdict": verdict or None,
             "is_degraded": is_degraded,
-            "strategy_candidates": list(analysis.get("strategy_candidates") or []),
-            "opportunity": dict(item.get("opportunity") or {}),
+            "strategy_candidates": strat_cands,
+            "opportunity": opp,
+            "vetoed_strategy_codes": vetoed_codes,
+            "recommended_codes": rec_codes,
+            "gate_diagnostics": dict(analysis.get("gate_diagnostics") or {}),
             "from_live_scan": True,
         }
 
-    cutoff = to_utc(now) - timedelta(minutes=30)
+    cutoff = to_utc(now) - timedelta(minutes=max_age_minutes)
     db_rows = (
         await db.scalars(
             select(AIAnalysis)
             .where(AIAnalysis.created_at >= cutoff)
             .order_by(desc(AIAnalysis.created_at))
-            .limit(30)
+            .limit(40)
         )
     ).all()
+    missing_run_ids = [
+        r.run_id for r in db_rows if r.instrument and str(r.instrument).upper() not in ai_map and r.run_id
+    ]
+    outputs_by_run: dict[uuid.UUID, dict[str, Any]] = {}
+    if missing_run_ids:
+        agent_rows = (
+            await db.scalars(
+                select(AIAgentOutput).where(
+                    AIAgentOutput.run_id.in_(missing_run_ids),
+                    AIAgentOutput.agent_key.in_(["independent_validation", "strategy", "risk"]),
+                )
+            )
+        ).all()
+        for arow in agent_rows:
+            outputs_by_run.setdefault(arow.run_id, {})[arow.agent_key] = dict(arow.output_payload or {})
+
     for row in db_rows:
         sym = str(row.instrument or "").upper()
         if not sym or sym in ai_map:
             continue
         payload = row.structured_payload or {}
         risk_flags = [str(f).upper() for f in (payload.get("risk_flags") or [])]
+        strat_cands = list(payload.get("strategy_candidates") or [])
+        run_agents = outputs_by_run.get(row.run_id) or {}
+        val_verdict = (run_agents.get("independent_validation") or {}).get("validation_verdict")
+        vetoed_codes, rec_codes = _extract_ai_strategy_preferences(run_agents, strat_cands, {})
         ai_map[sym] = {
             "decision": str(row.decision or "WAIT").upper(),
             "bias": str(row.bias or "NEUTRAL").upper(),
             "confidence": float(row.confidence or 0),
             "market_regime": str(row.market_regime or "UNKNOWN").upper(),
             "data_quality": str(row.data_quality or "VALID").upper(),
-            "validation_verdict": None,
+            "validation_verdict": str(val_verdict).upper() if val_verdict else None,
             "is_degraded": "NIM_OFFLINE_DEGRADED" in risk_flags,
-            "strategy_candidates": list(payload.get("strategy_candidates") or []),
+            "strategy_candidates": strat_cands,
             "opportunity": {},
+            "vetoed_strategy_codes": vetoed_codes,
+            "recommended_codes": rec_codes,
+            "gate_diagnostics": dict(payload.get("gate_diagnostics") or {}),
             "from_live_scan": False,
         }
     return ai_map
@@ -420,6 +490,207 @@ def _compute_drawdown_used_pct(
     return float(day_loss / daily_limit_inr * Decimal("100"))
 
 
+def _is_gamma_blast_repinned(
+    *,
+    pos_bias: str | None,
+    chain: dict[str, Any],
+    indicators: Any,
+) -> tuple[bool, str]:
+    """Detect early Gamma Blast invalidation when spot loses VWAP and Gamma Flip / OI wall re-pins."""
+    if pos_bias not in {"BULLISH", "BEARISH"}:
+        return False, ""
+    spot_raw = chain.get("spot_price") or getattr(indicators, "latest_close", None)
+    vwap_raw = getattr(indicators, "vwap", None)
+    if spot_raw is None or vwap_raw is None:
+        return False, ""
+    try:
+        spot_f = float(spot_raw)
+        vwap_f = float(vwap_raw)
+    except (TypeError, ValueError):
+        return False, ""
+    if spot_f <= 0 or vwap_f <= 0:
+        return False, ""
+
+    flip_raw = chain.get("gamma_flip_strike")
+    flip_f = float(flip_raw) if flip_raw is not None else None
+
+    if pos_bias == "BULLISH" and spot_f < vwap_f * 0.999:
+        flip_lost = flip_f is not None and spot_f < flip_f
+        res_k = chain.get("oi_resistance_strike")
+        wall_repinned = False
+        for row in chain.get("strikes") or []:
+            if res_k and str(row.get("strike_price")) == str(res_k):
+                ce = row.get("CE") or {}
+                if ce.get("oi_buildup") == "SHORT_BUILDUP" or (
+                    ce.get("rolling_oi_change") is not None and int(ce["rolling_oi_change"]) > 0
+                ):
+                    wall_repinned = True
+        if flip_lost or wall_repinned:
+            return True, f"Gamma Blast invalidated: spot {spot_f:.2f} lost VWAP {vwap_f:.2f} with re-pin/flip loss"
+
+    if pos_bias == "BEARISH" and spot_f > vwap_f * 1.001:
+        flip_lost = flip_f is not None and spot_f > flip_f
+        sup_k = chain.get("oi_support_strike")
+        wall_repinned = False
+        for row in chain.get("strikes") or []:
+            if sup_k and str(row.get("strike_price")) == str(sup_k):
+                pe = row.get("PE") or {}
+                if pe.get("oi_buildup") == "SHORT_BUILDUP" or (
+                    pe.get("rolling_oi_change") is not None and int(pe["rolling_oi_change"]) > 0
+                ):
+                    wall_repinned = True
+        if flip_lost or wall_repinned:
+            return True, f"Gamma Blast invalidated: spot {spot_f:.2f} reclaimed VWAP {vwap_f:.2f} with re-pin/flip loss"
+
+    return False, ""
+
+
+async def _evaluate_position_guardian(
+    db: AsyncSession,
+    *,
+    broker: BrokerAdapter,
+    user_id: uuid.UUID,
+    sym: str,
+    strat: str,
+    h_mode: str,
+    b_id: uuid.UUID | None,
+    legs: list[PaperPosition],
+    age_minutes: float,
+    trigger_source: str,
+    paper_engine: PaperTradingEngine,
+) -> tuple[str | None, str, str, list[dict[str, Any]]]:
+    """Run event-triggered Position Guardian only when structural invalidation or >=45% SL drawdown occurs."""
+    if age_minutes < 5.0 or h_mode == "SWING":
+        return None, "", "", []
+
+    head = legs[0]
+    net_mtm = sum((leg.unrealized_pnl_inr for leg in legs), Decimal("0.00"))
+    b_sl = next((leg.basket_stop_loss_inr for leg in legs if leg.basket_stop_loss_inr is not None), None)
+    b_tgt = next((leg.basket_target_inr for leg in legs if leg.basket_target_inr is not None), None)
+    drawdown_trigger = bool(b_sl is not None and b_sl < Decimal("0") and net_mtm <= b_sl * Decimal("0.45"))
+
+    pos_bias = _infer_position_bias(legs)
+    ind_now: Any = None
+    structural_invalidated = False
+    struct_reason = ""
+    if pos_bias in {"BULLISH", "BEARISH"} and (net_mtm < Decimal("0.00") or drawdown_trigger):
+        regime_cache_key = f"guardian:regime:{sym}"
+        cached_struct = await shared_cache.get_json(regime_cache_key)
+        if cached_struct is None:
+            try:
+                _reg_now, ind_now = await AnalyticsService(broker).get_market_regime(db, sym, timeframe="5m")
+                spot_v = float(getattr(ind_now, "latest_close", 0) or 0)
+                vwap_v = float(getattr(ind_now, "vwap", 0) or 0)
+                st_v = str(getattr(ind_now, "supertrend_direction", "UNAVAILABLE") or "UNAVAILABLE").upper()
+                cached_struct = {"spot": spot_v, "vwap": vwap_v, "supertrend": st_v}
+                await shared_cache.set_json(regime_cache_key, cached_struct, ttl_seconds=60)
+            except Exception:
+                cached_struct = None
+        if isinstance(cached_struct, dict):
+            spot_v = float(cached_struct.get("spot") or 0)
+            vwap_v = float(cached_struct.get("vwap") or 0)
+            st_v = str(cached_struct.get("supertrend") or "UNAVAILABLE").upper()
+            if spot_v > 0 and vwap_v > 0 and st_v in {"BULLISH", "BEARISH"} and st_v != pos_bias:
+                if pos_bias == "BULLISH" and spot_v < vwap_v * 0.9985:
+                    structural_invalidated = True
+                    struct_reason = f"Spot {spot_v:.2f} broke below VWAP {vwap_v:.2f} with BEARISH SuperTrend"
+                elif pos_bias == "BEARISH" and spot_v > vwap_v * 1.0015:
+                    structural_invalidated = True
+                    struct_reason = f"Spot {spot_v:.2f} broke above VWAP {vwap_v:.2f} with BULLISH SuperTrend"
+
+    if not (structural_invalidated or drawdown_trigger):
+        return None, "", "", []
+
+    throttle_key = f"guardian_cooldown:{b_id or head.id}"
+    if await shared_cache.get_json(throttle_key) is not None:
+        return None, "", "", []
+    await shared_cache.set_json(throttle_key, {"checked": True}, ttl_seconds=120)
+
+    guardian_res = await MultiAgentOrchestrator(broker).run_position_guardian(
+        db,
+        open_position_context={
+            "underlying": sym,
+            "strategy_code": strat,
+            "position_bias": pos_bias or "NEUTRAL",
+            "holding_mode": h_mode,
+            "age_minutes": round(age_minutes, 1),
+            "net_mtm_inr": float(net_mtm),
+            "basket_stop_loss_inr": float(b_sl) if b_sl is not None else None,
+            "basket_target_inr": float(b_tgt) if b_tgt is not None else None,
+            "drawdown_trigger": drawdown_trigger,
+            "structural_invalidated": structural_invalidated,
+            "structural_detail": struct_reason,
+            "legs": [
+                {
+                    "symbol": leg.trading_symbol,
+                    "side": leg.side,
+                    "quantity": leg.quantity,
+                    "entry": float(leg.average_entry_price),
+                    "current": float(leg.current_price),
+                    "mtm_inr": float(leg.unrealized_pnl_inr),
+                }
+                for leg in legs
+            ],
+        },
+    )
+    g_action = str(guardian_res.get("guardian_action") or "HOLD").upper()
+    g_summary = str(guardian_res.get("summary") or struct_reason or "Position Guardian risk review")
+    actions_out: list[dict[str, Any]] = []
+
+    if g_action == "EXIT_INVALIDATED":
+        return "GUARDIAN_EXIT_INVALIDATED", "GUARDIAN_EXIT_INVALIDATED", g_summary, actions_out
+
+    if (
+        g_action == "PARTIAL_SCALE_OUT"
+        and b_id is None
+        and not head.partial_exit_taken
+        and head.quantity >= 2 * max(1, head.lot_size)
+    ):
+        try:
+            scaled = await paper_engine.partial_exit_position(db, user_id=user_id, position_id=head.id)
+            actions_out.append(
+                _build_action_entry(
+                    instrument=sym,
+                    strategy_code=strat,
+                    source=trigger_source,
+                    score_pct=float(guardian_res.get("confidence") or 0),
+                    status="PARTIAL_SCALE_OUT",
+                    reason=f"Position Guardian scaled out 50% ({scaled['exited_quantity']} qty): {g_summary}",
+                )
+            )
+        except Exception:
+            pass
+    elif g_action == "TIGHTEN_TRAIL":
+        changed = False
+        if b_id is not None and b_sl is not None and b_sl < Decimal("0"):
+            tightened_sl = (b_sl * Decimal("0.65")).quantize(Decimal("0.01"))
+            if net_mtm > Decimal("0"):
+                tightened_sl = max(Decimal("0.00"), (net_mtm * Decimal("0.35")).quantize(Decimal("0.01")))
+            if tightened_sl > b_sl and net_mtm > tightened_sl:
+                for leg in legs:
+                    leg.basket_stop_loss_inr = tightened_sl
+                changed = True
+        elif b_id is None:
+            new_pct = min(head.trailing_sl_pct or Decimal("12.00"), Decimal("8.50"))
+            if head.trailing_sl_pct is None or new_pct < head.trailing_sl_pct:
+                head.trailing_sl_pct = new_pct
+                changed = True
+        if changed:
+            await db.flush()
+            actions_out.append(
+                _build_action_entry(
+                    instrument=sym,
+                    strategy_code=strat,
+                    source=trigger_source,
+                    score_pct=float(guardian_res.get("confidence") or 0),
+                    status="GUARDIAN_TIGHTEN_TRAIL",
+                    reason=f"Position Guardian tightened SL/trail: {g_summary}",
+                )
+            )
+
+    return None, "", "", actions_out
+
+
 async def manage_open_auto_positions(
     db: AsyncSession,
     *,
@@ -440,6 +711,8 @@ async def manage_open_auto_positions(
 
     settings = get_settings()
     if settings.trading_mode != TradingMode.PAPER or settings.live_execution_enabled:
+        return []
+    if settings.environment != "test" and not get_nse_market_status(now_override_utc or utc_now()).monitors_active:
         return []
 
     acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == uid))
@@ -462,7 +735,7 @@ async def manage_open_auto_positions(
     now_utc = to_utc(now)
     holding_limits = await _load_strategy_holding_limits(db) if config.get("auto_exit_on_time_stop") else {}
     ai_map = (
-        await _load_recent_ai_map(db, ai_results=ai_results, now=now)
+        await _load_recent_ai_map(db, ai_results=ai_results, now=now, max_age_minutes=12)
         if config.get("auto_exit_on_ai_reversal")
         else {}
     )
@@ -513,12 +786,13 @@ async def manage_open_auto_positions(
                 ai_dec = ai_ctx["decision"]
                 ai_conf = float(ai_ctx["confidence"])
                 ai_bias = ai_ctx["bias"]
+                rev_min_age = 5.0 if "SCALP" in strat else (20.0 if h_mode == "SWING" else 10.0)
                 if ai_dec == "REJECT" and ai_conf >= 70.0 and age_minutes >= 5.0:
                     exit_reason = "AI_REVERSAL_EXIT"
                     action_status = "AI_REVERSAL_EXIT"
                     detail_msg = f"AI independent validation switched to REJECT ({ai_conf:.0f}% conf)"
                 elif (
-                    age_minutes >= 15.0
+                    age_minutes >= rev_min_age
                     and pos_bias is not None
                     and ai_dec == "CANDIDATE"
                     and ai_conf >= 75.0
@@ -532,16 +806,54 @@ async def manage_open_auto_positions(
                         f"active AI={ai_bias} ({ai_conf:.0f}% conf)"
                     )
 
+        if exit_reason is None and strat == "EXPIRY_GAMMA_BLAST" and h_mode != "SWING" and age_minutes >= 3.0:
+            try:
+                gb_analytics = AnalyticsService(broker)
+                _reg_now, ind_now = await gb_analytics.get_market_regime(db, sym, timeframe="5m")
+                chain_now = await gb_analytics.get_enriched_option_chain(db, sym, include_term_structure=False)
+                repin_hit, repin_msg = _is_gamma_blast_repinned(
+                    pos_bias=_infer_position_bias(legs),
+                    chain=chain_now,
+                    indicators=ind_now,
+                )
+                if repin_hit:
+                    exit_reason = "GAMMA_BLAST_REPIN_EXIT"
+                    action_status = "GAMMA_BLAST_REPIN_EXIT"
+                    detail_msg = repin_msg
+            except Exception:
+                pass
+
+        if exit_reason is None and ai_results is None:
+            g_reason, g_status, g_detail, g_actions = await _evaluate_position_guardian(
+                db,
+                broker=broker,
+                user_id=uid,
+                sym=sym,
+                strat=strat,
+                h_mode=h_mode,
+                b_id=b_id,
+                legs=legs,
+                age_minutes=age_minutes,
+                trigger_source=trigger_source,
+                paper_engine=paper_engine,
+            )
+            lifecycle_actions.extend(g_actions)
+            if g_reason is not None:
+                exit_reason = g_reason
+                action_status = g_status
+                detail_msg = g_detail
+
         if exit_reason is None:
-            # Post-entry dynamic management: +1R partial scale-out or untested wing rolling
+            # Post-entry dynamic management: +1R/+1.2R partial scale-out or untested wing rolling
             init_sl_px = (
                 head.initial_stop_loss_price
                 if head.initial_stop_loss_price is not None
                 else head.stop_loss_price
             )
+            scale_enabled = bool(config.get("partial_scale_out_enabled")) or strat == "EXPIRY_GAMMA_BLAST"
             if (
                 b_id is None
-                and config.get("partial_scale_out_enabled")
+                and scale_enabled
                 and not head.partial_exit_taken
                 and init_sl_px is not None
                 and head.quantity >= (2 * max(1, head.lot_size))
@@ -551,12 +863,17 @@ async def manage_open_auto_positions(
                     cur_px = q_now.ltp
                     init_risk = abs(head.average_entry_price - init_sl_px)
                     is_buy_leg = head.side.upper() == "BUY"
-                    hit_1r = init_risk > Decimal("0") and (
-                        (is_buy_leg and cur_px >= head.average_entry_price + init_risk)
-                        or ((not is_buy_leg) and cur_px <= head.average_entry_price - init_risk)
+                    scale_r = init_risk * (Decimal("1.2") if strat == "EXPIRY_GAMMA_BLAST" else Decimal("1.0"))
+                    hit_scale_r = init_risk > Decimal("0") and (
+                        (is_buy_leg and cur_px >= head.average_entry_price + scale_r)
+                        or ((not is_buy_leg) and cur_px <= head.average_entry_price - scale_r)
                     )
-                    if hit_1r:
+                    if hit_scale_r:
                         scaled = await paper_engine.partial_exit_position(db, user_id=uid, position_id=head.id)
+                        if strat == "EXPIRY_GAMMA_BLAST":
+                            head.trailing_sl_pct = min(head.trailing_sl_pct or Decimal("12.00"), Decimal("8.50"))
+                            await db.flush()
+                        r_tag = "+1.2R" if strat == "EXPIRY_GAMMA_BLAST" else "+1R"
                         s_act = _build_action_entry(
                             instrument=sym,
                             strategy_code=strat,
@@ -564,7 +881,7 @@ async def manage_open_auto_positions(
                             score_pct=0.0,
                             status="PARTIAL_SCALE_OUT",
                             reason=(
-                                f"Scaled out 50% ({scaled['exited_quantity']} qty) @ +1R · "
+                                f"Scaled out 50% ({scaled['exited_quantity']} qty) @ {r_tag} · "
                                 f"Realized ₹{scaled['net_pnl_inr']} · Runner trailed to breakeven"
                             ),
                         )
@@ -693,6 +1010,13 @@ def _compute_target_lots(
     return max(1, min(max_cap, target))
 
 
+def _effective_trailing_sl_pct(strategy_code: str, base_trailing_sl_pct: Decimal) -> Decimal:
+    """Apply tight 12% fast trailing SL for 0-2 DTE Gamma Blast setups."""
+    if strategy_code == "EXPIRY_GAMMA_BLAST":
+        return min(base_trailing_sl_pct, Decimal("12.00")) if base_trailing_sl_pct > Decimal("0") else Decimal("12.00")
+    return base_trailing_sl_pct
+
+
 async def _execute_candidate_paper(
     db: AsyncSession,
     *,
@@ -708,6 +1032,7 @@ async def _execute_candidate_paper(
         raise SafetyViolationError("Candidate has no contract legs", code="NO_ELIGIBLE_LEGS")
 
     strat_code = str(candidate.get("strategy_code") or "AUTO_PAPER")
+    eff_trailing_sl = _effective_trailing_sl_pct(strat_code, trailing_sl_pct)
     if len(legs) == 1:
         leg = legs[0]
         if str(leg.get("side") or "").upper() != "BUY":
@@ -726,7 +1051,7 @@ async def _execute_candidate_paper(
             lots=lots,
             stop_loss_price=sl_px,
             target_price=tgt_px,
-            trailing_sl_pct=trailing_sl_pct,
+            trailing_sl_pct=eff_trailing_sl,
             strategy_code=strat_code,
             holding_mode=holding_mode,
         )
@@ -762,23 +1087,65 @@ async def _execute_candidate_paper(
             basket_sl = -(raw_max_loss * Decimal("0.65") * lots_dec).quantize(Decimal("0.01"))
     else:
         if raw_max_loss is not None and raw_max_loss > Decimal("0"):
-            sl_mult = Decimal("1.00") if strat_code == "LOW_IV_BB_SQUEEZE_STRADDLE" else Decimal("0.55")
+            if strat_code == "LOW_IV_BB_SQUEEZE_STRADDLE":
+                sl_mult = Decimal("1.00")
+            elif strat_code == "EXPIRY_GAMMA_BLAST":
+                sl_mult = Decimal("0.50")
+            else:
+                sl_mult = Decimal("0.55")
             basket_sl = -(raw_max_loss * sl_mult * lots_dec).quantize(Decimal("0.01"))
         if raw_max_profit is not None and raw_max_profit > Decimal("0"):
-            basket_tgt = (raw_max_profit * Decimal("0.75") * lots_dec).quantize(Decimal("0.01"))
+            tgt_frac = Decimal("0.85") if strat_code == "EXPIRY_GAMMA_BLAST" else Decimal("0.75")
+            basket_tgt = (raw_max_profit * tgt_frac * lots_dec).quantize(Decimal("0.01"))
         elif basket_sl is not None:
             basket_tgt = (abs(basket_sl) * Decimal("1.50")).quantize(Decimal("0.01"))
 
     return await paper_engine.submit_basket(
         db,
         user_id=user_id,
-        legs=[{"trading_symbol": str(leg["trading_symbol"]), "side": str(leg["side"]).upper()} for leg in legs],
+        legs=[
+            {
+                "trading_symbol": str(leg["trading_symbol"]),
+                "side": str(leg["side"]).upper(),
+                "lots": max(1, int(leg.get("lots") or 1)),
+            }
+            for leg in legs
+        ],
         lots=lots,
         strategy_code=strat_code,
         holding_mode=holding_mode,
         basket_stop_loss_inr=basket_sl,
         basket_target_inr=basket_tgt,
     )
+
+
+def _is_midday_chop_blocked(
+    cand: dict[str, Any],
+    *,
+    midday_window_active: bool,
+    has_conf: bool,
+    now_ist: datetime | None,
+) -> bool:
+    """Return True if candidate is a directional 1-leg buy subject to the midday chop filter."""
+    if not midday_window_active:
+        return False
+    if str(cand.get("direction") or "NEUTRAL").upper() == "NEUTRAL":
+        return False
+    is_hedged_multi_leg = len(cand.get("legs") or []) >= 2
+    if has_conf and is_hedged_multi_leg:
+        return False
+    gb_meta = (cand.get("score_breakdown") or {}).get("gamma_blast") or {}
+    gb_dte = gb_meta.get("dte")
+    strat_code = str(cand.get("strategy_code") or "")
+    if (
+        strat_code == "EXPIRY_GAMMA_BLAST"
+        and gb_dte is not None
+        and int(gb_dte) <= 1
+        and now_ist is not None
+        and now_ist.time() >= time(12, 30)
+    ):
+        return False
+    return True
 
 
 def _select_best_candidate_for_symbol(
@@ -789,6 +1156,8 @@ def _select_best_candidate_for_symbol(
     ai_ctx: dict[str, Any] | None,
     config: dict[str, Any],
     preferred_codes: list[str] | None = None,
+    midday_window_active: bool = False,
+    now_ist: datetime | None = None,
 ) -> tuple[dict[str, Any] | None, float, float, bool, list[dict[str, Any]], float | None]:
     """Filter, fail-closed AI gate, and composite-score candidates for one underlying."""
     min_conf = float(config["min_confidence"])
@@ -814,7 +1183,12 @@ def _select_best_candidate_for_symbol(
 
     if require_ai:
         if ai_ctx is None:
-            best_raw = max((float(c.get("quality_score") or 0.0) for c in sym_cands), default=0.0)
+            non_vetoed_cands = [
+                c
+                for c in sym_cands
+                if c.get("status") == "CANDIDATE" and c.get("asset_class") != "FUTURES" and not c.get("veto_reasons")
+            ]
+            best_raw = max((float(c.get("quality_score") or 0.0) for c in non_vetoed_cands), default=0.0)
             if not has_viable_cand:
                 if viable_cands:
                     infeasible = viable_cands[0]
@@ -830,6 +1204,28 @@ def _select_best_candidate_for_symbol(
                         )
                     )
                     return None, 0.0, 0.0, False, skip_events, infeasible_score or None
+                vetoed_high = [
+                    c
+                    for c in sym_cands
+                    if c.get("status") == "CANDIDATE"
+                    and c.get("asset_class") != "FUTURES"
+                    and bool(c.get("veto_reasons"))
+                    and float(c.get("quality_score") or 0.0) > min_conf
+                ]
+                if vetoed_high:
+                    v_top = max(vetoed_high, key=lambda c: float(c.get("quality_score") or 0.0))
+                    v_reasons = ", ".join(str(v) for v in (v_top.get("veto_reasons") or [])[:2])
+                    skip_events.append(
+                        _build_action_entry(
+                            instrument=sym,
+                            strategy_code=str(v_top.get("strategy_code") or top_code),
+                            source=source_name,
+                            score_pct=float(v_top.get("quality_score") or 0.0),
+                            status="SKIPPED_RULE_VETO",
+                            reason=f"Blocked by rule veto ({v_reasons})",
+                        )
+                    )
+                    return None, 0.0, 0.0, False, skip_events, None
                 skip_events.append(
                     _build_action_entry(
                         instrument=sym,
@@ -891,19 +1287,26 @@ def _select_best_candidate_for_symbol(
             )
             return None, 0.0, 0.0, False, skip_events, None
 
+    ai_vetoed = set((ai_ctx or {}).get("vetoed_strategy_codes") or [])
+    merged_preferred: list[str] = []
+    for code in [*(preferred_codes or []), *((ai_ctx or {}).get("recommended_codes") or [])]:
+        if code and code not in ai_vetoed and code not in merged_preferred:
+            merged_preferred.append(code)
+
     ordered_cands: list[dict[str, Any]] = []
-    if preferred_codes:
+    if merged_preferred:
         by_code = {str(c.get("strategy_code")): c for c in sym_cands}
-        for code in preferred_codes:
+        for code in merged_preferred:
             if code in by_code:
                 ordered_cands.append(by_code[code])
         for c in sym_cands:
-            if str(c.get("strategy_code")) not in set(preferred_codes):
+            if str(c.get("strategy_code")) not in set(merged_preferred):
                 ordered_cands.append(c)
     else:
         ordered_cands = list(sym_cands)
 
-    scored_viable: list[tuple[float, float, bool, dict[str, Any]]] = []
+    scored_viable: list[tuple[int, float, float, bool, dict[str, Any]]] = []
+    ai_veto_skipped: dict[str, Any] | None = None
     budget_skipped: dict[str, Any] | None = None
     bias_skipped: dict[str, Any] | None = None
     ev_skipped: dict[str, Any] | None = None
@@ -920,6 +1323,18 @@ def _select_best_candidate_for_symbol(
 
         if raw_score <= min_conf:
             near_miss_score = max(near_miss_score or 0.0, raw_score)
+            continue
+
+        if require_ai and strat_code in ai_vetoed:
+            if ai_veto_skipped is None:
+                ai_veto_skipped = _build_action_entry(
+                    instrument=sym,
+                    strategy_code=strat_code,
+                    source=source_name,
+                    score_pct=raw_score,
+                    status="SKIPPED_AI_VETO",
+                    reason=f"{strat_code} vetoed by AI validation/strategy review",
+                )
             continue
 
         # Enforce explicit capital feasibility when StrategyEngine provided sizing telemetry
@@ -1035,16 +1450,71 @@ def _select_best_candidate_for_symbol(
             except (TypeError, ValueError):
                 pass
 
+        rec_bonus = 0.0
+        if has_ai_confluence and merged_preferred:
+            if strat_code == merged_preferred[0]:
+                rec_bonus = 4.0
+            elif strat_code in merged_preferred:
+                rec_bonus = 2.0
         rr_bonus = max(0.0, min(3.0, (rr_val - eff_min_rr) * 1.5))
-        composite = round(raw_score + confluence_bonus + rr_bonus, 2)
-        scored_viable.append((composite, raw_score, has_ai_confluence, c))
+        composite = round(raw_score + confluence_bonus + rec_bonus + rr_bonus, 2)
+        midday_ok = 0 if _is_midday_chop_blocked(
+            c, midday_window_active=midday_window_active, has_conf=has_ai_confluence, now_ist=now_ist
+        ) else 1
+        scored_viable.append((midday_ok, composite, raw_score, has_ai_confluence, c))
 
     if scored_viable:
-        scored_viable.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        top_comp, top_raw, top_conf, top_cand = scored_viable[0]
+        # Auto-Hedge Upgrade Policy: prefer 2+ leg hedged spreads over single-leg naked options
+        # whenever IVP >= 60%, India VIX >= 17, or an opposing OI wall is < 0.75% away.
+        hedged_codes = {
+            "BULL_CALL_SPREAD",
+            "BEAR_PUT_SPREAD",
+            "SWING_BULL_CALL_SPREAD",
+            "SWING_BEAR_PUT_SPREAD",
+            "BULL_PUT_SPREAD",
+            "BEAR_CALL_SPREAD",
+            "BROKEN_WING_BUTTERFLY",
+        }
+        single_dir_codes = {"LONG_CALL_MOMENTUM", "LONG_PUT_MOMENTUM", "VWAP_CPR_PULLBACK"}
+        hedged_dirs: set[str] = set()
+        upgrade_dirs: set[str] = set()
+        for _mid_ok, _comp, _raw, _conf, cand in scored_viable:
+            c_code = str(cand.get("strategy_code") or "")
+            c_dir = str(cand.get("direction") or "NEUTRAL").upper()
+            sb_map = cand.get("score_breakdown") or {}
+            is_hedged = len(cand.get("legs") or []) >= 2 and c_code in hedged_codes
+            if is_hedged and c_dir in {"BULLISH", "BEARISH"}:
+                hedged_dirs.add(c_dir)
+            if c_code in single_dir_codes and (
+                cand.get("hedge_upgrade_recommended")
+                or (isinstance(sb_map, dict) and sb_map.get("hedge_upgrade_recommended"))
+            ):
+                upgrade_dirs.add(c_dir)
+
+        active_upgrade_dirs = hedged_dirs & upgrade_dirs
+        if active_upgrade_dirs:
+            adjusted: list[tuple[int, float, float, bool, dict[str, Any]]] = []
+            for mid_ok, comp, raw, conf, cand in scored_viable:
+                c_code = str(cand.get("strategy_code") or "")
+                c_dir = str(cand.get("direction") or "NEUTRAL").upper()
+                new_comp = comp
+                c_copy = dict(cand)
+                if c_dir in active_upgrade_dirs:
+                    if len(c_copy.get("legs") or []) >= 2 and c_code in hedged_codes:
+                        new_comp = round(comp + 6.5, 2)
+                        sb_copy = dict(c_copy.get("score_breakdown") or {})
+                        sb_copy["auto_hedge_upgraded"] = True
+                        c_copy["score_breakdown"] = sb_copy
+                    elif c_code in single_dir_codes and len(c_copy.get("legs") or []) == 1:
+                        new_comp = round(comp - 6.5, 2)
+                adjusted.append((mid_ok, new_comp, raw, conf, c_copy))
+            scored_viable = adjusted
+
+        scored_viable.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        _mid_ok, top_comp, top_raw, top_conf, top_cand = scored_viable[0]
         return top_cand, top_comp, top_raw, top_conf, [], near_miss_score
 
-    for skip in (bias_skipped, ev_skipped, budget_skipped, rr_skipped, liq_skipped):
+    for skip in (bias_skipped, ai_veto_skipped, ev_skipped, budget_skipped, rr_skipped, liq_skipped):
         if skip is not None:
             skip_events.append(skip)
             break
@@ -1119,6 +1589,7 @@ async def get_auto_trade_status(db: AsyncSession, user_id: uuid.UUID) -> dict[st
         "live_execution_enabled": settings.live_execution_enabled,
         "broker_adapter": settings.broker_adapter,
         "paper_mode_active": (settings.trading_mode == TradingMode.PAPER and not settings.live_execution_enabled),
+        "market_session": get_nse_market_status().to_dict(),
         "config": config,
         "last_run_at": state.get("last_run_at"),
         "last_run_ist": state.get("last_run_ist"),
@@ -1205,6 +1676,22 @@ async def _maybe_auto_trade_for_user_locked(
         await db.commit()
         return {"enabled": True, "executed": [], "skipped": skipped}
 
+    now = utc_now()
+    mkt_status = get_nse_market_status(now)
+    if settings.environment != "test" and not mkt_status.scanner_active:
+        action = _build_action_entry(
+            instrument="SYSTEM",
+            strategy_code="MARKET_HOURS",
+            source=trigger_source,
+            score_pct=0.0,
+            status="SKIPPED_MARKET_CLOSED",
+            reason=f"{mkt_status.reason} — automated entries paused until {mkt_status.next_open_ist}",
+        )
+        skipped.append(action)
+        await _persist_auto_trade_state(db, uid, [action], summary=f"Paused: {mkt_status.reason}")
+        await db.commit()
+        return {"enabled": True, "executed": [], "skipped": skipped, "market_session": mkt_status.to_dict()}
+
     # Step 1: Close expired time-stop / AI-reversed auto positions BEFORE evaluating new entries
     lifecycle_closed = await manage_open_auto_positions(
         db,
@@ -1212,6 +1699,7 @@ async def _maybe_auto_trade_for_user_locked(
         user_id=uid,
         ai_results=ai_results,
         trigger_source=trigger_source,
+        now_override_utc=now,
     )
 
     profile = await get_or_create_risk_profile(db, uid)
@@ -1245,7 +1733,6 @@ async def _maybe_auto_trade_for_user_locked(
         await db.commit()
         return {"enabled": True, "executed": [], "skipped": skipped, "lifecycle_closed": lifecycle_closed}
 
-    now = utc_now()
     now_ist = to_ist(now)
     # Scheduled scanner avoids opening volatility spike (09:15-09:20) and late intraday entries (>=14:00)
     if (
@@ -1358,6 +1845,14 @@ async def _maybe_auto_trade_for_user_locked(
     near_misses: list[tuple[float, str, str]] = []
     pre_filtered_symbols: set[str] = set()
 
+    midday_window_active = (
+        bool(config.get("avoid_midday_chop_ist"))
+        and settings.environment != "test"
+        and trigger_source != "MANUAL"
+        and now_ist.weekday() < 5
+        and time(11, 45) <= now_ist.time() < time(13, 15)
+    )
+
     if config["allow_ai_signals"]:
         for item in ai_results or []:
             analysis = item.get("analysis") or {}
@@ -1382,14 +1877,11 @@ async def _maybe_auto_trade_for_user_locked(
                 )
                 skipped.append(skipped_act)
                 new_actions.append(skipped_act)
+                pre_filtered_symbols.add(sym)
                 continue
 
             sym_cands = strat_map.get(sym, [])
-            ai_pref_codes = [
-                str(c.get("strategy_code"))
-                for c in (analysis.get("strategy_candidates") or [])
-                if isinstance(c, dict) and c.get("strategy_code")
-            ]
+            ai_pref_codes = list((ai_map.get(sym) or {}).get("recommended_codes") or [])
             chosen, comp_score, raw_score, has_conf, cand_skips, _ = _select_best_candidate_for_symbol(
                 sym=sym,
                 sym_cands=sym_cands,
@@ -1397,6 +1889,8 @@ async def _maybe_auto_trade_for_user_locked(
                 ai_ctx=ai_map.get(sym),
                 config=config,
                 preferred_codes=ai_pref_codes,
+                midday_window_active=midday_window_active,
+                now_ist=now_ist,
             )
             if chosen is None:
                 if cand_skips:
@@ -1419,12 +1913,16 @@ async def _maybe_auto_trade_for_user_locked(
 
     if config["allow_strategy_signals"]:
         for sym, sym_cands in strat_map.items():
+            ai_ctx_sym = ai_map.get(sym)
             chosen, comp_score, raw_score, has_conf, cand_skips, sym_near = _select_best_candidate_for_symbol(
                 sym=sym,
                 sym_cands=sym_cands,
                 source_name="STRATEGY_ENGINE",
-                ai_ctx=ai_map.get(sym),
+                ai_ctx=ai_ctx_sym,
                 config=config,
+                preferred_codes=list((ai_ctx_sym or {}).get("recommended_codes") or []),
+                midday_window_active=midday_window_active,
+                now_ist=now_ist,
             )
             if sym_near is not None:
                 near_misses.append((sym_near, sym, "STRATEGY_ENGINE"))
@@ -1460,15 +1958,11 @@ async def _maybe_auto_trade_for_user_locked(
         strat_code = str(cand.get("strategy_code") or "AUTO_PAPER")
         if sym in processed_symbols:
             continue
-        is_hedged_multi_leg = len(cand.get("legs") or []) >= 2
-        if (
-            config.get("avoid_midday_chop_ist")
-            and settings.environment != "test"
-            and trigger_source != "MANUAL"
-            and now_ist.weekday() < 5
-            and time(11, 45) <= now_ist.time() < time(13, 15)
-            and str(cand.get("direction") or "NEUTRAL").upper() != "NEUTRAL"
-            and not (has_conf and is_hedged_multi_leg)
+        if _is_midday_chop_blocked(
+            cand,
+            midday_window_active=midday_window_active,
+            has_conf=has_conf,
+            now_ist=now_ist,
         ):
             act = _build_action_entry(
                 instrument=sym,
@@ -1665,6 +2159,7 @@ async def _maybe_auto_trade_for_user_locked(
             executed.append({**act, "execution": exec_res, "lots": target_lots, "composite_score": comp_score})
             new_actions.append(act)
 
+            eff_trail_pct = _effective_trailing_sl_pct(strat_code, trailing_sl_pct)
             await notifier.emit(
                 db,
                 user_id=uid,
@@ -1673,7 +2168,7 @@ async def _maybe_auto_trade_for_user_locked(
                 title=f"Auto Paper Trade: {sym} ({strat_code})",
                 message=(
                     f"{source_name.replace('_', ' ')} ({score_pct:.1f}% > {min_conf:.0f}%) · "
-                    f"{fill_detail} · Trail {trailing_sl_pct}%"
+                    f"{fill_detail} · Trail {eff_trail_pct}%"
                 ),
                 dedup_key=f"auto-paper-{sym}-{strat_code}-{utc_now().strftime('%Y%m%d%H%M')}",
                 payload={
@@ -1686,7 +2181,7 @@ async def _maybe_auto_trade_for_user_locked(
                     "score": score_pct,
                     "composite_score": comp_score,
                     "lots": target_lots,
-                    "trailing_sl_pct": str(trailing_sl_pct),
+                    "trailing_sl_pct": str(eff_trail_pct),
                     "trading_symbol": exec_res.get("trading_symbol"),
                     "average_fill_price": exec_res.get("average_fill_price"),
                     "basket_id": exec_res.get("basket_id"),
@@ -1786,7 +2281,7 @@ async def _persist_auto_trade_state(
     prev_actions: list[dict[str, Any]] = []
     if row and isinstance(row.setting_value, dict):
         prev_actions = list(row.setting_value.get("recent_actions") or [])
-    merged_actions = (new_actions + prev_actions)[:25]
+    merged_actions = (new_actions + prev_actions)[:60]
     now = utc_now()
     await _upsert_user_setting(
         db,

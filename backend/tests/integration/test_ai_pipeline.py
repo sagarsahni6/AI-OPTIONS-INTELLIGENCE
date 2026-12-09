@@ -31,7 +31,13 @@ async def test_ai_endpoints_and_nine_agents_integration(client: AsyncClient) -> 
 
     agents_res = await client.get("/api/v1/ai/agents", headers=headers)
     assert agents_res.status_code == 200
-    assert len(agents_res.json()) == 9
+    agent_rows = agents_res.json()
+    assert len(agent_rows) == 12
+    assert {a["agent_key"] for a in agent_rows} >= {
+        "microstructure_trap",
+        "portfolio_exposure",
+        "position_guardian",
+    }
 
     cfg_res = await client.put(
         "/api/v1/ai/models/config",
@@ -48,7 +54,7 @@ async def test_ai_endpoints_and_nine_agents_integration(client: AsyncClient) -> 
     assert analyze_res.status_code == 200
     body = analyze_res.json()
     assert body["analysis"]["instrument"] == "NIFTY"
-    assert len(body["agent_outputs"]) == 8  # 7 analytical/strategy/risk agents + independent_validation
+    assert len(body["agent_outputs"]) == 10  # 9 Stage-1 parallel analysts + independent_validation
 
     runs_res = await client.get("/api/v1/ai/runs", headers=headers)
     assert runs_res.status_code == 200
@@ -261,3 +267,172 @@ async def test_degraded_nim_fail_closed_and_snapshot_cache_and_learning(db_sessi
     tech_row = next((a for a in sb["agents"] if a["agent_key"] == "technical"), None)
     assert tech_row is not None and tech_row["directional_calls"] == 1 and tech_row["winning_calls"] == 0
     assert all(a["agent_key"] != "options_chain" for a in sb["agents"])
+
+
+async def test_ai_snapshot_exposes_vrp_signal_wall_headroom_and_unambiguous_prompts(db_session) -> None:
+    from app.ai.agents.definitions import AGENT_BY_KEY
+    from app.market_data.ingestion.service import MarketDataService
+    from app.strategies.registry import sync_strategy_catalog
+
+    greeks_prompt = AGENT_BY_KEY["greeks_volatility"].system_prompt
+    val_prompt = AGENT_BY_KEY["independent_validation"].system_prompt
+    assert "negative VRP (IV < HV)" in greeks_prompt
+    assert "NEVER reject a debit trade for lacking credit spreads when VRP < 0" in val_prompt
+    assert "wall_headroom" in val_prompt
+
+    broker = MockBrokerAdapter()
+    await MarketDataService(broker).sync_instruments(db_session)
+    await sync_strategy_catalog(db_session)
+    await db_session.commit()
+
+    orch = MultiAgentOrchestrator(broker=broker)
+    snapshot = await orch.build_quant_snapshot(db_session, underlying="NIFTY", timeframe="5m")
+    assert "vrp_signal" in snapshot["volatility"]
+    assert snapshot["volatility"]["vrp_signal"] in {
+        "NEGATIVE_VRP_CHEAP_OPTIONS_FAVORS_DEBIT_OR_LONG_VOL_BLOCK_CREDIT",
+        "POSITIVE_VRP_RICH_OPTIONS_FAVORS_CREDIT_SELLING",
+        "NEUTRAL_VRP_BALANCED",
+    }
+    assert "wall_headroom" in snapshot["option_chain"]
+
+
+async def test_ai_monitor_overview_toggle_guardian_and_basket_attribution(
+    client: AsyncClient,
+    db_session,
+) -> None:
+    import uuid as _uuid
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+
+    from app.ai.learning import compute_learning_scoreboard
+    from app.market_data.ingestion.service import MarketDataService
+    from app.models.trading import TradeJournal
+    from app.models.user import User
+
+    await MarketDataService(MockBrokerAdapter()).sync_instruments(db_session)
+    await db_session.commit()
+
+    await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "mon@aioptions.in",
+            "username": "mon_admin",
+            "full_name": "Monitor Admin",
+            "password": "StrongPassword#2026",
+        },
+    )
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "mon_admin", "password": "StrongPassword#2026"},
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    # Core locked agent cannot be disabled
+    lock_res = await client.patch(
+        "/api/v1/ai/agents/risk",
+        headers=headers,
+        json={"is_enabled": False},
+    )
+    assert lock_res.status_code in {400, 403, 409, 422}
+
+    # Non-core agent toggles cleanly
+    off_res = await client.patch(
+        "/api/v1/ai/agents/microstructure_trap",
+        headers=headers,
+        json={"is_enabled": False},
+    )
+    assert off_res.status_code == 200 and off_res.json()["is_enabled"] is False
+    on_res = await client.patch(
+        "/api/v1/ai/agents/microstructure_trap",
+        headers=headers,
+        json={"is_enabled": True},
+    )
+    assert on_res.status_code == 200 and on_res.json()["is_enabled"] is True
+
+    # Monitor overview + empty guardian check
+    ov_res = await client.get("/api/v1/ai/monitor/overview", headers=headers)
+    assert ov_res.status_code == 200
+    assert "latest_analyses" in ov_res.json()
+    assert "open_positions_summary" in ov_res.json()
+
+    g_empty = await client.post("/api/v1/ai/guardian/check", headers=headers, json={})
+    assert g_empty.status_code == 200
+    assert g_empty.json()["checked_positions"] == 0
+
+    # Place an affordable paper trade (with explicit paper funds + risk budget) and run manual guardian check
+    from app.models.paper import PaperAccount
+    from app.paper_trading.engine import PaperTradingEngine
+    from app.risk.kill_switch import get_or_create_risk_profile
+
+    chain_res = await client.get("/api/v1/market/options/chain?underlying=NIFTY", headers=headers)
+    assert chain_res.status_code == 200
+    otm_ce = min(
+        (row["CE"] for row in chain_res.json()["strikes"] if row.get("CE") and float(row["CE"]["ltp"]) >= 5.0),
+        key=lambda c: float(c["ltp"]),
+    )
+    ce_ltp = float(otm_ce["ltp"])
+    from sqlalchemy import select as sa_select
+
+    mon_user = await db_session.scalar(sa_select(User).where(User.username == "mon_admin"))
+    assert mon_user is not None
+    prof = await get_or_create_risk_profile(db_session, mon_user.id)
+    prof.capital_inr = Decimal("300000.00")
+    prof.risk_per_trade_pct = Decimal("2.00")
+    prof.max_open_exposure_pct = Decimal("80.00")
+    p_acc = await PaperTradingEngine(MockBrokerAdapter()).get_or_create_account(db_session, mon_user.id)
+    assert isinstance(p_acc, PaperAccount)
+    p_acc.cash_balance_inr = Decimal("300000.00")
+    await db_session.commit()
+    order_res = await client.post(
+        "/api/v1/paper/orders",
+        headers=headers,
+        json={
+            "trading_symbol": otm_ce["trading_symbol"],
+            "side": "BUY",
+            "order_type": "MARKET",
+            "lots": 1,
+            "stop_loss_price": f"{max(0.05, ce_ltp - 4.0):.2f}",
+            "target_price": f"{ce_ltp + 8.0:.2f}",
+        },
+    )
+    assert order_res.status_code == 200
+    g_live = await client.post("/api/v1/ai/guardian/check", headers=headers, json={})
+    assert g_live.status_code == 200
+    assert g_live.json()["checked_positions"] == 1
+    assert g_live.json()["results"][0]["guardian_action"] in {
+        "HOLD",
+        "TIGHTEN_TRAIL",
+        "PARTIAL_SCALE_OUT",
+        "EXIT_INVALIDATED",
+    }
+
+    # Basket-aware learning attribution: two legs sharing basket_id count as 1 logical trade
+    from sqlalchemy import select
+
+    user = await db_session.scalar(select(User).limit(1))
+    assert user is not None
+    b_uuid = str(_uuid.uuid4())
+    now = datetime.now(UTC)
+    for idx, pnl in enumerate((Decimal("900.00"), Decimal("-250.00"))):
+        db_session.add(
+            TradeJournal(
+                user_id=user.id,
+                execution_mode="PAPER",
+                underlying_name="BANKNIFTY",
+                trading_symbol=f"BANKNIFTY29DEC265200{idx}CE",
+                strategy_code="BULL_CALL_SPREAD",
+                market_regime="BULLISH_TREND",
+                net_pnl_inr=pnl,
+                charges_inr=Decimal("20.00"),
+                slippage_inr=Decimal("5.00"),
+                outcome_status="WIN" if pnl > 0 else "LOSS",
+                entry_ts=now - timedelta(minutes=25),
+                exit_ts=now - timedelta(minutes=5),
+                decision_snapshot={"basket_id": b_uuid, "side": "BUY" if idx == 0 else "SELL"},
+            )
+        )
+    await db_session.commit()
+    sb = await compute_learning_scoreboard(db_session, lookback_days=45)
+    bcs = next(s for s in sb["strategies"] if s["strategy_code"] == "BULL_CALL_SPREAD")
+    assert bcs["trades"] == 1
+    assert Decimal(bcs["net_pnl_inr"]) == Decimal("650.00")

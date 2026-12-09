@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.analytics.sector import compute_sector_rotation_and_correlation
 from app.brokers.base import BrokerAdapter
 from app.core.cache import shared_cache
+from app.core.logging import get_logger
 from app.core.time_utils import IST, UTC, to_ist, to_utc, utc_now
 from app.greeks.bsm import compute_option_greeks, time_to_expiry_years
 from app.indicators.engine import IndicatorBundle, calculate_indicators, compute_mtf_confluence
@@ -80,6 +81,13 @@ class AnalyticsService:
                             "cpr": bundle.cpr,
                             "orb": bundle.orb,
                             "volume_profile": bundle.volume_profile,
+                            "vwap_cross_count_12": bundle.vwap_cross_count_12,
+                            "choppiness_index": str(bundle.choppiness_index)
+                            if bundle.choppiness_index is not None
+                            else None,
+                            "candle_body_ratio": str(bundle.candle_body_ratio)
+                            if bundle.candle_body_ratio is not None
+                            else None,
                         },
                     )
                 )
@@ -142,6 +150,27 @@ class AnalyticsService:
                     if isinstance(leg, dict) and leg.get("trading_symbol") and leg.get("open_interest") is not None:
                         prev_oi_map[str(leg["trading_symbol"])] = int(leg["open_interest"])
 
+        # Rolling 2-15 minute snapshot for real-time OI unwinding velocity (detects fresh short-covering)
+        now = utc_now()
+        recent_snap = await db.scalar(
+            select(OptionChainSnapshot)
+            .where(
+                OptionChainSnapshot.underlying_name == u_name,
+                OptionChainSnapshot.expiry_date == target_exp,
+                OptionChainSnapshot.snapshot_ts <= now - timedelta(minutes=2),
+                OptionChainSnapshot.snapshot_ts >= now - timedelta(minutes=15),
+            )
+            .order_by(desc(OptionChainSnapshot.snapshot_ts))
+            .limit(1)
+        )
+        rolling_oi_map: dict[str, int] = {}
+        if recent_snap and isinstance(recent_snap.chain_payload, dict):
+            for row in recent_snap.chain_payload.get("strikes") or []:
+                for opt_type in ("CE", "PE"):
+                    leg = row.get(opt_type)
+                    if isinstance(leg, dict) and leg.get("trading_symbol") and leg.get("open_interest") is not None:
+                        rolling_oi_map[str(leg["trading_symbol"])] = int(leg["open_interest"])
+
         next_atm_iv: Decimal | None = None
         avail_expiries = raw.get("available_expiries") or []
         if include_term_structure and len(avail_expiries) > 1 and target_exp in avail_expiries:
@@ -157,6 +186,7 @@ class AnalyticsService:
         enriched = enrich_option_chain(
             raw,
             prev_oi_map=prev_oi_map or None,
+            rolling_oi_map=rolling_oi_map or None,
             next_expiry_atm_iv=next_atm_iv,
         )
 
@@ -313,7 +343,6 @@ class AnalyticsService:
         inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=timeframe, limit=100)
         candles = await self.market_svc.attach_index_futures_proxy(db, inst, candles, timeframe)
         indicators = calculate_indicators(candles, timeframe=timeframe)
-        hv_20 = compute_historical_volatility(candles, window=20)
         hv_20 = compute_historical_volatility(candles, window=20, timeframe=timeframe)
 
         higher_tf_ind: IndicatorBundle | None = None
@@ -406,18 +435,29 @@ class AnalyticsService:
         }
 
     async def get_mtf_confluence(self, db: AsyncSession, symbol: str) -> dict[str, Any]:
+        adapter = getattr(self.market_svc.broker, "adapter_name", "mock")
+        cache_key = f"analytics:mtf:{adapter}:{symbol.strip().upper()}"
+        cached = await shared_cache.get_json(cache_key)
+        if isinstance(cached, dict) and "alignment_score" in cached:
+            return cached
+
         bundles: dict[str, IndicatorBundle] = {}
         inst_sym = symbol.upper()
         for tf in ("5m", "15m", "60m", "1D"):
-            inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=tf, limit=80)
-            candles = await self.market_svc.attach_index_futures_proxy(db, inst, candles, tf)
-            inst_sym = inst.trading_symbol
-            bundles[tf] = calculate_indicators(candles, timeframe=tf)
+            try:
+                inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=tf, limit=80)
+                inst_sym = inst.trading_symbol
+                bundles[tf] = calculate_indicators(candles, timeframe=tf)
+            except Exception as exc:
+                get_logger(__name__).debug("mtf_timeframe_fetch_skipped", symbol=symbol, timeframe=tf, error=str(exc))
+                continue
         confluence = compute_mtf_confluence(bundles)
-        return {
+        payload = {
             "symbol": inst_sym,
             **confluence,
         }
+        await shared_cache.set_json(cache_key, payload, ttl_seconds=20)
+        return payload
 
     async def get_sector_correlation(self, db: AsyncSession) -> dict[str, Any]:
         cache_key = "analytics:sector_correlation"

@@ -13,6 +13,7 @@ from app.brokers.factory import prime_broker_credentials_from_db, reset_broker_a
 from app.compliance.service import evaluate_live_compliance_gate
 from app.core.config import TradingMode, UserRole, apply_runtime_overrides, get_settings
 from app.core.exceptions import SafetyViolationError
+from app.core.market_session import get_nse_market_status, parse_custom_holidays
 from app.core.time_utils import format_ist_iso, utc_now
 from app.database.redis_client import get_redis
 from app.database.session import get_db_session
@@ -46,6 +47,11 @@ class AdvancedIntegrationsSettingsRequest(BaseModel):
     adaptive_learning_enabled: bool | None = None
 
 
+class MarketSessionControlsRequest(BaseModel):
+    after_hours_testing_override: bool | None = None
+    custom_holidays: list[str] | None = Field(default=None, max_length=120)
+
+
 @router.get("/health", response_model=HealthResponse)
 async def health_check() -> HealthResponse:
     settings = get_settings()
@@ -59,7 +65,75 @@ async def health_check() -> HealthResponse:
         live_execution_enabled=settings.live_execution_enabled,
         timestamp_utc=now,
         timestamp_ist=format_ist_iso(now),
+        market_session=get_nse_market_status(now).to_dict(),
     )
+
+
+@router.get("/market-status")
+async def get_system_market_status() -> dict[str, Any]:
+    s = get_settings()
+    return {
+        **get_nse_market_status().to_dict(),
+        "trading_mode": s.trading_mode.value,
+        "live_execution_enabled": bool(s.live_execution_enabled),
+        "broker_adapter": s.broker_adapter,
+    }
+
+
+@router.put("/market-controls")
+async def update_system_market_controls(
+    payload: MarketSessionControlsRequest,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    s = get_settings()
+    updates: dict[str, Any] = {}
+    if payload.after_hours_testing_override is not None:
+        if payload.after_hours_testing_override and s.live_execution_enabled:
+            raise SafetyViolationError(
+                "After-hours testing override cannot be enabled while live execution is active.",
+                code="AFTER_HOURS_LIVE_FORBIDDEN",
+            )
+        updates["after_hours_testing_override"] = bool(payload.after_hours_testing_override)
+    if payload.custom_holidays is not None:
+        normalized_holidays = parse_custom_holidays(payload.custom_holidays)
+        updates["nse_custom_holidays"] = ",".join(normalized_holidays)
+
+    if updates:
+        apply_runtime_overrides(**updates)
+
+    refreshed = get_settings()
+    persisted = {
+        "after_hours_testing_override": bool(refreshed.after_hours_testing_override),
+        "custom_holidays": parse_custom_holidays(refreshed.nse_custom_holidays),
+    }
+    row = await db.scalar(select(SystemSetting).where(SystemSetting.setting_key == "market_session_controls"))
+    if row is None:
+        db.add(
+            SystemSetting(
+                setting_key="market_session_controls",
+                setting_value=persisted,
+                description="NSE market-hours gating override and custom holiday calendar",
+                updated_by=current_user.id,
+                last_changed_at=utc_now(),
+            )
+        )
+    else:
+        row.setting_value = {**(row.setting_value or {}), **persisted}
+        row.updated_by = current_user.id
+        row.last_changed_at = utc_now()
+
+    await record_audit_log(
+        db,
+        action="MARKET_CONTROLS_UPDATED",
+        resource_type="system_setting",
+        actor_user_id=current_user.id,
+        details=persisted,
+    )
+    await db.commit()
+    mkt_dict = get_nse_market_status().to_dict()
+    await ws_hub.broadcast("system:health", "MARKET_SESSION_CHANGED", mkt_dict)
+    return {"status": "updated", **mkt_dict}
 
 
 @router.get("/readiness", response_model=ReadinessResponse)

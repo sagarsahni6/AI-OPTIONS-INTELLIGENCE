@@ -44,9 +44,23 @@ class QuantEdgeContext:
     vwap_upper_1sd: Decimal | None = None
     vwap_lower_1sd: Decimal | None = None
     fii_net_bias: str | None = None
+    gamma_blast_accelerators: int = 0
+    gamma_blast_active: bool = False
+    gamma_blast_structure: str | None = None
+    gamma_blast_has_short_covering: bool = False
+    gamma_blast_confirmation_pts: float = 0.0
     entry_rule_failures: list[str] = field(default_factory=list)
     quarantined: bool = False
     quarantine_reason: str | None = None
+    vwap_cross_count_12: int = 0
+    choppiness_index: Decimal | None = None
+    remaining_expected_move_pts: Decimal | None = None
+    breakeven_distance_pts: Decimal | None = None
+    estimated_slippage_inr: Decimal | None = None
+    rolling_oi_conflict: bool = False
+    hedge_upgrade_recommended: bool = False
+    hedge_upgrade_reason: str | None = None
+    is_chop_regime: bool = False
 
 
 @dataclass(slots=True)
@@ -104,14 +118,18 @@ def _evaluate_gex_and_wall_edge(
             if direction == "BULLISH" and ctx.oi_resistance_strike is not None:
                 res_k = float(ctx.oi_resistance_strike)
                 dist_pct = (res_k - spot) / spot * 100.0
-                if 0.0 <= dist_pct < 0.35 and net_gex > 0 and pos_label == "CALL_WRITING_RESISTANCE":
+                if spec.strategy_code == "EXPIRY_GAMMA_BLAST" and ctx.gamma_blast_has_short_covering:
+                    pts += 2.0
+                elif 0.0 <= dist_pct < 0.35 and net_gex > 0 and pos_label == "CALL_WRITING_RESISTANCE":
                     vetoes.append("SPOT_PINNED_UNDER_CALL_WALL")
                 elif dist_pct >= 0.75:
                     pts += 1.5
             elif direction == "BEARISH" and ctx.oi_support_strike is not None:
                 sup_k = float(ctx.oi_support_strike)
                 dist_pct = (spot - sup_k) / spot * 100.0
-                if 0.0 <= dist_pct < 0.35 and net_gex > 0 and pos_label == "PUT_WRITING_SUPPORT":
+                if spec.strategy_code == "EXPIRY_GAMMA_BLAST" and ctx.gamma_blast_has_short_covering:
+                    pts += 2.0
+                elif 0.0 <= dist_pct < 0.35 and net_gex > 0 and pos_label == "PUT_WRITING_SUPPORT":
                     vetoes.append("SPOT_PINNED_ABOVE_PUT_WALL")
                 elif dist_pct >= 0.75:
                     pts += 1.5
@@ -259,6 +277,59 @@ def _evaluate_macro_pulse_edge(
     if spec.strategy_code == "EXPIRY_ZERO_DTE_DECAY" and ctx.expiry_dte_days is not None and ctx.expiry_dte_days > 0:
         vetoes.append("REQUIRES_ZERO_DTE_EXPIRY")
 
+    # Anti-chop VWAP whip & Choppiness guard: block directional buys/scalps, reward mean-reversion condors
+    adx_val = float(ctx.adx_14) if ctx.adx_14 is not None else 18.0
+    chop_val = float(ctx.choppiness_index) if ctx.choppiness_index is not None else 50.0
+    is_whip_chop = (ctx.vwap_cross_count_12 >= 3 and adx_val < 24.0) or (chop_val >= 61.8 and adx_val < 22.0)
+    if spec.category in {"BUYING", "SCALPING"} and spec.strategy_code != "LOW_IV_BB_SQUEEZE_STRADDLE" and is_whip_chop:
+        pts -= 6.0
+        vetoes.append("CHOPPY_VWAP_WHIP")
+    elif spec.strategy_code == "MEAN_REVERSION_VWAP_CONDOR" and (is_whip_chop or ctx.is_chop_regime):
+        pts += 4.0
+
+    # Trap Breakout Divergence: spot breakout without OI/breadth/volume alignment
+    if spec.category in {"BUYING", "SCALPING"} and len(legs) == 1:
+        pos_label = ctx.dominant_positioning or ""
+        if (
+            direction == "BULLISH"
+            and pos_label == "CALL_WRITING_RESISTANCE"
+            and breadth is not None
+            and breadth < -15.0
+        ) or (
+            direction == "BEARISH"
+            and pos_label == "PUT_WRITING_SUPPORT"
+            and breadth is not None
+            and breadth > 15.0
+        ):
+            pts -= 5.0
+            vetoes.append("TRAP_BREAKOUT_DIVERGENCE")
+        if ctx.rolling_oi_conflict:
+            pts -= 3.5
+            vetoes.append("ROLLING_OI_TRAP_CONFLICT")
+
+    # Remaining-session Expected Move vs Breakeven reality check for intraday debit trades
+    if (
+        spec.trading_style in {"INTRADAY", "SCALPING"}
+        and spec.category in {"BUYING", "SCALPING"}
+        and ctx.remaining_expected_move_pts is not None
+        and ctx.breakeven_distance_pts is not None
+        and float(ctx.remaining_expected_move_pts) > 0.0
+    ):
+        rem_em = float(ctx.remaining_expected_move_pts)
+        be_dist = float(ctx.breakeven_distance_pts)
+        if be_dist > rem_em * 1.15:
+            pts -= 5.5
+            vetoes.append("BREAKEVEN_EXCEEDS_REMAINING_MOVE")
+        elif be_dist <= rem_em * 0.65:
+            pts += 2.0
+
+    # Auto-prefer hedged debit vertical spread when IV is elevated or opposing OI wall is close
+    if ctx.hedge_upgrade_recommended:
+        if len(legs) == 1 and spec.strategy_code in {"LONG_CALL_MOMENTUM", "LONG_PUT_MOMENTUM", "VWAP_CPR_PULLBACK"}:
+            pts -= 6.0
+        elif spec.strategy_code in {"BULL_CALL_SPREAD", "BEAR_PUT_SPREAD", "BROKEN_WING_BUTTERFLY"}:
+            pts += 4.5
+
     return pts, vetoes
 
 
@@ -319,6 +390,16 @@ def _evaluate_structure_fit(
 
     if ctx.fii_net_bias in {"BULLISH", "BEARISH"} and direction in {"BULLISH", "BEARISH"}:
         pts += 1.5 if ctx.fii_net_bias == direction else -1.5
+
+    if spec.strategy_code == "EXPIRY_GAMMA_BLAST":
+        if "ENTRY_MAX_DTE_2" in ctx.entry_rule_failures:
+            pts -= 18.0
+        elif ctx.gamma_blast_accelerators >= 3:
+            pts += 5.5 + ctx.gamma_blast_confirmation_pts
+        elif ctx.gamma_blast_accelerators == 2:
+            pts += 3.0 + ctx.gamma_blast_confirmation_pts
+        elif ctx.gamma_blast_accelerators < 2:
+            pts -= 4.0
 
     return pts
 
@@ -458,10 +539,15 @@ def score_strategy_candidate(
         ev_pts = 0.0
         ev_vetoes: list[str] = []
         if quant_context.expected_value_inr is not None:
-            ev_val = float(quant_context.expected_value_inr)
+            slip_deduct = float(quant_context.estimated_slippage_inr or Decimal("0.00"))
+            ev_val = float(quant_context.expected_value_inr) - slip_deduct
             if ev_val <= 0.0:
                 ev_pts -= 6.0
-                ev_vetoes.append("NEGATIVE_EXPECTED_VALUE")
+                ev_vetoes.append(
+                    "SPREAD_SLIPPAGE_ERODES_EV"
+                    if (float(quant_context.expected_value_inr) > 0.0 and slip_deduct > 0.0)
+                    else "NEGATIVE_EXPECTED_VALUE"
+                )
             elif quant_context.risk_budget_inr and float(quant_context.risk_budget_inr) > 0:
                 ev_ratio = ev_val / float(quant_context.risk_budget_inr)
                 ev_pts += min(4.0, max(0.0, ev_ratio * 10.0))
@@ -481,10 +567,15 @@ def score_strategy_candidate(
         min(100.0, regime_pts + liq_pts + rr_pts + vol_pts + hist_pts + confluence_bonus + quant_edge_pts),
     )
     total = Decimal(str(round(raw_total, 2)))
+    eff_min_rr = (
+        Decimal("1.35")
+        if (spec.strategy_code == "EXPIRY_GAMMA_BLAST" and len(legs) == 2)
+        else spec.min_reward_to_risk
+    )
     meets_evidence = (
         market_regime in spec.eligible_regimes
         and min_liq >= float(spec.min_liquidity_score)
-        and reward_to_risk >= spec.min_reward_to_risk
+        and reward_to_risk >= eff_min_rr
         and total >= Decimal("55.00")
         and len(veto_reasons) == 0
     )
@@ -514,5 +605,11 @@ def score_strategy_candidate(
             "veto_reasons": veto_reasons,
             "historical_source": hist_note,
             "min_leg_liquidity_score": round(min_liq, 2),
+            "hedge_upgrade_recommended": (
+                quant_context.hedge_upgrade_recommended if quant_context else False
+            ),
+            "hedge_upgrade_reason": (
+                quant_context.hedge_upgrade_reason if quant_context else None
+            ),
         },
     )

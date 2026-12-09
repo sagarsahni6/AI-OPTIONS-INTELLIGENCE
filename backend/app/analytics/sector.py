@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.brokers.base import BrokerAdapter
+from app.core.cache import shared_cache
 from app.core.time_utils import utc_now
 from app.indicators.engine import calculate_indicators
 from app.market_data.ingestion.service import MarketDataService
@@ -32,6 +33,12 @@ async def compute_sector_rotation_and_correlation(
     broker: BrokerAdapter,
 ) -> dict[str, Any]:
     """Compute SmartAPI sector relative strength, RSI momentum, rotation quadrant, and correlation matrix."""
+    adapter = getattr(broker, "adapter_name", "mock")
+    cache_key = f"analytics:sector:{adapter}"
+    cached = await shared_cache.get_json(cache_key)
+    if isinstance(cached, dict) and "sectors" in cached:
+        return cached
+
     mkt = MarketDataService(broker)
     await mkt.ensure_instruments_synced(db)
 
@@ -139,10 +146,12 @@ async def compute_sector_rotation_and_correlation(
                 corr = float(np.corrcoef(a, b)[0, 1])
                 matrix[s1][s2] = round(corr, 3) if np.isfinite(corr) else 0.0
 
-    return {
+    payload = {
         "as_of_utc": end_utc.astimezone(UTC).isoformat(),
         "benchmark": "NIFTY",
         "sectors": sector_rows,
         "correlation_symbols": corr_symbols,
         "correlation_matrix": matrix,
     }
+    await shared_cache.set_json(cache_key, payload, ttl_seconds=60)
+    return payload

@@ -4,15 +4,17 @@ from datetime import date
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.service import AnalyticsService
 from app.audit.service import record_audit_log
 from app.auth.dependencies import get_current_user, require_roles
 from app.brokers.factory import get_broker_adapter
+from app.core.cache import shared_cache
 from app.core.config import UserRole
 from app.core.logging import get_logger
+from app.core.time_utils import IST, utc_now
 from app.database.session import get_db_session
 from app.market_data.ingestion.service import MarketDataService
 from app.market_data.recorder import get_recorded_history_stats, record_market_history_snapshot
@@ -26,6 +28,7 @@ from app.schemas.market import (
     InstrumentItem,
     SyncInstrumentsResponse,
 )
+from app.strategies.gamma_blast import evaluate_gamma_blast, rank_symbols_by_expiry_dte
 
 router = APIRouter(prefix="/market", tags=["Market"])
 
@@ -193,9 +196,22 @@ async def get_option_chain(
     underlying: str = Query(default="NIFTY"),
     expiry_date: date | None = Query(default=None),
 ) -> dict[str, Any]:
-    return await AnalyticsService(get_broker_adapter()).get_enriched_option_chain(
-        db, underlying, expiry_date=expiry_date
-    )
+    analytics = AnalyticsService(get_broker_adapter())
+    chain = await analytics.get_enriched_option_chain(db, underlying, expiry_date=expiry_date)
+    try:
+        regime, ind = await analytics.get_market_regime(db, underlying, timeframe="5m")
+        chain = {
+            **chain,
+            "gamma_blast": evaluate_gamma_blast(
+                chain=chain,
+                indicators=ind,
+                market_regime=regime.regime,
+                direction=regime.bias,
+            ),
+        }
+    except Exception:
+        pass
+    return chain
 
 
 @router.get("/options/contract")
@@ -239,8 +255,8 @@ async def scan_options_and_multi_asset_screener(
     from app.strategies.engine import StrategyEngine
 
     broker = get_broker_adapter()
+    adapter = getattr(broker, "adapter_name", "mock")
     mkt = MarketDataService(broker)
-    analytics = AnalyticsService(broker)
     strat_engine = StrategyEngine(broker)
     await mkt.ensure_instruments_synced(db)
 
@@ -306,17 +322,34 @@ async def scan_options_and_multi_asset_screener(
                 if len(target_symbols) >= 8:
                     break
 
+    today_ist = utc_now().astimezone(IST).date()
+    exp_rows_scr = (
+        await db.execute(
+            select(InstrumentExpiry.underlying_name, func.min(InstrumentExpiry.expiry_date))
+            .where(
+                InstrumentExpiry.underlying_name.in_(target_symbols),
+                InstrumentExpiry.instrument_type.in_(["OPTIDX", "OPTSTK"]),
+                InstrumentExpiry.is_active.is_(True),
+                InstrumentExpiry.expiry_date >= today_ist,
+            )
+            .group_by(InstrumentExpiry.underlying_name)
+        )
+    ).all()
+    target_symbols = rank_symbols_by_expiry_dte(
+        target_symbols,
+        {str(u).upper(): exp_dt for u, exp_dt in exp_rows_scr if exp_dt is not None},
+        today_ist=today_ist,
+    )
+
     profile = await get_or_create_risk_profile(db, current_user.id)
+    cache_key = f"mkt:screener:{adapter}:{current_user.id}:{asset_class}:{timeframe}:{','.join(target_symbols)}"
+    cached_resp = await shared_cache.get_json(cache_key)
+    if isinstance(cached_resp, dict) and "items" in cached_resp:
+        return cached_resp
+
     results: list[dict[str, Any]] = []
     for sym in target_symbols:
         try:
-            regime, ind = await analytics.get_market_regime(db, sym, timeframe=timeframe)
-            chain = await analytics.get_enriched_option_chain(db, sym, include_term_structure=False)
-            vol = await analytics.get_volatility(db, sym)
-            mtf = await analytics.get_mtf_confluence(db, sym)
-            quote = await mkt.get_quote_for_symbol(
-                db, sym if sym in {"NIFTY", "BANKNIFTY", "FINNIFTY"} else f"{sym}-EQ"
-            )
             strat_res = await strat_engine.generate_candidates(
                 db,
                 underlying=sym,
@@ -324,39 +357,42 @@ async def scan_options_and_multi_asset_screener(
                 capital_inr=profile.capital_inr,
                 risk_pct=min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct),
                 asset_filter=asset_class,
+                use_fast_cost_estimate=True,
             )
+            snap = strat_res.get("market_snapshot") or {}
             cands = strat_res.get("candidates") or []
             top_cand = next((c for c in cands if c.get("status") == "CANDIDATE" and c.get("capital_feasible")), None)
             if top_cand is None:
                 top_cand = cands[0] if cands else None
 
-            mtf_score = int(mtf.get("alignment_score") or 0)
+            mtf_score = int(snap.get("mtf_alignment_score") or 0)
             base_score = float(top_cand["quality_score"]) if top_cand else 40.0
             composite_score = round(min(100.0, max(0.0, base_score + abs(mtf_score) * 0.08)), 2)
 
             results.append(
                 {
                     "underlying_name": sym,
-                    "spot_price": chain.get("spot_price") or str(quote["ltp"]),
-                    "regime": regime.regime,
-                    "bias": regime.bias,
+                    "spot_price": snap.get("spot_price") or strat_res.get("spot_price"),
+                    "regime": snap.get("regime") or strat_res.get("market_regime"),
+                    "bias": snap.get("bias") or strat_res.get("bias"),
                     "mtf_alignment_score": mtf_score,
-                    "mtf_bias": mtf.get("bias"),
-                    "pcr_oi": chain.get("pcr_oi"),
-                    "atm_iv_pct": vol.get("atm_iv_pct"),
-                    "hv_20_pct": vol.get("hv_20_pct"),
-                    "oi_dominant_positioning": (chain.get("greeks_flow") or {}).get("dominant_positioning"),
-                    "order_flow_pressure": (quote.get("order_flow") or {}).get("pressure"),
-                    "volume_profile": ind.volume_profile,
+                    "mtf_bias": snap.get("mtf_bias"),
+                    "pcr_oi": snap.get("pcr_oi"),
+                    "atm_iv_pct": snap.get("atm_iv_pct"),
+                    "hv_20_pct": snap.get("hv_20_pct"),
+                    "oi_dominant_positioning": snap.get("oi_dominant_positioning"),
+                    "order_flow_pressure": snap.get("order_flow_pressure"),
+                    "volume_profile": snap.get("volume_profile"),
                     "top_strategy": top_cand["strategy_code"] if top_cand else None,
                     "top_asset_class": top_cand.get("asset_class") if top_cand else None,
                     "top_holding_mode": top_cand.get("holding_mode") if top_cand else None,
                     "top_reward_to_risk": top_cand.get("reward_to_risk") if top_cand else None,
                     "top_max_loss_inr": top_cand.get("max_loss_per_lot_inr") if top_cand else None,
                     "capital_feasible": bool(top_cand.get("capital_feasible")) if top_cand else False,
+                    "gamma_blast": strat_res.get("gamma_blast"),
                     "composite_score": composite_score,
                     "status": top_cand.get("status") if top_cand else "WAIT",
-                    "provenance": chain.get("provenance") or quote.get("provenance"),
+                    "provenance": snap.get("provenance"),
                 }
             )
         except Exception as exc:
@@ -365,4 +401,6 @@ async def scan_options_and_multi_asset_screener(
 
     results.sort(key=lambda r: float(r["composite_score"]), reverse=True)
     await db.commit()
-    return {"count": len(results), "asset_class": asset_class, "timeframe": timeframe, "items": results}
+    resp_payload = {"count": len(results), "asset_class": asset_class, "timeframe": timeframe, "items": results}
+    await shared_cache.set_json(cache_key, resp_payload, ttl_seconds=15)
+    return resp_payload

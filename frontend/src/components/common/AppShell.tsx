@@ -35,7 +35,7 @@ import { apiRequest, clearStoredTokens, getStoredAccessToken } from "@/lib/api";
 import { useLiveStream } from "@/hooks/useLiveStream";
 import { ModeBadge, ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { useTerminal } from "@/components/common/TerminalProvider";
-import type { SystemHealth, UserProfile } from "@/types/trading";
+import type { MarketSessionStatus, SystemHealth, UserProfile } from "@/types/trading";
 
 interface InAppNotification {
   id: string;
@@ -144,6 +144,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [istClock, setIstClock] = useState<string>("--:--:-- IST");
+  const [nowEpochMs, setNowEpochMs] = useState<number>(() => Date.now());
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifications, setNotifications] = useState<InAppNotification[]>([]);
   const [scanningNotifs, setScanningNotifs] = useState(false);
@@ -173,6 +174,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         hour12: false,
       }).format(new Date());
       setIstClock(`${formatted} IST`);
+      setNowEpochMs(Date.now());
     };
     updateClock();
     const timer = setInterval(updateClock, 1000);
@@ -185,19 +187,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       .then((res) => {
         if (active) setHealth(res);
       })
-      .catch(() => {});
+      .catch(() => { });
 
     if (getStoredAccessToken()) {
       apiRequest<UserProfile>("/auth/me")
         .then((u) => {
           if (active) setUser(u);
         })
-        .catch(() => {});
+        .catch(() => { });
       apiRequest<InAppNotification[]>("/notifications?limit=20")
         .then((rows) => {
           if (active) setNotifications(rows);
         })
-        .catch(() => {});
+        .catch(() => { });
     }
     return () => {
       active = false;
@@ -211,12 +213,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       setHealth((prev) =>
         prev
           ? {
-              ...prev,
-              trading_mode: (p.trading_mode ?? prev.trading_mode) as SystemHealth["trading_mode"],
-              live_execution_enabled: Boolean(p.live_execution_enabled ?? prev.live_execution_enabled),
-            }
+            ...prev,
+            trading_mode: (p.trading_mode ?? prev.trading_mode) as SystemHealth["trading_mode"],
+            live_execution_enabled: Boolean(p.live_execution_enabled ?? prev.live_execution_enabled),
+          }
           : prev
       );
+      return;
+    }
+    if (notifStreamMsg.channel === "system:health" && notifStreamMsg.event_type === "MARKET_SESSION_CHANGED") {
+      const mktPayload = notifStreamMsg.payload as unknown as MarketSessionStatus;
+      setHealth((prev) => (prev ? { ...prev, market_session: mktPayload } : prev));
       return;
     }
     if (notifStreamMsg.event_type !== "NOTIFICATION") return;
@@ -350,6 +357,44 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     setActiveProvenance(provenanceLabel);
   }, [provenanceLabel, setActiveProvenance]);
 
+  const mkt = health?.market_session;
+  const formatRemaining = (targetIso?: string | null): string => {
+    if (!targetIso) return "";
+    const diffSec = Math.max(0, Math.floor((new Date(targetIso).getTime() - nowEpochMs) / 1000));
+    if (!Number.isFinite(diffSec) || diffSec <= 0) return "";
+    const hrs = Math.floor(diffSec / 3600);
+    const mins = Math.floor((diffSec % 3600) / 60);
+    const secs = diffSec % 60;
+    if (hrs > 0) return `${hrs}h ${String(mins).padStart(2, "0")}m`;
+    return `${mins}m ${String(secs).padStart(2, "0")}s`;
+  };
+  const mktCountdown = mkt
+    ? mkt.is_open
+      ? formatRemaining(mkt.next_close_ist)
+      : formatRemaining(mkt.next_open_ist)
+    : "";
+  const mktToneClass = !mkt
+    ? "bg-slate-100 border-slate-300 text-slate-700 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-300"
+    : mkt.is_open
+      ? "bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/60 dark:border-emerald-700/60 dark:text-emerald-300"
+      : mkt.state === "PRE_OPEN"
+        ? "bg-amber-50 border-amber-200 text-amber-800 dark:bg-amber-950/60 dark:border-amber-700/60 dark:text-amber-300"
+        : mkt.after_hours_override
+          ? "bg-sky-50 border-sky-200 text-sky-800 dark:bg-sky-950/60 dark:border-sky-700/60 dark:text-sky-300"
+          : "bg-rose-50 border-rose-200 text-rose-800 dark:bg-rose-950/60 dark:border-rose-700/60 dark:text-rose-300";
+  const mktLabel = !mkt
+    ? "MARKET STATUS"
+    : mkt.is_open
+      ? `MARKET OPEN${mktCountdown ? ` · Closes ${mktCountdown}` : ""}`
+      : mkt.state === "PRE_OPEN"
+        ? `PRE-OPEN${mktCountdown ? ` · Opens ${mktCountdown}` : ""}`
+        : mkt.after_hours_override
+          ? "MARKET CLOSED · OVERRIDE"
+          : `${mkt.state === "WEEKEND" ? "WEEKEND CLOSED" : mkt.state === "HOLIDAY" ? "HOLIDAY CLOSED" : "MARKET CLOSED"}${mktCountdown ? ` · Opens ${mktCountdown}` : ""}`;
+  const mktTitle = mkt
+    ? `${mkt.reason} | Paused services: ${mkt.paused_services.length > 0 ? mkt.paused_services.join(", ") : "None"} | Next Open: ${mkt.next_open_ist}`
+    : "Loading NSE session status";
+
   return (
     <div className="min-h-screen bg-terminal-bg text-terminal-text flex flex-col">
       {/* Top Status Bar */}
@@ -373,13 +418,30 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             className="flex items-center gap-2 font-bold tracking-tight text-xs sm:text-sm text-terminal-text truncate"
           >
             <span
-              className="w-2 h-2 rounded-full bg-emerald-600 ring-2 ring-emerald-100 dark:ring-emerald-500/25 shrink-0"
+              className={`w-2 h-2 rounded-full ring-2 shrink-0 ${mkt?.is_open
+                  ? "bg-emerald-600 ring-emerald-100 dark:ring-emerald-500/25"
+                  : mkt?.state === "PRE_OPEN"
+                    ? "bg-amber-500 ring-amber-100 dark:ring-amber-500/25"
+                    : "bg-rose-500 ring-rose-100 dark:ring-rose-500/25"
+                }`}
               aria-hidden="true"
             />
             <span className="truncate">AI OPTIONS INTELLIGENCE</span>
           </Link>
           <ModeBadge mode={mode} className="hidden sm:inline-flex" />
           <ProvenanceBadge label={provenanceLabel} className="hidden md:inline-flex" />
+          <Link
+            href="/system"
+            title={mktTitle}
+            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10px] font-mono font-semibold whitespace-nowrap transition-opacity hover:opacity-90 ${mktToneClass}`}
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${mkt?.is_open ? "bg-emerald-500 animate-pulse" : mkt?.state === "PRE_OPEN" ? "bg-amber-500" : "bg-rose-500"
+                }`}
+              aria-hidden="true"
+            />
+            <span>{mktLabel}</span>
+          </Link>
         </div>
 
         <div className="flex items-center gap-2 sm:gap-3 text-xs font-mono shrink-0">
@@ -411,11 +473,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             )}
           </button>
           <span
-            className={`hidden md:inline-flex items-center px-2 py-0.5 rounded border font-medium ${
-              health?.live_execution_enabled
+            className={`hidden md:inline-flex items-center px-2 py-0.5 rounded border font-medium ${health?.live_execution_enabled
                 ? "bg-amber-50 border-amber-200 text-amber-800"
                 : "bg-emerald-50 border-emerald-200 text-emerald-800"
-            }`}
+              }`}
           >
             LIVE EXEC: {health?.live_execution_enabled ? "ENABLED" : "LOCKED"}
           </span>
@@ -440,7 +501,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   if (next && getStoredAccessToken()) {
                     apiRequest<InAppNotification[]>("/notifications?limit=25")
                       .then(setNotifications)
-                      .catch(() => {});
+                      .catch(() => { });
                   }
                 }}
                 aria-label="Toggle notifications"
@@ -513,11 +574,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     notifications.map((n) => (
                       <div
                         key={n.id}
-                        className={`rounded-md border p-2.5 text-xs space-y-1 transition-colors hover:border-sky-400 ${
-                          n.is_read
+                        className={`rounded-md border p-2.5 text-xs space-y-1 transition-colors hover:border-sky-400 ${n.is_read
                             ? "border-terminal-border bg-terminal-bg text-terminal-muted"
                             : "border-sky-200 bg-sky-50/70 text-terminal-text"
-                        }`}
+                          }`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <button
@@ -599,9 +659,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {/* Sidebar */}
         <aside
           aria-label="Terminal Navigation"
-          className={`${
-            sidebarOpen ? "fixed inset-y-12 left-0 z-30 block shadow-panel-md" : "hidden"
-          } lg:block lg:sticky lg:top-12 lg:h-[calc(100vh-3rem)] w-56 shrink-0 border-r border-terminal-border bg-terminal-panel overflow-y-auto`}
+          className={`${sidebarOpen ? "fixed inset-y-12 left-0 z-30 block shadow-panel-md" : "hidden"
+            } lg:block lg:sticky lg:top-12 lg:h-[calc(100vh-3rem)] w-56 shrink-0 border-r border-terminal-border bg-terminal-panel overflow-y-auto`}
         >
           <nav className="p-2.5 space-y-4">
             {NAV_GROUPS.map((group) => (
@@ -619,16 +678,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                         href={item.href}
                         onClick={() => setSidebarOpen(false)}
                         aria-current={isActive ? "page" : undefined}
-                        className={`flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-xs transition-colors motion-reduce:transition-none ${
-                          isActive
+                        className={`flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-xs transition-colors motion-reduce:transition-none ${isActive
                             ? "bg-sky-50 text-sky-800 font-semibold border border-sky-200 border-l-2 border-l-sky-600 shadow-panel"
                             : "text-terminal-secondary font-medium border border-transparent hover:text-terminal-text hover:bg-terminal-surface"
-                        }`}
+                          }`}
                       >
                         <Icon
-                          className={`w-3.5 h-3.5 shrink-0 ${
-                            isActive ? "text-sky-700" : "text-terminal-muted"
-                          }`}
+                          className={`w-3.5 h-3.5 shrink-0 ${isActive ? "text-sky-700" : "text-terminal-muted"
+                            }`}
                           aria-hidden="true"
                         />
                         <span>{item.label}</span>

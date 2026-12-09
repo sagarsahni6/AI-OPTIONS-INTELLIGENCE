@@ -45,6 +45,7 @@ class AngelOneLiveStreamer:
         self._last_start_attempt_mono: float = 0.0
         self._start_lock = asyncio.Lock()
         self._connected = False
+        self._shutting_down = False
 
     @property
     def is_connected(self) -> bool:
@@ -52,7 +53,7 @@ class AngelOneLiveStreamer:
 
     async def ensure_running(self, broker: AngelOneAdapter) -> None:
         """Reconnect SmartWebSocketV2 if disconnected past restart cooldown."""
-        if self._connected or self._stop_event.is_set():
+        if self._connected or self._shutting_down:
             return
         if self._thread is not None and self._thread.is_alive():
             return
@@ -81,6 +82,7 @@ class AngelOneLiveStreamer:
             return
 
         self._loop = asyncio.get_running_loop()
+        self._shutting_down = False
         self._stop_event.clear()
 
         async with get_session_factory()() as db:
@@ -292,7 +294,16 @@ class AngelOneLiveStreamer:
             },
         )
 
-    async def stop(self) -> None:
+    async def pause_for_market_closed(self) -> None:
+        """Disconnect SmartWebSocketV2 while market is closed while allowing future session reopen."""
+        was_active = self._connected or self._sws is not None
+        await self.stop(shutdown=False)
+        if was_active:
+            logger.info("smartwebsocket_v2_paused_market_closed")
+
+    async def stop(self, *, shutdown: bool = True) -> None:
+        if shutdown:
+            self._shutting_down = True
         self._stop_event.set()
         self._connected = False
         if self._sws is not None:

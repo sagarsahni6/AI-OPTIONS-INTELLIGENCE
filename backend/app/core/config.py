@@ -117,6 +117,8 @@ class Settings(BaseSettings):
     telegram_webhook_secret: str = ""
     smart_limit_chase_enabled: bool = True
     adaptive_learning_enabled: bool = True
+    after_hours_testing_override: bool = False
+    nse_custom_holidays: str = ""
 
     @field_validator("cors_origins")
     @classmethod

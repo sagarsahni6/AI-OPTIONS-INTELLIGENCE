@@ -22,6 +22,8 @@ from app.intel.service import (
     import_fii_dii_csv,
     is_event_risk_active,
     sync_nse_expiry_calendar,
+    sync_nse_fii_dii,
+    upsert_fii_dii_snapshot_record,
 )
 from app.models.market_intel import FiiDiiSnapshot, MarketEventEntry
 from app.models.user import User
@@ -70,6 +72,34 @@ async def import_fii_dii_from_csv(
     return await import_fii_dii_csv(db, csv_text=payload.csv_text, user_id=current_user.id)
 
 
+@router.post("/fii-dii/sync-nse")
+async def sync_nse_fii_dii_endpoint(
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    force: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Fetch official NSE FII/DII Cash & Participant Index OI flow automatically."""
+    res = await sync_nse_fii_dii(
+        db,
+        user_id=current_user.id,
+        overwrite_manual=force,
+    )
+    if res.get("synced") and res.get("updated"):
+        await record_audit_log(
+            db,
+            action="FII_DII_NSE_AUTO_SYNCED",
+            resource_type="fii_dii_snapshot",
+            actor_user_id=current_user.id,
+            details={
+                "trade_date": res.get("trade_date"),
+                "net_bias": res.get("net_bias"),
+                "combined_net_inr": res.get("combined_net_inr"),
+            },
+        )
+        await db.commit()
+    return res
+
+
 @router.post("/events/sync-expiry-calendar")
 async def sync_expiry_calendar_events(
     current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
@@ -103,6 +133,7 @@ async def list_fii_dii_snapshots(
             "fii_index_opt_net_inr": str(r.fii_index_opt_net_inr),
             "combined_net_inr": str((r.fii_net_cash_inr + r.dii_net_cash_inr).quantize(Decimal("0.01"))),
             "net_bias": r.net_bias,
+            "source": "NSE_AUTO" if str(r.notes or "").startswith("NSE Auto-Sync") else "MANUAL",
             "notes": r.notes,
         }
         for r in rows
@@ -115,37 +146,25 @@ async def upsert_fii_dii_snapshot(
     current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    combined = payload.fii_net_cash_inr + payload.dii_net_cash_inr + payload.fii_index_fut_net_inr
-    bias = "BULLISH" if combined > Decimal("250.00") else ("BEARISH" if combined < Decimal("-250.00") else "NEUTRAL")
-
-    row = await db.scalar(select(FiiDiiSnapshot).where(FiiDiiSnapshot.trade_date == payload.trade_date))
-    if row is None:
-        row = FiiDiiSnapshot(
-            trade_date=payload.trade_date,
-            fii_net_cash_inr=payload.fii_net_cash_inr,
-            dii_net_cash_inr=payload.dii_net_cash_inr,
-            fii_index_fut_net_inr=payload.fii_index_fut_net_inr,
-            fii_index_opt_net_inr=payload.fii_index_opt_net_inr,
-            net_bias=bias,
-            notes=payload.notes,
-            updated_by_user_id=current_user.id,
-        )
-        db.add(row)
-    else:
-        row.fii_net_cash_inr = payload.fii_net_cash_inr
-        row.dii_net_cash_inr = payload.dii_net_cash_inr
-        row.fii_index_fut_net_inr = payload.fii_index_fut_net_inr
-        row.fii_index_opt_net_inr = payload.fii_index_opt_net_inr
-        row.net_bias = bias
-        row.notes = payload.notes
-        row.updated_by_user_id = current_user.id
+    row, _ = await upsert_fii_dii_snapshot_record(
+        db,
+        trade_date=payload.trade_date,
+        fii_cash=payload.fii_net_cash_inr,
+        dii_cash=payload.dii_net_cash_inr,
+        fii_fut=payload.fii_index_fut_net_inr,
+        fii_opt=payload.fii_index_opt_net_inr,
+        notes=payload.notes or "Manual institutional flow override",
+        user_id=current_user.id,
+        overwrite_manual=True,
+    )
+    await db.flush()
 
     await record_audit_log(
         db,
         action="FII_DII_UPDATED",
         resource_type="fii_dii_snapshot",
         actor_user_id=current_user.id,
-        details={"trade_date": payload.trade_date.isoformat(), "net_bias": bias},
+        details={"trade_date": payload.trade_date.isoformat(), "net_bias": row.net_bias},
     )
     await db.commit()
     return {
@@ -155,7 +174,9 @@ async def upsert_fii_dii_snapshot(
         "dii_net_cash_inr": str(row.dii_net_cash_inr),
         "fii_index_fut_net_inr": str(row.fii_index_fut_net_inr),
         "fii_index_opt_net_inr": str(row.fii_index_opt_net_inr),
+        "combined_net_inr": str((row.fii_net_cash_inr + row.dii_net_cash_inr).quantize(Decimal("0.01"))),
         "net_bias": row.net_bias,
+        "source": "MANUAL",
         "notes": row.notes,
     }
 

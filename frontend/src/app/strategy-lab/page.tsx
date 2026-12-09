@@ -63,6 +63,14 @@ export default function StrategyLabPage() {
   const [generated, setGenerated] = useState<GeneratedCandidate[]>([]);
   const [regime, setRegime] = useState<string>("");
   const [loading, setLoading] = useState(false);
+  const [calibrating, setCalibrating] = useState(false);
+  const [calibration, setCalibration] = useState<{
+    underlying_name: string;
+    recommended_params: { stop_loss_pct: string; target_pct: string; trailing_sl_pct: string };
+    in_sample: { trades: number; net_pnl_inr: string; profit_factor: string };
+    out_of_sample: { trades: number; net_pnl_inr: string; profit_factor: string };
+    candidates_evaluated: number;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
@@ -175,6 +183,29 @@ export default function StrategyLabPage() {
     }
   }
 
+  async function handleCalibrateGammaBlast() {
+    setCalibrating(true);
+    setError(null);
+    setActionNotice(null);
+    try {
+      const res = await apiRequest<{
+        underlying_name: string;
+        recommended_params: { stop_loss_pct: string; target_pct: string; trailing_sl_pct: string };
+        in_sample: { trades: number; net_pnl_inr: string; profit_factor: string };
+        out_of_sample: { trades: number; net_pnl_inr: string; profit_factor: string };
+        candidates_evaluated: number;
+      }>("/backtests/calibrate-gamma-blast", {
+        method: "POST",
+        body: JSON.stringify({ underlying_name: underlying }),
+      });
+      setCalibration(res);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Calibration failed");
+    } finally {
+      setCalibrating(false);
+    }
+  }
+
   return (
     <AppShell>
       <div className="space-y-4">
@@ -205,12 +236,46 @@ export default function StrategyLabPage() {
                 <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>{loading ? "Generating..." : "Evaluate & Score Candidates"}</span>
               </button>
+              <button
+                type="button"
+                onClick={handleCalibrateGammaBlast}
+                disabled={calibrating}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-violet-300 bg-violet-50 hover:bg-violet-100 disabled:opacity-60 text-violet-900 font-sans font-semibold transition-colors"
+              >
+                <span>{calibrating ? "Calibrating..." : "Calibrate Gamma Blast"}</span>
+              </button>
             </div>
           }
         />
 
         {error && <NoticeBanner message={error} tone="warning" />}
         {actionNotice && <NoticeBanner message={actionNotice} tone="info" />}
+
+        {calibration && (
+          <div className="terminal-card p-3.5 text-xs font-mono space-y-1.5 border-violet-200 bg-violet-50/40">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-violet-900">
+                Gamma Blast Walk-Forward Calibration ({calibration.underlying_name} ·{" "}
+                {calibration.candidates_evaluated} grid configs)
+              </span>
+              <span className="text-violet-800 font-semibold">
+                Optimal: SL {(Number(calibration.recommended_params.stop_loss_pct) * 100).toFixed(0)}% · Target{" "}
+                {(Number(calibration.recommended_params.target_pct) * 100).toFixed(0)}% · Trail{" "}
+                {calibration.recommended_params.trailing_sl_pct}%
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-4 text-[11px] text-terminal-secondary tabular-nums">
+              <span>
+                In-Sample ({calibration.in_sample.trades} trades): ₹{calibration.in_sample.net_pnl_inr} (PF{" "}
+                {calibration.in_sample.profit_factor})
+              </span>
+              <span>
+                Out-of-Sample ({calibration.out_of_sample.trades} trades): ₹{calibration.out_of_sample.net_pnl_inr}{" "}
+                (PF {calibration.out_of_sample.profit_factor})
+              </span>
+            </div>
+          </div>
+        )}
 
         {generated.length > 0 && (
           <div className="space-y-2.5">

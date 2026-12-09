@@ -3,12 +3,14 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { AppShell } from "@/components/common/AppShell";
+import { GammaBlastRadarPanel } from "@/components/common/GammaBlastBadge";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
 import { useTerminal } from "@/components/common/TerminalProvider";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
 import type { DataProvenance } from "@/types/trading";
+import type { GammaBlastSignal } from "@/types/v2";
 
 interface OptionLegCell {
   token: string;
@@ -63,6 +65,7 @@ interface OptionChainData {
     put_delta_flow: string;
     dominant_positioning: string;
   };
+  gamma_blast?: GammaBlastSignal | null;
   snapshot_ts_utc: string;
   provenance: DataProvenance;
   strikes: OptionStrikeRow[];
@@ -326,6 +329,8 @@ export default function OptionChainPage() {
                 </Link>
               </div>
             )}
+
+            <GammaBlastRadarPanel signal={chain.gamma_blast} />
           </div>
         )}
 

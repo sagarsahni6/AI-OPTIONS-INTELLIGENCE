@@ -12,6 +12,7 @@ from app.auth.dependencies import get_current_user
 from app.brokers.factory import get_broker_adapter
 from app.core.cache import shared_cache
 from app.core.config import DataProvenance, TradingMode, get_settings
+from app.core.market_session import get_nse_market_status
 from app.core.time_utils import format_ist_iso, is_nse_market_open, to_utc, utc_now
 from app.database.session import get_db_session
 from app.market_data.ingestion.service import MarketDataService
@@ -190,6 +191,7 @@ async def get_market_status(
     indices = await svc.get_indices_quotes(db)
     return {
         "nse_market_open": is_nse_market_open(now),
+        "market_session": get_nse_market_status(now).to_dict(),
         "timestamp_utc": now.isoformat(),
         "timestamp_ist": format_ist_iso(now),
         "indices": indices,

@@ -11,6 +11,7 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user, require_roles
+from app.backtesting.calibration import calibrate_gamma_blast_parameters
 from app.backtesting.data_loader import (
     build_dataset_from_underlying_candles,
     generate_synthetic_historical_dataset,
@@ -88,6 +89,16 @@ class FetchCandleDatasetRequest(BaseModel):
     name: str = Field(min_length=2, max_length=128)
     underlying_name: str = Field(default="NIFTY", min_length=2, max_length=64)
     timeframe: str = Field(default="5m")
+    limit: int = Field(default=120, ge=30, le=500)
+
+
+class CalibrateGammaBlastRequest(BaseModel):
+    underlying_name: str = Field(default="NIFTY")
+    start_date: date = Field(default=date(2026, 11, 2))
+    end_date: date = Field(default=date(2026, 11, 13))
+    initial_capital_inr: Decimal = Field(default=Decimal("50000.00"), gt=Decimal("0"))
+    data_source_mode: str = Field(default="AUTO", pattern=r"^(AUTO|SYNTHETIC|CSV|RECORDED_HISTORY)$")
+    dataset_id: uuid.UUID | None = None
     limit: int = Field(default=200, ge=30, le=500)
 
 
@@ -268,6 +279,45 @@ async def create_backtest(
         enable_quant_filters=payload.enable_quant_filters,
     )
     return await backtester.run_and_persist(db, user_id=current_user.id, cfg=cfg, dataset=dataset)
+
+
+@router.post("/calibrate-gamma-blast")
+async def calibrate_gamma_blast_route(
+    payload: CalibrateGammaBlastRequest,
+    _user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Run walk-forward SL/target/trailing calibration for EXPIRY_GAMMA_BLAST."""
+    dataset = None
+    if payload.dataset_id is not None:
+        rec = await db.scalar(select(HistoricalDatasetRecord).where(HistoricalDatasetRecord.id == payload.dataset_id))
+        if rec is None:
+            raise NotFoundError("HistoricalDataset", str(payload.dataset_id))
+        dataset = load_dataset_from_csv(
+            rec.csv_payload,
+            underlying_name=rec.underlying_name,
+            dataset_version=rec.dataset_version,
+            lot_size=rec.lot_size,
+            data_source=rec.data_source,
+        )
+    elif payload.data_source_mode == "RECORDED_HISTORY":
+        dataset = await load_dataset_from_recorded_history(
+            db,
+            underlying_name=payload.underlying_name.upper(),
+            start_date=payload.start_date,
+            end_date=payload.end_date,
+        )
+        if dataset is None:
+            raise ValidationError(
+                "Insufficient recorded option-chain history for that date range (< 25 5m bars)."
+            )
+    return calibrate_gamma_blast_parameters(
+        underlying_name=payload.underlying_name.upper(),
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        initial_capital_inr=payload.initial_capital_inr,
+        dataset=dataset,
+    )
 
 
 @router.post("/compare")

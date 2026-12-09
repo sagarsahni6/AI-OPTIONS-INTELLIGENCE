@@ -7,8 +7,10 @@ import pyotp
 import pytest
 from cryptography.exceptions import InvalidTag
 
+from app.core.config import apply_runtime_overrides, get_settings
 from app.core.exceptions import AuthenticationError
 from app.core.logging import redact_sensitive_data
+from app.core.market_session import get_nse_market_status
 from app.core.security import (
     CryptoVault,
     JWTManager,
@@ -106,3 +108,79 @@ def test_sensitive_log_redaction() -> None:
     assert redacted["headers"]["Authorization"] == "***REDACTED***"
     assert redacted["headers"]["X-Correlation-ID"] == "cid-1"
     assert redacted["nested"][0]["api_key"] == "***REDACTED***"
+
+
+def test_nse_market_session_states_holidays_buffer_and_override() -> None:
+    from app.core.time_utils import IST
+
+    orig = get_settings()
+    orig_override = orig.after_hours_testing_override
+    orig_live = orig.live_execution_enabled
+    orig_hol = orig.nse_custom_holidays
+    try:
+        apply_runtime_overrides(
+            after_hours_testing_override=False,
+            live_execution_enabled=False,
+            nse_custom_holidays="",
+        )
+        # Regular OPEN (2026-12-08 10:15 IST)
+        open_st = get_nse_market_status(datetime(2026, 12, 8, 10, 15, tzinfo=IST))
+        assert open_st.state == "OPEN"
+        assert open_st.is_open is True
+        assert open_st.workers_active is True
+        assert open_st.paused_services == []
+
+        # PRE_OPEN (09:05 IST): streaming ready, scanner/auto-trade paused
+        pre_st = get_nse_market_status(datetime(2026, 12, 8, 9, 5, tzinfo=IST))
+        assert pre_st.state == "PRE_OPEN"
+        assert pre_st.is_open is False
+        assert pre_st.streaming_active is True
+        assert pre_st.scanner_active is False
+
+        # Post-close 5m buffer (15:32 IST): monitors/streaming flush active, scanner stopped
+        buf_st = get_nse_market_status(datetime(2026, 12, 8, 15, 32, tzinfo=IST))
+        assert buf_st.state == "CLOSED"
+        assert buf_st.is_post_close_buffer is True
+        assert buf_st.monitors_active is True
+        assert buf_st.streaming_active is True
+        assert buf_st.scanner_active is False
+
+        # After 15:35 IST (17:20 IST): all background loops stopped
+        closed_st = get_nse_market_status(datetime(2026, 12, 8, 17, 20, tzinfo=IST))
+        assert closed_st.state == "CLOSED"
+        assert closed_st.workers_active is False
+        assert closed_st.monitors_active is False
+        assert closed_st.streaming_active is False
+        assert "smartwebsocket_v2" in closed_st.paused_services
+
+        # Weekend & built-in Christmas holiday
+        wk_st = get_nse_market_status(datetime(2026, 12, 12, 11, 0, tzinfo=IST))
+        assert wk_st.state == "WEEKEND" and wk_st.workers_active is False
+        hol_st = get_nse_market_status(datetime(2026, 12, 25, 11, 0, tzinfo=IST))
+        assert hol_st.state == "HOLIDAY" and hol_st.holiday_name == "Christmas"
+
+        # Custom holiday and after-hours override (blocked when live execution active)
+        cust_st = get_nse_market_status(
+            datetime(2026, 12, 8, 11, 0, tzinfo=IST),
+            custom_holidays=["2026-12-08"],
+        )
+        assert cust_st.state == "HOLIDAY" and cust_st.workers_active is False
+
+        ovr_st = get_nse_market_status(
+            datetime(2026, 12, 8, 17, 20, tzinfo=IST),
+            after_hours_override=True,
+        )
+        assert ovr_st.after_hours_override is True and ovr_st.workers_active is True
+
+        apply_runtime_overrides(live_execution_enabled=True)
+        live_ovr = get_nse_market_status(
+            datetime(2026, 12, 8, 17, 20, tzinfo=IST),
+            after_hours_override=True,
+        )
+        assert live_ovr.after_hours_override is False and live_ovr.workers_active is False
+    finally:
+        apply_runtime_overrides(
+            after_hours_testing_override=orig_override,
+            live_execution_enabled=orig_live,
+            nse_custom_holidays=orig_hol,
+        )

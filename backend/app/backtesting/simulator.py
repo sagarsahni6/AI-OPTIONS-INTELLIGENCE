@@ -53,6 +53,7 @@ class BacktestConfig:
     holding_mode: str = "INTRADAY"
     asset_class: str = "OPTIONS"
     enable_quant_filters: bool = True
+    use_config_stops: bool = False
 
 
 def _round_to_tick(price: Decimal, tick: Decimal = Decimal("0.05")) -> Decimal:
@@ -159,7 +160,20 @@ def _select_legs_for_strategy(
     bb_low = indicators.bb_lower if indicators is not None else None
 
     apply_filters = enable_quant_filters and indicators is not None
-    is_midday_chop = bool(apply_filters and sim_ist is not None and time(11, 45) <= sim_ist.time() < time(13, 15))
+    vwap_cross_12 = int(getattr(indicators, "vwap_cross_count_12", 0) or 0) if indicators is not None else 0
+    chop_raw = getattr(indicators, "choppiness_index", None) if indicators is not None else None
+    chop_val = float(chop_raw) if chop_raw is not None else None
+    is_chop_blocked = bool(
+        apply_filters
+        and (
+            (vwap_cross_12 >= 3 and adx_val < 24.0)
+            or (chop_val is not None and chop_val >= 61.8 and adx_val < 22.0)
+        )
+    )
+    is_midday_chop = bool(
+        apply_filters
+        and (is_chop_blocked or (sim_ist is not None and time(11, 45) <= sim_ist.time() < time(13, 15)))
+    )
     di_bull = pdi_val is None or mdi_val is None or pdi_val >= mdi_val
     di_bear = pdi_val is None or mdi_val is None or mdi_val >= pdi_val
     bull_ok = (not apply_filters) or (st_dir != "BEARISH" and di_bull and (macd_h is None or macd_h >= -1.0))
@@ -218,6 +232,67 @@ def _select_legs_for_strategy(
             return [("BUY", ces[ce_atm_idx][1])] if bull_ok else []
         if regime_name == "BEARISH_TREND" or (regime_name == "HIGH_VOLATILITY" and st_dir == "BEARISH"):
             return [("BUY", pes[pe_atm_idx][1])] if bear_ok else []
+        return []
+    if strategy_code == "EXPIRY_GAMMA_BLAST" and exps:
+        dte_days = max(0, (exps[0] - sim_ist.date()).days) if sim_ist is not None else 0
+        if dte_days > 2:
+            return []
+        if apply_filters and sim_ist is not None:
+            t_bar = sim_ist.time()
+            in_after = time(12, 30) <= t_bar <= time(14, 45)
+            in_open = dte_days == 0 and time(9, 20) <= t_bar <= time(10, 30)
+            if not (in_after or in_open):
+                return []
+            exempt_chop = dte_days <= 1 and in_after
+            if is_midday_chop and not exempt_chop:
+                return []
+            if vol_ratio < 1.25:
+                return []
+
+        eff_dir: str | None = None
+        if regime_name == "BULLISH_TREND" or (
+            regime_name in {"HIGH_VOLATILITY", "SIDEWAYS_RANGE"} and st_dir == "BULLISH"
+        ):
+            eff_dir = "BULLISH"
+        elif regime_name == "BEARISH_TREND" or (
+            regime_name in {"HIGH_VOLATILITY", "SIDEWAYS_RANGE"} and st_dir == "BEARISH"
+        ):
+            eff_dir = "BEARISH"
+        if eff_dir is None:
+            return []
+
+        acc_count = 0
+        mp_k = _estimate_max_pain_strike(near_opts)
+        if mp_k is not None and (
+            (eff_dir == "BULLISH" and spot > mp_k) or (eff_dir == "BEARISH" and spot < mp_k)
+        ):
+            acc_count += 1
+        call_wall_idx = _max_oi_strike_idx(ces, spot, above_spot=True)
+        put_wall_idx = _max_oi_strike_idx(pes, spot, above_spot=False)
+        if (
+            eff_dir == "BULLISH" and call_wall_idx is not None and ces[call_wall_idx][0] <= spot * Decimal("1.008")
+        ) or (
+            eff_dir == "BEARISH" and put_wall_idx is not None and pes[put_wall_idx][0] >= spot * Decimal("0.992")
+        ):
+            acc_count += 1
+        cpr_w = (getattr(indicators, "cpr", None) or {}) if indicators is not None else {}
+        cpr_w_val = float(cpr_w["cpr_width_pct"]) if cpr_w.get("cpr_width_pct") is not None else None
+        bb_w_val = (
+            float((bb_up - bb_low) / max(Decimal("1"), spot) * Decimal("100"))
+            if (bb_up is not None and bb_low is not None)
+            else None
+        )
+        if (cpr_w_val is not None and cpr_w_val <= 0.45) or (bb_w_val is not None and bb_w_val <= 0.85):
+            acc_count += 1
+        if apply_filters and acc_count < 2:
+            return []
+
+        if eff_dir == "BULLISH" and bull_ok:
+            pick_idx = min(len(ces) - 1, ce_atm_idx + 1) if len(ces) > 1 else ce_atm_idx
+            return [("BUY", ces[pick_idx][1])]
+        if eff_dir == "BEARISH" and bear_ok:
+            pick_idx = max(0, pe_atm_idx - 1) if len(pes) > 1 else pe_atm_idx
+            return [("BUY", pes[pick_idx][1])]
         return []
     if strategy_code in {"VWAP_BREAKOUT_SCALP", "ORB_GAMMA_SCALP"} and regime_name in {
         "BULLISH_TREND",
@@ -381,6 +456,63 @@ def _select_legs_for_strategy(
             ("BUY", pes[pe_atm_idx - 3][1]),
             ("BUY", ces[ce_atm_idx + 3][1]),
         ]
+    if strategy_code == "BROKEN_WING_BUTTERFLY" and regime_name in {
+        "BULLISH_TREND",
+        "BEARISH_TREND",
+        "SIDEWAYS_RANGE",
+        "HIGH_VOLATILITY",
+    }:
+        if regime_name == "BEARISH_TREND" and bear_ok and ce_atm_idx + 4 < len(ces):
+            return [
+                ("BUY", ces[ce_atm_idx + 1][1]),
+                ("SELL", ces[ce_atm_idx + 2][1]),
+                ("SELL", ces[ce_atm_idx + 2][1]),
+                ("BUY", ces[ce_atm_idx + 4][1]),
+            ]
+        if pe_atm_idx - 4 >= 0 and (regime_name != "BEARISH_TREND" and bull_ok):
+            return [
+                ("BUY", pes[pe_atm_idx - 1][1]),
+                ("SELL", pes[pe_atm_idx - 2][1]),
+                ("SELL", pes[pe_atm_idx - 2][1]),
+                ("BUY", pes[pe_atm_idx - 4][1]),
+            ]
+        return []
+    if strategy_code == "SKEWED_IV_CREDIT_SPREAD" and regime_name in {
+        "SIDEWAYS_RANGE",
+        "HIGH_VOLATILITY",
+        "BULLISH_TREND",
+        "BEARISH_TREND",
+    }:
+        if apply_filters and adx_val > 25.0:
+            return []
+        pe_otm = pes[max(0, pe_atm_idx - 2)][1]
+        ce_otm = ces[min(len(ces) - 1, ce_atm_idx + 2)][1]
+        pe_iv = float(getattr(pe_otm, "implied_volatility", 0) or 0)
+        ce_iv = float(getattr(ce_otm, "implied_volatility", 0) or 0)
+        prefer_put_skew = (pe_iv >= ce_iv and pe_iv > 0) or regime_name == "BULLISH_TREND"
+        if prefer_put_skew and bull_ok and pe_atm_idx - 4 >= 0:
+            return [("SELL", pes[pe_atm_idx - 2][1]), ("BUY", pes[pe_atm_idx - 4][1])]
+        if bear_ok and ce_atm_idx + 4 < len(ces):
+            return [("SELL", ces[ce_atm_idx + 2][1]), ("BUY", ces[ce_atm_idx + 4][1])]
+        return []
+    if strategy_code == "MEAN_REVERSION_VWAP_CONDOR" and regime_name in {"SIDEWAYS_RANGE", "HIGH_VOLATILITY"}:
+        if apply_filters and adx_val > 22.0:
+            return []
+        active_opts = near_opts
+        if exps and sim_ist is not None and sim_ist.date() == exps[0] and len(exps) >= 2:
+            active_opts = [o for o in visible_opts if o.expiry_date == exps[1]] or near_opts
+        m_ces = sorted({o.strike_price: o for o in active_opts if o.option_type == "CE"}.items())
+        m_pes = sorted({o.strike_price: o for o in active_opts if o.option_type == "PE"}.items())
+        if m_ces and m_pes:
+            m_ce_atm = min(range(len(m_ces)), key=lambda idx: abs(m_ces[idx][0] - spot))
+            m_pe_atm = min(range(len(m_pes)), key=lambda idx: abs(m_pes[idx][0] - spot))
+            if m_pe_atm - 4 >= 0 and m_ce_atm + 4 < len(m_ces):
+                return [
+                    ("SELL", m_pes[m_pe_atm - 2][1]),
+                    ("BUY", m_pes[m_pe_atm - 4][1]),
+                    ("SELL", m_ces[m_ce_atm + 2][1]),
+                    ("BUY", m_ces[m_ce_atm + 4][1]),
+                ]
     return []
 
 
@@ -544,6 +676,25 @@ class EventDrivenBacktester:
                         elif tgt_crossed:
                             raw_exit_px = max(open_pos["target_price"], opt_bar.bid_price)
                             exit_reason = "TARGET_HIT"
+                        elif cfg.strategy_code == "EXPIRY_GAMMA_BLAST" and open_pos["bars_held"] >= 6:
+                            raw_exit_px = opt_bar.bid_price
+                            exit_reason = "GAMMA_BLAST_TIME_STOP"
+                        elif (
+                            cfg.strategy_code == "EXPIRY_GAMMA_BLAST"
+                            and cfg.enable_quant_filters
+                            and open_pos["bars_held"] >= 2
+                        ):
+                            ind_cur, _ = _get_signal(idx, sim_ts, hist_slice)
+                            vwap_cur = getattr(ind_cur, "vwap", None)
+                            if vwap_cur is not None and (
+                                (leg["option_type"] == "CE" and current_bar.close_price < vwap_cur * Decimal("0.9985"))
+                                or (
+                                    leg["option_type"] == "PE"
+                                    and current_bar.close_price > vwap_cur * Decimal("1.0015")
+                                )
+                            ):
+                                raw_exit_px = opt_bar.bid_price
+                                exit_reason = "GAMMA_BLAST_VWAP_INVALIDATION"
                         elif is_swing_mode and open_pos["bars_held"] >= 120:
                             raw_exit_px = opt_bar.bid_price
                             exit_reason = "SWING_TIME_STOP"
@@ -563,6 +714,8 @@ class EventDrivenBacktester:
                                     open_pos["entry_display_px"] - open_pos.get("init_sl_price", open_pos["sl_price"]),
                                 )
                                 gain_r = (peak - open_pos["entry_display_px"]) / init_risk
+                                if gain_r >= Decimal("1.2"):
+                                    open_pos["runner_scaled"] = True
                                 if gain_r >= Decimal("1.5"):
                                     lock_sl = _round_to_tick(open_pos["entry_display_px"] + init_risk * Decimal("0.50"))
                                     if lock_sl > open_pos["sl_price"]:
@@ -571,15 +724,35 @@ class EventDrivenBacktester:
                                 elif gain_r >= Decimal("1.0") and open_pos["entry_display_px"] > open_pos["sl_price"]:
                                     open_pos["sl_price"] = open_pos["entry_display_px"]
                                     open_pos["be_triggered"] = True
+                            is_gb = cfg.strategy_code == "EXPIRY_GAMMA_BLAST"
+                            has_trail = bool(cfg.trailing_sl_pct and cfg.trailing_sl_pct > Decimal("0"))
+                            use_cfg_trail = bool(cfg.use_config_stops and has_trail and cfg.trailing_sl_pct is not None)
+                            if open_pos.get("runner_scaled"):
+                                gb_trail = (
+                                    cfg.trailing_sl_pct
+                                    if (use_cfg_trail and cfg.trailing_sl_pct is not None)
+                                    else Decimal("8.5")
+                                )
+                            else:
+                                gb_trail = (
+                                    cfg.trailing_sl_pct
+                                    if (use_cfg_trail and cfg.trailing_sl_pct is not None)
+                                    else Decimal("12.0")
+                                )
+                            eff_trail = (
+                                min(cfg.trailing_sl_pct, gb_trail)
+                                if (is_gb and has_trail and cfg.trailing_sl_pct is not None)
+                                else (gb_trail if is_gb else cfg.trailing_sl_pct)
+                            )
                             if (
                                 open_pos.get("be_triggered")
-                                and cfg.trailing_sl_pct is not None
-                                and cfg.trailing_sl_pct > Decimal("0")
+                                and eff_trail is not None
+                                and eff_trail > Decimal("0")
                             ):
                                 trail_frac = (
-                                    (cfg.trailing_sl_pct / Decimal("100"))
-                                    if cfg.trailing_sl_pct >= Decimal("1")
-                                    else cfg.trailing_sl_pct
+                                    (eff_trail / Decimal("100"))
+                                    if eff_trail >= Decimal("1")
+                                    else eff_trail
                                 )
                                 trail_sl = max(Decimal("0.05"), _round_to_tick(peak * (Decimal("1") - trail_frac)))
                                 if trail_sl > open_pos["sl_price"]:
@@ -620,6 +793,8 @@ class EventDrivenBacktester:
                         exit_reason = "TRAILING_SL" if active_sl_floor >= Decimal("0.00") else "STOP_LOSS"
                     elif mtm_pnl >= open_pos["target_inr"]:
                         exit_reason = "TARGET_HIT"
+                    elif cfg.strategy_code == "EXPIRY_GAMMA_BLAST" and open_pos["bars_held"] >= 6:
+                        exit_reason = "GAMMA_BLAST_TIME_STOP"
                     elif is_swing_mode and open_pos["bars_held"] >= 120:
                         exit_reason = "SWING_TIME_STOP"
                     elif (not is_swing_mode) and sim_ist.time() >= time(15, 15):
@@ -844,9 +1019,19 @@ class EventDrivenBacktester:
                     if valid_fill and leg_records:
                         first = leg_records[0]
                         if len(leg_records) == 1:
+                            eff_sl_pct = (
+                                Decimal("0.25")
+                                if (cfg.strategy_code == "EXPIRY_GAMMA_BLAST" and not cfg.use_config_stops)
+                                else cfg.stop_loss_pct
+                            )
+                            eff_tgt_pct = (
+                                Decimal("0.55")
+                                if (cfg.strategy_code == "EXPIRY_GAMMA_BLAST" and not cfg.use_config_stops)
+                                else cfg.target_pct
+                            )
                             init_sl = max(
                                 Decimal("0.05"),
-                                _round_to_tick(first["entry_price"] * (Decimal("1") - cfg.stop_loss_pct)),
+                                _round_to_tick(first["entry_price"] * (Decimal("1") - eff_sl_pct)),
                             )
                             open_pos = {
                                 "label": first["trading_symbol"],
@@ -857,7 +1042,7 @@ class EventDrivenBacktester:
                                 "init_sl_price": init_sl,
                                 "sl_price": init_sl,
                                 "target_price": _round_to_tick(
-                                    first["entry_price"] * (Decimal("1") + cfg.target_pct)
+                                    first["entry_price"] * (Decimal("1") + eff_tgt_pct)
                                 ),
                                 "entry_charges": entry_charges,
                                 "entry_slippage": entry_slip,

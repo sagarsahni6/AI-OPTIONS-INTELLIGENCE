@@ -21,6 +21,28 @@ export interface TokenResponse {
   user: UserProfile;
 }
 
+export type MarketSessionState = "OPEN" | "PRE_OPEN" | "WEEKEND" | "HOLIDAY" | "CLOSED";
+
+export interface MarketSessionStatus {
+  state: MarketSessionState;
+  is_open: boolean;
+  is_post_close_buffer: boolean;
+  scanner_active: boolean;
+  monitors_active: boolean;
+  streaming_active: boolean;
+  workers_active: boolean;
+  after_hours_override: boolean;
+  reason: string;
+  holiday_name: string | null;
+  custom_holidays: string[];
+  next_open_ist: string;
+  next_close_ist: string | null;
+  seconds_until_open: number;
+  seconds_until_close: number | null;
+  paused_services: string[];
+  current_ist: string;
+}
+
 export interface SystemHealth {
   status: string;
   app_name: string;
@@ -30,6 +52,7 @@ export interface SystemHealth {
   live_execution_enabled: boolean;
   timestamp_utc: string;
   timestamp_ist: string;
+  market_session?: MarketSessionStatus;
 }
 
 export interface ReadinessStatus {

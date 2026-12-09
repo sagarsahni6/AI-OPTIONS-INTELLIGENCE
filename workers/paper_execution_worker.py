@@ -5,6 +5,8 @@ import asyncio
 from sqlalchemy import select
 
 from app.brokers.factory import get_broker_adapter
+from app.core.config import get_settings
+from app.core.market_session import get_nse_market_status
 from app.database.session import get_session_factory
 from app.models.user import User
 from app.paper_trading.engine import PaperTradingEngine
@@ -12,6 +14,9 @@ from workers.celery_app import celery_app
 
 
 async def _monitor_all_paper_accounts() -> int:
+    mkt = get_nse_market_status()
+    if get_settings().environment != "test" and not mkt.monitors_active:
+        return 0
     engine = PaperTradingEngine(get_broker_adapter())
     session_factory = get_session_factory()
     closed_total = 0

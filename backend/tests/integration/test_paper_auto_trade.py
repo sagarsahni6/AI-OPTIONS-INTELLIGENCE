@@ -908,3 +908,554 @@ async def test_submit_basket_long_straddle_honors_basket_stop_loss_and_midday_sp
             broker_adapter=orig_broker,
             live_execution_enabled=orig_live,
         )
+
+
+async def test_watchlist_accepts_full_nifty_50_without_12_item_cap(
+    client: AsyncClient,
+) -> None:
+    await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "n50_watch@aioptions.in",
+            "username": "n50_watch",
+            "full_name": "Nifty 50 User",
+            "password": "StrongPassword#2026",
+        },
+    )
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "n50_watch", "password": "StrongPassword#2026"},
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    nifty_50_and_indices = [
+        "NIFTY",
+        "BANKNIFTY",
+        "FINNIFTY",
+        "ADANIENT",
+        "ADANIPORTS",
+        "APOLLOHOSP",
+        "ASIANPAINT",
+        "AXISBANK",
+        "BAJAJ-AUTO",
+        "BAJFINANCE",
+        "BAJAJFINSV",
+        "BEL",
+        "BHARTIARTL",
+        "CIPLA",
+        "COALINDIA",
+        "DRREDDY",
+        "EICHERMOT",
+        "ETERNAL",
+        "GRASIM",
+        "HCLTECH",
+        "HDFCBANK",
+        "HDFCLIFE",
+        "HINDALCO",
+        "HINDUNILVR",
+        "ICICIBANK",
+        "ITC",
+        "INFY",
+        "INDIGO",
+        "JSWSTEEL",
+        "JIOFIN",
+        "KOTAKBANK",
+        "LT",
+        "M&M",
+        "MARUTI",
+        "MAXHEALTH",
+        "NTPC",
+        "NESTLEIND",
+        "ONGC",
+        "POWERGRID",
+        "RELIANCE",
+        "SBILIFE",
+        "SHRIRAMFIN",
+        "SBIN",
+        "SUNPHARMA",
+        "TCS",
+        "TATACONSUM",
+        "TMPV",
+        "TATASTEEL",
+        "TECHM",
+        "TITAN",
+        "TRENT",
+        "ULTRACEMCO",
+        "WIPRO",
+    ]
+    res = await client.put(
+        "/api/v1/paper/auto-trade/config",
+        headers=headers,
+        json={"enabled": True, "scan_watchlist": nifty_50_and_indices},
+    )
+    assert res.status_code == 200
+    saved = res.json()["config"]["scan_watchlist"]
+    assert len(saved) == 53
+    assert "M&M" in saved
+    assert "BAJAJ-AUTO" in saved
+    assert "WIPRO" in saved
+
+
+async def test_auto_trader_respects_ai_veto_and_prefers_hedged_spread_and_skips_rule_veto_cleanly(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uuid as _uuid
+    from datetime import datetime
+
+    import app.core.config as config_mod
+    import app.paper_trading.auto_trader as auto_trader_mod
+    from app.core.time_utils import IST
+    from app.models.ai import AIAgentOutput, AIAnalysis, AIModelRun
+    from app.models.market import Instrument
+    from app.paper_trading.auto_trader import _load_recent_ai_map, update_auto_trade_config
+
+    await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "ongc_veto@aioptions.in",
+            "username": "ongc_veto",
+            "full_name": "Veto Tester",
+            "password": "StrongPassword#2026",
+        },
+    )
+    user = await db_session.scalar(select(User).where(User.username == "ongc_veto"))
+    assert user is not None
+
+    broker = MockBrokerAdapter()
+    orig_mode = get_settings().trading_mode
+    orig_broker = get_settings().broker_adapter
+    orig_live = get_settings().live_execution_enabled
+    apply_runtime_overrides(
+        trading_mode=TradingMode.PAPER,
+        broker_adapter="mock",
+        live_execution_enabled=False,
+    )
+    try:
+        await MarketDataService(broker).sync_instruments(db_session)
+        await sync_strategy_catalog(db_session)
+        await db_session.commit()
+
+        pe_legs = (
+            await db_session.scalars(
+                select(Instrument)
+                .where(
+                    Instrument.underlying_name == "FINNIFTY",
+                    Instrument.option_type == "PE",
+                    Instrument.strike_price >= Decimal("23600"),
+                )
+                .order_by(Instrument.expiry_date.asc(), Instrument.strike_price.desc())
+                .limit(2)
+            )
+        ).all()
+        assert len(pe_legs) == 2
+        pe_high, pe_low = pe_legs[0], pe_legs[1]
+        assert pe_high.expiry_date == pe_low.expiry_date and pe_high.strike_price > pe_low.strike_price
+
+        from app.risk.kill_switch import get_or_create_risk_profile
+
+        profile = await get_or_create_risk_profile(db_session, user.id)
+        profile.capital_inr = Decimal("1000000.00")
+        profile.risk_per_trade_pct = Decimal("1.50")
+        profile.max_risk_per_trade_pct = Decimal("2.00")
+        acc = await PaperTradingEngine(broker).get_or_create_account(db_session, user.id)
+        acc.cash_balance_inr = Decimal("1000000.00")
+
+        midday_dt = datetime(2026, 12, 8, 12, 50, tzinfo=IST).astimezone(auto_trader_mod.utc_now().tzinfo)
+        monkeypatch.setattr(auto_trader_mod, "utc_now", lambda: midday_dt)
+        monkeypatch.setitem(config_mod._runtime_overrides, "environment", "development")
+
+        await update_auto_trade_config(
+            db_session,
+            user_id=user.id,
+            updates={
+                "enabled": True,
+                "min_confidence": 70.0,
+                "avoid_midday_chop_ist": True,
+                "require_ai_alignment": True,
+                "allow_ai_signals": True,
+                "allow_strategy_signals": True,
+                "max_daily_auto_trades": 4,
+            },
+        )
+        await db_session.commit()
+
+        # Reproduce ONGC scenario: 1-leg momentum scores 91.78 but is AI-vetoed;
+        # 2-leg BEAR_PUT_SPREAD scores 90.44 and is recommended/approved by validator.
+        high_single_leg = {
+            "candidate_id": "vetoed-1leg",
+            "strategy_code": "LONG_PUT_MOMENTUM",
+            "direction": "BEARISH",
+            "trading_style": "INTRADAY",
+            "quality_score": "91.78",
+            "status": "CANDIDATE",
+            "capital_feasible": True,
+            "reward_to_risk": "1.6",
+            "expected_value_inr": "1100.00",
+            "max_loss_per_lot_inr": "4500.00",
+            "estimated_margin_per_lot_inr": "5000.00",
+            "score_breakdown": {"category": "BUYING", "min_leg_liquidity_score": 82},
+            "legs": [
+                {
+                    "trading_symbol": pe_high.trading_symbol,
+                    "side": "BUY",
+                    "option_type": "PE",
+                    "strike_price": str(pe_high.strike_price),
+                    "lot_size": pe_high.lot_size,
+                    "entry_price": "120.00",
+                }
+            ],
+            "veto_reasons": [],
+        }
+        approved_spread = {
+            "candidate_id": "approved-2leg",
+            "strategy_code": "BEAR_PUT_SPREAD",
+            "direction": "BEARISH",
+            "trading_style": "INTRADAY",
+            "quality_score": "90.44",
+            "status": "CANDIDATE",
+            "capital_feasible": True,
+            "reward_to_risk": "1.39",
+            "expected_value_inr": "1282.66",
+            "max_loss_per_lot_inr": "4712.46",
+            "estimated_margin_per_lot_inr": "6000.00",
+            "score_breakdown": {"category": "BUYING", "min_leg_liquidity_score": 75},
+            "legs": [
+                {
+                    "trading_symbol": pe_high.trading_symbol,
+                    "side": "BUY",
+                    "option_type": "PE",
+                    "strike_price": str(pe_high.strike_price),
+                    "lot_size": pe_high.lot_size,
+                    "entry_price": "120.00",
+                },
+                {
+                    "trading_symbol": pe_low.trading_symbol,
+                    "side": "SELL",
+                    "option_type": "PE",
+                    "strike_price": str(pe_low.strike_price),
+                    "lot_size": pe_low.lot_size,
+                    "entry_price": "60.00",
+                },
+            ],
+            "veto_reasons": [],
+        }
+        rule_vetoed_high = {
+            "candidate_id": "rule-veto-1",
+            "strategy_code": "VWAP_CPR_PULLBACK",
+            "direction": "BULLISH",
+            "trading_style": "INTRADAY",
+            "quality_score": "88.66",
+            "status": "CANDIDATE",
+            "capital_feasible": True,
+            "legs": [
+                {
+                    "trading_symbol": pe_high.trading_symbol,
+                    "side": "BUY",
+                    "option_type": "CE",
+                    "strike_price": str(pe_high.strike_price),
+                    "lot_size": pe_high.lot_size,
+                    "entry_price": "120.00",
+                }
+            ],
+            "veto_reasons": ["NEGATIVE_EXPECTED_VALUE"],
+        }
+
+        # Persist AI run & outputs to also verify DB fallback in _load_recent_ai_map
+        run_id = _uuid.uuid4()
+        db_session.add(
+            AIModelRun(
+                id=run_id,
+                correlation_id="fin-veto-corr",
+                underlying_name="FINNIFTY",
+                trigger_reason="TEST",
+                status="COMPLETED",
+            )
+        )
+        await db_session.flush()
+        db_session.add(
+            AIAnalysis(
+                run_id=run_id,
+                instrument="FINNIFTY",
+                market_regime="BEARISH_TREND",
+                bias="BEARISH",
+                confidence=86,
+                data_quality="VALID",
+                decision="CANDIDATE",
+                explanation="Approved BEAR_PUT_SPREAD",
+                structured_payload={"strategy_candidates": [{"strategy_code": "BEAR_PUT_SPREAD"}]},
+                input_data_ts=midday_dt,
+                created_at=midday_dt,
+            )
+        )
+        db_session.add(
+            AIAgentOutput(
+                run_id=run_id,
+                agent_key="independent_validation",
+                model_id="test/validator",
+                prompt_version="v2.2.0",
+                status="COMPLETED",
+                validation_status="VALID",
+                output_payload={
+                    "agent_key": "independent_validation",
+                    "summary": "BEAR_PUT_SPREAD approved",
+                    "bias": "BEARISH",
+                    "confidence": 85,
+                    "validation_verdict": "APPROVE_FOR_RISK_CHECK",
+                    "recommended_strategy_code": "BEAR_PUT_SPREAD",
+                    "vetoed_strategy_codes": ["LONG_PUT_MOMENTUM"],
+                },
+            )
+        )
+        await db_session.commit()
+
+        ai_map = await _load_recent_ai_map(db_session, ai_results=None, now=midday_dt)
+        assert "FINNIFTY" in ai_map
+        assert "LONG_PUT_MOMENTUM" in ai_map["FINNIFTY"]["vetoed_strategy_codes"]
+        assert ai_map["FINNIFTY"]["validation_verdict"] == "APPROVE_FOR_RISK_CHECK"
+
+        res = await maybe_auto_trade_for_user(
+            db_session,
+            broker=broker,
+            user=user,
+            candidates_by_symbol={
+                "FINNIFTY": [high_single_leg, approved_spread],
+                "NIFTY": [rule_vetoed_high],
+            },
+            ai_results=None,
+            trigger_source="SCANNER",
+        )
+        assert len(res["executed"]) == 1, res["skipped"]
+        assert res["executed"][0]["strategy_code"] == "BEAR_PUT_SPREAD"
+        nif_skips = [s for s in res["skipped"] if s["instrument"] == "NIFTY"]
+        assert nif_skips and nif_skips[0]["status"] == "SKIPPED_RULE_VETO"
+    finally:
+        apply_runtime_overrides(
+            trading_mode=orig_mode,
+            broker_adapter=orig_broker,
+            live_execution_enabled=orig_live,
+        )
+
+
+async def test_partial_exit_cash_basket_profit_lock_hedge_preference_and_guardian(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.ai.orchestration.pipeline import MultiAgentOrchestrator
+    from app.core.config import apply_runtime_overrides, get_settings
+    from app.market_data.ingestion.service import MarketDataService
+    from app.models.paper import PaperPosition
+    from app.models.user import User
+    from app.paper_trading.auto_trader import (
+        _select_best_candidate_for_symbol,
+        manage_open_auto_positions,
+        update_auto_trade_config,
+    )
+    from app.paper_trading.engine import PaperTradingEngine
+
+    settings = get_settings()
+    orig_mode = settings.trading_mode
+    orig_broker = settings.broker_adapter
+    orig_live = settings.live_execution_enabled
+    apply_runtime_overrides(trading_mode="PAPER", broker_adapter="MOCK", live_execution_enabled=False)
+    try:
+        broker = MockBrokerAdapter()
+        await MarketDataService(broker).sync_instruments(db_session)
+        await db_session.commit()
+
+        await client.post(
+            "/api/v1/auth/bootstrap",
+            json={
+                "email": "proauto@aioptions.in",
+                "username": "pro_auto",
+                "full_name": "Pro Auto",
+                "password": "StrongPassword#2026",
+            },
+        )
+        login = await client.post(
+            "/api/v1/auth/login",
+            json={"identifier": "pro_auto", "password": "StrongPassword#2026"},
+        )
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        user = await db_session.scalar(select(User).where(User.username == "pro_auto"))
+        assert user is not None
+
+        # 1. Partial exit cash balance accuracy (must NOT double-credit net_pnl)
+        from app.risk.kill_switch import get_or_create_risk_profile
+
+        engine = PaperTradingEngine(broker)
+        prof = await get_or_create_risk_profile(db_session, user.id)
+        prof.capital_inr = Decimal("500000.00")
+        prof.risk_per_trade_pct = Decimal("2.00")
+        prof.max_open_exposure_pct = Decimal("80.00")
+        acc = await engine.get_or_create_account(db_session, user.id)
+        acc.cash_balance_inr = Decimal("500000.00")
+        await db_session.commit()
+
+        chain = (await client.get("/api/v1/market/options/chain?underlying=NIFTY", headers=headers)).json()
+        ce_cands = sorted(
+            (row["CE"] for row in chain["strikes"] if row.get("CE") and float(row["CE"]["ltp"]) >= 5.0),
+            key=lambda c: float(c["ltp"]),
+        )
+        ce_sym = ce_cands[0]["trading_symbol"]
+        ce_ltp = Decimal(str(ce_cands[0]["ltp"]))
+        await engine.submit_order(
+            db_session,
+            user_id=user.id,
+            trading_symbol=ce_sym,
+            side="BUY",
+            order_type="MARKET",
+            lots=2,
+            stop_loss_price=max(Decimal("0.05"), ce_ltp - Decimal("4.00")),
+            target_price=ce_ltp + Decimal("10.00"),
+        )
+        assert acc is not None
+        cash_before_partial = acc.cash_balance_inr
+        pos = await db_session.scalar(
+            select(PaperPosition).where(PaperPosition.paper_account_id == acc.id, PaperPosition.status == "OPEN")
+        )
+        assert pos is not None
+        partial_res = await engine.partial_exit_position(db_session, user_id=user.id, position_id=pos.id)
+        await db_session.refresh(acc)
+        cash_delta = acc.cash_balance_inr - cash_before_partial
+        assert cash_delta == Decimal(partial_res["cash_delta_inr"])
+        # Exit remaining runner; cash reflects 1 entry + 2 exit brokerages (~₹23.60 diff vs split net_pnl)
+        await engine.exit_position(db_session, user_id=user.id, position_id=pos.id, exit_reason="TEST_CLEANUP")
+        await db_session.refresh(acc)
+        assert abs((acc.cash_balance_inr - Decimal("500000.00")) - acc.realized_pnl_inr) <= Decimal("30.00")
+
+        # 2. Auto-Hedge Upgrade Policy: prefer BULL_CALL_SPREAD when hedge_upgrade_recommended=True
+        single_ce = {
+            "strategy_code": "LONG_CALL_MOMENTUM",
+            "direction": "BULLISH",
+            "status": "CANDIDATE",
+            "quality_score": 86.0,
+            "reward_to_risk": 1.6,
+            "expected_value_inr": 1200.0,
+            "capital_feasible": True,
+            "score_breakdown": {"min_leg_liquidity_score": 85.0, "hedge_upgrade_recommended": True},
+            "legs": [{"trading_symbol": ce_sym, "side": "BUY", "lots": 1}],
+        }
+        pe_or_ce_strikes = [row["CE"] for row in chain["strikes"] if row.get("CE")]
+        far_ce_sym = pe_or_ce_strikes[-1]["trading_symbol"]
+        vertical_ce = {
+            "strategy_code": "BULL_CALL_SPREAD",
+            "direction": "BULLISH",
+            "status": "CANDIDATE",
+            "quality_score": 82.0,
+            "reward_to_risk": 1.4,
+            "expected_value_inr": 1000.0,
+            "capital_feasible": True,
+            "score_breakdown": {"min_leg_liquidity_score": 85.0},
+            "legs": [
+                {"trading_symbol": ce_sym, "side": "BUY", "lots": 1},
+                {"trading_symbol": far_ce_sym, "side": "SELL", "lots": 1},
+            ],
+        }
+        picked, _comp, _raw, _conf, _skips, _nm = _select_best_candidate_for_symbol(
+            sym="NIFTY",
+            sym_cands=[single_ce, vertical_ce],
+            source_name="SCAN",
+            ai_ctx={
+                "decision": "CANDIDATE",
+                "bias": "BULLISH",
+                "confidence": 85.0,
+                "data_quality": "VALID",
+                "is_degraded": False,
+                "validation_verdict": "APPROVE_FOR_RISK_CHECK",
+            },
+            config={"min_confidence": 80.0, "min_reward_to_risk": 1.2, "require_ev_positive": True},
+            preferred_codes=["LONG_CALL_MOMENTUM"],
+        )
+        assert picked is not None and picked["strategy_code"] == "BULL_CALL_SPREAD"
+
+        # 3. Basket +1R breakeven & peak-MTM trailing profit lock
+        from app.models.risk import DailyRiskSnapshot
+
+        prof.max_consecutive_losses = 5
+        snaps = (await db_session.scalars(select(DailyRiskSnapshot).where(DailyRiskSnapshot.user_id == user.id))).all()
+        for snap in snaps:
+            snap.consecutive_losses = 0
+            snap.daily_lockout_triggered = False
+        await db_session.commit()
+
+        buy_spread_sym = ce_cands[1]["trading_symbol"] if len(ce_cands) > 1 else ce_sym
+        b_res = await engine.submit_basket(
+            db_session,
+            user_id=user.id,
+            legs=[
+                {"trading_symbol": buy_spread_sym, "side": "BUY", "lots": 1},
+                {"trading_symbol": ce_sym, "side": "SELL", "lots": 1},
+            ],
+            lots=1,
+            strategy_code="BULL_CALL_SPREAD",
+            holding_mode="INTRADAY",
+            basket_stop_loss_inr=Decimal("-1000.00"),
+            basket_target_inr=Decimal("2000.00"),
+        )
+        import uuid as _uuid
+
+        b_id = _uuid.UUID(str(b_res["basket_id"]))
+        b_legs = list(
+            (await db_session.scalars(select(PaperPosition).where(PaperPosition.basket_id == b_id))).all()
+        )
+        assert len(b_legs) == 2
+
+        async def _fake_ltps(_self, _db, rows, sync_metadata=True):
+            out = {}
+            for r in rows:
+                # Raise BUY leg to inject +1300 net MTM (>= 50% of 2000 target), hold SELL leg flat
+                if r.side == "BUY":
+                    out[r.id] = r.average_entry_price + (Decimal("1300.00") / Decimal(r.quantity))
+                else:
+                    out[r.id] = r.average_entry_price
+            return out
+
+        from datetime import UTC, datetime
+
+        monkeypatch.setattr(PaperTradingEngine, "_resolve_open_position_ltps", _fake_ltps)
+        await engine.monitor_open_positions(
+            db_session,
+            user_id=user.id,
+            now_override_utc=datetime(2026, 12, 9, 6, 0, tzinfo=UTC),
+        )
+        await db_session.refresh(b_legs[0])
+        assert b_legs[0].breakeven_triggered is True
+        assert b_legs[0].basket_stop_loss_inr is not None and b_legs[0].basket_stop_loss_inr >= Decimal("700.00")
+
+        # 4. Event-triggered Position Guardian closes invalidated basket on >=45% SL drawdown
+        await update_auto_trade_config(db_session, user_id=user.id, updates={"enabled": True})
+        for leg in b_legs:
+            leg.basket_stop_loss_inr = Decimal("-1000.00")
+            leg.unrealized_pnl_inr = Decimal("-300.00") if leg.side == "BUY" else Decimal("-250.00")
+            leg.opened_at = utc_now() - timedelta(minutes=8)
+        await db_session.commit()
+
+        async def _fake_guardian(_self, _db, *, open_position_context):
+            return {
+                "run_id": "test-guardian-run",
+                "underlying": open_position_context["underlying"],
+                "guardian_action": "EXIT_INVALIDATED",
+                "confidence": 88,
+                "summary": "Thesis broken after spot lost VWAP and MTM drawdown hit -550.",
+                "warnings": ["THESIS_BROKEN"],
+                "validation_status": "VALID",
+            }
+
+        monkeypatch.setattr(MultiAgentOrchestrator, "run_position_guardian", _fake_guardian)
+        g_closed = await manage_open_auto_positions(
+            db_session,
+            broker=broker,
+            user=user,
+            ai_results=None,
+            trigger_source="MONITOR",
+        )
+        assert len(g_closed) == 1 and g_closed[0]["status"] == "GUARDIAN_EXIT_INVALIDATED"
+    finally:
+        apply_runtime_overrides(
+            trading_mode=orig_mode,
+            broker_adapter=orig_broker,
+            live_execution_enabled=orig_live,
+        )

@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.analytics.service import AnalyticsService
 from app.brokers.base import BrokerAdapter
 from app.core.logging import get_logger
-from app.core.time_utils import IST, to_ist, to_utc, utc_now
+from app.core.time_utils import IST, to_utc, utc_now
 from app.models.analytics import VolatilitySnapshot
 from app.models.market import Instrument, MarketCandle, OptionContractHistory
 
@@ -40,10 +40,10 @@ async def resolve_spot_instrument(db: AsyncSession, underlying_name: str) -> Ins
 
 
 def is_nse_market_hours(now_utc: datetime | None = None) -> bool:
-    now_ist = to_ist(now_utc or utc_now())
-    if now_ist.weekday() >= 5:
-        return False
-    return time(9, 15) <= now_ist.time() <= time(15, 35)
+    from app.core.market_session import get_nse_market_status
+
+    status = get_nse_market_status(now_utc)
+    return status.monitors_active
 
 
 async def record_market_history_snapshot(

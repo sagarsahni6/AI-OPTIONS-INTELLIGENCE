@@ -23,10 +23,12 @@ from app.brokers.factory import get_broker_adapter, prime_broker_credentials_fro
 from app.core.config import TradingMode, apply_runtime_overrides, get_settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging, correlation_id_ctx, get_logger, user_id_ctx
+from app.core.market_session import get_nse_market_status
 from app.core.security import SlidingWindowRateLimiter
 from app.database.redis_client import close_redis, get_redis, invalidate_redis
 from app.database.session import get_engine, get_session_factory
 from app.execution.live_monitor import LivePositionMonitor
+from app.intel.service import sync_nse_fii_dii
 from app.market_data.ingestion.service import MarketDataService
 from app.market_data.ingestion.streamer import live_streamer
 from app.market_data.recorder import is_nse_market_hours, record_market_history_snapshot
@@ -75,8 +77,23 @@ async def _inprocess_quotes_loop() -> None:
     """Broadcast live indices, watchlist equities, and active option chain updates over WebSocket."""
     session_factory = get_session_factory()
     loop_count = 0
+    was_paused = False
     while True:
         try:
+            mkt_status = get_nse_market_status()
+            broker = get_broker_adapter()
+            if not mkt_status.streaming_active:
+                if isinstance(broker, AngelOneAdapter):
+                    await live_streamer.pause_for_market_closed()
+                if not was_paused:
+                    was_paused = True
+                    logger.info("inprocess_quotes_paused_market_closed", state=mkt_status.state)
+                await asyncio.sleep(10.0)
+                continue
+            if was_paused:
+                was_paused = False
+                logger.info("inprocess_quotes_resumed", state=mkt_status.state)
+
             loop_count += 1
             broker = get_broker_adapter()
             if isinstance(broker, AngelOneAdapter):
@@ -129,8 +146,20 @@ async def _inprocess_quotes_loop() -> None:
 async def _inprocess_position_monitor_loop() -> None:
     """Monitor paper/live SL, target, trailing SL, and emit real-time MTM position updates."""
     session_factory = get_session_factory()
+    was_paused = False
     while True:
         try:
+            mkt_status = get_nse_market_status()
+            if not mkt_status.monitors_active:
+                if not was_paused:
+                    was_paused = True
+                    logger.info("inprocess_monitor_paused_market_closed", state=mkt_status.state)
+                await asyncio.sleep(10.0)
+                continue
+            if was_paused:
+                was_paused = False
+                logger.info("inprocess_monitor_resumed", state=mkt_status.state)
+
             settings = get_settings()
             broker = get_broker_adapter()
             async with session_factory() as db:
@@ -188,8 +217,24 @@ async def _inprocess_position_monitor_loop() -> None:
 async def _inprocess_opportunity_scanner_loop() -> None:
     """Periodically scan watchlist for trade suggestions and emit real-time notifications."""
     await asyncio.sleep(15)
+    last_state: str | None = None
+    was_paused = False
     while True:
         try:
+            mkt_status = get_nse_market_status()
+            if mkt_status.state != last_state:
+                last_state = mkt_status.state
+                await ws_hub.broadcast("system:health", "MARKET_SESSION_CHANGED", mkt_status.to_dict())
+            if not mkt_status.scanner_active:
+                if not was_paused:
+                    was_paused = True
+                    logger.info("inprocess_scanner_paused_market_closed", state=mkt_status.state)
+                await asyncio.sleep(15.0)
+                continue
+            if was_paused:
+                was_paused = False
+                logger.info("inprocess_scanner_resumed", state=mkt_status.state)
+
             out = await run_trade_suggestion_scan(timeframe="5m", force=False)
             await ws_hub.broadcast(
                 "ai:status",
@@ -212,7 +257,7 @@ async def _inprocess_history_recorder_loop() -> None:
     session_factory = get_session_factory()
     while True:
         try:
-            if is_nse_market_hours():
+            if is_nse_market_hours() and get_nse_market_status().monitors_active:
                 broker = get_broker_adapter()
                 async with session_factory() as db:
                     await record_market_history_snapshot(db, broker)
@@ -221,6 +266,28 @@ async def _inprocess_history_recorder_loop() -> None:
         except Exception as exc:
             logger.warning("inprocess_history_recorder_error", error=str(exc))
         await asyncio.sleep(300)
+
+
+async def _inprocess_fii_dii_sync_loop() -> None:
+    """Automatically pull official NSE FII/DII flows on startup and hourly thereafter."""
+    await asyncio.sleep(5)
+    session_factory = get_session_factory()
+    while True:
+        try:
+            async with session_factory() as db:
+                out = await sync_nse_fii_dii(db, overwrite_manual=False)
+                if out.get("synced"):
+                    logger.info(
+                        "nse_fii_dii_auto_synced",
+                        trade_date=out.get("trade_date"),
+                        net_bias=out.get("net_bias"),
+                        updated=out.get("updated"),
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("inprocess_fii_dii_sync_error", error=str(exc))
+        await asyncio.sleep(3600)
 
 
 @asynccontextmanager
@@ -263,12 +330,22 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
                         smart_limit_chase_enabled=adv_val.get("smart_limit_chase_enabled"),
                         adaptive_learning_enabled=adv_val.get("adaptive_learning_enabled"),
                     )
+                saved_mkt = await db.scalar(
+                    select(SystemSetting).where(SystemSetting.setting_key == "market_session_controls")
+                )
+                if saved_mkt and isinstance(saved_mkt.setting_value, dict):
+                    mkt_val = saved_mkt.setting_value
+                    raw_hols = mkt_val.get("custom_holidays") or []
+                    apply_runtime_overrides(
+                        after_hours_testing_override=bool(mkt_val.get("after_hours_testing_override", False)),
+                        nse_custom_holidays=",".join(str(x) for x in raw_hols) if isinstance(raw_hols, list) else "",
+                    )
 
     redis = await get_redis()
     bg_tasks: list[asyncio.Task[None]] = []
     if settings.environment != "test":
         active_broker = get_broker_adapter()
-        if isinstance(active_broker, AngelOneAdapter):
+        if isinstance(active_broker, AngelOneAdapter) and get_nse_market_status().streaming_active:
             with contextlib.suppress(Exception):
                 await live_streamer.start(active_broker)
         if redis is not None:
@@ -277,6 +354,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         bg_tasks.append(asyncio.create_task(_inprocess_position_monitor_loop()))
         bg_tasks.append(asyncio.create_task(_inprocess_opportunity_scanner_loop()))
         bg_tasks.append(asyncio.create_task(_inprocess_history_recorder_loop()))
+        bg_tasks.append(asyncio.create_task(_inprocess_fii_dii_sync_loop()))
     yield
     await live_streamer.stop()
     for t in bg_tasks:

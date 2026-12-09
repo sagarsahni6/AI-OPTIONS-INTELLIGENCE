@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class HealthResponse(BaseModel):
@@ -15,6 +15,7 @@ class HealthResponse(BaseModel):
     live_execution_enabled: bool
     timestamp_utc: datetime
     timestamp_ist: str
+    market_session: dict[str, Any] = Field(default_factory=dict)
 
 
 class ReadinessResponse(BaseModel):

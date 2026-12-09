@@ -442,7 +442,6 @@ class PaperTradingEngine:
             if pos.side == "BUY"
             else (pos.average_entry_price - exit_px) * Decimal(pos.quantity)
         )
-        net_pnl = (gross_pnl - exit_charges).quantize(Decimal("0.01"))
         # Cash balance already deducted entry_charges when the order filled; net_pnl includes both legs' charges.
         cash_delta = (gross_pnl - exit_charges).quantize(Decimal("0.01"))
         total_charges = (entry_charges + exit_charges).quantize(Decimal("0.01"))
@@ -498,6 +497,10 @@ class PaperTradingEngine:
             charges_inr=total_charges,
             entry_ts=pos.opened_at,
             exit_ts=pos.closed_at,
+            decision_snapshot={
+                "basket_id": str(pos.basket_id) if pos.basket_id else None,
+                "side": pos.side,
+            },
             notes=exit_reason,
         )
         if update_daily_risk:
@@ -781,15 +784,59 @@ class PaperTradingEngine:
         for b_id, legs in basket_legs_map.items():
             if b_id in baskets_to_exit_reasons:
                 continue
+            head_leg = legs[0]
             net_mtm = sum((leg.unrealized_pnl_inr for leg in legs), Decimal("0.00"))
             b_sl = next((leg.basket_stop_loss_inr for leg in legs if leg.basket_stop_loss_inr is not None), None)
             b_tgt = next((leg.basket_target_inr for leg in legs if leg.basket_target_inr is not None), None)
-            if b_tgt is not None and b_tgt > Decimal("0") and net_mtm >= (b_tgt * Decimal("0.65")):
-                basket_profit_floor = (b_tgt * Decimal("0.10")).quantize(Decimal("0.01"))
-                if b_sl is None or b_sl < basket_profit_floor:
-                    b_sl = basket_profit_floor
+
+            # Track peak favorable basket MTM in INR on head_leg.highest_favorable_price
+            prev_peak = (
+                head_leg.highest_favorable_price
+                if (head_leg.highest_favorable_price is not None and head_leg.highest_favorable_price > Decimal("0"))
+                else Decimal("0.00")
+            )
+            if head_leg.breakeven_triggered is False and prev_peak == head_leg.average_entry_price:
+                # Fresh basket initializes highest_favorable_price to fill_px; reset peak on first MTM tick
+                prev_peak = Decimal("0.00")
+            peak_mtm = max(prev_peak, net_mtm)
+            if peak_mtm > Decimal("0.00"):
+                head_leg.highest_favorable_price = peak_mtm.quantize(Decimal("0.01"))
+
+            # Stage 1: +1R breakeven lock when net MTM reaches initial 1R risk (or 40% of target)
+            init_b_sl = head_leg.initial_stop_loss_price
+            one_r_trigger = (
+                init_b_sl
+                if (init_b_sl is not None and init_b_sl > Decimal("0"))
+                else (abs(b_sl) if (b_sl is not None and b_sl < Decimal("0")) else None)
+            )
+            if (
+                not head_leg.breakeven_triggered
+                and one_r_trigger is not None
+                and one_r_trigger > Decimal("0")
+                and net_mtm >= one_r_trigger
+            ):
+                be_floor = (
+                    (b_tgt * Decimal("0.05")).quantize(Decimal("0.01"))
+                    if (b_tgt and b_tgt > 0)
+                    else Decimal("0.00")
+                )
+                if b_sl is None or b_sl < be_floor:
+                    b_sl = be_floor
                     for leg in legs:
-                        leg.basket_stop_loss_inr = basket_profit_floor
+                        leg.basket_stop_loss_inr = be_floor
+                        leg.breakeven_triggered = True
+
+            # Stage 2: Dynamic peak-MTM trailing profit lock once >= 50% of target reached
+            if b_tgt is not None and b_tgt > Decimal("0") and net_mtm >= (b_tgt * Decimal("0.50")):
+                trailing_floor = max(
+                    (b_tgt * Decimal("0.15")).quantize(Decimal("0.01")),
+                    (peak_mtm * Decimal("0.55")).quantize(Decimal("0.01")),
+                )
+                if b_sl is None or b_sl < trailing_floor:
+                    b_sl = trailing_floor
+                    for leg in legs:
+                        leg.basket_stop_loss_inr = trailing_floor
+                        leg.breakeven_triggered = True
             if b_sl is not None and net_mtm <= b_sl:
                 baskets_to_exit_reasons[b_id] = "BASKET_STOP_LOSS_TRIGGERED"
                 await self.notifier.emit(
@@ -849,7 +896,7 @@ class PaperTradingEngine:
         profile = await get_or_create_risk_profile(db, user_id)
         today_ist = utc_now().astimezone(IST).date()
 
-        resolved: list[tuple[Instrument, Any, str, Decimal]] = []
+        resolved: list[tuple[Instrument, Any, str, Decimal, int]] = []
         payoff_specs: list[OptionLegSpec] = []
         margin_reqs: list[MarginLegRequest] = []
         for raw_leg in legs:
@@ -867,15 +914,17 @@ class PaperTradingEngine:
                     code="MARKET_DATA_INVALID",
                 )
             side = str(raw_leg["side"]).upper()
+            leg_lots = max(1, int(raw_leg.get("lots") or 1))
+            leg_qty = inst.lot_size * leg_lots
             px = (quote.ask_price or quote.ltp) if side == "BUY" else (quote.bid_price or quote.ltp)
-            resolved.append((inst, quote, side, px))
+            resolved.append((inst, quote, side, px, leg_lots))
             payoff_specs.append(
                 OptionLegSpec(
                     option_type=inst.option_type or "CE",
                     side=side,
                     strike=inst.strike_price or Decimal("0"),
                     premium=px,
-                    quantity=inst.lot_size,
+                    quantity=leg_qty,
                 )
             )
             margin_reqs.append(
@@ -884,18 +933,18 @@ class PaperTradingEngine:
                     token=inst.token,
                     trading_symbol=inst.trading_symbol,
                     side=side,
-                    quantity=inst.lot_size,
+                    quantity=leg_qty,
                     price=px,
                 )
             )
 
-        total_charges_est = Decimal("25.00") * Decimal(len(resolved))
+        total_charges_est = Decimal("25.00") * Decimal(sum(item[4] for item in resolved))
         payoff = analyze_strategy_payoff(payoff_specs, estimated_charges_inr=total_charges_est)
         margin_est = await self.broker.get_margin(margin_reqs)
-        first_inst, first_quote, first_side, first_px = resolved[0]
+        first_inst, first_quote, first_side, first_px, _first_lots = resolved[0]
         basket_stale_ms = (
             max(settings.market_data_stale_ms, 20_000)
-            if any(item_inst.instrument_type in {"OPTSTK", "OPTIDX"} for item_inst, _, _, _ in resolved)
+            if any(item_inst.instrument_type in {"OPTSTK", "OPTIDX"} for item_inst, _, _, _, _ in resolved)
             else settings.market_data_stale_ms
         )
         per_lot_loss = payoff.max_loss_inr or margin_est.total_margin_inr
@@ -1001,9 +1050,9 @@ class PaperTradingEngine:
         acc.reserved_margin_inr = (acc.reserved_margin_inr + total_margin_reserved).quantize(Decimal("0.01"))
 
         leg_summaries: list[dict[str, Any]] = []
-        for idx, (inst, _quote, side, base_px) in enumerate(ordered):
-            qty = exec_lots * inst.lot_size
-            slip_pts = (base_px * (self.slippage_bps / Decimal("10000"))).quantize(Decimal("0.05"))
+        init_b_sl_abs = abs(resolved_b_sl).quantize(Decimal("0.01"))
+        for idx, (inst, _quote, side, base_px, leg_lots) in enumerate(ordered):
+            qty = exec_lots * leg_lots * inst.lot_size
             slip_pts = round_to_tick(base_px * (self.slippage_bps / Decimal("10000")))
             fill_px = (base_px + slip_pts) if side == "BUY" else max(Decimal("0.05"), base_px - slip_pts)
             charges = calculate_option_trade_charges(side=side, price=fill_px, quantity=qty).total_charges_inr
@@ -1061,7 +1110,8 @@ class PaperTradingEngine:
                 lot_size=inst.lot_size,
                 average_entry_price=fill_px,
                 current_price=fill_px,
-                highest_favorable_price=fill_px,
+                initial_stop_loss_price=init_b_sl_abs if idx == 0 else None,
+                highest_favorable_price=Decimal("0.00") if idx == 0 else fill_px,
                 basket_stop_loss_inr=resolved_b_sl,
                 basket_target_inr=resolved_b_tgt,
                 reserved_margin_inr=total_margin_reserved if idx == 0 else Decimal("0.00"),
@@ -1203,7 +1253,6 @@ class PaperTradingEngine:
             if pos.side.upper() == "BUY"
             else (pos.average_entry_price - exit_px) * Decimal(exit_qty)
         )
-        net_pnl = (gross_pnl - exit_charges).quantize(Decimal("0.01"))
         cash_delta = (gross_pnl - exit_charges).quantize(Decimal("0.01"))
         total_charges = (entry_charges + exit_charges).quantize(Decimal("0.01"))
         net_pnl = (gross_pnl - total_charges).quantize(Decimal("0.01"))
@@ -1214,7 +1263,6 @@ class PaperTradingEngine:
             else (pos.average_entry_price * Decimal(exit_qty)).quantize(Decimal("0.01"))
         )
         acc.reserved_margin_inr = max(Decimal("0.00"), acc.reserved_margin_inr - margin_rel)
-        acc.cash_balance_inr = (acc.cash_balance_inr + net_pnl).quantize(Decimal("0.01"))
         acc.cash_balance_inr = (acc.cash_balance_inr + cash_delta).quantize(Decimal("0.01"))
         acc.realized_pnl_inr = (acc.realized_pnl_inr + net_pnl).quantize(Decimal("0.01"))
         acc.total_charges_inr = (acc.total_charges_inr + exit_charges).quantize(Decimal("0.01"))
@@ -1280,6 +1328,7 @@ class PaperTradingEngine:
             "exited_quantity": exit_qty,
             "remaining_quantity": rem_qty,
             "exit_price": str(exit_px),
+            "cash_delta_inr": str(cash_delta),
             "net_pnl_inr": str(net_pnl),
             "new_stop_loss_price": str(pos.stop_loss_price),
             "partial_exit_taken": True,

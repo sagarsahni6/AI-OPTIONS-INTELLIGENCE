@@ -21,8 +21,10 @@ _ACRONYMS = {
     "AI",
     "ATM",
     "ATR",
+    "BB",
     "CE",
     "CPR",
+    "DTE",
     "EMA",
     "EQ",
     "EOD",
@@ -30,6 +32,7 @@ _ACRONYMS = {
     "GEX",
     "ITM",
     "IV",
+    "IVP",
     "NSE",
     "OI",
     "ORB",
@@ -38,6 +41,7 @@ _ACRONYMS = {
     "PE",
     "RSI",
     "SL",
+    "VRP",
     "VWAP",
 }
 
@@ -114,6 +118,8 @@ def _direction_badge(direction: Any) -> tuple[str, str]:
 def _severity_icon(severity: str, event_type: str) -> str:
     et = (event_type or "").upper()
     sev = (severity or "INFO").upper()
+    if et == "GAMMA_BLAST_ALERT":
+        return "⚡"
     if et == "TARGET_REACHED":
         return "🎯"
     if et == "STOP_LOSS_TRIGGERED":
@@ -165,9 +171,13 @@ def format_telegram_message(event: NotificationEvent) -> str:
             ]
         )
 
-    # 2. Trade Setup / AI Opportunity Card
+    # 2. Trade Setup / AI Opportunity / Gamma Blast Card
     source = str(payload.get("source") or "")
-    if event_type == "NEW_OPPORTUNITY" and source in {"strategy_engine", "ai_scan"}:
+    if event_type in {"NEW_OPPORTUNITY", "GAMMA_BLAST_ALERT"} and source in {
+        "strategy_engine",
+        "ai_scan",
+        "gamma_blast_radar",
+    }:
         sym = str(payload.get("instrument") or "").upper() or "SETUP"
         strat_name = str(payload.get("strategy_name") or _humanize(payload.get("strategy_code")) or "Setup")
         dir_icon, dir_label = _direction_badge(payload.get("direction"))
@@ -176,6 +186,8 @@ def format_telegram_message(event: NotificationEvent) -> str:
         holding = _humanize(payload.get("holding_mode"))
         score = payload.get("score")
         confidence = payload.get("confidence")
+        gb_data = payload.get("gamma_blast") or {}
+        is_gamma_blast = event_type == "GAMMA_BLAST_ALERT" or payload.get("strategy_code") == "EXPIRY_GAMMA_BLAST"
 
         meta_parts = [dir_label]
         if regime_label:
@@ -187,10 +199,22 @@ def format_telegram_message(event: NotificationEvent) -> str:
         elif confidence is not None:
             meta_parts.append(f"Conf {int(confidence)}%")
 
+        header = (
+            f"⚡ {dir_icon} <b>GAMMA BLAST — {_esc(sym)}</b>"
+            if is_gamma_blast
+            else f"{dir_icon} <b>{_esc(sym)} — {_esc(strat_name)}</b>"
+        )
         lines = [
-            f"{dir_icon} <b>{_esc(sym)} — {_esc(strat_name)}</b>",
+            header,
             f"<i>{_esc(' · '.join(meta_parts))}</i>",
         ]
+        if isinstance(gb_data, dict) and gb_data.get("accelerators_met"):
+            acc_labels = ", ".join(_humanize(a) for a in (gb_data.get("accelerators_met") or []))
+            dte_txt = f"{gb_data.get('dte')}-DTE" if gb_data.get("dte") is not None else ""
+            struct_txt = _humanize(gb_data.get("structure_mode")) if gb_data.get("structure_mode") else ""
+            gb_parts = [p for p in [dte_txt, acc_labels, struct_txt] if p]
+            if gb_parts:
+                lines.append(f"⚡ <b>Radar:</b> {_esc(' · '.join(gb_parts))}")
 
         spot = payload.get("spot_price")
         if spot:
