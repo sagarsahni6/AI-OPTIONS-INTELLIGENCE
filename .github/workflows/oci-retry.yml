@@ -2,7 +2,7 @@ name: OCI Mumbai Always Free Retry
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -16,7 +16,7 @@ permissions:
 jobs:
   provision-a1-flex:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout retry script
         uses: actions/checkout@v4
@@ -71,7 +71,7 @@ jobs:
           python -u scripts/oci_deploy.py \
             --provision-only \
             --fallback-6gb \
-            --retry-minutes 0 \
+            --retry-minutes 10 \
             --soft-capacity-exit
 
       - name: Disable schedule once provisioned
