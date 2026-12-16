@@ -1,0 +1,86 @@
+name: OCI Mumbai Always Free Retry
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: oci-mumbai-retry
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  provision-a1-flex:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout retry script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/oci_deploy.py
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache OCI CLI virtualenv
+        id: cache-oci
+        uses: actions/cache@v4
+        with:
+          path: ~/.venv-oci
+          key: ${{ runner.os }}-oci-cli-3.98.0
+
+      - name: Install OCI CLI
+        if: steps.cache-oci.outputs.cache-hit != 'true'
+        run: |
+          python -m venv ~/.venv-oci
+          ~/.venv-oci/bin/pip install --no-cache-dir "oci-cli==3.98.0"
+
+      - name: Configure OCI credentials and SSH public key
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_KEY_PEM: ${{ secrets.OCI_KEY_PEM }}
+          OCI_SSH_PUB_KEY: ${{ secrets.OCI_SSH_PUB_KEY }}
+        run: |
+          mkdir -p ~/.oci ~/.ssh
+          chmod 700 ~/.oci ~/.ssh
+          printf '%s\n' "$OCI_KEY_PEM" > ~/.oci/oci_api_key.pem
+          chmod 600 ~/.oci/oci_api_key.pem
+          printf '%s\n' "$OCI_SSH_PUB_KEY" > ~/.ssh/oci_ai_options.pub
+          chmod 644 ~/.ssh/oci_ai_options.pub
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s/.oci/oci_api_key.pem\n' \
+            "$OCI_USER_OCID" "$OCI_FINGERPRINT" "$OCI_TENANCY_OCID" "${OCI_REGION:-ap-mumbai-1}" "$HOME" > ~/.oci/config
+          chmod 600 ~/.oci/config
+
+      - name: Attempt OCI Mumbai VM.Standard.A1.Flex provisioning
+        id: oci
+        env:
+          PATH: /home/runner/.venv-oci/bin:${{ env.PATH }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python -u scripts/oci_deploy.py \
+            --provision-only \
+            --fallback-6gb \
+            --retry-minutes 0 \
+            --soft-capacity-exit
+
+      - name: Disable schedule once provisioned
+        if: steps.oci.outputs.provisioned == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow disable "oci-retry.yml" --repo "${{ github.repository }}"
+
+      - name: Cleanup OCI credentials
+        if: always()
+        run: rm -rf ~/.oci ~/.ssh
