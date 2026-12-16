@@ -2,7 +2,8 @@ FROM python:3.11-slim-bookworm AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/app/backend:/app
+    PYTHONPATH=/app/backend:/app \
+    FORWARDED_ALLOW_IPS="127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
 
 WORKDIR /app
 
@@ -27,4 +28,4 @@ RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /sbin/nologin appuse
 USER appuser
 
 EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]

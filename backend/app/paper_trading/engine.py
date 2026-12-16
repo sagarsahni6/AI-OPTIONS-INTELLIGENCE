@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
 from app.audit.service import record_audit_log
 from app.backtesting.charges import calculate_option_trade_charges
-from app.brokers.base import BrokerAdapter, MarginLegRequest
+from app.brokers.base import BrokerAdapter, BrokerQuote, MarginLegRequest
 from app.core.config import get_settings
 from app.core.exceptions import NotFoundError, SafetyViolationError
 from app.core.time_utils import IST, to_ist, utc_now
@@ -561,7 +561,17 @@ class PaperTradingEngine:
                     p.exchange = inst.exchange
 
         unique_insts = list({(inst.exchange, inst.token): inst for inst in pos_inst_map.values()}.values())
-        quotes_map = await self.market_svc._fetch_quotes_map(unique_insts) if unique_insts else {}
+        if unique_insts and getattr(self.broker, "adapter_name", "mock") == "angel_one":
+            from app.market_data.ingestion.streamer import live_streamer
+
+            await live_streamer.ensure_instruments_subscribed(unique_insts)
+        batch_failed = False
+        quotes_map: dict[tuple[str, str], BrokerQuote] = {}
+        if unique_insts:
+            try:
+                quotes_map = await self.market_svc._fetch_quotes_map(unique_insts)
+            except Exception:
+                batch_failed = True
 
         live_ltps: dict[uuid.UUID, Decimal] = {}
         for pos in positions:
@@ -569,7 +579,7 @@ class PaperTradingEngine:
             exchange = (matched_inst.exchange if matched_inst else pos.exchange) or "NFO"
             token = matched_inst.token if matched_inst else pos.symbol_token
             quote = quotes_map.get((exchange, token))
-            if quote is None:
+            if quote is None and matched_inst is None and token and not batch_failed:
                 try:
                     quote = await self.broker.get_quote(exchange, token, pos.trading_symbol)
                 except Exception:

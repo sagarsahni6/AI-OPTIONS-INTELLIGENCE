@@ -1,12 +1,7 @@
-import { getStoredAccessToken } from "@/lib/api";
+import { getStoredAccessToken, resolveBackendOriginUrl } from "@/lib/api";
 
-function getWsBase(): string {
-  if (process.env.NEXT_PUBLIC_WS_URL) return process.env.NEXT_PUBLIC_WS_URL;
-  if (typeof window !== "undefined") {
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    return `${proto}//${window.location.hostname}:8000/ws/v1/stream`;
-  }
-  return "ws://127.0.0.1:8000/ws/v1/stream";
+export function getWsBase(): string {
+  return resolveBackendOriginUrl(process.env.NEXT_PUBLIC_WS_URL, "/ws/v1/stream", "ws");
 }
 
 export interface StreamEnvelope {

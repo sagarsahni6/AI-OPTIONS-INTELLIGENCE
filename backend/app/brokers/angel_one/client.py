@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -51,7 +52,12 @@ class AngelOneAdapter(BrokerAdapter):
 
     adapter_name = "angel_one"
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self.settings = settings or get_settings()
         self._jwt_token: str | None = None
         self._refresh_token: str | None = None
@@ -60,9 +66,35 @@ class AngelOneAdapter(BrokerAdapter):
         self._hist_lock = asyncio.Lock()
         self._quote_lock = asyncio.Lock()
 
-        self._hist_limiter = AsyncTokenBucketLimiter(rate_per_second=1.0, capacity=1)
-        self._quote_limiter = AsyncTokenBucketLimiter(rate_per_second=3.0, capacity=2)
+        self._hist_limiter = AsyncTokenBucketLimiter(rate_per_second=0.9, capacity=1)
+        # SmartAPI /market/v1/quote/ enforces 1 req/sec; keep strictly below 1 req/s with capacity=1
+        self._quote_limiter = AsyncTokenBucketLimiter(rate_per_second=0.9, capacity=1)
+        self._read_limiter = AsyncTokenBucketLimiter(rate_per_second=2.0, capacity=2)
+        # Pacing across non-order REST endpoints prevents concurrent /quote + getCandleData bursts hitting 403 WAF
+        self._global_read_limiter = AsyncTokenBucketLimiter(rate_per_second=1.25, capacity=1)
         self._order_limiter = AsyncTokenBucketLimiter(rate_per_second=8.0, capacity=8)
+        self._cooldown_until: float = 0.0
+        self._hist_cooldown_until: float = 0.0
+        self._transport = transport
+        self._http_client: httpx.AsyncClient | None = None
+        self._http_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._http_client is None or self._http_client.is_closed or self._http_loop is not loop:
+            self._http_client = httpx.AsyncClient(
+                base_url=SMARTAPI_BASE_URL,
+                timeout=20.0,
+                transport=self._transport,
+            )
+            self._http_loop = loop
+        return self._http_client
+
+    async def aclose(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        self._http_client = None
+        self._http_loop = None
 
     async def _ensure_authenticated(self) -> None:
         if self._jwt_token:
@@ -79,6 +111,7 @@ class AngelOneAdapter(BrokerAdapter):
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "User-Agent": "ai-options-intelligence/0.2",
             "X-UserType": "USER",
             "X-SourceID": "WEB",
             "X-ClientLocalIP": static_ip,
@@ -106,23 +139,60 @@ class AngelOneAdapter(BrokerAdapter):
         last_exc: Exception | None = None
         attempts = 3 if retry_safe else 1
         refreshed_auth = False
+        is_hist_path = path.startswith("/rest/secure/angelbroking/historical/")
         for attempt in range(attempts):
             await limiter.acquire()
+            if limiter is not self._order_limiter:
+                await self._global_read_limiter.acquire()
+            while True:
+                active_cooldown = self._hist_cooldown_until if is_hist_path else self._cooldown_until
+                cooldown_rem = active_cooldown - time.monotonic()
+                if cooldown_rem <= 0:
+                    break
+                await asyncio.sleep(cooldown_rem)
             try:
-                async with httpx.AsyncClient(base_url=SMARTAPI_BASE_URL, timeout=20.0) as client:
-                    response = await client.request(method, path, headers=self._headers(), json=json_body)
+                client = self._get_http_client()
+                response = await client.request(method, path, headers=self._headers(), json=json_body)
                 if response.status_code == 401 and requires_auth and retry_safe and not refreshed_auth:
                     refreshed_auth = True
                     await self.refresh_session()
                     continue
                 if response.status_code == 403:
-                    if retry_safe and attempt == 0:
-                        await asyncio.sleep(0.25)
+                    body_preview = response.text[:160]
+                    logger.warning(
+                        "smartapi_http_error",
+                        status_code=403,
+                        path=path,
+                        attempt=attempt,
+                        body_preview=body_preview,
+                    )
+                    lower_body = body_preview.lower()
+                    if (
+                        requires_auth
+                        and retry_safe
+                        and not refreshed_auth
+                        and any(tok in lower_body for tok in ("token", "jwt", "ag800"))
+                    ):
+                        refreshed_auth = True
+                        await self.refresh_session()
+                        continue
+                    if retry_safe and attempt < attempts - 1:
+                        wait_s = 1.2 * (2**attempt)
+                        if is_hist_path:
+                            self._hist_cooldown_until = max(self._hist_cooldown_until, time.monotonic() + wait_s)
+                        else:
+                            self._cooldown_until = max(self._cooldown_until, time.monotonic() + wait_s)
+                        await asyncio.sleep(wait_s)
                         continue
                     raise BrokerError(f"SmartAPI HTTP {response.status_code}", code="HTTP_403")
                 if response.status_code in {429, 500, 502, 503, 504}:
                     if retry_safe and attempt < attempts - 1:
-                        wait_s = (1.0 if response.status_code == 429 else 0.6) * (2**attempt)
+                        wait_s = (1.2 if response.status_code == 429 else 0.6) * (2**attempt)
+                        if response.status_code == 429:
+                            if is_hist_path:
+                                self._hist_cooldown_until = max(self._hist_cooldown_until, time.monotonic() + wait_s)
+                            else:
+                                self._cooldown_until = max(self._cooldown_until, time.monotonic() + wait_s)
                         await asyncio.sleep(wait_s)
                         continue
                     raise BrokerError(f"SmartAPI HTTP {response.status_code}", code=f"HTTP_{response.status_code}")
@@ -179,7 +249,7 @@ class AngelOneAdapter(BrokerAdapter):
         payload = await self._request(
             "POST",
             "/rest/auth/angelbroking/user/v1/loginByPassword",
-            limiter=self._quote_limiter,
+            limiter=self._read_limiter,
             json_body={
                 "clientcode": client_id,
                 "password": password,
@@ -200,7 +270,7 @@ class AngelOneAdapter(BrokerAdapter):
         payload = await self._request(
             "POST",
             "/rest/auth/angelbroking/jwt/v1/generateTokens",
-            limiter=self._quote_limiter,
+            limiter=self._read_limiter,
             json_body={"refreshToken": self._refresh_token},
             retry_safe=False,
             requires_auth=False,
@@ -215,7 +285,7 @@ class AngelOneAdapter(BrokerAdapter):
         payload = await self._request(
             "GET",
             "/rest/secure/angelbroking/user/v1/getProfile",
-            limiter=self._quote_limiter,
+            limiter=self._read_limiter,
         )
         return dict(payload.get("data") or {})
 
@@ -341,12 +411,13 @@ class AngelOneAdapter(BrokerAdapter):
         return result
 
     async def get_quote(self, exchange: str, token: str, trading_symbol: str) -> BrokerQuote:
-        payload = await self._request(
-            "POST",
-            "/rest/secure/angelbroking/market/v1/quote/",
-            limiter=self._quote_limiter,
-            json_body={"mode": "FULL", "exchangeTokens": {exchange: [token]}},
-        )
+        async with self._quote_lock:
+            payload = await self._request(
+                "POST",
+                "/rest/secure/angelbroking/market/v1/quote/",
+                limiter=self._quote_limiter,
+                json_body={"mode": "FULL", "exchangeTokens": {exchange: [token]}},
+            )
         fetched = (payload.get("data") or {}).get("fetched") or []
         if not fetched:
             raise BrokerError(f"Empty quote response for {exchange}:{token}")
@@ -406,7 +477,7 @@ class AngelOneAdapter(BrokerAdapter):
         payload = await self._request(
             "GET",
             "/rest/secure/angelbroking/user/v1/getRMS",
-            limiter=self._quote_limiter,
+            limiter=self._read_limiter,
         )
         data = payload.get("data") or {}
         avail = Decimal(str(data.get("availablecash", "0")))
@@ -437,7 +508,7 @@ class AngelOneAdapter(BrokerAdapter):
         payload = await self._request(
             "POST",
             "/rest/secure/angelbroking/margin/v1/batch",
-            limiter=self._quote_limiter,
+            limiter=self._read_limiter,
             json_body={"positions": positions_body},
         )
         data = payload.get("data") or {}
@@ -454,7 +525,7 @@ class AngelOneAdapter(BrokerAdapter):
         payload = await self._request(
             "POST",
             "/rest/secure/angelbroking/marketData/v1/optionGreek",
-            limiter=self._quote_limiter,
+            limiter=self._read_limiter,
             json_body={
                 "name": underlying_name.upper(),
                 "expirydate": expiry_date.strftime("%d%b%Y").upper(),
@@ -482,7 +553,7 @@ class AngelOneAdapter(BrokerAdapter):
         payload = await self._request(
             "POST",
             "/rest/secure/angelbroking/brokerage/v1/estimateCharges",
-            limiter=self._quote_limiter,
+            limiter=self._read_limiter,
             json_body={
                 "orders": [
                     {
@@ -532,6 +603,15 @@ class AngelOneAdapter(BrokerAdapter):
 
     async def place_order(self, order: BrokerOrderRequest) -> BrokerOrderResult:
         """Submit order ONCE. Never auto-retries on timeout/uncertain outcome."""
+        normalized_product = "DELIVERY" if order.product_type.upper() == "CNC" else order.product_type.upper()
+        if normalized_product == "DELIVERY" and order.exchange.upper() not in {"NSE", "BSE"}:
+            return BrokerOrderResult(
+                accepted=False,
+                uncertain=False,
+                broker_order_id=None,
+                status="REJECTED",
+                message="DELIVERY (CNC) orders are only valid for NSE/BSE cash equities",
+            )
         body = {
             "variety": order.variety,
             "tradingsymbol": order.trading_symbol,
@@ -539,7 +619,7 @@ class AngelOneAdapter(BrokerAdapter):
             "transactiontype": order.side,
             "exchange": order.exchange,
             "ordertype": order.order_type,
-            "producttype": order.product_type,
+            "producttype": normalized_product,
             "duration": order.duration,
             "price": str(order.price),
             "triggerprice": str(order.trigger_price),
@@ -619,7 +699,7 @@ class AngelOneAdapter(BrokerAdapter):
         payload = await self._request(
             "GET",
             "/rest/secure/angelbroking/order/v1/getOrderBook",
-            limiter=self._quote_limiter,
+            limiter=self._read_limiter,
         )
         items: list[BrokerOrderStatusItem] = []
         for row in payload.get("data") or []:
@@ -649,7 +729,7 @@ class AngelOneAdapter(BrokerAdapter):
         payload = await self._request(
             "GET",
             "/rest/secure/angelbroking/order/v1/getTradeBook",
-            limiter=self._quote_limiter,
+            limiter=self._read_limiter,
         )
         items: list[BrokerTradeItem] = []
         for row in payload.get("data") or []:
@@ -670,7 +750,7 @@ class AngelOneAdapter(BrokerAdapter):
         payload = await self._request(
             "GET",
             "/rest/secure/angelbroking/order/v1/getPosition",
-            limiter=self._quote_limiter,
+            limiter=self._read_limiter,
         )
         items: list[BrokerPositionItem] = []
         for row in payload.get("data") or []:

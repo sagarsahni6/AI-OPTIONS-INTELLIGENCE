@@ -10,6 +10,7 @@ from app.api.v1 import (
     backtests,
     compliance,
     dashboard,
+    equity_delivery,
     intel,
     journal,
     market,
@@ -42,3 +43,4 @@ api_v1_router.include_router(journal.router)
 api_v1_router.include_router(notifications.router)
 api_v1_router.include_router(compliance.router)
 api_v1_router.include_router(system.router)
+api_v1_router.include_router(equity_delivery.router)

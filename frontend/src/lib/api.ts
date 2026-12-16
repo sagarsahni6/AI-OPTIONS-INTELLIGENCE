@@ -1,4 +1,4 @@
-function alignLoopbackHost(rawUrl: string): string {
+export function alignLoopbackHost(rawUrl: string): string {
   if (typeof window === "undefined") return rawUrl;
   try {
     const parsed = new URL(rawUrl);
@@ -14,34 +14,82 @@ function alignLoopbackHost(rawUrl: string): string {
   return rawUrl;
 }
 
-function getApiBase(): string {
-  if (process.env.NEXT_PUBLIC_API_URL) {
-    return alignLoopbackHost(process.env.NEXT_PUBLIC_API_URL);
+export function resolveBackendOriginUrl(
+  envOverride: string | undefined,
+  path: string,
+  protocolMode: "http" | "ws"
+): string {
+  const trimmed = envOverride?.trim();
+  if (trimmed) {
+    return alignLoopbackHost(trimmed).replace(/\/$/, "");
   }
   if (typeof window !== "undefined") {
-    return `${window.location.protocol}//${window.location.hostname}:8000/api/v1`;
+    const isHttps = window.location.protocol === "https:";
+    const proto = protocolMode === "ws" ? (isHttps ? "wss:" : "ws:") : window.location.protocol;
+    // Direct local Next.js dev/container port (:3000) maps to local backend (:8000);
+    // HTTPS or reverse-proxied origins share window.location.host.
+    if (!isHttps && window.location.port === "3000") {
+      return `${proto}//${window.location.hostname}:8000${path}`;
+    }
+    return `${proto}//${window.location.host}${path}`;
   }
-  return "http://127.0.0.1:8000/api/v1";
+  const defaultProto = protocolMode === "ws" ? "ws:" : "http:";
+  return `${defaultProto}//127.0.0.1:8000${path}`;
+}
+
+export function getApiBase(): string {
+  return resolveBackendOriginUrl(process.env.NEXT_PUBLIC_API_URL, "/api/v1", "http");
 }
 
 const ACCESS_KEY = "aioi_access_token";
 const REFRESH_KEY = "aioi_refresh_token";
+const AUTH_CHANGE_EVENT = "aioi:auth-changed";
+
+let cachedUserProfile: unknown = null;
+
+function emitAuthChanged(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new Event(AUTH_CHANGE_EVENT));
+}
+
+export function getCachedUserProfile<T>(): T | null {
+  return (cachedUserProfile as T | null) ?? null;
+}
+
+export function setCachedUserProfile<T>(user: T | null): void {
+  cachedUserProfile = user;
+}
+
+export function subscribeAuthChanges(listener: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  window.addEventListener(AUTH_CHANGE_EVENT, listener);
+  window.addEventListener("storage", listener);
+  return () => {
+    window.removeEventListener(AUTH_CHANGE_EVENT, listener);
+    window.removeEventListener("storage", listener);
+  };
+}
 
 export function getStoredAccessToken(): string | null {
   if (typeof window === "undefined") return null;
   return window.localStorage.getItem(ACCESS_KEY);
 }
 
-export function setStoredTokens(accessToken: string, refreshToken: string): void {
+export function setStoredTokens(accessToken: string, refreshToken: string, notify = true): void {
   if (typeof window === "undefined") return;
   window.localStorage.setItem(ACCESS_KEY, accessToken);
   window.localStorage.setItem(REFRESH_KEY, refreshToken);
+  if (notify) {
+    emitAuthChanged();
+  }
 }
 
 export function clearStoredTokens(): void {
   if (typeof window === "undefined") return;
   window.localStorage.removeItem(ACCESS_KEY);
   window.localStorage.removeItem(REFRESH_KEY);
+  cachedUserProfile = null;
+  emitAuthChanged();
 }
 
 export class ApiError extends Error {
@@ -94,7 +142,7 @@ export async function refreshAccessToken(): Promise<string | null> {
       }
       try {
         const data = await res.json();
-        setStoredTokens(data.access_token, data.refresh_token);
+        setStoredTokens(data.access_token, data.refresh_token, false);
         return data.access_token as string;
       } catch {
         return null;
@@ -147,14 +195,23 @@ export async function apiRequest<T>(
     );
   }
 
-  if (res.status === 401 && retryOnAuth && path !== "/auth/login" && path !== "/auth/refresh") {
-    const latestToken = getStoredAccessToken();
-    if (latestToken && latestToken !== token) {
-      return apiRequest<T>(path, options, false);
-    }
-    const newAccess = await refreshAccessToken();
-    if (newAccess) {
-      return apiRequest<T>(path, options, false);
+  if (res.status === 401 && path !== "/auth/login" && path !== "/auth/refresh") {
+    if (!retryOnAuth) {
+      if (window.localStorage.getItem(ACCESS_KEY) === token) {
+        clearStoredTokens();
+      }
+    } else {
+      const latestToken = getStoredAccessToken();
+      if (latestToken && latestToken !== token) {
+        return apiRequest<T>(path, options, false);
+      }
+      const newAccess = await refreshAccessToken();
+      if (newAccess) {
+        return apiRequest<T>(path, options, false);
+      }
+      if (!window.localStorage.getItem(REFRESH_KEY) && window.localStorage.getItem(ACCESS_KEY) === token) {
+        clearStoredTokens();
+      }
     }
   }
 

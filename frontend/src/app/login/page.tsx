@@ -1,13 +1,19 @@
 "use client";
 
-import React, { useState } from "react";
-import { useRouter } from "next/navigation";
+import React, { Suspense, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Eye, EyeOff, Lock, ShieldCheck } from "lucide-react";
-import { ApiError, apiRequest, setStoredTokens } from "@/lib/api";
+import { ApiError, apiRequest, setCachedUserProfile, setStoredTokens } from "@/lib/api";
 import type { TokenResponse, UserProfile } from "@/types/trading";
 
-export default function LoginPage() {
+function LoginFormContent() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const rawNext = searchParams.get("next") || "";
+  const nextPath =
+    rawNext.startsWith("/") && !rawNext.startsWith("//") && !rawNext.startsWith("/login")
+      ? rawNext
+      : "/dashboard";
   const [mode, setMode] = useState<"login" | "bootstrap">("login");
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
@@ -30,13 +36,14 @@ export default function LoginPage() {
       const res = await apiRequest<TokenResponse>("/auth/login", {
         method: "POST",
         body: JSON.stringify({
-          identifier,
+          identifier: identifier.trim(),
           password,
           mfa_code: mfaCode.trim() ? mfaCode.trim() : undefined,
         }),
       });
+      setCachedUserProfile(res.user);
       setStoredTokens(res.access_token, res.refresh_token);
-      router.push("/dashboard");
+      router.push(nextPath);
     } catch (err) {
       if (err instanceof ApiError && err.code === "MFA_REQUIRED") {
         setNeedsMfa(true);
@@ -151,7 +158,9 @@ export default function LoginPage() {
               </label>
               <input
                 id="login-identifier"
+                name="username"
                 type="text"
+                autoComplete="username"
                 required
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
@@ -169,7 +178,9 @@ export default function LoginPage() {
               <div className="relative">
                 <input
                   id="login-password"
+                  name="password"
                   type={showPassword ? "text" : "password"}
+                  autoComplete="current-password"
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -200,7 +211,9 @@ export default function LoginPage() {
                 </label>
                 <input
                   id="login-mfa"
+                  name="otp"
                   type="text"
+                  autoComplete="one-time-code"
                   inputMode="numeric"
                   maxLength={6}
                   value={mfaCode}
@@ -230,7 +243,9 @@ export default function LoginPage() {
               </label>
               <input
                 id="setup-email"
+                name="email"
                 type="email"
+                autoComplete="email"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -247,7 +262,9 @@ export default function LoginPage() {
               </label>
               <input
                 id="setup-username"
+                name="username"
                 type="text"
+                autoComplete="username"
                 required
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
@@ -264,7 +281,9 @@ export default function LoginPage() {
               </label>
               <input
                 id="setup-fullname"
+                name="fullName"
                 type="text"
+                autoComplete="name"
                 required
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
@@ -282,7 +301,9 @@ export default function LoginPage() {
               <div className="relative">
                 <input
                   id="setup-password"
+                  name="password"
                   type={showPassword ? "text" : "password"}
+                  autoComplete="new-password"
                   required
                   minLength={12}
                   value={password}
@@ -315,5 +336,19 @@ export default function LoginPage() {
         )}
       </div>
     </div>
+  );
+}
+
+export default function LoginPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-screen bg-terminal-bg flex items-center justify-center p-4 text-xs font-mono text-terminal-muted">
+          Loading sign-in terminal...
+        </div>
+      }
+    >
+      <LoginFormContent />
+    </Suspense>
   );
 }

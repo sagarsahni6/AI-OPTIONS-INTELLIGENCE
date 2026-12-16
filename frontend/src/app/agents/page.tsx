@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import {
   Activity,
   AlertTriangle,
@@ -199,8 +200,29 @@ function guardianBadgeClass(action: string | null | undefined): string {
   return "bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/40 dark:border-emerald-800 dark:text-emerald-300";
 }
 
+interface DeliveryAgentCard {
+  agent_key: string;
+  name: string;
+  specialty: string;
+  role_description: string;
+  model_profile: string;
+  prompt_version: string;
+  latest_status: string;
+  latest_symbol: string | null;
+  latest_model_id: string | null;
+  latest_latency_ms: number | null;
+  latest_used_nim: boolean;
+  latest_output: {
+    bias?: string;
+    confidence?: number;
+    summary?: string;
+    verdict?: string | null;
+  } | null;
+}
+
 export default function AgentsPage() {
   const [agents, setAgents] = useState<AgentCard[]>([]);
+  const [deliveryAgents, setDeliveryAgents] = useState<DeliveryAgentCard[]>([]);
   const [overview, setOverview] = useState<MonitorOverview | null>(null);
   const [scoreboard, setScoreboard] = useState<LearningScoreboard | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -215,12 +237,14 @@ export default function AgentsPage() {
       return;
     }
     try {
-      const [agList, ovData, sbData] = await Promise.all([
+      const [agList, ovData, sbData, delAgRes] = await Promise.all([
         apiRequest<AgentCard[]>("/ai/agents"),
         apiRequest<MonitorOverview>("/ai/monitor/overview").catch(() => null),
         apiRequest<LearningScoreboard>("/ai/learning-scoreboard").catch(() => null),
+        apiRequest<{ agents: DeliveryAgentCard[] }>("/equity-delivery/agents").catch(() => ({ agents: [] })),
       ]);
       setAgents(agList);
+      setDeliveryAgents(delAgRes.agents || []);
       if (ovData) setOverview(ovData);
       if (sbData) setScoreboard(sbData);
       setNotice(null);
@@ -744,6 +768,50 @@ export default function AgentsPage() {
                   </tbody>
                 </table>
               </div>
+            </div>
+          </div>
+        )}
+
+        {deliveryAgents.length > 0 && (
+          <div className="terminal-card p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Bot className="w-4 h-4 text-emerald-600" />
+                <h2 className="text-sm font-semibold text-terminal-text">
+                  Equity Delivery AI Agents ({deliveryAgents.length} Specialists)
+                </h2>
+              </div>
+              <Link
+                href="/equity-delivery"
+                className="text-xs font-semibold text-sky-700 dark:text-sky-400 hover:underline"
+              >
+                Open Equity Delivery Terminal →
+              </Link>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-3">
+              {deliveryAgents.map((ag) => (
+                <div
+                  key={ag.agent_key}
+                  className="rounded-lg border border-terminal-border bg-terminal-bg/60 p-3 space-y-1.5 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-semibold text-terminal-text">{ag.name}</span>
+                    <span className="rounded px-1.5 py-0.5 text-[10px] font-mono bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                      {ag.latest_status}
+                    </span>
+                  </div>
+                  <div className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400">{ag.specialty}</div>
+                  <p className="text-[11px] text-terminal-muted">{ag.latest_output?.summary || ag.role_description}</p>
+                  <div className="text-[10px] font-mono text-terminal-muted pt-1 border-t border-terminal-border/60 flex justify-between">
+                    <span>{ag.model_profile}</span>
+                    <span>
+                      {ag.latest_symbol
+                        ? `${ag.latest_symbol} (${ag.latest_output?.verdict || ag.latest_output?.bias || "-"})`
+                        : ag.prompt_version}
+                    </span>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         )}

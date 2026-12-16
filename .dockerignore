@@ -1,0 +1,44 @@
+# Git & Editor
+.git
+.gitignore
+.vscode
+.idea
+*.md
+!README.md
+
+# Secrets & Local Env
+.env
+.env.*
+!.env.example
+
+# Python Virtualenvs & Caches
+**/.venv
+**/venv
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.coverage
+htmlcov
+
+# Local Databases, Logs & Backups
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+logs
+backend/logs
+data/raw
+data/cache
+infrastructure/backups/*.sql*
+infrastructure/backups/*.enc
+
+# Node / Frontend Artifacts
+frontend/node_modules
+frontend/.next
+frontend/out
+frontend/build
+frontend/test-results
+frontend/playwright-report
+**/*.tsbuildinfo

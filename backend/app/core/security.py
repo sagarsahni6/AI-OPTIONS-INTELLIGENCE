@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -152,43 +153,69 @@ class RefreshTokenFamilyStore:
         self._redis = redis_client
         self._mem_active: dict[str, str] = {}
         self._mem_revoked: set[str] = set()
+        self._mem_locks: dict[int, asyncio.Lock] = {}
+
+    def _get_mem_lock(self) -> asyncio.Lock:
+        loop_id = id(asyncio.get_running_loop())
+        lock = self._mem_locks.get(loop_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._mem_locks[loop_id] = lock
+        return lock
 
     async def register_family(self, family_id: str, jti: str, ttl_seconds: int) -> None:
         if self._redis is not None:
             await self._redis.set(f"auth:fam:{family_id}", jti, ex=ttl_seconds)
             await self._redis.delete(f"auth:fam_revoked:{family_id}")
         else:
-            self._mem_revoked.discard(family_id)
-            self._mem_active[family_id] = jti
+            async with self._get_mem_lock():
+                self._mem_revoked.discard(family_id)
+                self._mem_active[family_id] = jti
 
-    async def rotate(self, family_id: str, presented_jti: str, new_jti: str, ttl_seconds: int) -> bool:
+    async def rotate(
+        self,
+        family_id: str,
+        presented_jti: str,
+        new_jti: str,
+        ttl_seconds: int,
+        *,
+        fallback_current_jti: str | None = None,
+    ) -> bool:
         """Rotate active JTI. Returns False and revokes entire family if reuse detected."""
         if self._redis is not None:
             if await self._redis.get(f"auth:fam_revoked:{family_id}"):
                 return False
             current = await self._redis.get(f"auth:fam:{family_id}")
+            if current is None and fallback_current_jti is not None:
+                current = fallback_current_jti
             if current is None or current != presented_jti:
                 await self.revoke_family(family_id, ttl_seconds)
                 return False
             await self._redis.set(f"auth:fam:{family_id}", new_jti, ex=ttl_seconds)
             return True
 
-        if family_id in self._mem_revoked:
-            return False
-        current = self._mem_active.get(family_id)
-        if current is None or current != presented_jti:
-            await self.revoke_family(family_id, ttl_seconds)
-            return False
-        self._mem_active[family_id] = new_jti
-        return True
+        async with self._get_mem_lock():
+            if family_id in self._mem_revoked:
+                return False
+            current = self._mem_active.get(family_id)
+            if current is None and fallback_current_jti is not None:
+                # Re-seed in-memory active state after process restart using persisted UserSession.current_jti.
+                current = fallback_current_jti
+            if current is None or current != presented_jti:
+                self._mem_active.pop(family_id, None)
+                self._mem_revoked.add(family_id)
+                return False
+            self._mem_active[family_id] = new_jti
+            return True
 
     async def revoke_family(self, family_id: str, ttl_seconds: int = 86400 * 7) -> None:
         if self._redis is not None:
             await self._redis.delete(f"auth:fam:{family_id}")
             await self._redis.set(f"auth:fam_revoked:{family_id}", "1", ex=ttl_seconds)
         else:
-            self._mem_active.pop(family_id, None)
-            self._mem_revoked.add(family_id)
+            async with self._get_mem_lock():
+                self._mem_active.pop(family_id, None)
+                self._mem_revoked.add(family_id)
 
 
 class SlidingWindowRateLimiter:

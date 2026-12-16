@@ -64,6 +64,40 @@ async def test_refresh_token_family_rotation_and_reuse_detection() -> None:
     assert await store.rotate("fam-1", "jti-2", "jti-4", ttl_seconds=600) is False
 
 
+async def test_refresh_token_family_survives_in_memory_restart_with_db_fallback() -> None:
+    store = RefreshTokenFamilyStore(redis_client=None)
+    await store.register_family("fam-restart", "jti-1", ttl_seconds=600)
+
+    # Simulate backend restart wiping in-memory active map
+    restarted_store = RefreshTokenFamilyStore(redis_client=None)
+    # Without DB fallback, unknown family stays rejected
+    assert await restarted_store.rotate("fam-restart", "jti-1", "jti-2", ttl_seconds=600) is False
+
+    # With active DB fallback matching presented JTI, a fresh restarted store accepts rotation once
+    restarted_store_2 = RefreshTokenFamilyStore(redis_client=None)
+    assert (
+        await restarted_store_2.rotate(
+            "fam-restart",
+            "jti-1",
+            "jti-2",
+            ttl_seconds=600,
+            fallback_current_jti="jti-1",
+        )
+        is True
+    )
+    # Replaying old jti-1 afterwards still fails and revokes family
+    assert (
+        await restarted_store_2.rotate(
+            "fam-restart",
+            "jti-1",
+            "jti-3",
+            ttl_seconds=600,
+            fallback_current_jti="jti-2",
+        )
+        is False
+    )
+
+
 def test_jwt_access_and_refresh_type_isolation() -> None:
     mgr = JWTManager()
     access, _ = mgr.create_access_token(user_id="u1", role="TRADER", session_id="s1", mfa_verified=True)

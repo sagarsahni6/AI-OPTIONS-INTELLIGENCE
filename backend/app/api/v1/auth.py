@@ -288,7 +288,13 @@ async def refresh_tokens(
         family_id=family_id,
     )
     ttl_seconds = settings.refresh_token_expire_days * 86400
-    rotated_ok = await refresh_store.rotate(family_id, presented_jti, new_jti, ttl_seconds)
+    rotated_ok = await refresh_store.rotate(
+        family_id,
+        presented_jti,
+        new_jti,
+        ttl_seconds,
+        fallback_current_jti=session_row.current_jti if session_row.revoked_at is None else None,
+    )
     if not rotated_ok or session_row.current_jti != presented_jti:
         session_row.revoked_at = utc_now()
         await refresh_store.revoke_family(family_id, ttl_seconds)

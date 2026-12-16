@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -31,6 +32,17 @@ from app.volatility.metrics import (
     compute_iv_percentile_and_rank,
     compute_parkinson_volatility,
 )
+
+_CHAIN_BUILD_LOCKS: dict[str, asyncio.Lock] = {}
+_analytics_logger = get_logger(__name__)
+
+
+def _get_chain_build_lock(cache_key: str) -> asyncio.Lock:
+    lock = _CHAIN_BUILD_LOCKS.get(cache_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _CHAIN_BUILD_LOCKS[cache_key] = lock
+    return lock
 
 
 class AnalyticsService:
@@ -109,6 +121,28 @@ class AnalyticsService:
         if isinstance(cached, dict) and cached.get("strikes"):
             return cached
 
+        async with _get_chain_build_lock(cache_key):
+            cached = await shared_cache.get_json(cache_key)
+            if isinstance(cached, dict) and cached.get("strikes"):
+                return cached
+            return await self._build_enriched_option_chain(
+                db,
+                underlying=underlying,
+                expiry_date=expiry_date,
+                include_term_structure=include_term_structure,
+                cache_key=cache_key,
+            )
+
+    async def _build_enriched_option_chain(
+        self,
+        db: AsyncSession,
+        *,
+        underlying: str,
+        expiry_date: date | None,
+        include_term_structure: bool,
+        cache_key: str,
+    ) -> dict[str, Any]:
+
         raw = await self.market_svc.get_option_chain_raw(db, underlying, expiry_date=expiry_date)
         u_name = raw["underlying_name"]
         target_exp: date = raw["expiry_date"]
@@ -176,12 +210,19 @@ class AnalyticsService:
         if include_term_structure and len(avail_expiries) > 1 and target_exp in avail_expiries:
             idx = avail_expiries.index(target_exp)
             if idx + 1 < len(avail_expiries):
-                next_raw = await self.market_svc.get_option_chain_raw(
-                    db, underlying, expiry_date=avail_expiries[idx + 1]
-                )
-                next_enriched = enrich_option_chain(next_raw)
-                if next_enriched.get("atm_iv") is not None:
-                    next_atm_iv = Decimal(str(next_enriched["atm_iv"]))
+                try:
+                    next_raw = await self.market_svc.get_option_chain_raw(
+                        db, underlying, expiry_date=avail_expiries[idx + 1]
+                    )
+                    next_enriched = enrich_option_chain(next_raw)
+                    if next_enriched.get("atm_iv") is not None:
+                        next_atm_iv = Decimal(str(next_enriched["atm_iv"]))
+                except Exception as exc:
+                    _analytics_logger.warning(
+                        "option_chain_term_structure_skipped",
+                        underlying=u_name,
+                        error=str(exc),
+                    )
 
         enriched = enrich_option_chain(
             raw,

@@ -27,11 +27,20 @@ import {
   ShieldAlert,
   Sun,
   Table2,
+  TrendingUp,
   Volume2,
   VolumeX,
   X,
 } from "lucide-react";
-import { apiRequest, clearStoredTokens, getStoredAccessToken } from "@/lib/api";
+import {
+  ApiError,
+  apiRequest,
+  clearStoredTokens,
+  getCachedUserProfile,
+  getStoredAccessToken,
+  setCachedUserProfile,
+  subscribeAuthChanges,
+} from "@/lib/api";
 import { useLiveStream } from "@/hooks/useLiveStream";
 import { ModeBadge, ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { useTerminal } from "@/components/common/TerminalProvider";
@@ -118,6 +127,7 @@ const NAV_GROUPS: NavGroup[] = [
   {
     title: "Execution",
     items: [
+      { href: "/equity-delivery", label: "Equity Delivery", icon: TrendingUp },
       { href: "/approvals", label: "Approvals", icon: CheckSquare },
       { href: "/positions", label: "Positions", icon: Briefcase },
       { href: "/orders", label: "Order Book", icon: ListOrdered },
@@ -143,6 +153,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
+  const [authVerifying, setAuthVerifying] = useState(false);
   const [istClock, setIstClock] = useState<string>("--:--:-- IST");
   const [nowEpochMs, setNowEpochMs] = useState<number>(() => Date.now());
   const [notifOpen, setNotifOpen] = useState(false);
@@ -183,26 +194,54 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let active = true;
+    const syncAuth = () => {
+      if (!active) return;
+      const token = getStoredAccessToken();
+      if (!token) {
+        setUser(null);
+        setAuthVerifying(false);
+        return;
+      }
+      const cached = getCachedUserProfile<UserProfile>();
+      if (cached) {
+        setUser(cached);
+        setAuthVerifying(false);
+      } else {
+        setAuthVerifying(true);
+      }
+      apiRequest<UserProfile>("/auth/me")
+        .then((u) => {
+          if (!active) return;
+          setCachedUserProfile(u);
+          setUser(u);
+        })
+        .catch((err) => {
+          if (!active) return;
+          if (!getStoredAccessToken() || (err instanceof ApiError && err.status === 401)) {
+            setUser(null);
+          }
+        })
+        .finally(() => {
+          if (active) setAuthVerifying(false);
+        });
+      apiRequest<InAppNotification[]>("/notifications?limit=20")
+        .then((rows) => {
+          if (active) setNotifications(rows);
+        })
+        .catch(() => { });
+    };
+
     apiRequest<SystemHealth>("/system/health")
       .then((res) => {
         if (active) setHealth(res);
       })
       .catch(() => { });
 
-    if (getStoredAccessToken()) {
-      apiRequest<UserProfile>("/auth/me")
-        .then((u) => {
-          if (active) setUser(u);
-        })
-        .catch(() => { });
-      apiRequest<InAppNotification[]>("/notifications?limit=20")
-        .then((rows) => {
-          if (active) setNotifications(rows);
-        })
-        .catch(() => { });
-    }
+    syncAuth();
+    const unsub = subscribeAuthChanges(syncAuth);
     return () => {
       active = false;
+      unsub();
     };
   }, [pathname]);
 
@@ -635,9 +674,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
             </div>
+          ) : authVerifying ? (
+            <span className="px-2.5 py-1 rounded-md border border-terminal-border bg-terminal-surface text-terminal-muted font-mono text-[11px]">
+              Session…
+            </span>
           ) : (
             <Link
-              href="/login"
+              href={pathname && pathname !== "/login" ? `/login?next=${encodeURIComponent(pathname)}` : "/login"}
               className="px-2.5 py-1 rounded-md bg-sky-700 hover:bg-sky-800 text-white font-sans font-semibold transition-colors"
             >
               Sign In

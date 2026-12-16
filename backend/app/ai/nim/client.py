@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -94,6 +95,17 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
 
 
 _SHARED_CIRCUIT_BREAKER = NIMCircuitBreaker()
+_SHARED_MODEL_BREAKERS: dict[str, NIMCircuitBreaker] = {}
+_LOOP_NIM_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+
+
+def _get_live_nim_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _LOOP_NIM_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(6)
+        _LOOP_NIM_SEMAPHORES[loop] = sem
+    return sem
 
 
 class NvidiaNIMClient:
@@ -107,6 +119,26 @@ class NvidiaNIMClient:
         self.settings = settings or get_settings()
         self._transport = transport
         self.circuit_breaker = NIMCircuitBreaker() if transport is not None else _SHARED_CIRCUIT_BREAKER
+
+    def _get_breaker(self, model_id: str) -> NIMCircuitBreaker:
+        if self._transport is not None:
+            return self.circuit_breaker
+        key = (model_id or "default").strip()
+        breaker = _SHARED_MODEL_BREAKERS.get(key)
+        if breaker is None:
+            breaker = NIMCircuitBreaker(failure_threshold=5, recovery_seconds=20.0)
+            _SHARED_MODEL_BREAKERS[key] = breaker
+        return breaker
+
+    def open_breaker_models(self) -> list[str]:
+        if self._transport is not None:
+            return ["test"] if self.circuit_breaker.is_open() else []
+        return [mid for mid, br in _SHARED_MODEL_BREAKERS.items() if br.is_open()]
+
+    def is_any_breaker_open(self) -> bool:
+        if self._transport is not None:
+            return self.circuit_breaker.is_open()
+        return any(br.is_open() for br in _SHARED_MODEL_BREAKERS.values()) or self.circuit_breaker.is_open()
 
     def is_configured(self) -> bool:
         return bool(self.settings.nvidia_api_key.strip())
@@ -223,9 +255,10 @@ class NvidiaNIMClient:
         max_tokens: int = 2000,
         timeout_seconds: float | None = None,
     ) -> NIMCompletionResult:
-        if self.circuit_breaker.is_open():
+        breaker = self._get_breaker(model_id)
+        if breaker.is_open():
             nim_inference_errors_total.labels(profile.value, "circuit_open").inc()
-            raise NIMUnavailableError("NVIDIA NIM circuit breaker is open")
+            raise NIMUnavailableError(f"NVIDIA NIM circuit breaker is open ({model_id})")
 
         if not self.is_configured():
             raise NIMUnavailableError("NVIDIA_API_KEY is not configured", code="NIM_NOT_CONFIGURED")
@@ -253,6 +286,7 @@ class NvidiaNIMClient:
         eff_timeout = float(timeout_seconds or self.settings.nvidia_request_timeout_seconds)
         started = time.perf_counter()
         last_error: Exception | None = None
+        sem = _get_live_nim_semaphore() if self._transport is None else None
 
         async with httpx.AsyncClient(
             base_url=self.settings.nvidia_base_url,
@@ -261,7 +295,11 @@ class NvidiaNIMClient:
         ) as client:
             for attempt in range(max_attempts):
                 try:
-                    response = await client.post("/chat/completions", headers=self._headers(), json=body)
+                    if sem is not None:
+                        async with sem:
+                            response = await client.post("/chat/completions", headers=self._headers(), json=body)
+                    else:
+                        response = await client.post("/chat/completions", headers=self._headers(), json=body)
 
                     if response.status_code == 400 and "chat_template_kwargs" in body and attempt < max_attempts - 1:
                         body.pop("chat_template_kwargs", None)
@@ -272,14 +310,21 @@ class NvidiaNIMClient:
                             f"NIM HTTP {response.status_code}", code=f"HTTP_{response.status_code}"
                         )
                         if attempt < self.settings.nvidia_max_retries - 1:
-                            await asyncio.sleep((0.5 * (2**attempt)) + random.uniform(0.05, 0.25))  # noqa: S311
+                            delay = (0.7 * (2**attempt)) + random.uniform(0.1, 0.35)  # noqa: S311
+                            retry_hdr = response.headers.get("Retry-After")
+                            if response.status_code == 429 and retry_hdr:
+                                try:
+                                    delay = max(delay, min(4.0, float(retry_hdr)))
+                                except ValueError:
+                                    pass
+                            await asyncio.sleep(delay)
                             continue
-                        self.circuit_breaker.record_failure()
+                        breaker.record_failure()
                         nim_inference_errors_total.labels(profile.value, f"http_{response.status_code}").inc()
                         raise last_error
 
                     if response.status_code == 404:
-                        self.circuit_breaker.record_failure()
+                        breaker.record_failure()
                         nim_inference_errors_total.labels(profile.value, "http_404").inc()
                         raise NIMUnavailableError(
                             f"NIM model '{model_id}' not found (404)",
@@ -287,7 +332,7 @@ class NvidiaNIMClient:
                         )
 
                     if response.status_code >= 400:
-                        self.circuit_breaker.record_failure()
+                        breaker.record_failure()
                         nim_inference_errors_total.labels(profile.value, f"http_{response.status_code}").inc()
                         raise NIMUnavailableError(
                             f"NIM rejected request ({response.status_code})",
@@ -311,7 +356,7 @@ class NvidiaNIMClient:
 
                     elapsed = time.perf_counter() - started
                     nim_inference_latency_seconds.labels(profile.value).observe(elapsed)
-                    self.circuit_breaker.record_success()
+                    breaker.record_success()
 
                     return NIMCompletionResult(
                         content=content,
@@ -327,9 +372,9 @@ class NvidiaNIMClient:
                 except (httpx.TimeoutException, httpx.TransportError) as exc:
                     last_error = exc
                     if attempt < self.settings.nvidia_max_retries - 1:
-                        await asyncio.sleep((0.5 * (2**attempt)) + random.uniform(0.05, 0.25))  # noqa: S311
+                        await asyncio.sleep((0.7 * (2**attempt)) + random.uniform(0.1, 0.35))  # noqa: S311
                         continue
-                    self.circuit_breaker.record_failure()
+                    breaker.record_failure()
                     nim_inference_errors_total.labels(profile.value, type(exc).__name__).inc()
                     raise NIMUnavailableError(f"NIM inference failed: {type(exc).__name__}") from exc
                 except (json.JSONDecodeError, ValueError) as exc:
@@ -340,5 +385,5 @@ class NvidiaNIMClient:
                     nim_inference_errors_total.labels(profile.value, type(exc).__name__).inc()
                     raise NIMUnavailableError(f"NIM inference failed: {type(exc).__name__}") from exc
 
-        self.circuit_breaker.record_failure()
+        breaker.record_failure()
         raise NIMUnavailableError(f"NIM inference failed after retries: {last_error}")

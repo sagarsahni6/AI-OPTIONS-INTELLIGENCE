@@ -85,6 +85,33 @@ async def test_bootstrap_login_refresh_mfa_and_rbac_flow(client: AsyncClient) ->
     )
     assert reuse_res.status_code == 401
 
+    # 4b. Simulate in-memory refresh store reset (backend restart without Redis) and verify valid session recovers
+    login_restart = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "admin_trader", "password": "AdminStrongPassword#2026"},
+    )
+    assert login_restart.status_code == 200
+    restart_tokens = login_restart.json()
+
+    from app.auth.dependencies import _fallback_refresh_store
+
+    _fallback_refresh_store._mem_active.clear()
+    _fallback_refresh_store._mem_revoked.clear()
+
+    survived_res = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": restart_tokens["refresh_token"]},
+    )
+    assert survived_res.status_code == 200
+    assert survived_res.json()["refresh_token"] != restart_tokens["refresh_token"]
+
+    # Superseded token after restart recovery must still trigger reuse detection -> 401
+    replayed_after_restart = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": restart_tokens["refresh_token"]},
+    )
+    assert replayed_after_restart.status_code == 401
+
     # 5. Re-login and setup MFA
     login_res_2 = await client.post(
         "/api/v1/auth/login",

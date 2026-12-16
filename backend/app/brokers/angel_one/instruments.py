@@ -133,7 +133,7 @@ def parse_scrip_master_records(
         else:
             continue
 
-        if allowed_underlyings is not None and underlying_name not in allowed_underlyings:
+        if allowed_underlyings is not None and normalized_type != "EQ" and underlying_name not in allowed_underlyings:
             continue
 
         expiry_dt = _parse_expiry(row.get("expiry"))

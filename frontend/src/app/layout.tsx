@@ -19,6 +19,9 @@ export const metadata: Metadata = {
   title: "AI Options Intelligence | Institutional F&O Terminal",
   description:
     "Risk-first semi-automated Indian NSE F&O trading research, quantitative analytics, AI validation, and paper/live execution platform.",
+  icons: {
+    icon: "/icon.svg",
+  },
 };
 
 export default function RootLayout({

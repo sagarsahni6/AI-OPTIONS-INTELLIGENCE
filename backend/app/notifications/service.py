@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.core.time_utils import utc_now
+from app.core.time_utils import to_utc, utc_now
 from app.models.system import NotificationEvent
 from app.websocket.hub import publish_ws_event
 
@@ -57,7 +57,7 @@ class InAppWebSocketChannel(NotificationChannel):
                 "severity": event.severity,
                 "title": event.title,
                 "message": event.message,
-                "sent_at": event.sent_at.isoformat(),
+                "sent_at": to_utc(event.sent_at).isoformat(),
                 "payload": event.payload,
             },
         )

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getStoredAccessToken, refreshAccessToken } from "@/lib/api";
+import { getWsBase } from "@/lib/ws";
 
 export interface LiveStreamMessage {
   channel: string;
@@ -16,28 +17,7 @@ export interface UseLiveStreamOptions {
 }
 
 function getWsUrl(token: string): string {
-  if (process.env.NEXT_PUBLIC_WS_URL) {
-    let base = process.env.NEXT_PUBLIC_WS_URL;
-    if (typeof window !== "undefined") {
-      try {
-        const parsed = new URL(base);
-        const pageHost = window.location.hostname;
-        const isLoopback = (h: string) => h === "localhost" || h === "127.0.0.1";
-        if (isLoopback(parsed.hostname) && isLoopback(pageHost) && parsed.hostname !== pageHost) {
-          parsed.hostname = pageHost;
-          base = parsed.toString();
-        }
-      } catch {
-        // ignore malformed URL
-      }
-    }
-    return `${base}?token=${encodeURIComponent(token)}`;
-  }
-  if (typeof window !== "undefined") {
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    return `${proto}//${window.location.hostname}:8000/ws/v1/stream?token=${encodeURIComponent(token)}`;
-  }
-  return `ws://127.0.0.1:8000/ws/v1/stream?token=${encodeURIComponent(token)}`;
+  return `${getWsBase()}?token=${encodeURIComponent(token)}`;
 }
 
 export function useLiveStream(channels: string[], options?: UseLiveStreamOptions) {
@@ -147,7 +127,7 @@ export function useLiveStream(channels: string[], options?: UseLiveStreamOptions
       };
     };
 
-    connect();
+    timer = setTimeout(connect, 60);
 
     return () => {
       cancelled = true;
@@ -156,7 +136,15 @@ export function useLiveStream(channels: string[], options?: UseLiveStreamOptions
       if (wsRef.current === ws) {
         wsRef.current = null;
       }
-      ws?.close();
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.close();
+      } else if (ws && ws.readyState === WebSocket.CONNECTING) {
+        // Detach handlers and close only once opened to avoid noisy browser console warnings
+        ws.onopen = () => ws?.close();
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+      }
     };
   }, [channelsKey]);
 

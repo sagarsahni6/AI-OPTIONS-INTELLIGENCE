@@ -361,3 +361,27 @@ def test_quorum_gate_guardian_schema_and_chop_guards() -> None:
     assert ind.choppiness_index is not None and ind.choppiness_index >= Decimal("55")
     regime_out = classify_market_regime(ind)
     assert str(regime_out.regime) == "SIDEWAYS_RANGE"
+
+
+def test_per_model_breaker_isolation_and_utc_notification_timestamp() -> None:
+    from datetime import datetime
+
+    from app.ai.nim.client import _SHARED_MODEL_BREAKERS
+    from app.core.time_utils import to_ist, to_utc
+
+    _SHARED_MODEL_BREAKERS.clear()
+    live_cli = NvidiaNIMClient(Settings(environment="development", nvidia_api_key="test-key"))
+    b_fast = live_cli._get_breaker("nvidia/nemotron-3.5-lightning-30b-a3b")
+    b_fb = live_cli._get_breaker("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning")
+    for _ in range(5):
+        b_fast.record_failure()
+    assert b_fast.is_open() is True
+    assert b_fb.is_open() is False
+    assert live_cli.open_breaker_models() == ["nvidia/nemotron-3.5-lightning-30b-a3b"]
+    _SHARED_MODEL_BREAKERS.clear()
+
+    # SQLite returns naive UTC datetimes; to_utc attaches explicit UTC offset so UI converts to IST accurately
+    naive_utc = datetime(2026, 12, 11, 5, 54, 7)
+    iso_utc = to_utc(naive_utc).isoformat()
+    assert iso_utc.endswith("+00:00")
+    assert to_ist(naive_utc).strftime("%H:%M") == "11:24"

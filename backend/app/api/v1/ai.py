@@ -909,7 +909,8 @@ async def get_ai_health(
         "provider": "nvidia_nim",
         "base_url": settings.nvidia_base_url,
         "api_key_configured": client.is_configured(),
-        "circuit_breaker_open": client.circuit_breaker.is_open(),
+        "circuit_breaker_open": client.is_any_breaker_open(),
+        "open_model_breakers": client.open_breaker_models(),
         "status": "CONFIGURED" if client.is_configured() else "UNCONFIGURED_SAFE_WAIT",
     }
 

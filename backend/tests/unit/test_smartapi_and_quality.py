@@ -3,8 +3,10 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
+import httpx
 import pytest
 
+from app.brokers.angel_one.client import AngelOneAdapter
 from app.brokers.angel_one.instruments import parse_scrip_master_records
 from app.brokers.angel_one.mock_adapter import MockBrokerAdapter
 from app.brokers.angel_one.websocket import DuplicateTickFilter, normalize_smartapi_tick
@@ -150,3 +152,101 @@ async def test_mock_broker_unknown_token_parses_symbol_price() -> None:
     assert opt_q.ltp != Decimal("150.00")
     assert opt_q.ltp > Decimal("0")
     assert fut_q.ltp > Decimal("24500.00")
+
+
+@pytest.mark.asyncio
+async def test_angel_one_adapter_retries_transient_403_with_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    sleep_waits: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_waits.append(delay)
+
+    monkeypatch.setattr("app.brokers.angel_one.client.asyncio.sleep", fake_sleep)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if len(calls) < 3:
+            return httpx.Response(403, text="Access Denied")
+        return httpx.Response(
+            200,
+            json={
+                "status": True,
+                "data": {
+                    "fetched": [
+                        {
+                            "exchange": "NSE",
+                            "symbolToken": "99926000",
+                            "tradingSymbol": "NIFTY",
+                            "ltp": "25890.50",
+                            "tradeVolume": 0,
+                        }
+                    ]
+                },
+            },
+        )
+
+    cfg = Settings(environment="test", angel_api_key="test-key", angel_static_ip="127.0.0.1")
+    adapter = AngelOneAdapter(cfg, transport=httpx.MockTransport(handler))
+    adapter._jwt_token = "test-jwt"
+    try:
+        assert adapter._quote_limiter.rate < 1.0
+        assert adapter._quote_limiter.capacity == 1.0
+        quote = await adapter.get_quote("NSE", "99926000", "NIFTY")
+        assert quote.ltp == Decimal("25890.50")
+        assert len(calls) == 3
+        assert any(w >= 1.2 for w in sleep_waits)
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_angel_one_adapter_raises_http_403_after_exhausting_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.brokers.angel_one.client.asyncio.sleep", fake_sleep)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, text="Forbidden")
+
+    cfg = Settings(environment="test", angel_api_key="test-key", angel_static_ip="127.0.0.1")
+    adapter = AngelOneAdapter(cfg, transport=httpx.MockTransport(handler))
+    adapter._jwt_token = "test-jwt"
+    try:
+        with pytest.raises(BrokerError) as exc_info:
+            await adapter.get_quote("NSE", "99926000", "NIFTY")
+        assert exc_info.value.code == "HTTP_403"
+        assert "403" in exc_info.value.message
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_angel_one_adapter_honors_shared_cooldown_set_during_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time as time_mod
+
+    slept: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        slept.append(delay)
+        adapter._cooldown_until = 0.0
+
+    monkeypatch.setattr("app.brokers.angel_one.client.asyncio.sleep", fake_sleep)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"status": True, "data": {"clientcode": "TEST"}},
+        )
+
+    cfg = Settings(environment="test", angel_api_key="test-key", angel_static_ip="127.0.0.1")
+    adapter = AngelOneAdapter(cfg, transport=httpx.MockTransport(handler))
+    adapter._jwt_token = "test-jwt"
+    adapter._cooldown_until = time_mod.monotonic() + 1.5
+    try:
+        profile = await adapter.get_profile()
+        assert profile["clientcode"] == "TEST"
+        assert any(d > 0.5 for d in slept)
+    finally:
+        await adapter.aclose()

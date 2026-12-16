@@ -27,11 +27,13 @@ from app.core.market_session import get_nse_market_status
 from app.core.security import SlidingWindowRateLimiter
 from app.database.redis_client import close_redis, get_redis, invalidate_redis
 from app.database.session import get_engine, get_session_factory
+from app.equity_delivery.service import EquityDeliveryService
 from app.execution.live_monitor import LivePositionMonitor
 from app.intel.service import sync_nse_fii_dii
 from app.market_data.ingestion.service import MarketDataService
 from app.market_data.ingestion.streamer import live_streamer
 from app.market_data.recorder import is_nse_market_hours, record_market_history_snapshot
+from app.models.equity_delivery import DeliveryPosition, DeliverySignal
 from app.models.paper import PaperAccount, PaperPosition
 from app.models.user import SystemSetting, User
 from app.monitoring.metrics import http_request_duration_seconds, http_requests_total
@@ -111,15 +113,32 @@ async def _inprocess_quotes_loop() -> None:
                             for q in indices:
                                 await ws_hub.broadcast("market:quotes", "INDEX_QUOTE", q)
 
-                    if need_quotes:
+                    if need_quotes and (loop_count % 2 == 0):
                         watchlist_items = await mkt.get_watchlist(db)
                         for item in watchlist_items:
                             if item.get("instrument_type") != "INDEX":
                                 await ws_hub.broadcast("market:quotes", "QUOTE_UPDATE", item)
-                        # Ensure /market priority stocks (RELIANCE, TCS) emit even if outside top-20 slice
+                        # Ensure /market priority stocks (RELIANCE, TCS) and active Equity Delivery stocks emit updates
                         w_syms = {str(w.get("underlying_name", "")).upper() for w in watchlist_items}
-                        for p_sym in ("RELIANCE", "TCS"):
-                            if p_sym not in w_syms:
+                        del_syms = list(
+                            (
+                                await db.scalars(
+                                    select(DeliveryPosition.symbol).where(DeliveryPosition.status == "OPEN")
+                                )
+                            ).all()
+                        )
+                        sig_syms = list(
+                            (
+                                await db.scalars(
+                                    select(DeliverySignal.symbol)
+                                    .where(DeliverySignal.status == "PENDING")
+                                    .limit(15)
+                                )
+                            ).all()
+                        )
+                        extra_syms = list(dict.fromkeys(["RELIANCE", "TCS", *del_syms, *sig_syms]))
+                        for p_sym in extra_syms:
+                            if p_sym.upper() not in w_syms:
                                 with contextlib.suppress(Exception):
                                     pq = await mkt.get_quote_for_symbol(db, p_sym)
                                     await ws_hub.broadcast("market:quotes", "QUOTE_UPDATE", pq)
@@ -167,6 +186,7 @@ async def _inprocess_position_monitor_loop() -> None:
                 live_closed: list[dict[str, Any]] = []
                 total_live_checked = 0
                 paper_eng = PaperTradingEngine(broker)
+                delivery_svc = EquityDeliveryService(broker)
                 live_mon = (
                     LivePositionMonitor(broker)
                     if settings.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED
@@ -174,6 +194,8 @@ async def _inprocess_position_monitor_loop() -> None:
                 )
                 user_ids = list((await db.scalars(select(User.id).where(User.is_active.is_(True)))).all())
                 has_positions = False
+                paper_mtm: list[dict[str, Any]] = []
+                delivery_mtm: list[dict[str, Any]] = []
                 for uid in user_ids:
                     p_res = await paper_eng.monitor_open_positions(db, user_id=uid)
                     paper_closed.extend(p_res)
@@ -185,17 +207,35 @@ async def _inprocess_position_monitor_loop() -> None:
                         res = await live_mon.monitor_user_positions(db, user_id=uid)
                         live_closed.extend(list(res.get("exited") or []))
                         total_live_checked += int(res.get("checked_positions") or 0)
-                    # Check if paper positions exist even when none closed so UI MTM refreshes
+                    del_mon = await delivery_svc.monitor_open_positions(db, user_id=uid)
+                    if del_mon.get("closed"):
+                        live_closed.extend(del_mon["closed"])
+                    if del_mon.get("mtm_updates"):
+                        delivery_mtm.extend(del_mon["mtm_updates"])
+                    if del_mon.get("checked"):
+                        has_positions = True
+                    # Collect live PaperPosition MTM snapshots so UI updates instantly via WS
                     acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == uid))
                     if acc is not None:
-                        open_cnt = await db.scalar(
-                            select(PaperPosition.id).where(
-                                PaperPosition.paper_account_id == acc.id,
-                                PaperPosition.status == "OPEN",
-                            ).limit(1)
-                        )
-                        if open_cnt is not None:
+                        open_paper_rows = (
+                            await db.scalars(
+                                select(PaperPosition).where(
+                                    PaperPosition.paper_account_id == acc.id,
+                                    PaperPosition.status == "OPEN",
+                                )
+                            )
+                        ).all()
+                        if open_paper_rows:
                             has_positions = True
+                            for op in open_paper_rows:
+                                paper_mtm.append(
+                                    {
+                                        "id": str(op.id),
+                                        "trading_symbol": op.trading_symbol,
+                                        "current_price": str(op.current_price),
+                                        "unrealized_pnl_inr": str(op.unrealized_pnl_inr),
+                                    }
+                                )
                 await db.commit()
                 if paper_closed or live_closed or has_positions or total_live_checked > 0:
                     await ws_hub.broadcast(
@@ -204,6 +244,8 @@ async def _inprocess_position_monitor_loop() -> None:
                         {
                             "paper_closed": paper_closed,
                             "live_closed": live_closed,
+                            "paper_mtm": paper_mtm,
+                            "delivery_mtm": delivery_mtm,
                             "mtm_refresh": True,
                         },
                     )
@@ -211,7 +253,7 @@ async def _inprocess_position_monitor_loop() -> None:
             raise
         except Exception as exc:
             logger.warning("inprocess_monitor_loop_error", error=str(exc))
-        await asyncio.sleep(4.0)
+        await asyncio.sleep(2.0)
 
 
 async def _inprocess_opportunity_scanner_loop() -> None:
@@ -357,6 +399,12 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         bg_tasks.append(asyncio.create_task(_inprocess_fii_dii_sync_loop()))
     yield
     await live_streamer.stop()
+    if settings.environment != "test":
+        active_broker = get_broker_adapter()
+        aclose_fn = getattr(active_broker, "aclose", None)
+        if aclose_fn is not None:
+            with contextlib.suppress(Exception):
+                await aclose_fn()
     for t in bg_tasks:
         t.cancel()
         with contextlib.suppress(asyncio.CancelledError):

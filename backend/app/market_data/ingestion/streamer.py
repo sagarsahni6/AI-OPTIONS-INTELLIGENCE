@@ -29,6 +29,13 @@ logger = get_logger(__name__)
 
 _BROADCAST_MIN_INTERVAL_S = 0.35
 
+_EXCHANGE_TO_SWS_TYPE: dict[str, int] = {
+    "NSE": SmartWebSocketV2.NSE_CM,
+    "NFO": SmartWebSocketV2.NSE_FO,
+    "BSE": SmartWebSocketV2.BSE_CM,
+    "BFO": SmartWebSocketV2.BSE_FO,
+}
+
 
 class AngelOneLiveStreamer:
     """In-process SmartWebSocketV2 tick consumer pushing live quotes to cache and UI clients."""
@@ -109,9 +116,44 @@ class AngelOneLiveStreamer:
                     .limit(25)
                 )
             ).all()
+
+            from app.models.equity_delivery import DeliveryPosition, DeliverySignal
+            from app.models.paper import PaperPosition
+
+            paper_syms = list(
+                (await db.scalars(select(PaperPosition.trading_symbol).where(PaperPosition.status == "OPEN"))).all()
+            )
+            delivery_syms = list(
+                (
+                    await db.scalars(
+                        select(DeliveryPosition.trading_symbol).where(DeliveryPosition.status == "OPEN")
+                    )
+                ).all()
+            )
+            signal_syms = list(
+                (
+                    await db.scalars(
+                        select(DeliverySignal.trading_symbol).where(DeliverySignal.status == "PENDING").limit(20)
+                    )
+                ).all()
+            )
+            active_syms = {s.upper() for s in [*paper_syms, *delivery_syms, *signal_syms] if s}
+            active_rows = (
+                (
+                    await db.scalars(
+                        select(Instrument).where(
+                            Instrument.trading_symbol.in_(active_syms),
+                            Instrument.is_active.is_(True),
+                        )
+                    )
+                ).all()
+                if active_syms
+                else []
+            )
+
             seen_tok: set[str] = set()
             merged_rows: list[Instrument] = []
-            for r in [*priority_rows, *watchlist_rows]:
+            for r in [*priority_rows, *watchlist_rows, *active_rows]:
                 if r.token not in seen_tok:
                     seen_tok.add(r.token)
                     merged_rows.append(r)
@@ -135,8 +177,15 @@ class AngelOneLiveStreamer:
             logger.warning("angel_one_streamer_missing_session_tokens")
             return
 
-        nse_tokens = [tok for tok, meta in self._token_meta.items() if meta["exchange"] == "NSE"]
-        if not nse_tokens:
+        grouped: dict[int, list[str]] = {}
+        for tok, meta in self._token_meta.items():
+            ex_type = _EXCHANGE_TO_SWS_TYPE.get(meta["exchange"].upper())
+            if ex_type is not None:
+                grouped.setdefault(ex_type, []).append(tok)
+        token_list: list[dict[str, Any]] = [
+            {"exchangeType": ex_t, "tokens": toks} for ex_t, toks in grouped.items() if toks
+        ]
+        if not token_list:
             return
 
         sws = SmartWebSocketV2(
@@ -151,11 +200,12 @@ class AngelOneLiveStreamer:
 
         def on_open(_wsapp: Any) -> None:
             self._connected = True
-            logger.info("smartwebsocket_v2_connected", token_count=len(nse_tokens))
+            total_toks = sum(len(toks) for toks in grouped.values() if toks)
+            logger.info("smartwebsocket_v2_connected", token_count=total_toks)
             sws.subscribe(
                 "aioi_watchlist",
                 SmartWebSocketV2.SNAP_QUOTE,
-                [{"exchangeType": SmartWebSocketV2.NSE_CM, "tokens": nse_tokens}],
+                token_list,
             )
 
         def on_data(_wsapp: Any, raw_msg: dict[str, Any]) -> None:
@@ -293,6 +343,40 @@ class AngelOneLiveStreamer:
                 "is_fresh": is_fresh,
             },
         )
+
+    async def ensure_instruments_subscribed(self, instruments: list[Instrument]) -> None:
+        """Dynamically subscribe open paper/delivery/signal instruments to SmartWebSocketV2."""
+        if not instruments:
+            return
+        new_grouped: dict[int, list[str]] = {}
+        for inst in instruments:
+            if not inst.token or inst.token in self._token_meta:
+                continue
+            self._token_meta[inst.token] = {
+                "exchange": inst.exchange,
+                "token": inst.token,
+                "trading_symbol": inst.trading_symbol,
+                "underlying_name": inst.underlying_name,
+                "instrument_type": inst.instrument_type,
+            }
+            ex_type = _EXCHANGE_TO_SWS_TYPE.get(inst.exchange.upper())
+            if ex_type is not None:
+                new_grouped.setdefault(ex_type, []).append(inst.token)
+
+        if not new_grouped or not self._connected or self._sws is None:
+            return
+        token_list: list[dict[str, Any]] = [
+            {"exchangeType": ex_t, "tokens": toks} for ex_t, toks in new_grouped.items() if toks
+        ]
+        if token_list:
+            try:
+                self._sws.subscribe("aioi_dynamic", SmartWebSocketV2.SNAP_QUOTE, token_list)
+                logger.info(
+                    "smartwebsocket_v2_dynamic_subscribed",
+                    new_tokens=sum(len(toks) for toks in new_grouped.values() if toks),
+                )
+            except Exception as exc:
+                logger.warning("smartwebsocket_v2_dynamic_sub_failed", error=str(exc))
 
     async def pause_for_market_closed(self) -> None:
         """Disconnect SmartWebSocketV2 while market is closed while allowing future session reopen."""

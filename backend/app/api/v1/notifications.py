@@ -12,7 +12,7 @@ from app.auth.dependencies import get_current_user, require_roles
 from app.brokers.factory import get_broker_adapter
 from app.core.config import UserRole, get_settings
 from app.core.exceptions import NotFoundError, SafetyViolationError
-from app.core.time_utils import utc_now
+from app.core.time_utils import to_utc, utc_now
 from app.database.session import get_db_session
 from app.models.paper import PaperAccount, PaperPosition
 from app.models.system import NotificationEvent
@@ -48,7 +48,7 @@ async def list_notifications(
             "message": r.message,
             "payload": r.payload or {},
             "is_read": r.is_read,
-            "sent_at": r.sent_at.isoformat(),
+            "sent_at": to_utc(r.sent_at).isoformat(),
         }
         for r in rows
     ]

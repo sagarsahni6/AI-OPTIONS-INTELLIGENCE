@@ -143,6 +143,86 @@ class MockBrokerAdapter(BrokerAdapter):
                     is_eligible_fno=False,
                 )
             )
+
+        delivery_equities = [
+            ("HDFCBANK", "1333"),
+            ("ICICIBANK", "4963"),
+            ("INFY", "1594"),
+            ("SBIN", "3045"),
+            ("BHARTIARTL", "10604"),
+            ("ITC", "1660"),
+            ("LT", "11483"),
+            ("KOTAKBANK", "1922"),
+            ("AXISBANK", "5900"),
+            ("BAJFINANCE", "317"),
+            ("HINDUNILVR", "1394"),
+            ("MARUTI", "10999"),
+            ("SUNPHARMA", "3351"),
+            ("TITAN", "3506"),
+            ("TATAMOTORS", "3456"),
+            ("NTPC", "11630"),
+            ("POWERGRID", "14977"),
+            ("ULTRACEMCO", "11532"),
+            ("TATASTEEL", "3499"),
+            ("JSWSTEEL", "11723"),
+            ("ADANIPORTS", "15083"),
+            ("WIPRO", "3787"),
+            ("HCLTECH", "7229"),
+            ("TECHM", "13538"),
+            ("DRREDDY", "881"),
+            ("CIPLA", "694"),
+            ("M&M", "2031"),
+            ("ASIANPAINT", "236"),
+            ("TRENT", "1964"),
+            ("BEL", "383"),
+            ("HAL", "2303"),
+            ("SIEMENS", "3150"),
+            ("ABB", "13"),
+            # Small/Mid-Cap Breakout Radar equities (is_eligible_fno=False)
+            ("IRFC", "2029"),
+            ("RVNL", "9552"),
+            ("IRCON", "4986"),
+            ("RAILTEL", "2431"),
+            ("MAZDOCK", "509"),
+            ("COCHINSHIP", "21508"),
+            ("GRSE", "5475"),
+            ("BDL", "2144"),
+            ("SUZLON", "12018"),
+            ("INOXWIND", "7852"),
+            ("IREDA", "20261"),
+            ("SJVN", "18883"),
+            ("NHPC", "17400"),
+            ("NBCC", "31415"),
+            ("HUDCO", "20825"),
+            ("CDSL", "21174"),
+            ("BSE", "19585"),
+            ("ANGELONE", "324"),
+            ("MCX", "31181"),
+            ("IEX", "220"),
+            ("HINDCOPPER", "17939"),
+            ("NATIONALUM", "6364"),
+            ("YESBANK", "11915"),
+            ("IDFCFIRSTB", "11184"),
+            ("UCOBANK", "11223"),
+            ("MAHABANK", "11377"),
+            ("IOB", "9348"),
+            ("TRIDENT", "9685"),
+            ("HFCL", "21951"),
+            ("DEEPAKNTR", "19943"),
+        ]
+        for eq_sym, eq_tok in delivery_equities:
+            specs.append(
+                InstrumentSpec(
+                    exchange="NSE",
+                    token=eq_tok,
+                    trading_symbol=f"{eq_sym}-EQ",
+                    underlying_name=eq_sym,
+                    instrument_type="EQ",
+                    lot_size=1,
+                    tick_size=Decimal("0.05"),
+                    is_eligible_fno=False,
+                )
+            )
         return specs
 
     def _spot_for_underlying(self, name: str) -> Decimal:
@@ -161,6 +241,60 @@ class MockBrokerAdapter(BrokerAdapter):
             "BHARTIARTL": Decimal("1610.00"),
             "LT": Decimal("3620.00"),
             "ITC": Decimal("480.00"),
+            "BAJFINANCE": Decimal("7120.00"),
+            "HINDUNILVR": Decimal("2485.00"),
+            "MARUTI": Decimal("12340.00"),
+            "SUNPHARMA": Decimal("1840.00"),
+            "TITAN": Decimal("3365.00"),
+            "TATAMOTORS": Decimal("915.00"),
+            "NTPC": Decimal("392.00"),
+            "POWERGRID": Decimal("328.00"),
+            "ULTRACEMCO": Decimal("11420.00"),
+            "TATASTEEL": Decimal("154.00"),
+            "JSWSTEEL": Decimal("965.00"),
+            "ADANIPORTS": Decimal("1380.00"),
+            "WIPRO": Decimal("562.00"),
+            "HCLTECH": Decimal("1795.00"),
+            "TECHM": Decimal("1640.00"),
+            "DRREDDY": Decimal("1285.00"),
+            "CIPLA": Decimal("1560.00"),
+            "M&M": Decimal("2960.00"),
+            "ASIANPAINT": Decimal("2790.00"),
+            "TRENT": Decimal("6480.00"),
+            "BEL": Decimal("308.00"),
+            "HAL": Decimal("4390.00"),
+            "SIEMENS": Decimal("7180.00"),
+            "ABB": Decimal("7850.00"),
+            "IRFC": Decimal("148.50"),
+            "RVNL": Decimal("436.00"),
+            "IRCON": Decimal("218.00"),
+            "RAILTEL": Decimal("394.00"),
+            "MAZDOCK": Decimal("2240.00"),
+            "COCHINSHIP": Decimal("1560.00"),
+            "GRSE": Decimal("1640.00"),
+            "BDL": Decimal("1120.00"),
+            "SUZLON": Decimal("62.40"),
+            "INOXWIND": Decimal("188.00"),
+            "IREDA": Decimal("208.00"),
+            "SJVN": Decimal("112.00"),
+            "NHPC": Decimal("84.50"),
+            "NBCC": Decimal("96.40"),
+            "HUDCO": Decimal("236.00"),
+            "CDSL": Decimal("1590.00"),
+            "BSE": Decimal("4480.00"),
+            "ANGELONE": Decimal("2890.00"),
+            "MCX": Decimal("6120.00"),
+            "IEX": Decimal("178.00"),
+            "HINDCOPPER": Decimal("274.00"),
+            "NATIONALUM": Decimal("214.00"),
+            "YESBANK": Decimal("21.40"),
+            "IDFCFIRSTB": Decimal("66.80"),
+            "UCOBANK": Decimal("46.50"),
+            "MAHABANK": Decimal("54.80"),
+            "IOB": Decimal("52.30"),
+            "TRIDENT": Decimal("34.20"),
+            "HFCL": Decimal("118.00"),
+            "DEEPAKNTR": Decimal("2580.00"),
             "NIFTY_IT": Decimal("42950.00"),
             "NIFTY_AUTO": Decimal("23640.00"),
             "NIFTY_PHARMA": Decimal("22410.00"),
@@ -309,21 +443,30 @@ class MockBrokerAdapter(BrokerAdapter):
         if inst and inst.option_type in {"CE", "PE"}:
             base_price = Decimal("145.00")
 
+        # Vary synthetic daily/intraday trend slope & volume slightly per token for cash EQ stocks
+        tok_seed = sum(ord(ch) for ch in str(token))
+        is_eq_daily = bool(inst and inst.instrument_type == "EQ" and timeframe == "1D")
+        drift_factor = (0.0002 + ((tok_seed % 9) - 2) * 0.00018) if is_eq_daily else 0.00025
+
         candles: list[BrokerCandle] = []
         cursor = to_utc(from_dt_utc)
         end = to_utc(to_dt_utc)
         idx = 0
         while cursor <= end and idx < 250:
-            wave = Decimal(str(round(math.sin(idx * 0.35) * float(base_price) * 0.004, 2)))
-            drift = Decimal(str(round(idx * float(base_price) * 0.00025, 2)))
-            open_p = (base_price + wave + drift).quantize(Decimal("0.05"))
-            close_p = (open_p + Decimal(str(round(math.cos(idx * 0.5) * float(base_price) * 0.002, 2)))).quantize(
-                Decimal("0.05")
+            wave = Decimal(str(round(math.sin((idx + (tok_seed % 7)) * 0.35) * float(base_price) * 0.004, 2)))
+            drift = Decimal(str(round(idx * float(base_price) * drift_factor, 2)))
+            open_p = max(Decimal("1.00"), (base_price + wave + drift).quantize(Decimal("0.05")))
+            close_p = max(
+                Decimal("1.00"),
+                (open_p + Decimal(str(round(math.cos(idx * 0.5) * float(base_price) * 0.002, 2)))).quantize(
+                    Decimal("0.05")
+                ),
             )
             high_p = max(open_p, close_p) + (base_price * Decimal("0.0015")).quantize(Decimal("0.05"))
             low_p = max(
                 Decimal("0.05"), min(open_p, close_p) - (base_price * Decimal("0.0015")).quantize(Decimal("0.05"))
             )
+            vol_spike = 2 if (is_eq_daily and idx > 150 and (tok_seed % 3 == 0)) else 1
             candles.append(
                 BrokerCandle(
                     candle_ts_utc=cursor,
@@ -331,7 +474,7 @@ class MockBrokerAdapter(BrokerAdapter):
                     high_price=high_p,
                     low_price=low_p,
                     close_price=close_p,
-                    volume=12000 + (idx % 7) * 2300,
+                    volume=(12000 + (idx % 7) * 2300) * vol_spike,
                     open_interest=500000 + idx * 1200 if inst and inst.option_type else None,
                     provenance=DataProvenance.PAPER,
                 )

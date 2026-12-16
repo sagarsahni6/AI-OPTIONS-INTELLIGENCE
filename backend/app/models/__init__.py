@@ -24,6 +24,7 @@ from app.models.backtest import (
     BacktestTrade,
     HistoricalDatasetRecord,
 )
+from app.models.equity_delivery import DeliveryPosition, DeliverySignal
 from app.models.market import (
     Instrument,
     InstrumentExpiry,
@@ -102,6 +103,8 @@ __all__ = [
     "BrokerOrderEvent",
     "ComplianceAttestation",
     "DailyRiskSnapshot",
+    "DeliveryPosition",
+    "DeliverySignal",
     "EncryptedBrokerCredential",
     "Execution",
     "FiiDiiSnapshot",

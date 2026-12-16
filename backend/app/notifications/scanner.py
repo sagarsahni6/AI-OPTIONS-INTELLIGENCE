@@ -4,6 +4,7 @@ import asyncio
 import uuid
 from datetime import timedelta
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,6 +27,16 @@ from app.strategies.gamma_blast import rank_symbols_by_expiry_dte
 logger = get_logger(__name__)
 
 DEFAULT_SCAN_WATCHLIST = list(DEFAULT_AUTO_WATCHLIST)
+_SCAN_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+
+
+def _get_scan_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _SCAN_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SCAN_LOCKS[loop] = lock
+    return lock
 
 
 async def notify_from_analysis(
@@ -431,7 +442,7 @@ async def _execute_scan_with_session(
 
     if len(ai_targets) > 1 and get_settings().environment != "test":
         await orch.ensure_agent_metadata(db)
-        sem = asyncio.Semaphore(3)
+        sem = asyncio.Semaphore(2)
         session_factory = get_session_factory()
 
         async def _run_concurrent(sym: str) -> tuple[dict[str, Any] | None, int]:
@@ -501,14 +512,28 @@ async def run_trade_suggestion_scan(
     db: AsyncSession | None = None,
 ) -> dict[str, Any]:
     """Scan watchlist across StrategyEngine + MultiAgentOrchestrator and push live trade suggestion alerts."""
-    targets = instruments
-    if db is not None:
-        return await _execute_scan_with_session(
-            db, targets=targets, timeframe=timeframe, force=force, target_user_id=target_user_id
-        )
+    scan_lock = _get_scan_lock()
+    if scan_lock.locked() and not force:
+        logger.info("trade_suggestion_scan_skipped_already_running")
+        return {
+            "scanned_instruments": [],
+            "ai_analyzed_count": 0,
+            "notifications_emitted": 0,
+            "auto_traded_count": 0,
+            "auto_trade_results": [],
+            "results": [],
+            "skipped_reason": "SCAN_ALREADY_IN_PROGRESS",
+        }
 
-    session_factory = get_session_factory()
-    async with session_factory() as owned_db:
-        return await _execute_scan_with_session(
-            owned_db, targets=targets, timeframe=timeframe, force=force, target_user_id=target_user_id
-        )
+    targets = instruments
+    async with scan_lock:
+        if db is not None:
+            return await _execute_scan_with_session(
+                db, targets=targets, timeframe=timeframe, force=force, target_user_id=target_user_id
+            )
+
+        session_factory = get_session_factory()
+        async with session_factory() as owned_db:
+            return await _execute_scan_with_session(
+                owned_db, targets=targets, timeframe=timeframe, force=force, target_user_id=target_user_id
+            )

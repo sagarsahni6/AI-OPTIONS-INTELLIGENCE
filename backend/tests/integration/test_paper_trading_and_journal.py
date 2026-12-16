@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+from decimal import Decimal
+
 from httpx import AsyncClient
 from sqlalchemy import func, select
 
+from app.brokers.angel_one.mock_adapter import MockBrokerAdapter
+from app.core.exceptions import BrokerError
 from app.models.trading import BrokerOrder, Position
+from app.models.user import User
+from app.paper_trading.engine import PaperTradingEngine
 
 
 async def test_paper_trading_isolation_execution_exit_and_journal(
@@ -78,3 +84,60 @@ async def test_paper_trading_isolation_execution_exit_and_journal(
     reset_res = await client.post("/api/v1/paper/reset", headers=headers)
     assert reset_res.status_code == 200
     assert reset_res.json()["cash_balance_inr"] == "50000.00"
+
+
+async def test_paper_live_overlay_falls_back_when_broker_raises_403(
+    client: AsyncClient,
+    db_session,
+) -> None:
+    await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "paper403@aioptions.in",
+            "username": "paper_403_trader",
+            "full_name": "Paper 403 Trader",
+            "password": "StrongPassword#2026",
+        },
+    )
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "paper_403_trader", "password": "StrongPassword#2026"},
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    chain = await client.get("/api/v1/market/options/chain?underlying=NIFTY", headers=headers)
+    assert chain.status_code == 200
+    atm_row = next(s for s in chain.json()["strikes"] if s["is_atm"])
+    ce = atm_row["CE"]
+    ltp = float(ce["ltp"])
+
+    order_res = await client.post(
+        "/api/v1/paper/orders",
+        headers=headers,
+        json={
+            "trading_symbol": ce["trading_symbol"],
+            "side": "BUY",
+            "order_type": "MARKET",
+            "lots": 1,
+            "stop_loss_price": f"{ltp - 2.5:.2f}",
+            "target_price": f"{ltp + 6.0:.2f}",
+        },
+    )
+    assert order_res.status_code == 200
+
+    class FailingQuoteBroker(MockBrokerAdapter):
+        adapter_name = "angel_one"
+
+        async def get_quotes_batch(self, items):
+            raise BrokerError("SmartAPI HTTP 403", code="HTTP_403")
+
+        async def get_quote(self, exchange: str, token: str, trading_symbol: str):
+            raise BrokerError("SmartAPI HTTP 403", code="HTTP_403")
+
+    user = await db_session.scalar(select(User).where(User.username == "paper_403_trader"))
+    assert user is not None
+    engine = PaperTradingEngine(FailingQuoteBroker())
+    overlay = await engine.get_open_positions_live_overlay(db_session, user.id)
+    assert len(overlay) == 1
+    fallback_ltp, fallback_mtm = next(iter(overlay.values()))
+    assert fallback_ltp > Decimal("0")
+    assert isinstance(fallback_mtm, Decimal)

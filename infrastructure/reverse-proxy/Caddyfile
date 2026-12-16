@@ -1,0 +1,14 @@
+# Set DOMAIN=yourdomain.com in .env for automatic Let's Encrypt HTTPS,
+# or leave DOMAIN=:80 for HTTP-only testing by IP.
+{$DOMAIN} {
+	encode zstd gzip
+
+	@backend path /api/* /ws/* /docs /docs/* /redoc /openapi.json
+	handle @backend {
+		reverse_proxy backend:8000
+	}
+
+	handle {
+		reverse_proxy frontend:3000
+	}
+}

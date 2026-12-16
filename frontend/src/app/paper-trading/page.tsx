@@ -7,7 +7,7 @@ import { AppShell } from "@/components/common/AppShell";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { NoticeBanner, PageHeader, pnlTone } from "@/components/common/TerminalUI";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
-import { apiRequest, getStoredAccessToken } from "@/lib/api";
+import { ApiError, apiRequest, getStoredAccessToken, subscribeAuthChanges } from "@/lib/api";
 import { formatInr } from "@/lib/format";
 import type { MarketSessionStatus } from "@/types/trading";
 
@@ -221,11 +221,15 @@ export default function PaperTradingPage() {
   const [target, setTarget] = useState("");
   const [trailingSlPct, setTrailingSlPct] = useState("");
   const [ready, setReady] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [lastSyncedIst, setLastSyncedIst] = useState<string | null>(null);
   const autoFormSyncedRef = useRef(false);
+  const refreshInFlightRef = useRef(false);
+  const pendingRefreshRef = useRef(false);
+  const symbolSeededRef = useRef(false);
 
   const syncAutoForm = useCallback((cfg: AutoTradeConfigPayload) => {
     setAutoEnabled(cfg.enabled);
@@ -259,60 +263,198 @@ export default function PaperTradingPage() {
 
   const refresh = useCallback(async (includeChain = false) => {
     if (!getStoredAccessToken()) {
-      setNotice("Sign in on /login to simulate trades in the isolated Paper Trading engine.");
+      setAuthRequired(true);
+      setReady(false);
+      setSyncError(null);
+      setNotice("Sign in required to simulate trades or view Paper Trading status.");
       return;
     }
+    if (refreshInFlightRef.current) {
+      if (includeChain) {
+        pendingRefreshRef.current = true;
+      }
+      return;
+    }
+    refreshInFlightRef.current = true;
     try {
-      const [acc, ords, poss, autoSt, chain] = await Promise.all([
+      const results = await Promise.allSettled([
         apiRequest<PaperAccount>("/paper/account"),
         apiRequest<PaperOrderRow[]>("/paper/orders"),
         apiRequest<PaperPositionRow[]>("/paper/positions"),
         apiRequest<AutoTradeStatus>("/paper/auto-trade/status"),
-        includeChain
-          ? apiRequest<{
-            strikes: Array<{
-              is_atm: boolean;
-              CE?: { trading_symbol: string; ltp: string; ask_price: string | null };
-            }>;
-          }>("/market/options/chain?underlying=NIFTY")
-          : Promise.resolve(null),
       ]);
-      setAccount(acc);
-      setOrders(ords);
-      setPositions(poss);
-      setAutoStatus(autoSt);
-      setSyncError(null);
-      setLastSyncedIst(
-        new Date().toLocaleTimeString("en-IN", {
-          timeZone: "Asia/Kolkata",
-          hour12: false,
-        })
-      );
-      if (!autoFormSyncedRef.current) {
-        syncAutoForm(autoSt.config);
+
+      const rejected = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+      const authFailed =
+        !getStoredAccessToken() ||
+        rejected.some((r) => r.reason instanceof ApiError && r.reason.status === 401);
+
+      if (authFailed) {
+        setAuthRequired(true);
+        setReady(false);
+        setSyncError(null);
+        setNotice("Your session expired. Sign in again to access Paper Trading.");
+        return;
       }
-      const atm = chain?.strikes.find((s) => s.is_atm);
-      if (atm?.CE?.trading_symbol) {
-        setSymbol((prev) => prev || atm.CE!.trading_symbol);
-        const entry = Number(atm.CE.ask_price || atm.CE.ltp);
-        if (entry > 10) {
-          const sl = Math.round((entry - 2.0) * 20) / 20;
-          const tgt = Math.round((entry + 5.0) * 20) / 20;
-          setStopLoss((prev) => prev || sl.toFixed(2));
-          setTarget((prev) => prev || tgt.toFixed(2));
+
+      setAuthRequired(false);
+      const [accRes, ordsRes, possRes, autoRes] = results;
+      if (accRes.status === "fulfilled") setAccount(accRes.value);
+      if (ordsRes.status === "fulfilled") setOrders(ordsRes.value);
+      if (possRes.status === "fulfilled") setPositions(possRes.value);
+      if (autoRes.status === "fulfilled") {
+        setAutoStatus(autoRes.value);
+        if (!autoFormSyncedRef.current) {
+          syncAutoForm(autoRes.value.config);
         }
       }
-      setReady(true);
-    } catch (e) {
-      setSyncError(e instanceof Error ? e.message : "Failed to load paper trading state");
+
+      if (rejected.length === results.length) {
+        const firstErr = rejected[0]?.reason;
+        setSyncError(firstErr instanceof Error ? firstErr.message : "Failed to load paper trading state");
+      } else {
+        setSyncError(null);
+        setLastSyncedIst(
+          new Date().toLocaleTimeString("en-IN", {
+            timeZone: "Asia/Kolkata",
+            hour12: false,
+          })
+        );
+        setReady(true);
+      }
+
+      if (includeChain && !symbolSeededRef.current) {
+        void apiRequest<{
+          strikes: Array<{
+            is_atm: boolean;
+            CE?: { trading_symbol: string; ltp: string; ask_price: string | null };
+          }>;
+        }>("/market/options/chain?underlying=NIFTY")
+          .then((chain) => {
+            const atm = chain?.strikes.find((s) => s.is_atm);
+            if (atm?.CE?.trading_symbol) {
+              symbolSeededRef.current = true;
+              setSymbol((prev) => prev || atm.CE!.trading_symbol);
+              const entry = Number(atm.CE.ask_price || atm.CE.ltp);
+              if (entry > 10) {
+                const sl = Math.round((entry - 2.0) * 20) / 20;
+                const tgt = Math.round((entry + 5.0) * 20) / 20;
+                setStopLoss((prev) => prev || sl.toFixed(2));
+                setTarget((prev) => prev || tgt.toFixed(2));
+              }
+            }
+          })
+          .catch(() => {
+            // Optional order-ticket default prefill should never block ledger sync
+          });
+      }
+    } finally {
+      refreshInFlightRef.current = false;
+      if (pendingRefreshRef.current) {
+        pendingRefreshRef.current = false;
+        void refresh(false);
+      }
     }
   }, [syncAutoForm]);
 
-  useLiveStream(["positions:updates"], {
+  const { connected: wsConnected } = useLiveStream(["positions:updates", "market:quotes"], {
     onMessage: useCallback(
       (msg: LiveStreamMessage) => {
+        if (msg.channel === "market:quotes" && msg.event_type === "QUOTE_UPDATE") {
+          const p = msg.payload;
+          const sym = typeof p.trading_symbol === "string" ? p.trading_symbol.toUpperCase() : "";
+          const und = typeof p.underlying_name === "string" ? p.underlying_name.toUpperCase() : "";
+          const ltp = Number(p.ltp);
+          if (!Number.isFinite(ltp) || ltp <= 0 || (!sym && !und)) return;
+
+          setPositions((prev) => {
+            let changed = false;
+            const next = prev.map((pos) => {
+              if (pos.status !== "OPEN") return pos;
+              const pSym = pos.trading_symbol.toUpperCase();
+              const match = (sym && pSym === sym) || (und && (pSym === und || pSym === `${und}-EQ`));
+              if (!match) return pos;
+              changed = true;
+              const avg = Number(pos.average_entry_price);
+              const mtm =
+                pos.side.toUpperCase() === "BUY"
+                  ? (ltp - avg) * pos.quantity
+                  : (avg - ltp) * pos.quantity;
+              return {
+                ...pos,
+                current_price: ltp.toFixed(2),
+                unrealized_pnl_inr: mtm.toFixed(2),
+              };
+            });
+            if (!changed) return prev;
+            const totalUnrealized = next
+              .filter((r) => r.status === "OPEN")
+              .reduce((acc, r) => acc + (Number(r.unrealized_pnl_inr) || 0), 0);
+            setAccount((acc) =>
+              acc
+                ? {
+                    ...acc,
+                    unrealized_pnl_inr: totalUnrealized.toFixed(2),
+                    net_pnl_inr: (Number(acc.realized_pnl_inr || 0) + totalUnrealized).toFixed(2),
+                  }
+                : acc
+            );
+            setLastSyncedIst(
+              new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false })
+            );
+            return next;
+          });
+          return;
+        }
+
         if (msg.channel === "positions:updates") {
-          void refresh(false);
+          const p = msg.payload;
+          const mtmList = Array.isArray(p.paper_mtm)
+            ? (p.paper_mtm as Array<{
+                id: string;
+                current_price: string;
+                unrealized_pnl_inr: string;
+              }>)
+            : [];
+          if (mtmList.length > 0) {
+            const byId = new Map(mtmList.map((m) => [m.id, m]));
+            setPositions((prev) => {
+              const next = prev.map((pos) => {
+                const upd = byId.get(pos.id);
+                return upd
+                  ? {
+                      ...pos,
+                      current_price: upd.current_price,
+                      unrealized_pnl_inr: upd.unrealized_pnl_inr,
+                    }
+                  : pos;
+              });
+              const totalUnrealized = next
+                .filter((r) => r.status === "OPEN")
+                .reduce((acc, r) => acc + (Number(r.unrealized_pnl_inr) || 0), 0);
+              setAccount((acc) =>
+                acc
+                  ? {
+                      ...acc,
+                      unrealized_pnl_inr: totalUnrealized.toFixed(2),
+                      net_pnl_inr: (Number(acc.realized_pnl_inr || 0) + totalUnrealized).toFixed(2),
+                    }
+                  : acc
+              );
+              return next;
+            });
+            setLastSyncedIst(
+              new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false })
+            );
+          }
+          const closedList = Array.isArray(p.paper_closed) ? p.paper_closed : [];
+          if (closedList.length > 0 || mtmList.length === 0) {
+            if (refreshInFlightRef.current) {
+              pendingRefreshRef.current = true;
+            } else {
+              void refresh(false);
+            }
+          }
         }
       },
       [refresh]
@@ -321,12 +463,23 @@ export default function PaperTradingPage() {
 
   useEffect(() => {
     void refresh(true);
-    let ticks = 0;
     const timer = window.setInterval(() => {
-      ticks += 1;
-      void refresh(ticks % 4 === 0);
+      void refresh(!symbolSeededRef.current);
     }, 4000);
-    return () => window.clearInterval(timer);
+    const unsub = subscribeAuthChanges(() => {
+      if (getStoredAccessToken()) {
+        setAuthRequired(false);
+        setNotice(null);
+        void refresh(true);
+      } else {
+        setAuthRequired(true);
+        setReady(false);
+      }
+    });
+    return () => {
+      window.clearInterval(timer);
+      unsub();
+    };
   }, [refresh]);
 
   async function submitOrder(e: React.FormEvent) {
@@ -582,8 +735,21 @@ export default function PaperTradingPage() {
           }
         />
 
+        {authRequired && (
+          <div className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="text-sky-900 font-medium">
+              Sign in required to load Paper Trading positions, orders, and Auto-Trade controls.
+            </div>
+            <Link
+              href="/login?next=/paper-trading"
+              className="px-3 py-1.5 rounded-md bg-sky-700 hover:bg-sky-800 text-white font-semibold transition-colors shadow-panel"
+            >
+              Sign In to Paper Trading
+            </Link>
+          </div>
+        )}
         {syncError && <NoticeBanner message={syncError} tone="warning" />}
-        {notice && <NoticeBanner message={notice} tone="info" />}
+        {notice && !authRequired && <NoticeBanner message={notice} tone="info" />}
 
         {account && (
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 text-xs font-mono tabular-nums">
@@ -1217,8 +1383,11 @@ export default function PaperTradingPage() {
             <div className="px-4 py-2.5 border-b border-terminal-border flex items-center justify-between gap-2 text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted bg-terminal-bg/60">
               <span>Paper Positions</span>
               {lastSyncedIst && (
-                <span className="text-[10px] font-normal text-sky-700 normal-case">
-                  Live Sync · {lastSyncedIst} IST
+                <span className="text-[10px] font-normal text-sky-700 normal-case inline-flex items-center gap-1.5">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${wsConnected ? "bg-emerald-500 animate-pulse" : "bg-amber-500"}`}
+                  />
+                  {wsConnected ? "Real-Time WS" : "Polling"} · {lastSyncedIst} IST
                 </span>
               )}
             </div>

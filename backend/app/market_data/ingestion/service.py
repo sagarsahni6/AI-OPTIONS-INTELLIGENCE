@@ -21,7 +21,17 @@ INDEX_SYMBOLS = ("NIFTY", "BANKNIFTY", "FINNIFTY")
 SUPPORTED_TIMEFRAMES = {"1m", "3m", "5m", "15m", "30m", "60m", "1D"}
 _CANDLE_WRITE_LOCK = asyncio.Lock()
 _CANDLE_FETCH_LOCKS: dict[tuple[str, str, str], asyncio.Lock] = {}
+_QUOTE_FETCH_LOCKS: dict[int, asyncio.Lock] = {}
 _LIVE_CANDLE_CACHE_TTL_S = 15
+
+
+def _get_quote_fetch_lock() -> asyncio.Lock:
+    loop_id = id(asyncio.get_running_loop())
+    lock = _QUOTE_FETCH_LOCKS.get(loop_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _QUOTE_FETCH_LOCKS[loop_id] = lock
+    return lock
 
 
 def _get_candle_fetch_lock(exchange: str, token: str, timeframe: str) -> asyncio.Lock:
@@ -198,14 +208,17 @@ class MarketDataService:
         out: dict[tuple[str, str], BrokerQuote] = {}
         missing: list[Instrument] = []
         is_live_broker = getattr(self.broker, "adapter_name", "mock") == "angel_one"
+
+        def _stale_ms_for(inst: Instrument) -> int:
+            return (
+                max(settings.market_data_stale_ms, 4_000)
+                if inst.option_type in {"CE", "PE"}
+                else min(settings.market_data_stale_ms, 3_000)
+            )
+
         for inst in instruments:
             if is_live_broker:
-                cache_stale_ms = (
-                    max(settings.market_data_stale_ms, 20_000)
-                    if inst.option_type in {"CE", "PE"}
-                    else settings.market_data_stale_ms
-                )
-                cached_q = await self._get_cached_live_quote(inst, cache_stale_ms)
+                cached_q = await self._get_cached_live_quote(inst, _stale_ms_for(inst))
                 if cached_q is not None:
                     out[(inst.exchange, inst.token)] = cached_q
                     continue
@@ -214,45 +227,66 @@ class MarketDataService:
         if not missing:
             return out
 
-        batch_fn = getattr(self.broker, "get_quotes_batch", None)
-        if batch_fn is not None:
-            items = [(inst.exchange, inst.token, inst.trading_symbol) for inst in missing]
-            fetched = cast(dict[tuple[str, str], BrokerQuote], await batch_fn(items))
-            out.update(fetched)
-        else:
+        async with _get_quote_fetch_lock():
+            still_missing: list[Instrument] = []
             for inst in missing:
-                out[(inst.exchange, inst.token)] = await self.broker.get_quote(
-                    inst.exchange, inst.token, inst.trading_symbol
-                )
+                if is_live_broker:
+                    cached_q = await self._get_cached_live_quote(inst, _stale_ms_for(inst))
+                    if cached_q is not None:
+                        out[(inst.exchange, inst.token)] = cached_q
+                        continue
+                still_missing.append(inst)
 
-        if is_live_broker and out:
-            latest_q = max(out.values(), key=lambda q: to_utc(q.quote_ts_utc))
-            latest_ts = to_utc(latest_q.quote_ts_utc)
-            await shared_cache.set_json(
-                "market:latest_quote_ts",
-                {"ts_utc": latest_ts.isoformat(), "ts_ist": latest_ts.astimezone(IST).isoformat()},
-                ttl_seconds=30,
-            )
-            for (_ex, tok), q in out.items():
+            if not still_missing:
+                return out
+
+            fetched_map: dict[tuple[str, str], BrokerQuote] = {}
+            batch_fn = getattr(self.broker, "get_quotes_batch", None)
+            if batch_fn is not None:
+                items = [(inst.exchange, inst.token, inst.trading_symbol) for inst in still_missing]
+                fetched_map = cast(dict[tuple[str, str], BrokerQuote], await batch_fn(items))
+                out.update(fetched_map)
+            else:
+                for inst in still_missing:
+                    q = await self.broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
+                    fetched_map[(inst.exchange, inst.token)] = q
+                    out[(inst.exchange, inst.token)] = q
+
+            if is_live_broker and fetched_map:
+                latest_q = max(fetched_map.values(), key=lambda q: to_utc(q.quote_ts_utc))
+                latest_ts = to_utc(latest_q.quote_ts_utc)
                 await shared_cache.set_json(
-                    f"quote:{tok}",
-                    {
-                        "exchange": q.exchange,
-                        "ltp": str(q.ltp),
-                        "prev_close": str(q.prev_close) if q.prev_close is not None else None,
-                        "bid_price": str(q.bid_price) if q.bid_price is not None else None,
-                        "ask_price": str(q.ask_price) if q.ask_price is not None else None,
-                        "bid_qty": q.bid_qty,
-                        "ask_qty": q.ask_qty,
-                        "volume": q.volume,
-                        "open_interest": q.open_interest,
-                        "quote_ts_utc": to_utc(q.quote_ts_utc).isoformat(),
-                        "provenance": q.provenance.value,
-                        "bids": [{"price": str(b.price), "quantity": b.quantity, "orders": b.orders} for b in q.bids],
-                        "asks": [{"price": str(a.price), "quantity": a.quantity, "orders": a.orders} for a in q.asks],
-                    },
-                    ttl_seconds=4,
+                    "market:latest_quote_ts",
+                    {"ts_utc": latest_ts.isoformat(), "ts_ist": latest_ts.astimezone(IST).isoformat()},
+                    ttl_seconds=30,
                 )
+                inst_by_key = {(inst.exchange, inst.token): inst for inst in still_missing}
+                for (q_ex, tok), q in fetched_map.items():
+                    inst_meta = inst_by_key.get((q_ex, tok))
+                    ttl_s = 4 if (inst_meta is not None and inst_meta.option_type in {"CE", "PE"}) else 3
+                    await shared_cache.set_json(
+                        f"quote:{tok}",
+                        {
+                            "exchange": q.exchange,
+                            "ltp": str(q.ltp),
+                            "prev_close": str(q.prev_close) if q.prev_close is not None else None,
+                            "bid_price": str(q.bid_price) if q.bid_price is not None else None,
+                            "ask_price": str(q.ask_price) if q.ask_price is not None else None,
+                            "bid_qty": q.bid_qty,
+                            "ask_qty": q.ask_qty,
+                            "volume": q.volume,
+                            "open_interest": q.open_interest,
+                            "quote_ts_utc": to_utc(q.quote_ts_utc).isoformat(),
+                            "provenance": q.provenance.value,
+                            "bids": [
+                                {"price": str(b.price), "quantity": b.quantity, "orders": b.orders} for b in q.bids
+                            ],
+                            "asks": [
+                                {"price": str(a.price), "quantity": a.quantity, "orders": a.orders} for a in q.asks
+                            ],
+                        },
+                        ttl_seconds=ttl_s,
+                    )
         return out
 
     async def get_indices_quotes(self, db: AsyncSession) -> list[dict[str, Any]]:
