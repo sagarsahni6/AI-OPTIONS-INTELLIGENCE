@@ -18,6 +18,7 @@ from app.greeks.bsm import compute_option_greeks, time_to_expiry_years
 from app.indicators.engine import IndicatorBundle, calculate_indicators, compute_mtf_confluence
 from app.market_data.ingestion.service import MarketDataService
 from app.models.analytics import (
+    GreeksSnapshot,
     IndicatorSnapshot,
     LiquiditySnapshot,
     RegimeSnapshot,
@@ -327,6 +328,29 @@ class AnalyticsService:
         iv_hv_spread = (
             (atm_iv - hv_20).quantize(Decimal("0.01")) if (atm_iv is not None and hv_20 is not None) else None
         )
+        next_iv = Decimal(str(chain["next_expiry_atm_iv"])) if chain.get("next_expiry_atm_iv") is not None else None
+        term_slope = Decimal(str(chain["iv_term_spread"])) if chain.get("iv_term_spread") is not None else None
+        skew_25d = Decimal(str(chain["iv_skew_25d"])) if chain.get("iv_skew_25d") is not None else None
+
+        call_25_best: tuple[float, Decimal] | None = None
+        put_25_best: tuple[float, Decimal] | None = None
+        for s_row in chain.get("strikes") or []:
+            for opt_t in ("CE", "PE"):
+                leg = s_row.get(opt_t)
+                if not isinstance(leg, dict) or leg.get("implied_volatility") is None or leg.get("delta") is None:
+                    continue
+                iv_v = Decimal(str(leg["implied_volatility"]))
+                d_v = float(leg["delta"])
+                if opt_t == "CE" and 0.05 < d_v < 0.90:
+                    dist = abs(d_v - 0.25)
+                    if call_25_best is None or dist < call_25_best[0]:
+                        call_25_best = (dist, iv_v)
+                elif opt_t == "PE" and -0.90 < d_v < -0.05:
+                    dist = abs(abs(d_v) - 0.25)
+                    if put_25_best is None or dist < put_25_best[0]:
+                        put_25_best = (dist, iv_v)
+        call_25d_iv = call_25_best[1] if call_25_best else None
+        put_25d_iv = put_25_best[1] if put_25_best else None
 
         # Persist at most 1 VolatilitySnapshot per IST trading day so intraday polls don't inflate IVP/IVR history
         now = utc_now()
@@ -348,6 +372,13 @@ class AnalyticsService:
                     snapshot_ts=now,
                     atm_iv=atm_iv,
                     iv_percentile=ivp,
+                    iv_rank=ivr,
+                    near_expiry_iv=atm_iv,
+                    next_expiry_iv=next_iv,
+                    term_structure_slope=term_slope,
+                    iv_skew_25d=skew_25d,
+                    call_25d_iv=call_25d_iv,
+                    put_25d_iv=put_25d_iv,
                     hv_20=hv_20,
                     expected_move_points=exp_pts,
                     expected_move_pct=exp_pct,
@@ -358,6 +389,13 @@ class AnalyticsService:
             existing_today.snapshot_ts = now
             existing_today.atm_iv = atm_iv
             existing_today.iv_percentile = ivp
+            existing_today.iv_rank = ivr
+            existing_today.near_expiry_iv = atm_iv
+            existing_today.next_expiry_iv = next_iv
+            existing_today.term_structure_slope = term_slope
+            existing_today.iv_skew_25d = skew_25d
+            existing_today.call_25d_iv = call_25d_iv
+            existing_today.put_25d_iv = put_25d_iv
             existing_today.hv_20 = hv_20
             existing_today.expected_move_points = exp_pts
             existing_today.expected_move_pct = exp_pct
@@ -369,6 +407,12 @@ class AnalyticsService:
             "expiry_date": chain["expiry_date"],
             "spot_price": chain["spot_price"],
             "atm_iv_pct": str(atm_iv) if atm_iv is not None else None,
+            "near_expiry_iv_pct": str(atm_iv) if atm_iv is not None else None,
+            "next_expiry_iv_pct": str(next_iv) if next_iv is not None else None,
+            "term_structure_slope": str(term_slope) if term_slope is not None else None,
+            "iv_skew_25d": str(skew_25d) if skew_25d is not None else None,
+            "call_25d_iv_pct": str(call_25d_iv) if call_25d_iv is not None else None,
+            "put_25d_iv_pct": str(put_25d_iv) if put_25d_iv is not None else None,
             "hv_20_pct": str(hv_20) if hv_20 is not None else None,
             "parkinson_hv_pct": str(parkinson_hv) if parkinson_hv is not None else None,
             "iv_hv_spread": str(iv_hv_spread) if iv_hv_spread is not None else None,
@@ -379,6 +423,57 @@ class AnalyticsService:
             "expected_move_points": str(exp_pts) if exp_pts is not None else None,
             "expected_move_pct": str(exp_pct) if exp_pct is not None else None,
             "provenance": chain["provenance"],
+        }
+
+    async def get_volatility_history(
+        self,
+        db: AsyncSession,
+        underlying: str,
+        *,
+        days: int = 30,
+    ) -> dict[str, Any]:
+        """Return historical IVR/IVP, term structure & 25D skew time-series plus Greeks count."""
+        from sqlalchemy import func
+
+        inst = await self.market_svc.get_instrument(db, underlying)
+        since = utc_now() - timedelta(days=max(1, min(365, int(days))))
+        rows = (
+            await db.scalars(
+                select(VolatilitySnapshot)
+                .where(
+                    VolatilitySnapshot.instrument_id == inst.id,
+                    VolatilitySnapshot.snapshot_ts >= since,
+                )
+                .order_by(VolatilitySnapshot.snapshot_ts.asc())
+            )
+        ).all()
+        greeks_cnt = int(
+            await db.scalar(
+                select(func.count(GreeksSnapshot.id)).where(GreeksSnapshot.snapshot_ts >= since)
+            )
+            or 0
+        )
+        return {
+            "underlying_name": inst.underlying_name,
+            "days": days,
+            "samples": len(rows),
+            "greeks_snapshots_count": greeks_cnt,
+            "series": [
+                {
+                    "snapshot_ts": to_utc(r.snapshot_ts).isoformat(),
+                    "atm_iv": str(r.atm_iv) if r.atm_iv is not None else None,
+                    "iv_percentile": str(r.iv_percentile) if r.iv_percentile is not None else None,
+                    "iv_rank": str(r.iv_rank) if r.iv_rank is not None else None,
+                    "hv_20": str(r.hv_20) if r.hv_20 is not None else None,
+                    "near_expiry_iv": str(r.near_expiry_iv) if r.near_expiry_iv is not None else None,
+                    "next_expiry_iv": str(r.next_expiry_iv) if r.next_expiry_iv is not None else None,
+                    "term_structure_slope": str(r.term_structure_slope) if r.term_structure_slope is not None else None,
+                    "iv_skew_25d": str(r.iv_skew_25d) if r.iv_skew_25d is not None else None,
+                    "call_25d_iv": str(r.call_25d_iv) if r.call_25d_iv is not None else None,
+                    "put_25d_iv": str(r.put_25d_iv) if r.put_25d_iv is not None else None,
+                }
+                for r in rows
+            ],
         }
 
     async def get_market_regime(

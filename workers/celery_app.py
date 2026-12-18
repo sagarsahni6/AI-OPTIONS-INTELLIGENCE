@@ -17,6 +17,7 @@ celery_app = Celery(
         "workers.analytics_worker",
         "workers.angel_session_worker",
         "workers.live_monitor_worker",
+        "workers.market_data_worker",
         "workers.paper_execution_worker",
         "workers.scanner_worker",
     ],
@@ -46,6 +47,14 @@ celery_app.conf.update(
         "scan-watchlist-5m": {
             "task": "workers.scanner.scan_watchlist",
             "schedule": 300.0,
+        },
+        "record-1m-option-chain": {
+            "task": "workers.market.record_1m_option_chain",
+            "schedule": 60.0,
+        },
+        "nightly-historical-candle-backfill-1830-ist": {
+            "task": "workers.market.nightly_backfill",
+            "schedule": crontab(minute=30, hour=18, day_of_week="mon-fri"),
         },
         "sync-scrip-master-0845-ist": {
             "task": "workers.market.sync_scrip_master",

@@ -332,7 +332,7 @@ async def _inprocess_opportunity_scanner_loop() -> None:
 
 
 async def _inprocess_history_recorder_loop() -> None:
-    """Capture 5m option-chain contract bars & volatility snapshots during NSE market hours."""
+    """Capture 1m option-chain snapshots, Greeks history & volatility stats during NSE hours."""
     await asyncio.sleep(20)
     session_factory = get_session_factory()
     while True:
@@ -340,12 +340,13 @@ async def _inprocess_history_recorder_loop() -> None:
             if is_nse_market_hours() and get_nse_market_status().monitors_active:
                 broker = get_broker_adapter()
                 async with session_factory() as db:
-                    await record_market_history_snapshot(db, broker)
+                    await record_market_history_snapshot(db, broker, timeframe="1m")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("inprocess_history_recorder_error", error=str(exc))
-        await asyncio.sleep(300)
+        interval = max(15, int(get_settings().option_chain_record_interval_seconds))
+        await asyncio.sleep(interval)
 
 
 async def _inprocess_fii_dii_sync_loop() -> None:

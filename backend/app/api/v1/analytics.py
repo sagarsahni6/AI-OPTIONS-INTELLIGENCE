@@ -102,6 +102,16 @@ async def get_volatility(
     return await _svc().get_volatility(db, underlying, expiry_date=expiry_date)
 
 
+@router.get("/volatility/history")
+async def get_volatility_history(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    symbol: str = Query(default="NIFTY"),
+    days: int = Query(default=30, ge=1, le=365),
+) -> dict[str, Any]:
+    return await _svc().get_volatility_history(db, symbol, days=days)
+
+
 @router.get("/market-regime")
 async def get_market_regime(
     _user: Annotated[User, Depends(get_current_user)],

@@ -2,21 +2,29 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import uuid
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import httpx
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.logging import get_logger
-from app.core.time_utils import to_ist, utc_now
+from app.core.time_utils import IST, to_ist, utc_now
 from app.models.market import InstrumentExpiry
 from app.models.market_intel import FiiDiiSnapshot, MarketEventEntry
 
 logger = get_logger(__name__)
+
+_DEFAULT_ECONOMIC_CALENDAR_PATH = (
+    Path(__file__).resolve().parent.parent / "core" / "data" / "economic_events.json"
+)
 
 _NSE_HEADERS = {
     "User-Agent": (
@@ -38,15 +46,106 @@ def _parse_hhmm(raw: str | None) -> time | None:
         return None
 
 
+@lru_cache(maxsize=4)
+def _load_economic_events_cached(path_str: str, mtime_ns: int) -> list[dict[str, Any]]:
+    del mtime_ns
+    raw = json.loads(Path(path_str).read_text(encoding="utf-8"))
+    events = raw.get("events") if isinstance(raw, dict) else []
+    return [dict(item) for item in events if isinstance(item, dict)]
+
+
+def load_economic_calendar_entries(path: str | None = None) -> list[dict[str, Any]]:
+    """Load scheduled RBI/FOMC/CPI/Budget/earnings event definitions from JSON file."""
+    target_raw = path if path is not None else get_settings().economic_calendar_path
+    target = Path(target_raw).expanduser() if target_raw else _DEFAULT_ECONOMIC_CALENDAR_PATH
+    if not target.exists():
+        return []
+    stat = target.stat()
+    return list(_load_economic_events_cached(str(target.resolve()), stat.st_mtime_ns))
+
+
+def reload_economic_calendar() -> None:
+    _load_economic_events_cached.cache_clear()
+
+
+async def sync_economic_events_calendar(
+    db: AsyncSession,
+    *,
+    calendar_path: str | None = None,
+    created_by_user_id: uuid.UUID | None = None,
+) -> dict[str, Any]:
+    """Upsert scheduled RBI/FOMC/CPI/Budget/earnings calendar entries into MarketEventEntry."""
+    entries = load_economic_calendar_entries(calendar_path)
+    existing_rows = (
+        await db.scalars(select(MarketEventEntry).where(MarketEventEntry.source == "CALENDAR"))
+    ).all()
+    existing_by_key = {(e.title, e.event_date): e for e in existing_rows}
+
+    added = 0
+    updated = 0
+    for item in entries:
+        try:
+            ev_dt = date.fromisoformat(str(item["event_date"])[:10])
+        except (KeyError, ValueError):
+            continue
+        title = str(item.get("title") or "").strip()[:160]
+        if not title:
+            continue
+        affected = [str(s).strip().upper() for s in (item.get("affected_symbols") or []) if str(s).strip()]
+        cat = str(item.get("category") or "CUSTOM").strip().upper()[:32]
+        start_t = str(item["start_time_ist"])[:8] if item.get("start_time_ist") else None
+        end_t = str(item["end_time_ist"])[:8] if item.get("end_time_ist") else None
+        impact = str(item.get("impact_level") or "HIGH").strip().upper()[:16]
+        block = bool(item.get("block_new_trades", True))
+        notes = str(item.get("notes") or "") or None
+
+        existing = existing_by_key.get((title, ev_dt))
+        if existing is None:
+            db.add(
+                MarketEventEntry(
+                    title=title,
+                    category=cat,
+                    event_date=ev_dt,
+                    start_time_ist=start_t,
+                    end_time_ist=end_t,
+                    impact_level=impact,
+                    block_new_trades=block,
+                    affected_symbols=affected,
+                    source="CALENDAR",
+                    notes=notes,
+                    is_active=True,
+                    created_by_user_id=created_by_user_id,
+                )
+            )
+            added += 1
+        else:
+            existing.category = cat
+            existing.start_time_ist = start_t
+            existing.end_time_ist = end_t
+            existing.impact_level = impact
+            existing.block_new_trades = block
+            existing.affected_symbols = affected
+            existing.notes = notes
+            existing.is_active = True
+            updated += 1
+
+    await db.commit()
+    return {"loaded_entries": len(entries), "added": added, "updated": updated}
+
+
 async def is_event_risk_active(
     db: AsyncSession,
     *,
+    underlying_name: str | None = None,
     now_utc: datetime | None = None,
+    buffer_minutes: int | None = None,
 ) -> tuple[bool, list[dict[str, Any]]]:
-    """Return True and active blocking event metadata when a HIGH-impact macro/news event blocks entries."""
+    """Return True and blocking event metadata when macro/RBI/FOMC/CPI/Budget/earnings block entries."""
     now = now_utc or utc_now()
     now_ist = to_ist(now)
     today_ist = now_ist.date()
+    buf_mins = max(0, int(buffer_minutes if buffer_minutes is not None else get_settings().event_risk_buffer_minutes))
+    u_key = underlying_name.strip().upper() if underlying_name else None
 
     events = (
         await db.scalars(
@@ -59,10 +158,15 @@ async def is_event_risk_active(
     ).all()
     blocking: list[dict[str, Any]] = []
     for ev in events:
+        syms = [str(s).strip().upper() for s in (getattr(ev, "affected_symbols", None) or []) if str(s).strip()]
+        if syms and (u_key is None or u_key not in syms):
+            continue
         start_t = _parse_hhmm(ev.start_time_ist)
         end_t = _parse_hhmm(ev.end_time_ist)
         if start_t is not None and end_t is not None:
-            if not (start_t <= now_ist.time() <= end_t):
+            win_start = datetime.combine(today_ist, start_t, tzinfo=IST) - timedelta(minutes=buf_mins)
+            win_end = datetime.combine(today_ist, end_t, tzinfo=IST) + timedelta(minutes=buf_mins)
+            if not (win_start <= now_ist <= win_end):
                 continue
         blocking.append(
             {
@@ -70,6 +174,8 @@ async def is_event_risk_active(
                 "title": ev.title,
                 "category": ev.category,
                 "impact_level": ev.impact_level,
+                "affected_symbols": syms,
+                "source": getattr(ev, "source", "MANUAL"),
                 "start_time_ist": ev.start_time_ist,
                 "end_time_ist": ev.end_time_ist,
             }

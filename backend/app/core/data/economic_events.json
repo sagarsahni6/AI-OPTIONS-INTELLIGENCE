@@ -1,0 +1,137 @@
+{
+  "description": "Economic event risk calendar covering RBI MPC, US FOMC, CPI releases, Union Budget, and index constituent earnings.",
+  "events": [
+    {
+      "title": "Union Budget 2026-27 Presentation",
+      "category": "BUDGET",
+      "event_date": "2026-02-01",
+      "start_time_ist": "09:15",
+      "end_time_ist": "15:45",
+      "impact_level": "HIGH",
+      "block_new_trades": true,
+      "affected_symbols": [],
+      "notes": "Full-day volatility guard during Union Budget speech"
+    },
+    {
+      "title": "RBI Monetary Policy Committee (MPC) Decision",
+      "category": "RBI",
+      "event_date": "2026-04-08",
+      "start_time_ist": "09:45",
+      "end_time_ist": "11:30",
+      "impact_level": "HIGH",
+      "block_new_trades": true,
+      "affected_symbols": [],
+      "notes": "Repo rate decision and Governor statement"
+    },
+    {
+      "title": "RBI Monetary Policy Committee (MPC) Decision",
+      "category": "RBI",
+      "event_date": "2026-06-05",
+      "start_time_ist": "09:45",
+      "end_time_ist": "11:30",
+      "impact_level": "HIGH",
+      "block_new_trades": true,
+      "affected_symbols": [],
+      "notes": "RBI MPC June policy decision"
+    },
+    {
+      "title": "RBI Monetary Policy Committee (MPC) Decision",
+      "category": "RBI",
+      "event_date": "2026-08-07",
+      "start_time_ist": "09:45",
+      "end_time_ist": "11:30",
+      "impact_level": "HIGH",
+      "block_new_trades": true,
+      "affected_symbols": [],
+      "notes": "RBI MPC August policy decision"
+    },
+    {
+      "title": "RBI Monetary Policy Committee (MPC) Decision",
+      "category": "RBI",
+      "event_date": "2026-10-08",
+      "start_time_ist": "09:45",
+      "end_time_ist": "11:30",
+      "impact_level": "HIGH",
+      "block_new_trades": true,
+      "affected_symbols": [],
+      "notes": "RBI MPC October policy decision"
+    },
+    {
+      "title": "RBI Monetary Policy Committee (MPC) Decision",
+      "category": "RBI",
+      "event_date": "2026-12-04",
+      "start_time_ist": "09:45",
+      "end_time_ist": "11:30",
+      "impact_level": "HIGH",
+      "block_new_trades": true,
+      "affected_symbols": [],
+      "notes": "RBI MPC December policy decision"
+    },
+    {
+      "title": "US FOMC Rate Decision (Overnight Spillover)",
+      "category": "FOMC",
+      "event_date": "2026-12-16",
+      "start_time_ist": "09:15",
+      "end_time_ist": "10:15",
+      "impact_level": "HIGH",
+      "block_new_trades": true,
+      "affected_symbols": [],
+      "notes": "Post-FOMC opening gap volatility digestion"
+    },
+    {
+      "title": "India CPI Inflation Release",
+      "category": "CPI",
+      "event_date": "2027-01-12",
+      "start_time_ist": "15:15",
+      "end_time_ist": "15:45",
+      "impact_level": "MEDIUM",
+      "block_new_trades": true,
+      "affected_symbols": [],
+      "notes": "Late-session positioning before CPI release"
+    },
+    {
+      "title": "Union Budget 2027-28 Presentation",
+      "category": "BUDGET",
+      "event_date": "2027-02-01",
+      "start_time_ist": "09:15",
+      "end_time_ist": "15:45",
+      "impact_level": "HIGH",
+      "block_new_trades": true,
+      "affected_symbols": [],
+      "notes": "Full-day volatility guard during Union Budget speech"
+    },
+    {
+      "title": "RELIANCE Quarterly Earnings Release",
+      "category": "EARNINGS",
+      "event_date": "2027-01-16",
+      "start_time_ist": "09:15",
+      "end_time_ist": "15:45",
+      "impact_level": "HIGH",
+      "block_new_trades": true,
+      "affected_symbols": ["RELIANCE"],
+      "notes": "Stock-specific earnings volatility window"
+    },
+    {
+      "title": "HDFCBANK Quarterly Earnings Release",
+      "category": "EARNINGS",
+      "event_date": "2027-01-19",
+      "start_time_ist": "09:15",
+      "end_time_ist": "15:45",
+      "impact_level": "HIGH",
+      "block_new_trades": true,
+      "affected_symbols": ["HDFCBANK"],
+      "notes": "Stock-specific earnings volatility window"
+    },
+    {
+      "title": "TCS Quarterly Earnings Release",
+      "category": "EARNINGS",
+      "event_date": "2027-01-09",
+      "start_time_ist": "09:15",
+      "end_time_ist": "15:45",
+      "impact_level": "HIGH",
+      "block_new_trades": true,
+      "affected_symbols": ["TCS"],
+      "notes": "Stock-specific earnings volatility window"
+    }
+  ]
+}

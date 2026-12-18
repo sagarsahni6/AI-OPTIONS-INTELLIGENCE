@@ -417,7 +417,7 @@ async def load_dataset_from_recorded_history(
 
     u_name = underlying_name.strip().upper()
     start_utc = to_utc(datetime.combine(start_date, time(9, 15), tzinfo=IST))
-    end_utc = to_utc(datetime.combine(end_date, time(15, 35), tzinfo=IST))
+    end_utc = to_utc(datetime.combine(end_date, time(15, 45), tzinfo=IST))
 
     opt_rows = (
         await db.scalars(
@@ -443,7 +443,7 @@ async def load_dataset_from_recorded_history(
         )
         .limit(1)
     )
-    default_lot = 30 if u_name == "BANKNIFTY" else 75
+    default_lot = 30 if u_name == "BANKNIFTY" else 65
     lot_sz = int(
         opt_lot
         or (spot_inst.lot_size if (spot_inst and spot_inst.lot_size > 1) else default_lot)

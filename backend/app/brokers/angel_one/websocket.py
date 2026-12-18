@@ -13,6 +13,7 @@ EXCHANGE_TYPE_MAP = {
     1: "NSE",
     2: "NFO",
     3: "BSE",
+    4: "BFO",
     5: "MCX",
 }
 

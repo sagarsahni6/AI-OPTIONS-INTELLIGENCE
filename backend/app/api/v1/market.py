@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, select
+from pydantic import BaseModel, Field
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.service import AnalyticsService
@@ -16,9 +18,12 @@ from app.core.config import UserRole
 from app.core.logging import get_logger
 from app.core.time_utils import IST, utc_now
 from app.database.session import get_db_session
+from app.market_data.backfill import backfill_historical_candles
+from app.market_data.corporate_actions import apply_pending_corporate_actions, upsert_corporate_action
 from app.market_data.ingestion.service import MarketDataService
+from app.market_data.quality.scoring import compute_symbol_data_quality
 from app.market_data.recorder import get_recorded_history_stats, record_market_history_snapshot
-from app.models.market import Instrument, InstrumentExpiry
+from app.models.market import CorporateAction, Instrument, InstrumentExpiry
 from app.models.user import User
 from app.risk.kill_switch import get_or_create_risk_profile
 from app.schemas.market import (
@@ -31,6 +36,16 @@ from app.schemas.market import (
 from app.strategies.gamma_blast import evaluate_gamma_blast, rank_symbols_by_expiry_dte
 
 router = APIRouter(prefix="/market", tags=["Market"])
+
+
+class CreateCorporateActionRequest(BaseModel):
+    underlying_name: str = Field(min_length=2, max_length=64)
+    action_type: str = Field(pattern=r"^(SPLIT|BONUS|DIVIDEND|RIGHTS)$")
+    ex_date: date
+    ratio_numerator: Decimal = Field(gt=Decimal("0"))
+    ratio_denominator: Decimal = Field(gt=Decimal("0"))
+    adjustment_factor: Decimal | None = Field(default=None, gt=Decimal("0"))
+    notes: str | None = Field(default=None, max_length=255)
 
 
 def _service() -> MarketDataService:
@@ -69,6 +84,90 @@ async def trigger_history_recording_now(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     return await record_market_history_snapshot(db, get_broker_adapter())
+
+
+@router.post("/history/backfill")
+async def trigger_historical_backfill(
+    _user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    lookback_days: int = Query(default=30, ge=1, le=365),
+) -> dict[str, Any]:
+    return await backfill_historical_candles(db, get_broker_adapter(), lookback_days=lookback_days)
+
+
+@router.get("/quality/{symbol}")
+async def get_symbol_data_quality(
+    symbol: str,
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    svc = _service()
+    inst = await svc.get_instrument(db, symbol)
+    quote = await svc.broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
+    dq = await compute_symbol_data_quality(db, instrument=inst, symbol=inst.trading_symbol, quote=quote)
+    return dq.to_dict()
+
+
+@router.get("/corporate-actions")
+async def list_corporate_actions(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    underlying: str | None = Query(default=None),
+) -> list[dict[str, Any]]:
+    stmt = select(CorporateAction).order_by(desc(CorporateAction.ex_date))
+    if underlying:
+        stmt = stmt.where(CorporateAction.underlying_name == underlying.strip().upper())
+    rows = (await db.scalars(stmt.limit(100))).all()
+    return [
+        {
+            "id": str(r.id),
+            "underlying_name": r.underlying_name,
+            "action_type": r.action_type,
+            "ex_date": r.ex_date.isoformat(),
+            "ratio_numerator": str(r.ratio_numerator),
+            "ratio_denominator": str(r.ratio_denominator),
+            "adjustment_factor": str(r.adjustment_factor),
+            "applied": r.applied,
+            "notes": r.notes,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/corporate-actions")
+async def create_and_apply_corporate_action(
+    payload: CreateCorporateActionRequest,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    row = await upsert_corporate_action(
+        db,
+        underlying_name=payload.underlying_name,
+        action_type=payload.action_type,
+        ex_date=payload.ex_date,
+        ratio_numerator=payload.ratio_numerator,
+        ratio_denominator=payload.ratio_denominator,
+        adjustment_factor=payload.adjustment_factor,
+        notes=payload.notes,
+    )
+    apply_res = await apply_pending_corporate_actions(db, underlying_name=row.underlying_name)
+    await record_audit_log(
+        db,
+        action="CORPORATE_ACTION_RECORDED",
+        resource_type="corporate_action",
+        actor_user_id=current_user.id,
+        resource_id=str(row.id),
+        details={"underlying_name": row.underlying_name, "ex_date": row.ex_date.isoformat(), **apply_res},
+    )
+    await db.commit()
+    return {
+        "id": str(row.id),
+        "underlying_name": row.underlying_name,
+        "action_type": row.action_type,
+        "ex_date": row.ex_date.isoformat(),
+        "adjustment_factor": str(row.adjustment_factor),
+        **apply_res,
+    }
 
 
 @router.get("/indices", response_model=list[IndexQuoteItem])

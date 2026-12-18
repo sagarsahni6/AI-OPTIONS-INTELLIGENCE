@@ -21,6 +21,8 @@ from app.intel.service import (
     get_intel_context,
     import_fii_dii_csv,
     is_event_risk_active,
+    reload_economic_calendar,
+    sync_economic_events_calendar,
     sync_nse_expiry_calendar,
     sync_nse_fii_dii,
     upsert_fii_dii_snapshot_record,
@@ -48,6 +50,7 @@ class CreateMarketEventRequest(BaseModel):
     end_time_ist: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
     impact_level: str = Field(default="HIGH", pattern=r"^(HIGH|MEDIUM|LOW)$")
     block_new_trades: bool = True
+    affected_symbols: list[str] = Field(default_factory=list)
     notes: str | None = Field(default=None, max_length=500)
 
 
@@ -106,6 +109,15 @@ async def sync_expiry_calendar_events(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     return await sync_nse_expiry_calendar(db, created_by_user_id=current_user.id)
+
+
+@router.post("/events/sync-calendar")
+async def sync_economic_calendar_events(
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    reload_economic_calendar()
+    return await sync_economic_events_calendar(db, created_by_user_id=current_user.id)
 
 
 @router.get("/summary")
@@ -208,6 +220,8 @@ async def list_market_events(
                 "end_time_ist": r.end_time_ist,
                 "impact_level": r.impact_level,
                 "block_new_trades": r.block_new_trades,
+                "affected_symbols": r.affected_symbols,
+                "source": r.source,
                 "notes": r.notes,
             }
             for r in rows
@@ -229,6 +243,8 @@ async def create_market_event(
         end_time_ist=payload.end_time_ist,
         impact_level=payload.impact_level.upper(),
         block_new_trades=payload.block_new_trades,
+        affected_symbols=[s.strip().upper() for s in payload.affected_symbols if s.strip()],
+        source="MANUAL",
         notes=payload.notes,
         created_by_user_id=current_user.id,
         is_active=True,

@@ -25,6 +25,7 @@ from app.core.time_utils import IST, to_utc, utc_now
 from app.database.session import get_session_factory
 from app.indicators.engine import aggregate_candles, compute_order_flow_imbalance
 from app.market_data.ingestion.service import MarketDataService
+from app.market_data.tick_store import AsyncTickBatchWriter, build_token_id_map, enforce_ws_token_budget
 from app.models.market import Instrument
 from app.websocket.hub import ws_hub
 
@@ -63,6 +64,11 @@ class AngelOneLiveStreamer:
         self._shutting_down = False
         self._ws_lease_key: str | None = None
         self._ws_lease_owner = f"inproc-ws-{uuid.uuid4().hex[:8]}"
+        self._tick_writer = AsyncTickBatchWriter(
+            max_batch_size=50,
+            flush_interval_seconds=float(get_settings().tick_persist_flush_interval_seconds),
+        )
+        self._flush_lock: asyncio.Lock | None = None
 
     def get_breach_event(self) -> asyncio.Event:
         if self._breach_event is None:
@@ -198,15 +204,22 @@ class AngelOneLiveStreamer:
                     if r.token not in seen_tok:
                         seen_tok.add(r.token)
                         merged_rows.append(r)
+                admitted_rows, dropped = enforce_ws_token_budget(
+                    merged_rows,
+                    max_tokens=settings.ws_max_tokens_per_session,
+                )
+                if dropped > 0:
+                    logger.warning("streamer_token_budget_truncated", dropped=dropped)
                 self._token_meta = {
                     r.token: {
+                        "id": str(r.id),
                         "exchange": r.exchange,
                         "token": r.token,
                         "trading_symbol": r.trading_symbol,
                         "underlying_name": r.underlying_name,
                         "instrument_type": r.instrument_type,
                     }
-                    for r in merged_rows
+                    for r in admitted_rows
                 }
 
             if not self._token_meta:
@@ -379,6 +392,10 @@ class AngelOneLiveStreamer:
                 ttl_seconds=30,
             )
 
+        self._tick_writer.enqueue(tick)
+        if self._tick_writer.should_flush():
+            await self.flush_pending_ticks()
+
         if not should_broadcast or not ws_hub.has_subscribers("market:quotes"):
             return
 
@@ -420,23 +437,44 @@ class AngelOneLiveStreamer:
             },
         )
 
+    async def flush_pending_ticks(self, db: Any | None = None) -> int:
+        """Flush buffered SmartWebSocketV2 ticks into MarketTick hypertable."""
+        if self._tick_writer.pending_count() == 0:
+            return 0
+        if self._flush_lock is None:
+            self._flush_lock = asyncio.Lock()
+        async with self._flush_lock:
+            id_map = build_token_id_map(self._token_meta)
+            if db is not None:
+                return await self._tick_writer.flush(db, inst_id_by_token=id_map, provenance="LIVE")
+            async with get_session_factory()() as session:
+                return await self._tick_writer.flush(session, inst_id_by_token=id_map, provenance="LIVE")
+
     async def ensure_instruments_subscribed(self, instruments: list[Instrument]) -> None:
         """Dynamically subscribe open paper/delivery/signal instruments to SmartWebSocketV2."""
         if not instruments:
             return
+        candidates = [
+            inst
+            for inst in instruments
+            if inst.token and inst.token not in self._token_meta
+        ]
+        admitted_new, _ = enforce_ws_token_budget(
+            candidates,
+            existing_count=len(self._token_meta),
+            max_tokens=get_settings().ws_max_tokens_per_session,
+        )
         new_grouped: dict[int, list[str]] = {}
         new_tokens: list[str] = []
-        for inst in instruments:
-            if not inst.token:
-                continue
-            if inst.token not in self._token_meta:
-                self._token_meta[inst.token] = {
-                    "exchange": inst.exchange,
-                    "token": inst.token,
-                    "trading_symbol": inst.trading_symbol,
-                    "underlying_name": inst.underlying_name,
-                    "instrument_type": inst.instrument_type,
-                }
+        for inst in admitted_new:
+            self._token_meta[inst.token] = {
+                "id": str(inst.id),
+                "exchange": inst.exchange,
+                "token": inst.token,
+                "trading_symbol": inst.trading_symbol,
+                "underlying_name": inst.underlying_name,
+                "instrument_type": inst.instrument_type,
+            }
             if inst.token in self._subscribed_tokens:
                 continue
             ex_type = _EXCHANGE_TO_SWS_TYPE.get(inst.exchange.upper())
@@ -475,6 +513,10 @@ class AngelOneLiveStreamer:
             self._shutting_down = True
         self._stop_event.set()
         self._connected = False
+        try:
+            await self.flush_pending_ticks()
+        except Exception:
+            pass
         self._subscribed_tokens.clear()
         if self._sws is not None:
             try:

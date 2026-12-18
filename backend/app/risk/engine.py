@@ -59,6 +59,9 @@ class RiskEvaluationInput:
     event_risk_active: bool = False
     is_equity_cash: bool = False
     trading_style: str = "INTRADAY"
+    data_quality_score: Decimal | None = None
+    data_quality_issues: list[str] = field(default_factory=list)
+    require_data_quality_score: bool = False
     proposal_id: uuid.UUID | None = None
     now_utc: datetime | None = None
 
@@ -114,15 +117,36 @@ class DeterministicRiskEngine:
         r02_ok = req.expiry_date >= now_ist.date()
         record("R02_EXPIRY_VALID", r02_ok, f"expiry={req.expiry_date}, today_ist={now_ist.date()}")
 
-        # 3. Validate market data freshness
+        # 3. Validate market data freshness & continuity quality score
         age_ms = max(0, int((now - req.quote_ts_utc).total_seconds() * 1000))
-        r03_ok = age_ms <= stale_limit_ms and req.quote_provenance != DataProvenance.STALE.value
-        record("R03_DATA_FRESHNESS", r03_ok, f"age_ms={age_ms}, provenance={req.quote_provenance}")
+        min_dq = Decimal(str(settings.min_symbol_data_quality_score))
+        dq_missing = req.require_data_quality_score and req.data_quality_score is None
+        dq_gap_bad = "GAP_DEGRADED" in req.data_quality_issues or "STALE_QUOTE" in req.data_quality_issues
+        dq_score_ok = req.data_quality_score is None or req.data_quality_score >= min_dq
+        r03_ok = (
+            age_ms <= stale_limit_ms
+            and req.quote_provenance != DataProvenance.STALE.value
+            and not dq_missing
+            and not dq_gap_bad
+            and dq_score_ok
+        )
+        record(
+            "R03_DATA_FRESHNESS",
+            r03_ok,
+            (
+                f"age_ms={age_ms}, provenance={req.quote_provenance}, "
+                f"dq_score={req.data_quality_score}, min_dq={min_dq}"
+            ),
+        )
 
-        # 4. Validate bid/ask & spread
+        # 4. Validate bid/ask, order-book integrity & spread
         r04_ok = False
         spread_detail = "missing bid/ask"
-        if req.bid_price is not None and req.ask_price is not None:
+        book_bad_flags = {"CROSSED_BID_ASK", "ZERO_BID_OR_ASK", "DEPTH_INVERTED", "NON_POSITIVE_LTP"}
+        book_issues = [f for f in req.data_quality_issues if f in book_bad_flags]
+        if book_issues:
+            spread_detail = f"book_integrity_error={','.join(book_issues)}"
+        elif req.bid_price is not None and req.ask_price is not None:
             if req.bid_price > Decimal("0") and req.ask_price >= req.bid_price:
                 mid = (req.bid_price + req.ask_price) / Decimal("2")
                 spread_pct = (
@@ -304,8 +328,8 @@ class DeterministicRiskEngine:
             f"consecutive_losses={req.consecutive_losses}/{profile.consecutive_loss_pause_count}",
         )
 
-        # 14. Check expiry & event risk
-        is_expiry_day = req.expiry_date == now_ist.date()
+        # 14. Check expiry & event risk (cash equity CNC does not expire at 14:45 IST)
+        is_expiry_day = (not req.is_equity_cash) and (req.expiry_date == now_ist.date())
         late_expiry_cutoff = is_expiry_day and now_ist.time() >= time(14, 45)
         r14_ok = not req.event_risk_active and not late_expiry_cutoff
         record(

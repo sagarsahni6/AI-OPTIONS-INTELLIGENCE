@@ -20,6 +20,7 @@ from app.core.time_utils import IST, utc_now
 from app.intel.service import is_event_risk_active
 from app.journal.service import record_journal_entry
 from app.market_data.ingestion.service import MarketDataService
+from app.market_data.quality.scoring import compute_symbol_data_quality
 from app.models.strategy import StrategyVersion
 from app.models.trading import TradeApproval, TradeProposal
 from app.notifications.service import NotificationService, NotificationType
@@ -360,7 +361,15 @@ class ProposalApprovalService:
         else:
             compliance_ok = True
             compliance_blockers = []
-        event_active, _ = await is_event_risk_active(db)
+        event_active, _ = await is_event_risk_active(db, underlying_name=inst.underlying_name)
+        dq = await compute_symbol_data_quality(
+            db,
+            instrument=inst,
+            symbol=inst.trading_symbol,
+            quote=quote,
+            max_stale_ms=settings.market_data_stale_ms,
+            max_spread_pct=profile.max_bid_ask_spread_pct,
+        )
 
         risk_out = DeterministicRiskEngine().evaluate(
             profile,
@@ -407,6 +416,9 @@ class ProposalApprovalService:
                 broker_healthy=risk_state.broker_healthy,
                 event_risk_active=event_active,
                 compliance_gate_passed=compliance_ok,
+                data_quality_score=dq.overall_score,
+                data_quality_issues=dq.issues,
+                require_data_quality_score=True,
             ),
         )
         if not risk_out.passed:

@@ -25,6 +25,7 @@ from app.core.time_utils import (
 )
 from app.journal.service import record_journal_entry
 from app.market_data.ingestion.service import MarketDataService
+from app.market_data.quality.scoring import compute_symbol_data_quality
 from app.market_data.quality.validator import validate_quote_quality
 from app.models.ai import AIAnalysis
 from app.models.analytics import RegimeSnapshot
@@ -217,6 +218,14 @@ class PaperTradingEngine:
                 estimated_charges_inr=Decimal("25.00"),
             )
 
+        dq_single = await compute_symbol_data_quality(
+            db,
+            instrument=inst,
+            symbol=inst.trading_symbol,
+            quote=quote,
+            max_stale_ms=leg_stale_ms,
+            max_spread_pct=profile.max_bid_ask_spread_pct,
+        )
         # Deterministic pre-trade risk check
         risk_out = DeterministicRiskEngine().evaluate(
             profile,
@@ -265,6 +274,9 @@ class PaperTradingEngine:
                 consecutive_losses=daily_snap.consecutive_losses if daily_snap else 0,
                 daily_lockout=bool(daily_snap.daily_lockout_triggered) if daily_snap else False,
                 weekly_lockout=live_state.weekly_lockout,
+                data_quality_score=dq_single.overall_score,
+                data_quality_issues=dq_single.issues,
+                require_data_quality_score=True,
             ),
             max_stale_ms=leg_stale_ms,
         )
@@ -1115,6 +1127,14 @@ class PaperTradingEngine:
             execution_mode="PAPER",
             profile=profile,
         )
+        dq_basket = await compute_symbol_data_quality(
+            db,
+            instrument=first_inst,
+            symbol=first_inst.trading_symbol,
+            quote=first_quote,
+            max_stale_ms=basket_stale_ms,
+            max_spread_pct=profile.max_bid_ask_spread_pct,
+        )
         risk_out = DeterministicRiskEngine().evaluate(
             profile,
             RiskEvaluationInput(
@@ -1154,6 +1174,9 @@ class PaperTradingEngine:
                 consecutive_losses=daily_snap.consecutive_losses if daily_snap else 0,
                 daily_lockout=bool(daily_snap.daily_lockout_triggered) if daily_snap else False,
                 weekly_lockout=live_state.weekly_lockout,
+                data_quality_score=dq_basket.overall_score,
+                data_quality_issues=dq_basket.issues,
+                require_data_quality_score=True,
             ),
             max_stale_ms=basket_stale_ms,
         )

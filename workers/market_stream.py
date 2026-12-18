@@ -8,6 +8,8 @@ import uuid
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import select
+
 from app.brokers.angel_one.websocket import (
     DuplicateTickFilter,
     NormalizedTick,
@@ -23,6 +25,8 @@ from app.core.time_utils import utc_now
 from app.database.redis_client import get_redis
 from app.database.session import get_session_factory
 from app.market_data.ingestion.service import INDEX_SYMBOLS, MarketDataService
+from app.market_data.tick_store import AsyncTickBatchWriter, enforce_ws_token_budget
+from app.models.market import Instrument
 
 logger = get_logger(__name__)
 WS_BROADCAST_CHANNEL = "ws:broadcast"
@@ -105,6 +109,11 @@ async def run_market_stream_loop(poll_interval_seconds: float = 2.0) -> None:
 
     dedup = DuplicateTickFilter()
     candle_agg_1m = TickCandleAggregator(timeframe_minutes=1)
+    tick_writer = AsyncTickBatchWriter(
+        max_batch_size=50,
+        flush_interval_seconds=float(settings.tick_persist_flush_interval_seconds),
+    )
+    inst_id_by_token: dict[str, uuid.UUID] = {}
     loop = asyncio.get_running_loop()
     tick_queue: asyncio.Queue[NormalizedTick] = asyncio.Queue(maxsize=4096)
     stop_event = threading.Event()
@@ -116,8 +125,29 @@ async def run_market_stream_loop(poll_interval_seconds: float = 2.0) -> None:
     async with session_factory() as db:
         synced = await svc.ensure_instruments_synced(db)
         indices = await svc.get_indices_quotes(db)
-        token_pairs: list[tuple[int, str]] = [(1, item["token"]) for item in indices]
-        logger.info("market_stream_instruments_ready", count=synced, adapter=broker.adapter_name)
+        raw_pairs: list[tuple[int, str]] = [(1, item["token"]) for item in indices]
+        active_rows = (
+            await db.scalars(
+                select(Instrument)
+                .where(Instrument.is_active.is_(True), Instrument.instrument_type.in_(["INDEX", "EQ", "OPTIDX"]))
+                .limit(settings.ws_max_tokens_per_session)
+            )
+        ).all()
+        seen_tokens = {tok for _, tok in raw_pairs}
+        for row in active_rows:
+            inst_id_by_token[row.token] = row.id
+            if row.token not in seen_tokens:
+                ex_code = {"NSE": 1, "NFO": 2, "BSE": 3, "BFO": 4}.get(row.exchange.upper(), 2)
+                raw_pairs.append((ex_code, row.token))
+                seen_tokens.add(row.token)
+        token_pairs, dropped = enforce_ws_token_budget(raw_pairs, max_tokens=settings.ws_max_tokens_per_session)
+        logger.info(
+            "market_stream_instruments_ready",
+            count=synced,
+            ws_tokens=len(token_pairs),
+            dropped=dropped,
+            adapter=broker.adapter_name,
+        )
 
     if broker.adapter_name == "angel_one" and token_pairs and get_nse_market_status().streaming_active:
         holds_ws_lease = await try_acquire_lease(ws_lease_key, ws_lease_owner, ttl_seconds=60)
@@ -132,6 +162,13 @@ async def run_market_stream_loop(poll_interval_seconds: float = 2.0) -> None:
             if not dedup.accept(tick):
                 continue
             closed_bar = candle_agg_1m.ingest(tick)
+            tick_writer.enqueue(tick)
+            if tick_writer.should_flush():
+                try:
+                    async with session_factory() as flush_db:
+                        await tick_writer.flush(flush_db, inst_id_by_token=inst_id_by_token, provenance="LIVE")
+                except Exception as exc:
+                    logger.warning("worker_tick_persist_error", error=str(exc))
             tick_payload = {
                 "exchange": tick.exchange,
                 "token": tick.token,
@@ -176,6 +213,9 @@ async def run_market_stream_loop(poll_interval_seconds: float = 2.0) -> None:
                     if holds_ws_lease:
                         await release_lease(ws_lease_key, ws_lease_owner)
                         holds_ws_lease = False
+                    if tick_writer.pending_count() > 0:
+                        async with session_factory() as flush_db:
+                            await tick_writer.flush(flush_db, inst_id_by_token=inst_id_by_token, provenance="LIVE")
                     await asyncio.sleep(max(poll_interval_seconds, 10.0))
                     continue
                 if broker.adapter_name == "angel_one" and token_pairs and ws_thread is None:

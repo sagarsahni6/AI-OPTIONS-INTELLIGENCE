@@ -12,6 +12,7 @@ from app.core.logging import get_logger
 from app.core.market_session import is_nse_trading_day, reload_holiday_calendar
 from app.core.time_utils import to_ist, utc_now
 from app.database.session import get_session_factory
+from app.intel.service import reload_economic_calendar, sync_economic_events_calendar
 from app.market_data.ingestion.service import MarketDataService
 from workers.celery_app import celery_app
 
@@ -20,6 +21,7 @@ logger = get_logger(__name__)
 
 async def _sync_scrip_master_daily() -> dict[str, Any]:
     reload_holiday_calendar()
+    reload_economic_calendar()
     broker = get_broker_adapter()
     session_factory = get_session_factory()
     async with session_factory() as db:
@@ -28,12 +30,13 @@ async def _sync_scrip_master_daily() -> dict[str, Any]:
         svc = MarketDataService(broker)
         synced_count = await svc.sync_instruments(db)
         summary = dict(svc.last_sync_summary)
+        cal_res = await sync_economic_events_calendar(db)
         await record_audit_log(
             db,
             action="SCRIP_MASTER_SYNCED",
             resource_type="instrument_master",
             actor_user_id=None,
-            details=summary,
+            details={**summary, "economic_calendar": cal_res},
         )
         await db.commit()
     return {
@@ -41,6 +44,7 @@ async def _sync_scrip_master_daily() -> dict[str, Any]:
         "synced_count": synced_count,
         "deactivated_count": int(summary.get("deactivated_count", 0)),
         "lot_size_changes": summary.get("lot_size_changes", []),
+        "economic_calendar": cal_res,
     }
 
 

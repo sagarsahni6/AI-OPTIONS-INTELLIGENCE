@@ -45,7 +45,9 @@ from app.equity_delivery.risk_manager import (
 from app.equity_delivery.scanner import EquityDeliveryScanner
 from app.equity_delivery.universe import EquityCandidate, get_delivery_universe
 from app.indicators.engine import calculate_indicators
+from app.intel.service import is_event_risk_active
 from app.market_data.ingestion.service import MarketDataService
+from app.market_data.quality.scoring import compute_symbol_data_quality
 from app.models.equity_delivery import DeliveryPosition, DeliverySignal
 from app.models.market import Instrument
 from app.models.trading import BrokerOrder
@@ -585,6 +587,16 @@ class EquityDeliveryService:
                 if p.symbol not in open_syms:
                     open_syms.append(p.symbol)
 
+            dq_cnc = await compute_symbol_data_quality(
+                db,
+                instrument=inst,
+                symbol=trading_symbol,
+                quote=quote,
+                max_stale_ms=settings.market_data_stale_ms,
+                max_spread_pct=profile.max_bid_ask_spread_pct,
+            )
+            cnc_event_active, _ = await is_event_risk_active(db, underlying_name=sig.symbol)
+
             risk_out = DeterministicRiskEngine().evaluate(
                 profile,
                 RiskEvaluationInput(
@@ -625,6 +637,10 @@ class EquityDeliveryService:
                     weekly_lockout=live_state.weekly_lockout,
                     broker_healthy=live_state.broker_healthy,
                     compliance_gate_passed=True,
+                    event_risk_active=cnc_event_active,
+                    data_quality_score=dq_cnc.overall_score,
+                    data_quality_issues=dq_cnc.issues,
+                    require_data_quality_score=True,
                     is_equity_cash=True,
                     trading_style="SWING",
                     now_utc=now,

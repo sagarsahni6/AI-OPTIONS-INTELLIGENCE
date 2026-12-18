@@ -29,6 +29,7 @@ from app.execution.smart_executor import (
 )
 from app.intel.service import is_event_risk_active
 from app.market_data.ingestion.service import MarketDataService
+from app.market_data.quality.scoring import compute_symbol_data_quality
 from app.models.trading import (
     BrokerOrder,
     BrokerOrderEvent,
@@ -497,7 +498,15 @@ class LiveOrderExecutor:
         )
         open_baskets_count = await count_open_baskets(db, user_id=user_id, execution_mode="LIVE")
         open_symbols = await list_open_symbols(db, user_id=user_id, execution_mode="LIVE")
-        event_active, _ = await is_event_risk_active(db)
+        event_active, _ = await is_event_risk_active(db, underlying_name=inst.underlying_name)
+        dq = await compute_symbol_data_quality(
+            db,
+            instrument=inst,
+            symbol=inst.trading_symbol,
+            quote=quote,
+            max_stale_ms=settings.market_data_stale_ms,
+            max_spread_pct=profile.max_bid_ask_spread_pct,
+        )
 
         margin_per_lot = (margin_est.total_margin_inr / Decimal(lots_count)).quantize(Decimal("0.01"))
         estimated_charges_per_lot = (
@@ -591,6 +600,9 @@ class LiveOrderExecutor:
                 broker_healthy=risk_state.broker_healthy,
                 event_risk_active=event_active,
                 compliance_gate_passed=compliance_ok,
+                data_quality_score=dq.overall_score,
+                data_quality_issues=dq.issues,
+                require_data_quality_score=True,
                 proposal_id=proposal.id,
             ),
         )
