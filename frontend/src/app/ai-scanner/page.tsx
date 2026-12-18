@@ -827,6 +827,8 @@ function AIScannerContent() {
                         </div>
                       )}
 
+                      {renderMlAndRagPanel(item)}
+
                       {a.risk_flags.length > 0 && (
                         <div className="text-[11px] font-mono font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
                           Flags: {a.risk_flags.join(", ")}
@@ -886,5 +888,74 @@ export default function AIScannerPage() {
     >
       <AIScannerContent />
     </Suspense>
+  );
+}
+
+function asObj(val: unknown): Record<string, unknown> | null {
+  return typeof val === "object" && val !== null ? (val as Record<string, unknown>) : null;
+}
+
+function renderMlAndRagPanel(item: unknown) {
+  const rec = asObj(item);
+  if (!rec) return null;
+  const opp = asObj(rec.opportunity);
+  const mlPred = asObj(rec.ml_prediction);
+  const mem = asObj(rec.trade_memory);
+
+  const rawProb =
+    typeof mlPred?.win_prob_pct === "number"
+      ? mlPred.win_prob_pct
+      : typeof opp?.ml_win_prob_pct === "number"
+        ? opp.ml_win_prob_pct
+        : null;
+  const mlDelta =
+    typeof mlPred?.quality_delta === "number"
+      ? mlPred.quality_delta
+      : typeof opp?.ml_quality_delta === "number"
+        ? opp.ml_quality_delta
+        : null;
+  const mlActive = mlPred?.model_active === true;
+  const driversRaw = Array.isArray(mlPred?.top_drivers) ? mlPred.top_drivers : [];
+
+  const memCount = typeof mem?.analog_count === "number" ? mem.analog_count : 0;
+  const memWinRate = typeof mem?.analog_win_rate_pct === "number" ? mem.analog_win_rate_pct : null;
+  const memAvgPnl = typeof mem?.analog_avg_pnl_inr === "number" ? mem.analog_avg_pnl_inr : null;
+
+  if (rawProb === null && memCount === 0) return null;
+
+  return (
+    <div className="rounded-md border border-terminal-border bg-terminal-bg p-2.5 text-[11px] font-mono space-y-1">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {rawProb !== null && (
+          <span className="font-semibold text-emerald-700">
+            LightGBM Win Prob: {rawProb.toFixed(1)}%
+            {mlDelta !== null ? ` (${mlDelta >= 0 ? "+" : ""}${mlDelta.toFixed(2)} pts)` : ""}
+            {!mlActive ? " [Fallback]" : ""}
+          </span>
+        )}
+        {memCount > 0 && (
+          <span className="text-sky-700">
+            RAG Trade Memory: {memCount} analog{memCount > 1 ? "s" : ""}
+            {memWinRate !== null ? ` · ${memWinRate.toFixed(0)}% WR` : ""}
+            {memAvgPnl !== null ? ` · Avg ₹${memAvgPnl.toFixed(0)}` : ""}
+          </span>
+        )}
+      </div>
+      {driversRaw.length > 0 && (
+        <div className="text-terminal-muted">
+          ML Drivers:{" "}
+          {driversRaw
+            .slice(0, 3)
+            .map((d) => {
+              const drv = asObj(d);
+              if (!drv || typeof drv.feature !== "string") return "";
+              const imp = typeof drv.impact_logit === "number" ? drv.impact_logit : 0;
+              return `${drv.feature} (${imp >= 0 ? "+" : ""}${imp.toFixed(2)})`;
+            })
+            .filter(Boolean)
+            .join(" · ")}
+        </div>
+      )}
+    </div>
   );
 }

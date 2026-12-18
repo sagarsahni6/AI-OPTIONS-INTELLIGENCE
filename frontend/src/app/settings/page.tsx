@@ -364,14 +364,25 @@ export default function SettingsPage() {
 
             {profiles.length > 0 && (
               <div className="border-t border-terminal-border pt-2.5 space-y-1.5 text-xs font-mono">
-                {profiles.map((p) => (
-                  <div key={p.profile_name} className="flex justify-between gap-2">
-                    <span className="text-terminal-muted">{p.profile_name}</span>
-                    <span className="text-sky-700 font-semibold">{p.model_id}</span>
-                  </div>
-                ))}
+                {profiles.map((p) => {
+                  const prov = (p as { provider?: string }).provider || "nvidia_nim";
+                  return (
+                    <div key={p.profile_name} className="flex justify-between gap-2">
+                      <span className="text-terminal-muted">
+                        {p.profile_name} <span className="text-[10px] text-emerald-700">[{prov}]</span>
+                      </span>
+                      <span className="text-sky-700 font-semibold">{p.model_id}</span>
+                    </div>
+                  );
+                })}
               </div>
             )}
+            <MLAndMultiProviderPanel
+              selectedProfile={selectedProfile}
+              onSaved={() => {
+                setMessage("Multi-provider model profile updated.");
+              }}
+            />
           </div>
 
           <div className="terminal-card p-4 space-y-3">
@@ -865,5 +876,156 @@ export default function SettingsPage() {
         )}
       </div>
     </AppShell>
+  );
+}
+
+interface MLArtifactInfo {
+  model_active: boolean;
+  model_version?: string;
+  oos_roc_auc?: number | null;
+  brier_score?: number | null;
+  sample_count?: number | null;
+}
+
+interface HealthExtended {
+  providers?: Record<string, boolean>;
+  two_tier_fast_mode?: boolean;
+  model_health?: Record<string, { latency_ms?: number; failures?: number; calls?: number }>;
+  ml_status?: Record<string, MLArtifactInfo>;
+}
+
+function MLAndMultiProviderPanel({
+  selectedProfile,
+  onSaved,
+}: {
+  selectedProfile: string;
+  onSaved: () => void;
+}) {
+  const [extHealth, setExtHealth] = useState<HealthExtended | null>(null);
+  const [trainingMl, setTrainingMl] = useState(false);
+  const [mlNote, setMlNote] = useState<string | null>(null);
+  const [providerChoice, setProviderChoice] = useState<string>("nvidia_nim");
+  const [overrideModelId, setOverrideModelId] = useState<string>("");
+
+  useEffect(() => {
+    apiRequest<HealthExtended>("/ai/health")
+      .then(setExtHealth)
+      .catch(() => {});
+  }, []);
+
+  const trainMl = async () => {
+    setTrainingMl(true);
+    setMlNote(null);
+    try {
+      const res = await apiRequest<Record<string, unknown>>("/ai/ml/train", { method: "POST" });
+      setMlNote(`Walk-forward training completed: ${JSON.stringify(res)}`);
+      const refreshed = await apiRequest<HealthExtended>("/ai/health");
+      setExtHealth(refreshed);
+    } catch (err) {
+      setMlNote(err instanceof Error ? err.message : "ML training failed");
+    } finally {
+      setTrainingMl(false);
+    }
+  };
+
+  const assignProviderModel = async () => {
+    if (!overrideModelId.trim()) return;
+    setMlNote(null);
+    try {
+      await apiRequest("/ai/models/config", {
+        method: "PUT",
+        body: JSON.stringify({
+          profile_name: selectedProfile,
+          provider: providerChoice,
+          model_id: overrideModelId.trim(),
+        }),
+      });
+      setOverrideModelId("");
+      onSaved();
+    } catch (err) {
+      setMlNote(err instanceof Error ? err.message : "Provider model update failed");
+    }
+  };
+
+  return (
+    <div className="border-t border-terminal-border pt-3 space-y-2.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-semibold text-terminal-text">Multi-Provider &amp; LightGBM Meta-Models</span>
+        {extHealth?.two_tier_fast_mode && (
+          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800">
+            TWO-TIER FAST MODE
+          </span>
+        )}
+      </div>
+
+      {extHealth?.providers && (
+        <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+          {Object.entries(extHealth.providers).map(([prov, ok]) => (
+            <span
+              key={prov}
+              className={`px-1.5 py-0.5 rounded border ${
+                ok
+                  ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                  : "bg-slate-50 border-slate-200 text-slate-500"
+              }`}
+            >
+              {prov}: {ok ? "READY" : "OFF"}
+            </span>
+          ))}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+        <select
+          aria-label="Provider"
+          value={providerChoice}
+          onChange={(e) => setProviderChoice(e.target.value)}
+          className="terminal-input font-mono text-[11px]"
+        >
+          <option value="nvidia_nim">nvidia_nim</option>
+          <option value="gemini">gemini</option>
+          <option value="openai">openai</option>
+          <option value="anthropic">anthropic</option>
+          <option value="openrouter">openrouter</option>
+        </select>
+        <input
+          type="text"
+          value={overrideModelId}
+          onChange={(e) => setOverrideModelId(e.target.value)}
+          placeholder="Provider model ID..."
+          className="terminal-input font-mono text-[11px]"
+        />
+        <button
+          type="button"
+          onClick={() => void assignProviderModel()}
+          className="px-2 py-1 rounded border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 font-semibold text-[11px]"
+        >
+          Route {selectedProfile}
+        </button>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <div className="text-[11px] font-mono text-terminal-muted space-y-0.5">
+          {extHealth?.ml_status
+            ? Object.entries(extHealth.ml_status).map(([name, info]) => (
+                <div key={name}>
+                  {name}: {info.model_active ? "ACTIVE" : "UNTRAINED"}
+                  {typeof info.oos_roc_auc === "number" ? ` · OOS AUC ${info.oos_roc_auc.toFixed(3)}` : ""}
+                  {typeof info.sample_count === "number" ? ` · n=${info.sample_count}` : ""}
+                </div>
+              ))
+            : "Checking LightGBM artifacts..."}
+        </div>
+        <button
+          type="button"
+          disabled={trainingMl}
+          onClick={() => void trainMl()}
+          className="px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-semibold disabled:opacity-50"
+        >
+          {trainingMl ? "Training..." : "Train & Walk-Forward ML"}
+        </button>
+      </div>
+      {mlNote && <div className="text-[11px] font-mono text-sky-800 break-words">{mlNote}</div>}
+    </div>
   );
 }

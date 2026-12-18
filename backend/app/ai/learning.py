@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
@@ -123,12 +124,17 @@ async def compute_learning_scoreboard(
         exp = round(b["net_pnl"] / n, 2) if n > 0 else 0.0
         avg_hold = round(b["hold_mins_sum"] / n, 1) if n > 0 else 0.0
 
+        # Empirical-Bayes Beta-Binomial shrinkage (alpha_0=4, beta_0=4 prior)
+        post_wr = (b["wins"] + 4.0) / (n + 8.0)
+        post_std = math.sqrt((post_wr * (1.0 - post_wr)) / (n + 9.0))
+        lcb_wr = max(0.0, post_wr - 1.28 * post_std)
+
         cal_pts = 0.0
-        if n >= 8:
-            if pf >= 1.5 and wr >= 55.0:
-                cal_pts = min(5.0, round((pf - 1.2) * 4.0, 2))
-            elif pf < 0.85 or wr < 35.0:
-                cal_pts = max(-5.0, round((pf - 1.0) * 6.0, 2))
+        if n >= 4:
+            if pf >= 1.45 and lcb_wr >= 0.45:
+                cal_pts = min(6.0, round((pf - 1.15) * 4.5, 2))
+            elif pf < 0.85 or (n >= 8 and wr < 35.0):
+                cal_pts = max(-7.0, round((pf - 1.0) * 7.0, 2))
         calibration_by_strategy[code] = cal_pts
         strategy_rows.append(
             {
@@ -137,6 +143,8 @@ async def compute_learning_scoreboard(
                 "wins": b["wins"],
                 "losses": b["losses"],
                 "win_rate_pct": wr,
+                "posterior_win_rate_pct": round(post_wr * 100.0, 1),
+                "bayesian_lcb_win_rate_pct": round(lcb_wr * 100.0, 1),
                 "profit_factor": pf,
                 "expectancy_inr": str(Decimal(f"{exp:.2f}")),
                 "net_pnl_inr": str(Decimal(f"{b['net_pnl']:.2f}")),
@@ -156,12 +164,16 @@ async def compute_learning_scoreboard(
             if b["gross_loss"] > 0
             else (2.0 if b["gross_profit"] > 0 else 0.0)
         )
-        is_quarantined = n >= 10 and (pf < 0.85 or b["net_pnl"] < 0)
+        is_quarantined = (n >= 10 and (pf < 0.85 or b["net_pnl"] < 0)) or (
+            n >= 5 and pf < 0.65 and b["net_pnl"] < -1000.0
+        )
+        post_pair_wr = round(((b["wins"] + 4.0) / (n + 8.0)) * 100.0, 1)
         row_obj = {
             "strategy_code": code,
             "market_regime": reg,
             "trades": n,
             "win_rate_pct": wr,
+            "posterior_win_rate_pct": post_pair_wr,
             "profit_factor": pf,
             "net_pnl_inr": str(Decimal(f"{b['net_pnl']:.2f}")),
             "quarantined": is_quarantined,

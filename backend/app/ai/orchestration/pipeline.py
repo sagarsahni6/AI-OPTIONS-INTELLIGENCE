@@ -20,12 +20,18 @@ from app.ai.agents.definitions import (
     ModelProfile,
 )
 from app.ai.learning import compute_learning_scoreboard
+from app.ai.memory import retrieve_similar_trade_analogs
 from app.ai.models.router import (
-    resolve_all_model_profiles,
+    resolve_all_model_profiles_with_provider,
     resolve_model_profile_full,
     upsert_model_profile_config,
 )
-from app.ai.nim.client import NIMCompletionResult, NIMUnavailableError, NvidiaNIMClient
+from app.ai.nim.client import (
+    DEPRECATED_OR_UNRELIABLE_NIM_MODELS,
+    NIMCompletionResult,
+    NIMUnavailableError,
+    NvidiaNIMClient,
+)
 from app.ai.schemas.analysis import (
     AgentOutputEnvelope,
     AIAnalysisResponse,
@@ -104,8 +110,11 @@ def _normalize_agent_payload(raw: dict[str, Any], agent_key: str) -> dict[str, A
         bias = "NEUTRAL"
 
     raw_conf = raw.get("confidence", 50)
-    if isinstance(raw_conf, str):
-        conf_upper = raw_conf.strip().upper()
+    if isinstance(raw_conf, bool):
+        conf_int = 50
+    elif isinstance(raw_conf, str):
+        conf_str = raw_conf.strip().rstrip("%").strip()
+        conf_upper = conf_str.upper()
         if conf_upper in {"HIGH", "STRONG"}:
             conf_int = 85
         elif conf_upper in {"MEDIUM", "MODERATE"}:
@@ -114,11 +123,15 @@ def _normalize_agent_payload(raw: dict[str, Any], agent_key: str) -> dict[str, A
             conf_int = 35
         else:
             try:
-                conf_int = int(float(raw_conf))
+                conf_val = float(conf_str)
+                is_frac = 0.0 < conf_val <= 1.0 and "." in conf_str
+                conf_int = int(round(conf_val * 100.0)) if is_frac else int(round(conf_val))
             except ValueError:
                 conf_int = 50
-    elif isinstance(raw_conf, (int, float)):
-        conf_int = int(round(raw_conf))
+    elif isinstance(raw_conf, float):
+        conf_int = int(round(raw_conf * 100.0)) if (0.0 < raw_conf <= 1.0) else int(round(raw_conf))
+    elif isinstance(raw_conf, int):
+        conf_int = raw_conf
     else:
         conf_int = 50
     conf_int = max(0, min(100, conf_int))
@@ -127,6 +140,13 @@ def _normalize_agent_payload(raw: dict[str, Any], agent_key: str) -> dict[str, A
         if not isinstance(val, list):
             return []
         return [str(x).strip()[:280] for x in val[:10] if str(x).strip()]
+
+    obs_list = _str_list(raw.get("observations") or raw.get("signals") or raw.get("key_findings"))
+    warn_list: list[str] = []
+    for item_w in (*_str_list(raw.get("warnings")), *_str_list(raw.get("risk_flags"))):
+        if item_w not in warn_list:
+            warn_list.append(item_w)
+    warn_list = warn_list[:10]
 
     verdict: str | None = None
     if agent_key == "independent_validation":
@@ -153,8 +173,8 @@ def _normalize_agent_payload(raw: dict[str, Any], agent_key: str) -> dict[str, A
         "summary": summary,
         "bias": bias,
         "confidence": conf_int,
-        "observations": _str_list(raw.get("observations") or raw.get("signals")),
-        "warnings": _str_list(raw.get("warnings")),
+        "observations": obs_list,
+        "warnings": warn_list,
         "invalidating_conditions": _str_list(raw.get("invalidating_conditions")),
         "validation_verdict": verdict,
         "guardian_action": guardian_act,
@@ -251,20 +271,29 @@ class MultiAgentOrchestrator:
         capital_inr: Decimal | None = None,
         risk_pct: Decimal | None = None,
         precomputed_strategy_out: dict[str, Any] | None = None,
+        preloaded_context: dict[str, Any] | None = None,
+        preloaded_pulse: dict[str, Any] | None = None,
+        preloaded_intel: dict[str, Any] | None = None,
+        preloaded_scoreboard: dict[str, Any] | None = None,
+        versions_by_code: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         u_name = underlying.strip().upper()
-        _, ind = await self.analytics.get_indicators(db, u_name, timeframe=timeframe, limit=100)
-        regime, _ = await self.analytics.get_market_regime(db, u_name, timeframe=timeframe)
-        chain = await self.analytics.get_enriched_option_chain(db, u_name)
-        vol = await self.analytics.get_volatility(db, u_name)
-        mtf = await self.analytics.get_mtf_confluence(db, u_name)
-        intel = await get_intel_context(db)
-        try:
-            pulse = await get_market_pulse(db, self.analytics.market_svc.broker)
-        except Exception:
-            pulse = {}
-        spot_inst = await self.analytics.market_svc.get_instrument(db, u_name)
-        spot_quote = await self.analytics.market_svc.get_quote_for_symbol(db, spot_inst.trading_symbol)
+        sym_ctx = preloaded_context or await self.analytics.build_symbol_context(db, u_name, timeframe=timeframe)
+        ind = sym_ctx["indicators"]
+        regime = sym_ctx["regime"]
+        chain = sym_ctx["chain"]
+        vol = sym_ctx["volatility"]
+        mtf = sym_ctx["mtf"]
+        mtf = sym_ctx["mtf"]
+        spot_quote = sym_ctx["spot_quote"]
+        intel = preloaded_intel if preloaded_intel is not None else await get_intel_context(db)
+        if preloaded_pulse is not None:
+            pulse = preloaded_pulse
+        else:
+            try:
+                pulse = await get_market_pulse(db, self.analytics.market_svc.broker)
+            except Exception:
+                pulse = {}
         sector_summary: list[dict[str, Any]] = []
         try:
             sec_data = await self.analytics.get_sector_correlation(db)
@@ -415,6 +444,11 @@ class MultiAgentOrchestrator:
                 timeframe=timeframe,
                 capital_inr=eff_capital,
                 risk_pct=eff_risk_pct,
+                versions_by_code=versions_by_code,
+                preloaded_context=sym_ctx,
+                preloaded_pulse=pulse,
+                preloaded_intel=intel,
+                preloaded_scoreboard=preloaded_scoreboard,
             )
         )
         raw_cands = sorted(
@@ -778,6 +812,7 @@ class MultiAgentOrchestrator:
                 "account_context": snapshot.get("account_context") or {},
                 "portfolio_context": snapshot.get("portfolio_context") or {},
                 "learning_context": snapshot.get("learning_context") or {},
+                "trade_memory": snapshot.get("trade_memory") or {},
                 "volatility": vol,
                 "mtf_confluence": mtf,
                 "option_chain": chain,
@@ -790,6 +825,7 @@ class MultiAgentOrchestrator:
                 "account_context": snapshot.get("account_context") or {},
                 "portfolio_context": snapshot.get("portfolio_context") or {},
                 "learning_context": snapshot.get("learning_context") or {},
+                "trade_memory": snapshot.get("trade_memory") or {},
                 "volatility": vol,
                 "market_intel": intel,
                 "scored_strategy_candidates": [
@@ -821,6 +857,7 @@ class MultiAgentOrchestrator:
             "account_context": snapshot.get("account_context") or {},
             "portfolio_context": snapshot.get("portfolio_context") or {},
             "learning_context": snapshot.get("learning_context") or {},
+            "trade_memory": snapshot.get("trade_memory") or {},
             "mtf_confluence": mtf,
             "volatility": vol,
             "option_chain": chain,
@@ -852,42 +889,324 @@ class MultiAgentOrchestrator:
             out["primary_agent_summaries"] = primary_agent_summaries
         return out
 
+    _FAST_DOMAIN_PANEL_KEYS: tuple[str, ...] = (
+        "market_regime",
+        "technical",
+        "options_chain",
+        "greeks_volatility",
+        "microstructure_trap",
+        "portfolio_exposure",
+        "scalping",
+    )
+
+    def _build_fast_panel_context(
+        self, snapshot: dict[str, Any], panel_agents: list[AgentDefinition]
+    ) -> dict[str, Any]:
+        ind = snapshot.get("indicators") or {}
+        chain = snapshot.get("option_chain") or {}
+        return {
+            "instrument": snapshot.get("instrument"),
+            "timeframe": snapshot.get("timeframe"),
+            "requested_agents": [a.agent_key for a in panel_agents],
+            "regime": snapshot.get("regime") or {},
+            "mtf_confluence": snapshot.get("mtf_confluence") or {},
+            "volatility": snapshot.get("volatility") or {},
+            "indicators": {
+                k: ind.get(k)
+                for k in (
+                    "latest_close",
+                    "ema_9",
+                    "ema_20",
+                    "ema_50",
+                    "vwap",
+                    "vwap_upper_1sd",
+                    "vwap_lower_1sd",
+                    "vwap_cross_count_12",
+                    "choppiness_index",
+                    "candle_body_ratio",
+                    "rsi_14",
+                    "macd_histogram",
+                    "adx_14",
+                    "atr_14",
+                    "bb_width_pct",
+                    "volume_ratio",
+                    "breakout_signal",
+                    "supertrend_direction",
+                    "order_flow",
+                    "orb",
+                )
+            },
+            "option_chain_summary": {
+                k: chain.get(k)
+                for k in (
+                    "spot_price",
+                    "expiry_date",
+                    "pcr_oi",
+                    "total_net_gex",
+                    "gamma_flip_strike",
+                    "max_pain_strike",
+                    "oi_resistance_strike",
+                    "oi_support_strike",
+                    "iv_skew_25d",
+                    "iv_term_spread",
+                    "wall_headroom",
+                    "greeks_flow",
+                    "gamma_blast",
+                    "provenance",
+                )
+            },
+            "market_intel": snapshot.get("market_intel") or {},
+            "portfolio_context": snapshot.get("portfolio_context") or {},
+            "scored_strategy_candidates": (snapshot.get("scored_strategy_candidates") or [])[:4],
+        }
+
+    @staticmethod
+    def _extract_panel_agents_map(
+        parsed: dict[str, Any],
+        panel_keys: list[str],
+    ) -> dict[str, dict[str, Any]] | None:
+        key_set = set(panel_keys)
+        agents_raw = parsed.get("agents")
+        out: dict[str, dict[str, Any]] = {}
+        if isinstance(agents_raw, dict):
+            for k, v in agents_raw.items():
+                norm_k = str(k).strip().lower()
+                if norm_k in key_set and isinstance(v, dict):
+                    out[norm_k] = v
+        elif isinstance(agents_raw, list):
+            for item in agents_raw:
+                if isinstance(item, dict):
+                    norm_k = str(item.get("agent_key") or "").strip().lower()
+                    if norm_k in key_set:
+                        out[norm_k] = item
+        if not out:
+            for k in panel_keys:
+                if isinstance(parsed.get(k), dict):
+                    out[k] = parsed[k]
+        return out or None
+
+    async def _invoke_fast_domain_panel(
+        self,
+        panel_agents: list[AgentDefinition],
+        snapshot: dict[str, Any],
+        *,
+        provider_name: str = "nvidia_nim",
+        model_id: str,
+        temp: float,
+        max_tok: int,
+        timeout_seconds: int = 30,
+        fb_provider: str = "nvidia_nim",
+        fb_model: str = "",
+        fb_temp: float = 0.1,
+        fb_max_tok: int = 2000,
+        fb_timeout: int = 30,
+    ) -> list[tuple[AgentDefinition, tuple[AgentOutputEnvelope, str, int, int, int, Decimal, str]]]:
+        """Execute all enabled Stage-1 fast analytical domain agents via one consolidated low-latency JSON call."""
+        panel_keys = [a.agent_key for a in panel_agents]
+        sys_prompt = (
+            "You are a consolidated institutional quant panel analyzing NSE index/equity derivatives. "
+            f"Evaluate ONLY these specialist agent keys: {', '.join(panel_keys)}. "
+            "Use exact provided numbers and rules "
+            "(never fabricate numbers; respect wall_headroom and negative VRP for debit buyers). "
+            "Respond ONLY with concise valid JSON: "
+            '{"agents": {"<agent_key>": {"agent_key": "<agent_key>", "summary": "...", "confidence": 0-100, '
+            '"bias": "BULLISH|BEARISH|NEUTRAL", "observations": ["<=2 short facts"], '
+            '"warnings": ["<=2 short flags"], "vetoed_strategy_codes": []}}}.'
+        )
+        panel_ctx = self._build_fast_panel_context(snapshot, panel_agents)
+
+        async def _call_panel(prov: str, m_id: str, c_temp: float, c_tok: int, c_to: int) -> NIMCompletionResult:
+            return await self.nim_client.chat_completion(
+                profile=ModelProfile.FAST_ANALYTICAL,
+                model_id=m_id,
+                provider=prov,
+                system_prompt=sys_prompt,
+                user_payload={"agent_key": "fast_domain_panel", "snapshot": panel_ctx},
+                temperature=c_temp,
+                max_tokens=max(c_tok, 2800),
+                timeout_seconds=c_to,
+                enable_thinking=False,
+            )
+
+        res: NIMCompletionResult | None = None
+        val_status = "VALID"
+        if self.nim_client.is_configured() and model_id:
+            try:
+                res = await _call_panel(provider_name, model_id, temp, max_tok, timeout_seconds)
+            except (NIMUnavailableError, ValueError) as primary_exc:
+                if fb_model and (fb_model != model_id or fb_provider != provider_name):
+                    try:
+                        res = await _call_panel(fb_provider, fb_model, fb_temp, fb_max_tok, fb_timeout)
+                        val_status = "VALID_FALLBACK"
+                    except Exception:
+                        res = None
+                if res is None:
+                    logger.warning("fast_domain_panel_failed", error=str(primary_exc))
+                    out_degraded = []
+                    for agent in panel_agents:
+                        env = self._deterministic_offline_agent_output(
+                            agent,
+                            self._slice_snapshot_for_agent(agent.agent_key, snapshot),
+                            warning=f"NIM_FALLBACK_DEGRADED:{type(primary_exc).__name__}",
+                        )
+                        out_degraded.append(
+                            (agent, (env, model_id or "UNAVAILABLE", 0, 0, 0, Decimal("0.0000"), "DEGRADED_WAIT"))
+                        )
+                    return out_degraded
+        else:
+            out_off = []
+            for agent in panel_agents:
+                env = self._deterministic_offline_agent_output(
+                    agent,
+                    self._slice_snapshot_for_agent(agent.agent_key, snapshot),
+                    warning="NVIDIA_NIM_UNCONFIGURED_WAIT_MODE",
+                )
+                out_off.append(
+                    (
+                        agent,
+                        (
+                            env,
+                            "offline-deterministic-placeholder",
+                            0,
+                            0,
+                            0,
+                            Decimal("0.0000"),
+                            "UNCONFIGURED_PLACEHOLDER",
+                        ),
+                    )
+                )
+            return out_off
+
+        parsed = res.parsed_json if isinstance(res.parsed_json, dict) else {}
+        agents_map = self._extract_panel_agents_map(parsed, panel_keys)
+        has_single_dict = bool(
+            isinstance(parsed, dict)
+            and agents_map is None
+            and ("bias" in parsed or "summary" in parsed or "confidence" in parsed)
+        )
+        # Retry fallback model if primary fast-panel emitted no usable agent map
+        if (
+            agents_map is None
+            and not has_single_dict
+            and val_status == "VALID"
+            and fb_model
+            and (fb_model != model_id or fb_provider != provider_name)
+        ):
+            try:
+                fb_res = await _call_panel(fb_provider, fb_model, fb_temp, fb_max_tok, fb_timeout)
+                fb_parsed = fb_res.parsed_json if isinstance(fb_res.parsed_json, dict) else {}
+                fb_map = self._extract_panel_agents_map(fb_parsed, panel_keys)
+                if fb_map:
+                    res = fb_res
+                    parsed = fb_parsed
+                    agents_map = fb_map
+                    val_status = "VALID_FALLBACK"
+            except Exception as fb_exc:
+                logger.warning("fast_domain_panel_schema_fallback_failed", error=str(fb_exc))
+
+        n_panel = max(1, len(panel_agents))
+        per_p = res.prompt_tokens // n_panel
+        per_c = res.completion_tokens // n_panel
+        per_cost = (Decimal(str(res.estimated_cost_usd or 0)) / Decimal(n_panel)).quantize(Decimal("0.000001"))
+
+        missing_agents: list[AgentDefinition] = []
+        matched_rows: dict[str, tuple[AgentOutputEnvelope, str, int, int, int, Decimal, str]] = {}
+        for idx, agent in enumerate(panel_agents):
+            raw_item = agents_map.get(agent.agent_key) if agents_map else None
+            if not isinstance(raw_item, dict):
+                if has_single_dict:
+                    raw_item = {**parsed, "agent_key": agent.agent_key}
+                else:
+                    missing_agents.append(agent)
+                    continue
+            norm = _normalize_agent_payload(raw_item, agent.agent_key)
+            env = AgentOutputEnvelope.model_validate(norm)
+            p_share = (res.prompt_tokens - per_p * (n_panel - 1)) if idx == 0 else per_p
+            c_share = (res.completion_tokens - per_c * (n_panel - 1)) if idx == 0 else per_c
+            matched_rows[agent.agent_key] = (env, res.model_id, res.latency_ms, p_share, c_share, per_cost, val_status)
+
+        if missing_agents:
+            logger.warning(
+                "fast_domain_panel_missing_agents_recovering",
+                model_id=res.model_id,
+                missing=[a.agent_key for a in missing_agents],
+            )
+            recovered = await asyncio.gather(
+                *(
+                    self._invoke_agent_resolved(
+                        agent,
+                        self._slice_snapshot_for_agent(agent.agent_key, snapshot),
+                        provider_name=fb_provider if (fb_model and len(missing_agents) >= 3) else provider_name,
+                        model_id=fb_model if (fb_model and len(missing_agents) >= 3) else model_id,
+                        temp=fb_temp if (fb_model and len(missing_agents) >= 3) else temp,
+                        max_tok=fb_max_tok if (fb_model and len(missing_agents) >= 3) else max_tok,
+                        timeout_seconds=fb_timeout if (fb_model and len(missing_agents) >= 3) else timeout_seconds,
+                        fb_provider=fb_provider,
+                        fb_model=fb_model,
+                        fb_temp=fb_temp,
+                        fb_max_tok=fb_max_tok,
+                        fb_timeout=fb_timeout,
+                        enable_thinking=False,
+                    )
+                    for agent in missing_agents
+                )
+            )
+            for agent, tup in zip(missing_agents, recovered, strict=True):
+                matched_rows[agent.agent_key] = tup
+
+        return [(agent, matched_rows[agent.agent_key]) for agent in panel_agents]
+
     async def _invoke_agent_resolved(
         self,
         agent: AgentDefinition,
         context_payload: dict[str, Any],
         *,
+        provider_name: str = "nvidia_nim",
         model_id: str,
         temp: float,
         max_tok: int,
         timeout_seconds: int = 35,
+        fb_provider: str = "nvidia_nim",
         fb_model: str,
         fb_temp: float = 0.1,
         fb_max_tok: int = 2000,
         fb_timeout: int = 35,
+        enable_thinking: bool = False,
     ) -> tuple[AgentOutputEnvelope, str, int, int, int, Decimal, str]:
-        """Execute a single agent NIM inference using pre-resolved profile settings (DB-free for gather safety)."""
+        """Execute single agent LLM inference with pre-resolved provider & profile settings (gather-safe)."""
 
         async def _call_nim(
             profile: ModelProfile,
+            prov: str,
             m_id: str,
             c_temp: float,
             c_max_tok: int,
             c_timeout: int,
+            c_thinking: bool = False,
         ) -> NIMCompletionResult:
             return await self.nim_client.chat_completion(
                 profile=profile,
                 model_id=m_id,
+                provider=prov,
                 system_prompt=f"{agent.system_prompt}\n\n{_AGENT_SCHEMA_INSTRUCTIONS}",
                 user_payload={"agent_key": agent.agent_key, "snapshot": context_payload},
                 temperature=c_temp,
                 max_tokens=c_max_tok,
                 timeout_seconds=c_timeout,
+                enable_thinking=c_thinking,
             )
 
         if self.nim_client.is_configured() and model_id:
             try:
-                res = await _call_nim(agent.model_profile, model_id, temp, max_tok, timeout_seconds)
+                res = await _call_nim(
+                    agent.model_profile,
+                    provider_name,
+                    model_id,
+                    temp,
+                    max_tok,
+                    timeout_seconds,
+                    c_thinking=enable_thinking,
+                )
                 env = AgentOutputEnvelope.model_validate(_normalize_agent_payload(res.parsed_json, agent.agent_key))
                 return (
                     env,
@@ -899,10 +1218,16 @@ class MultiAgentOrchestrator:
                     "VALID",
                 )
             except (NIMUnavailableError, ValueError) as primary_exc:
-                if fb_model and fb_model != model_id:
+                if fb_model and (fb_model != model_id or fb_provider != provider_name):
                     try:
                         res = await _call_nim(
-                            ModelProfile.FALLBACK, fb_model, fb_temp, fb_max_tok, fb_timeout
+                            ModelProfile.FALLBACK,
+                            fb_provider,
+                            fb_model,
+                            fb_temp,
+                            fb_max_tok,
+                            fb_timeout,
+                            c_thinking=False,
                         )
                         env = AgentOutputEnvelope.model_validate(
                             _normalize_agent_payload(res.parsed_json, agent.agent_key)
@@ -1174,9 +1499,16 @@ class MultiAgentOrchestrator:
         underlying: str,
         timeframe: str = "5m",
         force: bool = False,
+        deep_mode: bool = False,
+        skip_when_no_candidate: bool = False,
         capital_inr: Decimal | None = None,
         risk_pct: Decimal | None = None,
         precomputed_strategy_out: dict[str, Any] | None = None,
+        preloaded_context: dict[str, Any] | None = None,
+        preloaded_pulse: dict[str, Any] | None = None,
+        preloaded_intel: dict[str, Any] | None = None,
+        preloaded_scoreboard: dict[str, Any] | None = None,
+        versions_by_code: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         await self.ensure_agent_metadata(db)
         snapshot = await self.build_quant_snapshot(
@@ -1186,8 +1518,28 @@ class MultiAgentOrchestrator:
             capital_inr=capital_inr,
             risk_pct=risk_pct,
             precomputed_strategy_out=precomputed_strategy_out,
+            preloaded_context=preloaded_context,
+            preloaded_pulse=preloaded_pulse,
+            preloaded_intel=preloaded_intel,
+            preloaded_scoreboard=preloaded_scoreboard,
+            versions_by_code=versions_by_code,
         )
         triggered, trigger_reason = should_trigger_ai_analysis(snapshot)
+
+        raw_scored = snapshot.get("scored_strategy_candidates") or []
+        has_feasible_candidate = any(
+            c.get("status") == "CANDIDATE" and bool(c.get("capital_feasible", True))
+            for c in raw_scored
+        )
+        if (
+            skip_when_no_candidate
+            and self.settings.ai_two_tier_fast_mode
+            and not force
+            and not deep_mode
+            and not has_feasible_candidate
+        ):
+            triggered = False
+            trigger_reason = "SKIPPED_NO_CANDIDATE_WAIT"
 
         hashable_vol = {
             k: v
@@ -1224,6 +1576,22 @@ class MultiAgentOrchestrator:
                 "snapshot": snapshot,
             }
 
+        # Hydrate Case-Based RAG Trade Memory before LLM reasoning
+        try:
+            snapshot["trade_memory"] = await retrieve_similar_trade_analogs(
+                db,
+                snapshot=snapshot,
+                nim_client=self.nim_client if self.nim_client.is_configured() else None,
+                use_embeddings=bool(self.nim_client.is_configured() and self.settings.nim_embedding_model),
+            )
+        except Exception:
+            snapshot["trade_memory"] = {
+                "analog_count": 0,
+                "analog_win_rate_pct": None,
+                "analog_avg_pnl_inr": None,
+                "analogs": [],
+            }
+
         # Batch-resolve all DB model configs & enabled agent toggles before concurrent HTTP inference,
         # and commit AIModelRun before network calls so SQLite never holds a write lock during NIM latency.
         enabled_map = {
@@ -1238,9 +1606,8 @@ class MultiAgentOrchestrator:
             and (a.agent_key in CORE_LOCKED_AGENT_KEYS or enabled_map.get(a.agent_key, True))
         ]
         validator_agent = AGENT_BY_KEY["independent_validation"]
-        profiles_map = await resolve_all_model_profiles(db, self.settings)
-        fb_model, fb_temp, fb_max_tok, fb_timeout = profiles_map[ModelProfile.FALLBACK]
-        resolved_profiles = [profiles_map[agent.model_profile] for agent in primary_agents]
+        profiles_map = await resolve_all_model_profiles_with_provider(db, self.settings)
+        fb_provider, fb_model, fb_temp, fb_max_tok, fb_timeout = profiles_map[ModelProfile.FALLBACK]
         val_model_cfg = profiles_map[validator_agent.model_profile]
 
         run = AIModelRun(
@@ -1257,27 +1624,61 @@ class MultiAgentOrchestrator:
         agent_outputs: dict[str, AgentOutputEnvelope] = {}
         status_by_agent: dict[str, str] = {}
         pending_db_records: list[Any] = []
-        primary_results = await asyncio.gather(
-            *(
-                self._invoke_agent_resolved(
-                    agent,
-                    self._slice_snapshot_for_agent(agent.agent_key, snapshot),
-                    model_id=m_id,
-                    temp=temp,
-                    max_tok=max_tok,
-                    timeout_seconds=t_sec,
-                    fb_model=fb_model,
-                    fb_temp=fb_temp,
-                    fb_max_tok=fb_max_tok,
-                    fb_timeout=fb_timeout,
-                )
-                for agent, (m_id, temp, max_tok, t_sec) in zip(primary_agents, resolved_profiles, strict=True)
-            )
-        )
 
-        for agent, (env, m_id, latency_ms, p_tok, c_tok, cost, val_status) in zip(
-            primary_agents, primary_results, strict=True
-        ):
+        use_panel = bool(self.settings.ai_two_tier_fast_mode)
+        panel_set = set(self._FAST_DOMAIN_PANEL_KEYS)
+        panel_agents = [a for a in primary_agents if a.agent_key in panel_set] if use_panel else []
+        direct_agents = [a for a in primary_agents if a.agent_key not in panel_set] if use_panel else primary_agents
+
+        direct_tasks = [
+            self._invoke_agent_resolved(
+                agent,
+                self._slice_snapshot_for_agent(agent.agent_key, snapshot),
+                provider_name=prov,
+                model_id=m_id,
+                temp=temp,
+                max_tok=max_tok,
+                timeout_seconds=t_sec,
+                fb_provider=fb_provider,
+                fb_model=fb_model,
+                fb_temp=fb_temp,
+                fb_max_tok=fb_max_tok,
+                fb_timeout=fb_timeout,
+                enable_thinking=False,
+            )
+            for agent in direct_agents
+            for (prov, m_id, temp, max_tok, t_sec) in (profiles_map[agent.model_profile],)
+        ]
+
+        if panel_agents:
+            fast_prov, fast_m_id, fast_temp, fast_tok, fast_to = profiles_map[ModelProfile.FAST_ANALYTICAL]
+            panel_coro = self._invoke_fast_domain_panel(
+                panel_agents,
+                snapshot,
+                provider_name=fast_prov,
+                model_id=fast_m_id,
+                temp=fast_temp,
+                max_tok=fast_tok,
+                timeout_seconds=fast_to,
+                fb_provider=fb_provider,
+                fb_model=fb_model,
+                fb_temp=fb_temp,
+                fb_max_tok=fb_max_tok,
+                fb_timeout=fb_timeout,
+            )
+            panel_pairs, direct_res = await asyncio.gather(
+                panel_coro,
+                asyncio.gather(*direct_tasks),
+            )
+            direct_pairs = list(zip(direct_agents, direct_res, strict=True))
+            combined_stage1 = [*panel_pairs, *direct_pairs]
+            order_idx = {a.agent_key: idx for idx, a in enumerate(primary_agents)}
+            combined_stage1.sort(key=lambda pair: order_idx.get(pair[0].agent_key, 999))
+        else:
+            direct_res = await asyncio.gather(*direct_tasks)
+            combined_stage1 = list(zip(direct_agents, direct_res, strict=True))
+
+        for agent, (env, m_id, latency_ms, p_tok, c_tok, cost, val_status) in combined_stage1:
             agent_outputs[agent.agent_key] = env
             status_by_agent[agent.agent_key] = val_status
             err_msg = next((w for w in env.warnings if "DEGRADED" in w or "UNCONFIGURED" in w), None)
@@ -1313,18 +1714,21 @@ class MultiAgentOrchestrator:
             snapshot,
             primary_agent_summaries={k: v.model_dump(mode="json") for k, v in agent_outputs.items()},
         )
-        val_m_id, val_temp, val_max_tok, val_timeout = val_model_cfg
+        val_prov, val_m_id, val_temp, val_max_tok, val_timeout = val_model_cfg
         val_env, v_model, v_lat, vp_tok, vc_tok, v_cost, v_status = await self._invoke_agent_resolved(
             validator_agent,
             val_context,
+            provider_name=val_prov,
             model_id=val_m_id,
             temp=val_temp,
             max_tok=val_max_tok,
             timeout_seconds=val_timeout,
+            fb_provider=fb_provider,
             fb_model=fb_model,
             fb_temp=fb_temp,
             fb_max_tok=fb_max_tok,
             fb_timeout=fb_timeout,
+            enable_thinking=bool(self.settings.ai_enable_thinking_on_judge),
         )
         agent_outputs[validator_agent.agent_key] = val_env
         status_by_agent[validator_agent.agent_key] = v_status
@@ -1471,9 +1875,14 @@ class MultiAgentOrchestrator:
         if not candidates and verdict == ValidationVerdict.APPROVE_FOR_RISK_CHECK:
             hard_blockers.append("NO_NON_VETOED_CANDIDATES")
         if candidates and not consensus_strong:
-            hard_blockers.append(
-                f"LOW_CONSENSUS_AGREEMENT ({agreement_pct:.1f}% < {min_agree_req:.1f}%)"
-            )
+            if agreement_pct < min_agree_req:
+                hard_blockers.append(
+                    f"LOW_CONSENSUS_AGREEMENT ({agreement_pct:.1f}% < {min_agree_req:.1f}%)"
+                )
+            else:
+                hard_blockers.append(
+                    f"LOW_DIRECTIONAL_CONVICTION (weighted_score {weighted_score_val:+.1f}, requires |score| >= 22.0)"
+                )
 
         if data_quality != AIDataQuality.VALID or event_blocked:
             decision = AIDecision.WAIT
@@ -1488,7 +1897,9 @@ class MultiAgentOrchestrator:
             decision = AIDecision.WAIT
         elif not consensus_strong:
             decision = AIDecision.WAIT
-            risk_flags.append("LOW_CONSENSUS_AGREEMENT")
+            risk_flags.append(
+                "LOW_CONSENSUS_AGREEMENT" if agreement_pct < min_agree_req else "LOW_DIRECTIONAL_CONVICTION"
+            )
         else:
             decision = AIDecision.CANDIDATE
 
@@ -1559,6 +1970,18 @@ class MultiAgentOrchestrator:
             ),
         )
 
+        scored_preview = list(snapshot.get("scored_strategy_candidates") or [])
+        scored_preview.sort(
+            key=lambda c: (
+                1 if c.get("strategy_code") not in agent_vetoed else 0,
+                1 if c.get("capital_feasible") else 0,
+                1 if c.get("status") == "CANDIDATE" else 0,
+                float(c.get("quality_score") or 0),
+            ),
+            reverse=True,
+        )
+        top_ml_pred = scored_preview[0].get("ml_prediction") if scored_preview else None
+
         db_analysis = AIAnalysis(
             id=analysis.analysis_id,
             run_id=run_id,
@@ -1572,6 +1995,8 @@ class MultiAgentOrchestrator:
             structured_payload={
                 **analysis.model_dump(mode="json"),
                 "gate_diagnostics": gate_diagnostics,
+                "trade_memory": snapshot.get("trade_memory") or {},
+                **({"ml_prediction": top_ml_pred} if top_ml_pred is not None else {}),
             },
             input_data_ts=datetime.fromisoformat(snapshot["snapshot_ts_utc"]),
         )
@@ -1663,6 +2088,8 @@ class MultiAgentOrchestrator:
             "data_freshness": data_quality.value,
             "data_timestamp_utc": snapshot["snapshot_ts_utc"],
             "proposal_ttl_seconds": candidates[0].ttl_seconds if candidates else 120,
+            "ml_win_prob_pct": (top_scored.get("ml_prediction") or {}).get("win_prob_pct") if top_scored else None,
+            "ml_quality_delta": (top_scored.get("ml_prediction") or {}).get("quality_delta") if top_scored else None,
         }
 
         result_payload = {
@@ -1672,6 +2099,9 @@ class MultiAgentOrchestrator:
             "consensus": consensus_summary,
             "gate_diagnostics": gate_diagnostics,
             "opportunity": opportunity_meta,
+            "trade_memory": snapshot.get("trade_memory")
+            or {"analog_count": 0, "analog_win_rate_pct": None, "analog_avg_pnl_inr": None, "analogs": []},
+            "ml_prediction": (top_scored.get("ml_prediction") if top_scored else None),
             "analysis": analysis.model_dump(mode="json"),
             "agent_outputs": {k: v.model_dump(mode="json") for k, v in agent_outputs.items()},
             "nim_configured": self.nim_client.is_configured(),
@@ -1907,17 +2337,21 @@ class MultiAgentOrchestrator:
             )
             profile_defaults = {
                 ModelProfile.PRIMARY_REASONING: ("0.10", 2800, 45),
-                ModelProfile.INDEPENDENT_REVIEWER: ("0.10", 2600, 40),
-                ModelProfile.FAST_ANALYTICAL: ("0.10", 2400, 30),
-                ModelProfile.FALLBACK: ("0.10", 2400, 30),
+                ModelProfile.INDEPENDENT_REVIEWER: ("0.10", 2600, 90),
+                ModelProfile.FAST_ANALYTICAL: ("0.10", 2400, 45),
+                ModelProfile.FALLBACK: ("0.10", 2400, 35),
             }
             for prof in profile_order:
                 existing_cfg = configs.get(prof.value)
                 needs_seed = existing_cfg is None or not existing_cfg.is_active
+                existing_model_id = str(getattr(existing_cfg, "model_id", "") or "")
                 needs_repoint = (
                     existing_cfg is not None
                     and existing_cfg.is_active
-                    and existing_cfg.model_id not in available_set
+                    and (
+                        existing_model_id not in available_set
+                        or existing_model_id in DEPRECATED_OR_UNRELIABLE_NIM_MODELS
+                    )
                 )
                 picked = NvidiaNIMClient.pick_model_for_profile(
                     available_ids, prof, exclude=chosen_distinct

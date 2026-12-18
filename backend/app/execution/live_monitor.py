@@ -80,25 +80,47 @@ class LivePositionMonitor:
                 and ((is_buy and ltp >= pos.target_price) or ((not is_buy) and ltp <= pos.target_price))
             )
 
-            # Update HFP, +1R auto-breakeven, and trailing SL (only after +1R BE) when not already breached
+            # Progressive 4-stage profit lock: +0.55R half-risk, +0.90R BE+charges, >=60%/85% target ratchets
             if not sl_hit and not tgt_hit:
                 init_sl = (
                     pos.initial_stop_loss_price
                     if pos.initial_stop_loss_price is not None
                     else pos.stop_loss_price
                 )
+                charge_pad = max(Decimal("0.05"), _round_to_tick(pos.average_entry_price * Decimal("0.0025")))
                 if is_buy:
                     if pos.highest_favorable_price is None or ltp > pos.highest_favorable_price:
                         pos.highest_favorable_price = ltp
                     init_risk = pos.average_entry_price - init_sl
-                    if (
-                        not pos.breakeven_triggered
-                        and init_risk > Decimal("0")
-                        and ltp >= pos.average_entry_price + init_risk
-                    ):
-                        if pos.average_entry_price > pos.stop_loss_price:
-                            pos.stop_loss_price = pos.average_entry_price
-                            pos.breakeven_triggered = True
+                    if init_risk > Decimal("0"):
+                        if ltp >= pos.average_entry_price + (init_risk * Decimal("0.55")):
+                            half_sl = max(
+                                Decimal("0.05"),
+                                _round_to_tick(pos.average_entry_price - (init_risk * Decimal("0.45"))),
+                            )
+                            if pos.stop_loss_price is None or half_sl > pos.stop_loss_price:
+                                pos.stop_loss_price = half_sl
+                        if (
+                            not pos.breakeven_triggered
+                            and ltp >= pos.average_entry_price + (init_risk * Decimal("0.90"))
+                        ):
+                            be_px = _round_to_tick(pos.average_entry_price + charge_pad)
+                            if pos.stop_loss_price is None or be_px > pos.stop_loss_price:
+                                pos.stop_loss_price = be_px
+                                pos.breakeven_triggered = True
+                    if pos.target_price is not None:
+                        tgt_dist = abs(pos.target_price - pos.average_entry_price)
+                        if tgt_dist > Decimal("0"):
+                            if ltp >= pos.average_entry_price + (tgt_dist * Decimal("0.85")):
+                                lock_px = _round_to_tick(pos.average_entry_price + (tgt_dist * Decimal("0.65")))
+                                if lock_px > pos.stop_loss_price:
+                                    pos.stop_loss_price = lock_px
+                                    pos.breakeven_triggered = True
+                            elif ltp >= pos.average_entry_price + (tgt_dist * Decimal("0.60")):
+                                lock_px = _round_to_tick(pos.average_entry_price + (tgt_dist * Decimal("0.35")))
+                                if lock_px > pos.stop_loss_price:
+                                    pos.stop_loss_price = lock_px
+                                    pos.breakeven_triggered = True
                     if (
                         pos.breakeven_triggered
                         and pos.trailing_sl_pct is not None
@@ -116,14 +138,38 @@ class LivePositionMonitor:
                     if pos.highest_favorable_price is None or ltp < pos.highest_favorable_price:
                         pos.highest_favorable_price = ltp
                     init_risk = init_sl - pos.average_entry_price
-                    if (
-                        not pos.breakeven_triggered
-                        and init_risk > Decimal("0")
-                        and ltp <= pos.average_entry_price - init_risk
-                    ):
-                        if pos.average_entry_price < pos.stop_loss_price:
-                            pos.stop_loss_price = pos.average_entry_price
-                            pos.breakeven_triggered = True
+                    if init_risk > Decimal("0"):
+                        if ltp <= pos.average_entry_price - (init_risk * Decimal("0.55")):
+                            half_sl = _round_to_tick(pos.average_entry_price + (init_risk * Decimal("0.45")))
+                            if pos.stop_loss_price is None or half_sl < pos.stop_loss_price:
+                                pos.stop_loss_price = half_sl
+                        if (
+                            not pos.breakeven_triggered
+                            and ltp <= pos.average_entry_price - (init_risk * Decimal("0.90"))
+                        ):
+                            be_px = max(Decimal("0.05"), _round_to_tick(pos.average_entry_price - charge_pad))
+                            if pos.stop_loss_price is None or be_px < pos.stop_loss_price:
+                                pos.stop_loss_price = be_px
+                                pos.breakeven_triggered = True
+                    if pos.target_price is not None:
+                        tgt_dist = abs(pos.target_price - pos.average_entry_price)
+                        if tgt_dist > Decimal("0"):
+                            if ltp <= pos.average_entry_price - (tgt_dist * Decimal("0.85")):
+                                lock_px = max(
+                                    Decimal("0.05"),
+                                    _round_to_tick(pos.average_entry_price - (tgt_dist * Decimal("0.65"))),
+                                )
+                                if lock_px < pos.stop_loss_price:
+                                    pos.stop_loss_price = lock_px
+                                    pos.breakeven_triggered = True
+                            elif ltp <= pos.average_entry_price - (tgt_dist * Decimal("0.60")):
+                                lock_px = max(
+                                    Decimal("0.05"),
+                                    _round_to_tick(pos.average_entry_price - (tgt_dist * Decimal("0.35"))),
+                                )
+                                if lock_px < pos.stop_loss_price:
+                                    pos.stop_loss_price = lock_px
+                                    pos.breakeven_triggered = True
                     if (
                         pos.breakeven_triggered
                         and pos.trailing_sl_pct is not None

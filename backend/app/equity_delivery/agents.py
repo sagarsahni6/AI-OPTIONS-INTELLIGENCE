@@ -10,8 +10,9 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.agents.definitions import ModelProfile
-from app.ai.models.router import resolve_all_model_profiles
+from app.ai.models.router import resolve_all_model_profiles_with_provider
 from app.ai.nim.client import NvidiaNIMClient
+from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.core.time_utils import utc_now
 from app.equity_delivery.ensemble import DeliveryHorizon, DeliverySignalScore, FactorInputs
@@ -292,11 +293,52 @@ def get_delivery_agents_status() -> list[dict[str, Any]]:
     return items
 
 
+def _parse_confidence_pct(raw_val: Any, default: int = 65) -> int:
+    """Parse 0-100 confidence, scaling fractional 0.0-1.0 LLM probabilities cleanly."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return default
+    if isinstance(raw_val, float):
+        scaled = raw_val * 100.0 if (0.0 < raw_val <= 1.0) else raw_val
+        return max(0, min(100, int(round(scaled))))
+    if isinstance(raw_val, int):
+        return max(0, min(100, raw_val))
+    s = str(raw_val).strip().rstrip("%").strip()
+    try:
+        num = float(s)
+        scaled = num * 100.0 if (0.0 < num <= 1.0 and "." in s) else num
+        return max(0, min(100, int(round(scaled))))
+    except ValueError:
+        return default
+
+
 class DeliveryAgentOrchestrator:
     """Coordinates the 7-Agent Equity Delivery Committee (Stage-1 Specialists + Stage-2 Debate Judge)."""
 
     def __init__(self, nim_client: NvidiaNIMClient | None = None) -> None:
         self.nim_client = nim_client or NvidiaNIMClient()
+
+    async def resolve_runtime_profiles(
+        self,
+        db: AsyncSession,
+        *,
+        use_nim_ai: bool = True,
+    ) -> tuple[bool, dict[ModelProfile, tuple[str, str, float, int, int]], list[str]]:
+        """Resolve AI model profiles & fallback NIM catalog once before concurrent committee runs."""
+        settings_obj = get_settings()
+        nim_ready = use_nim_ai and self.nim_client.is_configured()
+        if not nim_ready:
+            return False, {}, []
+        profile_models: dict[ModelProfile, tuple[str, str, float, int, int]] = {}
+        available_ids: list[str] = []
+        try:
+            profile_models = await resolve_all_model_profiles_with_provider(db, settings_obj)
+            if any(not m_id for _prov, m_id, _, _, _ in profile_models.values()):
+                catalog = await self.nim_client.list_models()
+                available_ids = [str(m["id"]) for m in catalog if m.get("id")]
+        except Exception as exc:
+            logger.warning("delivery_agents_profile_resolve_fallback", error=str(exc))
+            return False, {}, []
+        return True, profile_models, available_ids
 
     async def evaluate_candidate(
         self,
@@ -312,6 +354,7 @@ class DeliveryAgentOrchestrator:
         event_risk_active: bool,
         sentiment_bundle: NewsAndSocialBundle | None = None,
         use_nim_ai: bool = True,
+        resolved_runtime: tuple[bool, dict[ModelProfile, tuple[str, str, float, int, int]], list[str]] | None = None,
     ) -> CommitteeEvaluation:
         """Run all 6 specialist agents in parallel, detect contradictions, then run Judge synthesis."""
         payload = self._build_snapshot_payload(
@@ -326,18 +369,13 @@ class DeliveryAgentOrchestrator:
             sentiment_bundle=sentiment_bundle,
         )
 
-        profile_models: dict[ModelProfile, tuple[str, float, int, int]] = {}
-        available_ids: list[str] = []
-        nim_ready = use_nim_ai and self.nim_client.is_configured()
-        if nim_ready:
-            try:
-                profile_models = await resolve_all_model_profiles(db)
-                if any(not m_id for m_id, _, _, _ in profile_models.values()):
-                    catalog = await self.nim_client.list_models()
-                    available_ids = [str(m["id"]) for m in catalog if m.get("id")]
-            except Exception as exc:
-                logger.warning("delivery_agents_profile_resolve_fallback", error=str(exc))
-                nim_ready = False
+        settings_obj = get_settings()
+        if resolved_runtime is not None:
+            nim_ready, profile_models, available_ids = resolved_runtime
+        else:
+            nim_ready, profile_models, available_ids = await self.resolve_runtime_profiles(
+                db, use_nim_ai=use_nim_ai
+            )
 
         stage1_keys = (
             "delivery_trend_momentum",
@@ -347,28 +385,44 @@ class DeliveryAgentOrchestrator:
             "delivery_social_sentiment",
             "delivery_circuit_risk",
         )
-        stage1_reports = list(
-            await asyncio.gather(
-                *(
-                    self._run_specialist(
-                        DELIVERY_AGENT_BY_KEY[k],
-                        payload=payload,
-                        candidate=candidate,
-                        score=score,
-                        inputs=inputs,
-                        risk_plan=risk_plan,
-                        horizon=horizon,
-                        fii_bias=fii_bias,
-                        event_risk_active=event_risk_active,
-                        sentiment_bundle=sentiment_bundle,
-                        nim_ready=nim_ready,
-                        profile_models=profile_models,
-                        available_ids=available_ids,
+        if nim_ready and settings_obj.ai_two_tier_fast_mode:
+            stage1_reports = await self._run_specialist_panel(
+                stage1_keys,
+                payload=payload,
+                candidate=candidate,
+                score=score,
+                inputs=inputs,
+                risk_plan=risk_plan,
+                horizon=horizon,
+                fii_bias=fii_bias,
+                event_risk_active=event_risk_active,
+                sentiment_bundle=sentiment_bundle,
+                profile_models=profile_models,
+                available_ids=available_ids,
+            )
+        else:
+            stage1_reports = list(
+                await asyncio.gather(
+                    *(
+                        self._run_specialist(
+                            DELIVERY_AGENT_BY_KEY[k],
+                            payload=payload,
+                            candidate=candidate,
+                            score=score,
+                            inputs=inputs,
+                            risk_plan=risk_plan,
+                            horizon=horizon,
+                            fii_bias=fii_bias,
+                            event_risk_active=event_risk_active,
+                            sentiment_bundle=sentiment_bundle,
+                            nim_ready=nim_ready,
+                            profile_models=profile_models,
+                            available_ids=available_ids,
+                        )
+                        for k in stage1_keys
                     )
-                    for k in stage1_keys
                 )
             )
-        )
 
         agreement_pct, contradictions = self._analyze_debate_contradictions(
             stage1_reports,
@@ -435,6 +489,82 @@ class DeliveryAgentOrchestrator:
             reports=all_reports,
         )
 
+    async def evaluate_holding_recheck(
+        self,
+        db: AsyncSession,
+        *,
+        candidate: EquityCandidate,
+        score: DeliverySignalScore,
+        inputs: FactorInputs,
+        risk_plan: DeliveryRiskPlan,
+        horizon: DeliveryHorizon,
+        nifty_regime: str,
+        fii_bias: str,
+        event_risk_active: bool,
+        sentiment_bundle: NewsAndSocialBundle | None,
+        avg_price: float,
+        current_price: float,
+        trailing_sl: float,
+        target_1: float,
+        t1_hit: bool,
+        hold_days: int,
+        use_nim_ai: bool = True,
+    ) -> dict[str, Any]:
+        """Re-evaluate an open CNC position with fresh technicals, MTF, and News/Social feeds."""
+        committee = await self.evaluate_candidate(
+            db,
+            candidate=candidate,
+            score=score,
+            inputs=inputs,
+            risk_plan=risk_plan,
+            horizon=horizon,
+            nifty_regime=nifty_regime,
+            fii_bias=fii_bias,
+            event_risk_active=event_risk_active,
+            sentiment_bundle=sentiment_bundle,
+            use_nim_ai=use_nim_ai,
+        )
+        pnl_pct = ((current_price - avg_price) / avg_price * 100.0) if avg_price > 0 else 0.0
+        hard_neg = bool(sentiment_bundle and sentiment_bundle.hard_negative_catalyst)
+        pump_trap = bool(sentiment_bundle and sentiment_bundle.pump_trap_risk)
+        suggested_sl = round(trailing_sl, 2)
+
+        if hard_neg or (committee.verdict == "AVOID" and pnl_pct < 2.0):
+            action = "EXIT_NOW"
+            headline = "Hard negative news catalyst or structural breakdown — exit CNC position."
+        elif not t1_hit and current_price >= target_1 * 0.985 and pnl_pct >= 5.0:
+            action = "BOOK_PARTIAL"
+            headline = f"Near/above T1 (+{pnl_pct:.1f}%): book 50% profit and raise SL to breakeven."
+            suggested_sl = round(max(trailing_sl, avg_price), 2)
+        elif pump_trap or (pnl_pct >= 3.0 and (committee.agreement_pct < 65.0 or committee.contradictions)):
+            action = "TRAIL_SL_TIGHTER"
+            lock_floor = avg_price * (1.015 if pnl_pct >= 4.0 else 1.0)
+            atr_tight = current_price - max(risk_plan.atr_14 * 1.1, current_price * 0.01)
+            suggested_sl = round(max(trailing_sl, lock_floor, atr_tight), 2)
+            headline = f"Protect +{pnl_pct:.1f}% gain amid caution/hype: tighten SL to ₹{suggested_sl:.2f}."
+        else:
+            action = "HOLD"
+            headline = (
+                f"Trend & sentiment constructive ({committee.agreement_pct:.0f}% agreement): "
+                f"keep holding with Trailing SL ₹{trailing_sl:.2f}."
+            )
+
+        return {
+            "symbol": candidate.symbol,
+            "recommendation": action,
+            "headline": headline,
+            "pnl_pct": round(pnl_pct, 2),
+            "hold_days": hold_days,
+            "current_trailing_sl": round(trailing_sl, 2),
+            "suggested_trailing_sl": suggested_sl,
+            "ai_verdict": committee.verdict,
+            "agreement_pct": committee.agreement_pct,
+            "contradictions": committee.contradictions,
+            "catalyst_summary": committee.catalyst_summary,
+            "agent_committee": [r.to_dict() for r in committee.reports],
+            "live_news": list(sentiment_bundle.headlines[:4]) if sentiment_bundle else [],
+        }
+
     @staticmethod
     def _analyze_debate_contradictions(
         specialist_reports: list[DeliveryAgentReport],
@@ -481,13 +611,123 @@ class DeliveryAgentOrchestrator:
     def _resolve_model(
         self,
         profile: ModelProfile,
-        profile_models: dict[ModelProfile, tuple[str, float, int, int]],
+        profile_models: dict[ModelProfile, tuple[str, str, float, int, int]],
         available_ids: list[str],
-    ) -> tuple[str, float, int, float]:
-        m_id, temp, max_tok, timeout_s = profile_models.get(profile, ("", 0.1, 1400, 15))
+    ) -> tuple[str, str, float, int, float]:
+        prov, m_id, temp, max_tok, timeout_s = profile_models.get(profile, ("nvidia_nim", "", 0.1, 1400, 15))
         if not m_id and available_ids:
             m_id = self.nim_client.pick_model_for_profile(available_ids, profile) or ""
-        return m_id, temp, min(max_tok, 1400), min(float(timeout_s), 15.0)
+        return prov, m_id, temp, min(max_tok, 1800), min(float(timeout_s), 20.0)
+
+    async def _run_specialist_panel(
+        self,
+        stage1_keys: tuple[str, ...],
+        *,
+        payload: dict[str, Any],
+        candidate: EquityCandidate,
+        score: DeliverySignalScore,
+        inputs: FactorInputs,
+        risk_plan: DeliveryRiskPlan,
+        horizon: DeliveryHorizon,
+        fii_bias: str,
+        event_risk_active: bool,
+        sentiment_bundle: NewsAndSocialBundle | None,
+        profile_models: dict[ModelProfile, tuple[str, str, float, int, int]],
+        available_ids: list[str],
+    ) -> list[DeliveryAgentReport]:
+        """Run all 6 equity specialist agents via one consolidated low-latency LLM panel call."""
+        t0 = time.perf_counter()
+        prov, m_id, temp, max_tok, timeout_s = self._resolve_model(
+            ModelProfile.FAST_ANALYTICAL, profile_models, available_ids
+        )
+        parsed: dict[str, Any] = {}
+        res_model = m_id
+        res_lat = 0
+        used_nim = False
+        if m_id:
+            try:
+                sys_prompt = (
+                    "You are an institutional NSE Cash/CNC Equity Delivery 6-Specialist Research Panel. "
+                    f"Evaluate ONLY these specialist keys: {', '.join(stage1_keys)}. "
+                    'Respond ONLY with JSON: {"agents": {"<agent_key>": {"bias": "BULLISH|NEUTRAL|BEARISH", '
+                    '"confidence": 0-100, "summary": "...", "observations": ["..."], "warnings": ["..."]}}}.'
+                )
+                res = await self.nim_client.chat_completion(
+                    profile=ModelProfile.FAST_ANALYTICAL,
+                    model_id=m_id,
+                    provider=prov,
+                    system_prompt=sys_prompt,
+                    user_payload={"panel_keys": list(stage1_keys), **payload},
+                    temperature=temp,
+                    max_tokens=max(max_tok, 1600),
+                    timeout_seconds=timeout_s,
+                    enable_thinking=False,
+                )
+                parsed = res.parsed_json if isinstance(res.parsed_json, dict) else {}
+                res_model = res.model_id
+                res_lat = res.latency_ms
+                used_nim = True
+            except Exception as exc:
+                logger.warning("delivery_specialist_panel_fallback", error=str(exc))
+
+        agents_map = parsed.get("agents") if isinstance(parsed.get("agents"), dict) else None
+        reports: list[DeliveryAgentReport] = []
+        for k in stage1_keys:
+            agent = DELIVERY_AGENT_BY_KEY[k]
+            item = agents_map.get(k) if agents_map else None
+            has_single_dict = used_nim and isinstance(parsed, dict) and ("bias" in parsed or "summary" in parsed)
+            if isinstance(item, dict) or has_single_dict:
+                raw = item if isinstance(item, dict) else parsed
+                bias = str(raw.get("bias") or "NEUTRAL").upper()
+                if bias not in {"BULLISH", "NEUTRAL", "BEARISH"}:
+                    bias = "NEUTRAL"
+                conf = _parse_confidence_pct(raw.get("confidence"), default=65)
+                obs = [str(x)[:180] for x in (raw.get("observations") or [])[:4] if str(x).strip()]
+                warns = [str(x)[:180] for x in (raw.get("warnings") or [])[:4] if str(x).strip()]
+                reports.append(
+                    DeliveryAgentReport(
+                        agent_key=agent.agent_key,
+                        name=agent.name,
+                        specialty=agent.specialty,
+                        bias=bias,
+                        confidence=conf,
+                        summary=str(raw.get("summary") or "")[:360] or f"{agent.name} evaluated {candidate.symbol}.",
+                        observations=obs,
+                        warnings=warns,
+                        model_id=res_model,
+                        latency_ms=res_lat,
+                        used_nim=True,
+                    )
+                )
+            else:
+                det = self._deterministic_specialist(
+                    agent,
+                    candidate=candidate,
+                    score=score,
+                    inputs=inputs,
+                    risk_plan=risk_plan,
+                    horizon=horizon,
+                    fii_bias=fii_bias,
+                    event_risk_active=event_risk_active,
+                    sentiment_bundle=sentiment_bundle,
+                )
+                elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                reports.append(
+                    DeliveryAgentReport(
+                        agent_key=det.agent_key,
+                        name=det.name,
+                        specialty=det.specialty,
+                        bias=det.bias,
+                        confidence=det.confidence,
+                        summary=det.summary,
+                        observations=det.observations,
+                        warnings=det.warnings,
+                        model_id="deterministic-quant-v2",
+                        latency_ms=elapsed_ms,
+                        used_nim=False,
+                    )
+                )
+        return reports
 
     async def _run_specialist(
         self,
@@ -503,12 +743,12 @@ class DeliveryAgentOrchestrator:
         event_risk_active: bool,
         sentiment_bundle: NewsAndSocialBundle | None,
         nim_ready: bool,
-        profile_models: dict[ModelProfile, tuple[str, float, int, int]],
+        profile_models: dict[ModelProfile, tuple[str, str, float, int, int]],
         available_ids: list[str],
     ) -> DeliveryAgentReport:
         t0 = time.perf_counter()
         if nim_ready:
-            m_id, temp, max_tok, timeout_s = self._resolve_model(
+            prov, m_id, temp, max_tok, timeout_s = self._resolve_model(
                 agent.model_profile, profile_models, available_ids
             )
             if m_id:
@@ -516,17 +756,19 @@ class DeliveryAgentOrchestrator:
                     res = await self.nim_client.chat_completion(
                         profile=agent.model_profile,
                         model_id=m_id,
+                        provider=prov,
                         system_prompt=agent.system_prompt,
                         user_payload=payload,
                         temperature=temp,
                         max_tokens=max_tok,
                         timeout_seconds=timeout_s,
+                        enable_thinking=False,
                     )
                     parsed = res.parsed_json
                     bias = str(parsed.get("bias") or "NEUTRAL").upper()
                     if bias not in {"BULLISH", "NEUTRAL", "BEARISH"}:
                         bias = "NEUTRAL"
-                    conf = max(0, min(100, int(parsed.get("confidence") or 65)))
+                    conf = _parse_confidence_pct(parsed.get("confidence"), default=65)
                     obs = [str(x)[:180] for x in (parsed.get("observations") or [])[:4] if str(x).strip()]
                     warns = [str(x)[:180] for x in (parsed.get("warnings") or [])[:4] if str(x).strip()]
                     return DeliveryAgentReport(
@@ -585,7 +827,7 @@ class DeliveryAgentOrchestrator:
         horizon: DeliveryHorizon,
         sentiment_bundle: NewsAndSocialBundle | None,
         nim_ready: bool,
-        profile_models: dict[ModelProfile, tuple[str, float, int, int]],
+        profile_models: dict[ModelProfile, tuple[str, str, float, int, int]],
         available_ids: list[str],
     ) -> DeliveryAgentReport:
         t0 = time.perf_counter()
@@ -593,7 +835,7 @@ class DeliveryAgentOrchestrator:
         pump_trap = bool(sentiment_bundle and sentiment_bundle.pump_trap_risk)
 
         if nim_ready:
-            m_id, temp, max_tok, timeout_s = self._resolve_model(
+            prov, m_id, temp, max_tok, timeout_s = self._resolve_model(
                 agent.model_profile, profile_models, available_ids
             )
             if m_id:
@@ -607,11 +849,13 @@ class DeliveryAgentOrchestrator:
                     res = await self.nim_client.chat_completion(
                         profile=agent.model_profile,
                         model_id=m_id,
+                        provider=prov,
                         system_prompt=agent.system_prompt,
                         user_payload=judge_payload,
                         temperature=temp,
                         max_tokens=max_tok,
                         timeout_seconds=timeout_s,
+                        enable_thinking=bool(get_settings().ai_enable_thinking_on_judge),
                     )
                     parsed = res.parsed_json
                     verdict = str(parsed.get("verdict") or "ACCUMULATE").upper()
@@ -624,7 +868,7 @@ class DeliveryAgentOrchestrator:
                     elif pump_trap and verdict == "STRONG_BUY":
                         verdict = "WATCH"
                         adj = min(adj, -6.0)
-                    conf = max(0, min(100, int(parsed.get("confidence") or 70)))
+                    conf = _parse_confidence_pct(parsed.get("confidence"), default=70)
                     return DeliveryAgentReport(
                         agent_key=agent.agent_key,
                         name=agent.name,
@@ -726,6 +970,11 @@ class DeliveryAgentOrchestrator:
             s = inputs.technical_score
             bias = "BULLISH" if s >= 62 else ("BEARISH" if s < 42 else "NEUTRAL")
             obs = [f"Technical/VCP score {s:.0f}/100 ({horizon.value} profile)."]
+            if inputs.mtf and inputs.mtf.get("alignment_label"):
+                obs.append(
+                    f"MTF {inputs.mtf['alignment_label']}: Weekly bias {inputs.mtf.get('weekly_bias')} "
+                    f"(W-RSI {inputs.mtf.get('weekly_rsi14', '-')})."
+                )
             if inputs.bb_width_pct is not None and inputs.bb_width_pct <= 11.0:
                 obs.append(f"Tight BB squeeze width {inputs.bb_width_pct:.1f}% signals pre-breakout coil.")
             warns = ["Extended intraday/RSI momentum — prefer pullback entry."] if s < 55 else []
@@ -938,6 +1187,9 @@ class DeliveryAgentOrchestrator:
             "bb_width_pct": inputs.bb_width_pct,
             "volume_surge_ratio": inputs.volume_surge_ratio,
             "circuit_penalty": inputs.circuit_penalty,
+            "mtf": inputs.mtf or {},
+            "delivery_pct": inputs.delivery_pct,
+            "delivery_source": inputs.delivery_source,
             "fundamentals": {
                 "roe_pct": candidate.fundamentals.roe_pct,
                 "debt_to_equity": candidate.fundamentals.debt_to_equity,

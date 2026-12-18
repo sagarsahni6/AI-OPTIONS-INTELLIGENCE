@@ -164,9 +164,31 @@ export async function refreshAccessToken(): Promise<string | null> {
   }
 }
 
+export interface ApiRequestOptions extends RequestInit {
+  /** Override per-request timeout in ms (defaults to 20s for reads, 180s for long scans/training). */
+  timeoutMs?: number;
+}
+
+const LONG_OPERATION_PATH_RE =
+  /\/(scan|analyze|recheck|performance-review|auto-trade\/run|ai\/ml\/train|backtests(?:\/compare|\/datasets\/fetch-candles)?)(?:[/?]|$)/i;
+
+function resolveTimeoutMs(path: string, options: ApiRequestOptions): number {
+  if (typeof options.timeoutMs === "number" && options.timeoutMs > 0) {
+    return options.timeoutMs;
+  }
+  const method = (options.method || "GET").toUpperCase();
+  if (method === "POST" && LONG_OPERATION_PATH_RE.test(path)) {
+    return 180_000;
+  }
+  if (method === "GET" && path.startsWith("/equity-delivery/signals") && !path.includes("auto_scan=false")) {
+    return 60_000;
+  }
+  return 20_000;
+}
+
 export async function apiRequest<T>(
   path: string,
-  options: RequestInit = {},
+  options: ApiRequestOptions = {},
   retryOnAuth = true
 ): Promise<T> {
   const token = getStoredAccessToken();
@@ -178,21 +200,53 @@ export async function apiRequest<T>(
     headers.set("Authorization", `Bearer ${token}`);
   }
 
+  const { signal: externalSignal, ...rawFetchOptions } = options;
+  const fetchOptions: RequestInit = { ...rawFetchOptions };
+  delete (fetchOptions as Record<string, unknown>).timeoutMs;
+  const timeoutMs = resolveTimeoutMs(path, options);
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      throw new ApiError("Request aborted", 0, "ABORTED");
+    }
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timeoutId =
+    typeof window !== "undefined"
+      ? window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
   const apiBase = getApiBase();
   let res: Response;
   try {
     res = await fetch(`${apiBase}${path}`, {
-      ...options,
+      ...fetchOptions,
       headers,
       cache: "no-store",
+      signal: controller.signal,
     });
   } catch (err) {
+    if (timedOut) {
+      throw new ApiError(`Request timed out after ${Math.round(timeoutMs / 1000)}s at ${path}`, 0, "TIMEOUT");
+    }
+    if (externalSignal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+      throw new ApiError("Request aborted", 0, "ABORTED");
+    }
     const reason = err instanceof Error && err.message ? err.message : "Network error";
     throw new ApiError(
       `Unable to reach API at ${apiBase}${path} (${reason}). Ensure the backend server is running.`,
       0,
       "NETWORK_ERROR"
     );
+  } finally {
+    if (timeoutId !== null) window.clearTimeout(timeoutId);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
   }
 
   if (res.status === 401 && path !== "/auth/login" && path !== "/auth/refresh") {

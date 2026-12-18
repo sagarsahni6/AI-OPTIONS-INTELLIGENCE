@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from app.equity_delivery.ensemble import DeliveryHorizon
 
@@ -43,8 +44,10 @@ class DeliveryRiskManager:
         entry_price: float,
         atr14: float,
         horizon: DeliveryHorizon,
+        *,
+        nifty_regime_label: str = "NEUTRAL",
     ) -> DeliveryRiskPlan:
-        """Build ATR-sized position plan with hard SL and staged T1/T2 targets."""
+        """Build ATR-sized position plan with hard SL, regime-aware risk scaling, and T1/T2 targets."""
         if entry_price <= 0:
             raise ValueError("entry_price must be positive")
         effective_atr = max(float(atr14), entry_price * 0.008)
@@ -68,6 +71,11 @@ class DeliveryRiskManager:
             t2_rr = 3.0
             risk_pct = self.max_risk_per_trade_pct
             pos_cap_pct = self.max_position_pct
+
+        # Defensive sizing throttle during broad NIFTY bearish regime
+        if str(nifty_regime_label or "").upper() == "BEARISH_TREND":
+            risk_pct *= 0.65
+            pos_cap_pct *= 0.70
 
         raw_risk = effective_atr * sl_mult
         stop_loss = _round_tick(max(0.05, entry_price - raw_risk))
@@ -120,3 +128,82 @@ class DeliveryRiskManager:
             new_sl = max(new_sl, _round_tick(entry_price))  # Lock at least breakeven after T1
 
         return round(new_sl, 2), t1_hit
+
+
+def calculate_cnc_charges(qty: int, price: float, side: str = "BUY") -> dict[str, float]:
+    """Estimate NSE CNC Delivery statutory charges (Angel One zero-brokerage model)."""
+    if qty <= 0 or price <= 0:
+        return {
+            "turnover": 0.0,
+            "brokerage": 0.0,
+            "stt": 0.0,
+            "exchange_txn": 0.0,
+            "sebi_fee": 0.0,
+            "stamp_duty": 0.0,
+            "dp_charge": 0.0,
+            "gst": 0.0,
+            "total_charges": 0.0,
+            "breakeven_pct": 0.0,
+        }
+    turnover = float(qty) * float(price)
+    norm_side = side.strip().upper()
+    brokerage = 0.0
+    stt = round(turnover * 0.001)  # 0.1% STT on CNC Delivery buy & sell (rounded to nearest Rupee)
+    exchange_txn = round(turnover * 0.0000297, 2)  # NSE CM 0.00297%
+    sebi_fee = round(turnover * 0.000001, 2)  # Rs 10/crore
+    stamp_duty = float(round(turnover * 0.00015)) if norm_side == "BUY" else 0.0  # 0.015% on buy
+    dp_charge = 15.93 if norm_side == "SELL" else 0.0  # CDSL DP fee incl GST on CNC sell
+    gst = round((brokerage + exchange_txn + sebi_fee) * 0.18, 2)
+    total = round(brokerage + stt + exchange_txn + sebi_fee + stamp_duty + dp_charge + gst, 2)
+    # Round-trip breakeven estimate (~2x one-way STT/txn + stamp + DP sell)
+    round_trip_est = (stt * 2) + (exchange_txn * 2) + stamp_duty + 15.93 + (gst * 2)
+    breakeven_pct = round((round_trip_est / max(1.0, turnover)) * 100.0, 2)
+    return {
+        "turnover": round(turnover, 2),
+        "brokerage": brokerage,
+        "stt": float(stt),
+        "exchange_txn": exchange_txn,
+        "sebi_fee": sebi_fee,
+        "stamp_duty": stamp_duty,
+        "dp_charge": dp_charge,
+        "gst": gst,
+        "total_charges": total,
+        "breakeven_pct": breakeven_pct,
+    }
+
+
+def check_sector_exposure(
+    *,
+    proposed_value: float,
+    sector: str,
+    open_positions: list[dict[str, Any]],
+    total_capital_inr: float,
+    max_sector_pct: float = 35.0,
+    max_deployed_pct: float = 85.0,
+) -> dict[str, Any]:
+    """Check whether adding `proposed_value` breaches Sector or Capital deployment limits."""
+    cap = max(10_000.0, float(total_capital_inr))
+    norm_sec = (sector or "General").strip().lower()
+    deployed_total = sum(float(p.get("avg_price", 0.0)) * int(p.get("qty", 0)) for p in open_positions)
+    sector_total = sum(
+        float(p.get("avg_price", 0.0)) * int(p.get("qty", 0))
+        for p in open_positions
+        if str(p.get("sector") or "").strip().lower() == norm_sec
+    )
+    new_sector_pct = ((sector_total + proposed_value) / cap) * 100.0
+    new_deployed_pct = ((deployed_total + proposed_value) / cap) * 100.0
+    sector_breached = new_sector_pct > float(max_sector_pct)
+    deploy_breached = new_deployed_pct > float(max_deployed_pct)
+    return {
+        "sector": sector,
+        "proposed_value": round(proposed_value, 2),
+        "current_sector_pct": round((sector_total / cap) * 100.0, 1),
+        "projected_sector_pct": round(new_sector_pct, 1),
+        "max_sector_pct": float(max_sector_pct),
+        "current_deployed_pct": round((deployed_total / cap) * 100.0, 1),
+        "projected_deployed_pct": round(new_deployed_pct, 1),
+        "max_deployed_pct": float(max_deployed_pct),
+        "sector_breached": sector_breached,
+        "deploy_breached": deploy_breached,
+        "allowed": not (sector_breached or deploy_breached),
+    }

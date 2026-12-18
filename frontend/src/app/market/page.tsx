@@ -11,7 +11,7 @@ import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
 import { useTerminal } from "@/components/common/TerminalProvider";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
-import { apiRequest, getStoredAccessToken } from "@/lib/api";
+import { ApiError, apiRequest, getStoredAccessToken } from "@/lib/api";
 import { formatNumber } from "@/lib/format";
 import type { DataProvenance } from "@/types/trading";
 import type {
@@ -187,6 +187,8 @@ useEffect(() => {
 useEffect(() => {
   if (!getStoredAccessToken()) return;
   let cancelled = false;
+  let inFlight = false;
+  const controller = new AbortController();
   setLoading(true);
   setCandles([]);
   setIndicators(null);
@@ -197,15 +199,25 @@ useEffect(() => {
   setLastTickTsUtc(null);
 
   const fetchMarketBundle = (isBackground: boolean) => {
+    if (isBackground && inFlight) return;
+    inFlight = true;
     Promise.all([
-      apiRequest<CandleResponse>(`/market/candles?symbol=${symbol}&timeframe=${timeframe}&limit=100`),
+      apiRequest<CandleResponse>(`/market/candles?symbol=${symbol}&timeframe=${timeframe}&limit=100`, {
+        signal: controller.signal,
+      }),
       apiRequest<IndicatorData>(
-        `/analytics/indicators?symbol=${symbol}&timeframe=${timeframe}&limit=100`
+        `/analytics/indicators?symbol=${symbol}&timeframe=${timeframe}&limit=100`,
+        { signal: controller.signal }
       ),
-      apiRequest<RegimeData>(`/analytics/market-regime?symbol=${symbol}&timeframe=${timeframe}`),
-      apiRequest<MtfConfluenceResponse>(`/analytics/mtf-confluence?symbol=${symbol}`).catch(() => null),
+      apiRequest<RegimeData>(`/analytics/market-regime?symbol=${symbol}&timeframe=${timeframe}`, {
+        signal: controller.signal,
+      }),
+      apiRequest<MtfConfluenceResponse>(`/analytics/mtf-confluence?symbol=${symbol}`, {
+        signal: controller.signal,
+      }).catch(() => null),
       apiRequest<{ ltp?: string; quote_ts_utc?: string; order_flow?: OrderFlowData }>(
-        `/market/quotes?symbol=${symbol}`
+        `/market/quotes?symbol=${symbol}`,
+        { signal: controller.signal }
       ).catch(() => null),
     ])
       .then(([cRes, iRes, rRes, mtfRes, qRes]) => {
@@ -220,11 +232,12 @@ useEffect(() => {
         setError(null);
       })
       .catch((e) => {
-        if (!cancelled && !isBackground) {
+        if (!cancelled && !isBackground && !(e instanceof ApiError && e.code === "ABORTED")) {
           setError(e instanceof Error ? e.message : "Failed to load market analytics");
         }
       })
       .finally(() => {
+        inFlight = false;
         if (!cancelled && !isBackground) setLoading(false);
       });
   };
@@ -233,6 +246,7 @@ useEffect(() => {
   const timer = window.setInterval(() => fetchMarketBundle(true), 20000);
   return () => {
     cancelled = true;
+    controller.abort();
     window.clearInterval(timer);
   };
 }, [symbol, timeframe]);

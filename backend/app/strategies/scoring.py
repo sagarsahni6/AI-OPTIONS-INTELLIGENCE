@@ -61,6 +61,11 @@ class QuantEdgeContext:
     hedge_upgrade_recommended: bool = False
     hedge_upgrade_reason: str | None = None
     is_chop_regime: bool = False
+    ml_win_prob_pct: float | None = None
+    ml_quality_delta: float = 0.0
+    ml_model_active: bool = False
+    ml_top_drivers: list[dict[str, Any]] = field(default_factory=list)
+    ml_min_win_prob_pct: float = 42.0
 
 
 @dataclass(slots=True)
@@ -327,8 +332,14 @@ def _evaluate_macro_pulse_edge(
     if ctx.hedge_upgrade_recommended:
         if len(legs) == 1 and spec.strategy_code in {"LONG_CALL_MOMENTUM", "LONG_PUT_MOMENTUM", "VWAP_CPR_PULLBACK"}:
             pts -= 6.0
-        elif spec.strategy_code in {"BULL_CALL_SPREAD", "BEAR_PUT_SPREAD", "BROKEN_WING_BUTTERFLY"}:
+        elif spec.strategy_code in {"BULL_CALL_SPREAD", "BEAR_PUT_SPREAD"}:
             pts += 4.5
+
+    # Broken Wing Butterfly bleed guard: require real directional trend (ADX >= 22) and non-chop regime
+    if spec.strategy_code == "BROKEN_WING_BUTTERFLY":
+        if is_whip_chop or ctx.is_chop_regime or adx_val < 22.0:
+            pts -= 6.5
+            vetoes.append("BWB_REQUIRES_TREND_AND_NO_CHOP")
 
     return pts, vetoes
 
@@ -452,10 +463,8 @@ def score_strategy_candidate(
     if atm_iv_pct is not None and hv_20_pct is not None:
         iv_diff = float(atm_iv_pct - hv_20_pct)
         if spec.category == "DEFINED_RISK_SELLING":
-            vol_pts = 15.0 if iv_diff >= 0 else 8.0
             vol_pts = 15.0 if iv_diff >= 1.5 else (11.0 if iv_diff >= 0.0 else 5.0)
         else:
-            vol_pts = 15.0 if iv_diff <= 4.0 else 7.0
             adx_for_vol = float(quant_context.adx_14) if (quant_context and quant_context.adx_14 is not None) else 20.0
             if -3.0 <= iv_diff <= 2.0 and adx_for_vol >= 20.0:
                 vol_pts = 15.0
@@ -533,9 +542,6 @@ def score_strategy_candidate(
             ctx=quant_context,
         )
         struct_pts = _evaluate_structure_fit(spec=spec, direction=direction, ctx=quant_context)
-        cal_pts = max(-5.0, min(5.0, float(quant_context.learning_calibration_pts or 0.0)))
-        quant_edge_pts = max(-15.0, min(15.0, gex_pts + oi_pts + vrp_pts + struct_pts + macro_pts + cal_pts))
-        veto_reasons = list(dict.fromkeys([*gex_vetoes, *oi_vetoes, *vrp_vetoes, *macro_vetoes]))
         ev_pts = 0.0
         ev_vetoes: list[str] = []
         if quant_context.expected_value_inr is not None:
@@ -554,11 +560,34 @@ def score_strategy_candidate(
         if quant_context.quarantined:
             ev_vetoes.append(quant_context.quarantine_reason or "STRATEGY_REGIME_QUARANTINED")
 
+        ml_pts = 0.0
+        ml_vetoes: list[str] = []
+        if quant_context.ml_model_active and quant_context.ml_win_prob_pct is not None:
+            ml_pts = max(-8.0, min(8.0, float(quant_context.ml_quality_delta or 0.0)))
+            gamma_bypass = (
+                spec.strategy_code == "EXPIRY_GAMMA_BLAST"
+                and quant_context.gamma_blast_active
+                and quant_context.gamma_blast_accelerators >= 3
+            )
+            if not gamma_bypass and float(quant_context.ml_win_prob_pct) < float(quant_context.ml_min_win_prob_pct):
+                ml_pts -= 6.0
+                ml_vetoes.append("ML_LOW_WIN_PROB")
+
         cal_pts = max(-8.0, min(5.0, float(quant_context.learning_calibration_pts or 0.0)))
-        quant_edge_pts = max(-30.0, min(15.0, gex_pts + oi_pts + vrp_pts + struct_pts + macro_pts + ev_pts + cal_pts))
+        quant_edge_pts = max(
+            -30.0, min(18.0, gex_pts + oi_pts + vrp_pts + struct_pts + macro_pts + ev_pts + cal_pts + ml_pts)
+        )
         veto_reasons = list(
             dict.fromkeys(
-                [*gex_vetoes, *oi_vetoes, *vrp_vetoes, *macro_vetoes, *ev_vetoes, *quant_context.entry_rule_failures]
+                [
+                    *gex_vetoes,
+                    *oi_vetoes,
+                    *vrp_vetoes,
+                    *macro_vetoes,
+                    *ev_vetoes,
+                    *ml_vetoes,
+                    *quant_context.entry_rule_failures,
+                ]
             )
         )
 
@@ -602,6 +631,16 @@ def score_strategy_candidate(
             "learning_calibration_pts": (
                 round(float(quant_context.learning_calibration_pts), 2) if quant_context else 0.0
             ),
+            "ml_win_prob_pct": (
+                round(float(quant_context.ml_win_prob_pct), 2)
+                if (quant_context and quant_context.ml_win_prob_pct is not None)
+                else None
+            ),
+            "ml_quality_delta": (
+                round(float(quant_context.ml_quality_delta), 2) if quant_context else 0.0
+            ),
+            "ml_model_active": bool(quant_context.ml_model_active) if quant_context else False,
+            "ml_top_drivers": quant_context.ml_top_drivers if quant_context else [],
             "veto_reasons": veto_reasons,
             "historical_source": hist_note,
             "min_leg_liquidity_score": round(min_liq, 2),

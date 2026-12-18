@@ -49,6 +49,7 @@ interface PaperPositionRow {
   adjustment_count?: number;
   average_entry_price: string;
   current_price: string;
+  initial_stop_loss_price?: string | null;
   stop_loss_price: string | null;
   target_price: string | null;
   trailing_sl_pct?: string | null;
@@ -261,7 +262,7 @@ export default function PaperTradingPage() {
     autoFormSyncedRef.current = true;
   }, []);
 
-  const refresh = useCallback(async (includeChain = false) => {
+  const refresh = useCallback(async (includeChain = false, signal?: AbortSignal) => {
     if (!getStoredAccessToken()) {
       setAuthRequired(true);
       setReady(false);
@@ -269,6 +270,7 @@ export default function PaperTradingPage() {
       setNotice("Sign in required to simulate trades or view Paper Trading status.");
       return;
     }
+    if (signal?.aborted) return;
     if (refreshInFlightRef.current) {
       if (includeChain) {
         pendingRefreshRef.current = true;
@@ -278,12 +280,13 @@ export default function PaperTradingPage() {
     refreshInFlightRef.current = true;
     try {
       const results = await Promise.allSettled([
-        apiRequest<PaperAccount>("/paper/account"),
-        apiRequest<PaperOrderRow[]>("/paper/orders"),
-        apiRequest<PaperPositionRow[]>("/paper/positions"),
-        apiRequest<AutoTradeStatus>("/paper/auto-trade/status"),
+        apiRequest<PaperAccount>("/paper/account", { signal }),
+        apiRequest<PaperOrderRow[]>("/paper/orders", { signal }),
+        apiRequest<PaperPositionRow[]>("/paper/positions", { signal }),
+        apiRequest<AutoTradeStatus>("/paper/auto-trade/status", { signal }),
       ]);
 
+      if (signal?.aborted) return;
       const rejected = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
       const authFailed =
         !getStoredAccessToken() ||
@@ -311,7 +314,9 @@ export default function PaperTradingPage() {
 
       if (rejected.length === results.length) {
         const firstErr = rejected[0]?.reason;
-        setSyncError(firstErr instanceof Error ? firstErr.message : "Failed to load paper trading state");
+        if (!(firstErr instanceof ApiError && firstErr.code === "ABORTED")) {
+          setSyncError(firstErr instanceof Error ? firstErr.message : "Failed to load paper trading state");
+        }
       } else {
         setSyncError(null);
         setLastSyncedIst(
@@ -323,14 +328,15 @@ export default function PaperTradingPage() {
         setReady(true);
       }
 
-      if (includeChain && !symbolSeededRef.current) {
+      if (includeChain && !symbolSeededRef.current && !signal?.aborted) {
         void apiRequest<{
           strikes: Array<{
             is_atm: boolean;
             CE?: { trading_symbol: string; ltp: string; ask_price: string | null };
           }>;
-        }>("/market/options/chain?underlying=NIFTY")
+        }>("/market/options/chain?underlying=NIFTY", { signal })
           .then((chain) => {
+            if (signal?.aborted) return;
             const atm = chain?.strikes.find((s) => s.is_atm);
             if (atm?.CE?.trading_symbol) {
               symbolSeededRef.current = true;
@@ -448,7 +454,7 @@ export default function PaperTradingPage() {
             );
           }
           const closedList = Array.isArray(p.paper_closed) ? p.paper_closed : [];
-          if (closedList.length > 0 || mtmList.length === 0) {
+          if (closedList.length > 0) {
             if (refreshInFlightRef.current) {
               pendingRefreshRef.current = true;
             } else {
@@ -462,15 +468,16 @@ export default function PaperTradingPage() {
   });
 
   useEffect(() => {
-    void refresh(true);
+    const controller = new AbortController();
+    void refresh(true, controller.signal);
     const timer = window.setInterval(() => {
-      void refresh(!symbolSeededRef.current);
-    }, 4000);
+      void refresh(!symbolSeededRef.current, controller.signal);
+    }, wsConnected ? 10000 : 5000);
     const unsub = subscribeAuthChanges(() => {
       if (getStoredAccessToken()) {
         setAuthRequired(false);
         setNotice(null);
-        void refresh(true);
+        void refresh(true, controller.signal);
       } else {
         setAuthRequired(true);
         setReady(false);
@@ -480,7 +487,7 @@ export default function PaperTradingPage() {
       window.clearInterval(timer);
       unsub();
     };
-  }, [refresh]);
+  }, [refresh, wsConnected]);
 
   async function submitOrder(e: React.FormEvent) {
     e.preventDefault();
@@ -1446,14 +1453,29 @@ export default function PaperTradingPage() {
                           <div className="flex flex-wrap items-center gap-1">
                             <span>{p.status}</span>
                             {p.exit_reason && (
-                              <span className="text-[10px] px-1 rounded bg-slate-100 text-slate-700 border border-slate-200 font-normal">
+                              <span
+                                className={`text-[10px] px-1 rounded border font-normal ${
+                                  p.exit_reason === "THETA_STAGNATION_EXIT"
+                                    ? "bg-amber-50 text-amber-800 border-amber-200"
+                                    : "bg-slate-100 text-slate-700 border-slate-200"
+                                }`}
+                              >
                                 {p.exit_reason}
                               </span>
                             )}
-                            {p.breakeven_triggered && (
+                            {p.breakeven_triggered ? (
                               <span className="text-[10px] px-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                BE
+                                BE+Chg Locked
                               </span>
+                            ) : (
+                              p.status === "OPEN" &&
+                              p.stop_loss_price &&
+                              p.initial_stop_loss_price &&
+                              Number(p.stop_loss_price) !== Number(p.initial_stop_loss_price) && (
+                                <span className="text-[10px] px-1 rounded bg-sky-50 text-sky-700 border border-sky-200">
+                                  Half-Risk Cut
+                                </span>
+                              )
                             )}
                           </div>
                         </td>

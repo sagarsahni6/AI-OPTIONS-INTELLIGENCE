@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import select
 
+from app.ai.providers.provider_client import close_shared_llm_clients
 from app.analytics.service import AnalyticsService
 from app.api.v1.router import api_v1_router
 from app.brokers.angel_one.client import AngelOneAdapter
@@ -166,6 +167,7 @@ async def _inprocess_position_monitor_loop() -> None:
     """Monitor paper/live SL, target, trailing SL, and emit real-time MTM position updates."""
     session_factory = get_session_factory()
     was_paused = False
+    breach_event = live_streamer.get_breach_event()
     while True:
         try:
             mkt_status = get_nse_market_status()
@@ -196,6 +198,7 @@ async def _inprocess_position_monitor_loop() -> None:
                 has_positions = False
                 paper_mtm: list[dict[str, Any]] = []
                 delivery_mtm: list[dict[str, Any]] = []
+                active_triggers: dict[str, tuple[Any, Any]] = {}
                 for uid in user_ids:
                     p_res = await paper_eng.monitor_open_positions(db, user_id=uid)
                     paper_closed.extend(p_res)
@@ -228,6 +231,12 @@ async def _inprocess_position_monitor_loop() -> None:
                         if open_paper_rows:
                             has_positions = True
                             for op in open_paper_rows:
+                                if op.symbol_token and (op.stop_loss_price or op.target_price):
+                                    is_buy = str(op.side).upper() == "BUY"
+                                    active_triggers[op.symbol_token] = (
+                                        op.stop_loss_price if is_buy else op.target_price,
+                                        op.target_price if is_buy else op.stop_loss_price,
+                                    )
                                 paper_mtm.append(
                                     {
                                         "id": str(op.id),
@@ -236,6 +245,18 @@ async def _inprocess_position_monitor_loop() -> None:
                                         "unrealized_pnl_inr": str(op.unrealized_pnl_inr),
                                     }
                                 )
+                    open_del_rows = (
+                        await db.scalars(
+                            select(DeliveryPosition).where(
+                                DeliveryPosition.user_id == uid,
+                                DeliveryPosition.status == "OPEN",
+                            )
+                        )
+                    ).all()
+                    for dp in open_del_rows:
+                        if dp.symbol_token:
+                            active_triggers[dp.symbol_token] = (dp.trailing_sl, dp.target_2)
+                live_streamer.set_position_triggers(active_triggers)
                 await db.commit()
                 if paper_closed or live_closed or has_positions or total_live_checked > 0:
                     await ws_hub.broadcast(
@@ -253,7 +274,9 @@ async def _inprocess_position_monitor_loop() -> None:
             raise
         except Exception as exc:
             logger.warning("inprocess_monitor_loop_error", error=str(exc))
-        await asyncio.sleep(2.0)
+        breach_event.clear()
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(breach_event.wait(), timeout=2.0)
 
 
 async def _inprocess_opportunity_scanner_loop() -> None:
@@ -399,6 +422,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         bg_tasks.append(asyncio.create_task(_inprocess_fii_dii_sync_loop()))
     yield
     await live_streamer.stop()
+    await close_shared_llm_clients()
     if settings.environment != "test":
         active_broker = get_broker_adapter()
         aclose_fn = getattr(active_broker, "aclose", None)
@@ -443,7 +467,13 @@ def create_app() -> FastAPI:
             "/api/v1/auth/mfa/verify",
             "/api/v1/auth/mfa/setup",
         }
-        if request.method != "OPTIONS" and settings.environment != "test":
+        is_health_probe = request.url.path in {
+            "/api/v1/system/health",
+            "/api/v1/system/metrics",
+            "/health",
+            "/ready",
+        }
+        if request.method != "OPTIONS" and settings.environment != "test" and not is_health_probe:
             client_ip = request.client.host if request.client else "unknown"
             limit = settings.auth_rate_limit_per_minute if is_sensitive_auth else settings.rate_limit_per_minute
             redis = await get_redis()

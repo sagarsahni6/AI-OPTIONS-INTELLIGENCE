@@ -70,7 +70,7 @@ class Settings(BaseSettings):
     encryption_master_key: str = ""
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     mfa_issuer: str = "AI Options Intelligence"
-    rate_limit_per_minute: int = 300
+    rate_limit_per_minute: int = 1200
     auth_rate_limit_per_minute: int = 20
 
     # Database & Redis
@@ -80,7 +80,7 @@ class Settings(BaseSettings):
     celery_broker_url: str = "redis://localhost:6379/1"
     celery_result_backend: str = "redis://localhost:6379/2"
 
-    # Hosted NVIDIA NIM
+    # Hosted NVIDIA NIM & Multi-Provider AI
     nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
     nvidia_api_key: str = ""
     nvidia_request_timeout_seconds: int = 30
@@ -89,6 +89,17 @@ class Settings(BaseSettings):
     nim_model_fast_analytical: str = ""
     nim_model_independent_reviewer: str = ""
     nim_model_fallback: str = ""
+    nim_embedding_model: str = "nvidia/nemotron-3.5-embed-8b"
+    gemini_api_key: str = ""
+    openai_api_key: str = ""
+    anthropic_api_key: str = ""
+    openrouter_api_key: str = ""
+    ai_two_tier_fast_mode: bool = True
+    ai_max_deep_candidates_per_scan: int = Field(default=4, ge=1, le=15)
+    ai_enable_thinking_on_judge: bool = False
+    ml_meta_filter_enabled: bool = True
+    ml_min_win_prob_pct: float = Field(default=34.0, ge=20.0, le=90.0)
+    ml_model_dir: str = "./ml_artifacts"
 
     # Angel One SmartAPI
     angel_api_key: str = ""

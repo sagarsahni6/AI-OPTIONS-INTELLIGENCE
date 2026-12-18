@@ -13,6 +13,7 @@ from weakref import WeakKeyDictionary
 import httpx
 
 from app.ai.models.router import ModelProfile
+from app.ai.providers.provider_client import MultiProviderLLMClient, get_shared_http_client
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
 from app.core.logging import correlation_id_ctx, get_logger
@@ -72,9 +73,14 @@ class NIMCircuitBreaker:
 def _supports_disable_thinking(model_id: str) -> bool:
     mid = (model_id or "").lower()
     return (
-        mid.startswith(("nvidia/nemotron-3", "moonshotai/kimi", "z-ai/glm", "minimaxai/minimax"))
+        mid.startswith(("nvidia/nemotron-3", "moonshotai/kimi", "z-ai/glm", "minimaxai/minimax", "qwen/qwen"))
         or "reasoning" in mid
     )
+
+
+def _supports_enable_thinking_flag(model_id: str) -> bool:
+    mid = (model_id or "").lower()
+    return mid.startswith(("nvidia/nemotron-3", "moonshotai/kimi", "z-ai/glm", "qwen/qwen")) or "reasoning" in mid
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -97,13 +103,58 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
 _SHARED_CIRCUIT_BREAKER = NIMCircuitBreaker()
 _SHARED_MODEL_BREAKERS: dict[str, NIMCircuitBreaker] = {}
 _LOOP_NIM_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+_MODEL_HEALTH: dict[str, dict[str, Any]] = {}
+
+DEPRECATED_OR_UNRELIABLE_NIM_MODELS: frozenset[str] = frozenset(
+    {
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "minimaxai/minimax-m3.1-flash",
+        "z-ai/glm-5.3-flash",
+        "moonshotai/kimi-k3.1-pro",
+        "nvidia/nemotron-3.5-decision-8b",
+    }
+)
+
+
+def record_model_telemetry(model_id: str, *, latency_ms: int, success: bool) -> None:
+    """Maintain rolling EMA latency and failure rate per model for adaptive routing."""
+    key = (model_id or "").strip()
+    if not key:
+        return
+    entry = _MODEL_HEALTH.setdefault(
+        key,
+        {"calls": 0, "failures": 0, "ema_latency_ms": float(max(100, latency_ms)), "last_error_ts": None},
+    )
+    entry["calls"] = int(entry["calls"]) + 1
+    if not success:
+        entry["failures"] = int(entry["failures"]) + 1
+        entry["last_error_ts"] = time.monotonic()
+    elif latency_ms > 0:
+        prev = float(entry["ema_latency_ms"])
+        entry["ema_latency_ms"] = round((prev * 0.7) + (float(latency_ms) * 0.3), 1)
+
+
+def get_model_health_snapshot() -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for mid, st in _MODEL_HEALTH.items():
+        calls = max(1, int(st["calls"]))
+        err_rate = round(float(st["failures"]) / calls * 100.0, 1)
+        br = _SHARED_MODEL_BREAKERS.get(mid)
+        out[mid] = {
+            "calls": int(st["calls"]),
+            "failures": int(st["failures"]),
+            "error_rate_pct": err_rate,
+            "ema_latency_ms": float(st["ema_latency_ms"]),
+            "breaker_open": bool(br.is_open()) if br else False,
+        }
+    return out
 
 
 def _get_live_nim_semaphore() -> asyncio.Semaphore:
     loop = asyncio.get_running_loop()
     sem = _LOOP_NIM_SEMAPHORES.get(loop)
     if sem is None:
-        sem = asyncio.Semaphore(6)
+        sem = asyncio.Semaphore(10)
         _LOOP_NIM_SEMAPHORES[loop] = sem
     return sem
 
@@ -158,30 +209,80 @@ class NvidiaNIMClient:
         """Discover currently active models dynamically from GET /v1/models."""
         if not self.is_configured():
             return []
-        async with httpx.AsyncClient(
+        client, should_close = get_shared_http_client(
             base_url=self.settings.nvidia_base_url,
-            timeout=float(self.settings.nvidia_request_timeout_seconds),
+            timeout_seconds=float(self.settings.nvidia_request_timeout_seconds),
             transport=self._transport,
-        ) as client:
+        )
+        try:
             response = await client.get("/models", headers=self._headers())
             response.raise_for_status()
             payload = response.json()
+        finally:
+            if should_close:
+                await client.aclose()
         data = payload.get("data") or []
         return [item for item in data if isinstance(item, dict) and item.get("id")]
+
+    async def embed_texts(
+        self,
+        texts: list[str],
+        *,
+        model_id: str | None = None,
+        timeout_seconds: float = 8.0,
+    ) -> list[list[float]] | None:
+        """Fetch dense embeddings from NVIDIA NIM (returns None cleanly if unconfigured or errored)."""
+        if not texts or not self.is_configured():
+            return None
+        embed_model = (model_id or self.settings.nim_embedding_model).strip()
+        if not embed_model:
+            return None
+        client, should_close = get_shared_http_client(
+            base_url=self.settings.nvidia_base_url,
+            timeout_seconds=timeout_seconds,
+            transport=self._transport,
+        )
+        try:
+            resp = await client.post(
+                "/embeddings",
+                headers=self._headers(),
+                json={
+                    "model": embed_model,
+                    "input": [t[:1500] for t in texts[:32]],
+                    "input_type": "passage",
+                    "encoding_format": "float",
+                    "truncate": "END",
+                },
+            )
+            if resp.status_code >= 400:
+                return None
+            payload = resp.json()
+            data = payload.get("data") or []
+            vectors = [item.get("embedding") for item in data if isinstance(item, dict)]
+            if len(vectors) != len(texts) or any(not isinstance(v, list) for v in vectors):
+                return None
+            return [[float(x) for x in v] for v in vectors if isinstance(v, list)]
+        except Exception as exc:
+            logger.debug("nim_embeddings_skipped", error=str(exc))
+            return None
+        finally:
+            if should_close:
+                await client.aclose()
 
     @staticmethod
     def pick_preferred_model(available_ids: list[str]) -> str | None:
         if not available_ids:
             return None
         preferred_prefixes = (
-            "nvidia/nemotron-3-ultra-550b-a55b",
             "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "nvidia/nemotron-3-ultra-550b-a55b",
+            "qwen/qwen4-35b-a3b",
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "nvidia/nemotron-3.5-bolt-e4b",
             "meta/llama-3.3-70b-instruct",
             "meta/llama-3.1-70b-instruct",
             "qwen/qwen2.5",
             "mistralai/mistral-large",
-            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-            "nvidia/nemotron-3.5-lightning-30b-a3b",
             "meta/llama-3.1-8b-instruct",
         )
         for pref in preferred_prefixes:
@@ -204,31 +305,35 @@ class NvidiaNIMClient:
         pools: dict[ModelProfile, tuple[str, ...]] = {
             ModelProfile.PRIMARY_REASONING: (
                 "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "qwen/qwen4-35b-a3b",
                 "nvidia/nemotron-3-ultra-550b-a55b",
                 "meta/llama-3.3-70b-instruct",
                 "qwen/qwen2.5-72b-instruct",
                 "meta/llama-3.1-70b-instruct",
-                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-                "minimaxai/minimax-m3.1-flash",
+                "nvidia/nemotron-3.5-lightning-30b-a3b",
             ),
             ModelProfile.INDEPENDENT_REVIEWER: (
                 "nvidia/nemotron-3-ultra-550b-a55b",
-                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-                "qwen/qwen2.5-72b-instruct",
-                "meta/llama-3.3-70b-instruct",
+                "qwen/qwen4-35b-a3b",
                 "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "meta/llama-3.3-70b-instruct",
                 "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
             ),
             ModelProfile.FAST_ANALYTICAL: (
+                "nvidia/nemotron-3.5-bolt-e4b",
+                "qwen/qwen4-35b-a3b",
                 "nvidia/nemotron-3.5-lightning-30b-a3b",
-                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
                 "nvidia/nemotron-3.5-super-vl-120b-a12b",
                 "meta/llama-3.1-8b-instruct",
+                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
             ),
             ModelProfile.FALLBACK: (
+                "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "nvidia/nemotron-3.5-bolt-e4b",
+                "qwen/qwen4-35b-a3b",
                 "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
                 "minimaxai/minimax-m3.1-flash",
-                "nvidia/nemotron-3.5-lightning-30b-a3b",
                 "meta/llama-3.1-8b-instruct",
             ),
         }
@@ -254,11 +359,52 @@ class NvidiaNIMClient:
         temperature: float = 0.1,
         max_tokens: int = 2000,
         timeout_seconds: float | None = None,
+        provider: str = "nvidia_nim",
+        enable_thinking: bool = False,
     ) -> NIMCompletionResult:
         breaker = self._get_breaker(model_id)
         if breaker.is_open():
             nim_inference_errors_total.labels(profile.value, "circuit_open").inc()
             raise NIMUnavailableError(f"NVIDIA NIM circuit breaker is open ({model_id})")
+
+        prov_norm = (provider or "nvidia_nim").strip().lower()
+        if prov_norm != "nvidia_nim":
+            mp = MultiProviderLLMClient(self.settings, transport=self._transport)
+            if not mp.is_provider_configured(prov_norm):
+                raise NIMUnavailableError(f"{prov_norm} API key is not configured", code="PROVIDER_NOT_CONFIGURED")
+            eff_to = float(timeout_seconds or self.settings.nvidia_request_timeout_seconds)
+            try:
+                content, p_tok, c_tok, lat_ms = await mp.complete_json(
+                    provider=prov_norm,
+                    model_id=model_id,
+                    system_prompt=system_prompt,
+                    user_payload=user_payload,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout_seconds=eff_to,
+                )
+                parsed = extract_json_object(content)
+                total_tok = p_tok + c_tok
+                est_cost = (Decimal(total_tok) / Decimal("1000000") * DEFAULT_COST_PER_1M_TOKENS_USD).quantize(
+                    Decimal("0.0001")
+                )
+                breaker.record_success()
+                record_model_telemetry(model_id, latency_ms=lat_ms, success=True)
+                return NIMCompletionResult(
+                    content=content,
+                    parsed_json=parsed,
+                    model_id=model_id,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    total_tokens=total_tok,
+                    estimated_cost_usd=est_cost,
+                    latency_ms=lat_ms,
+                    is_mock=False,
+                )
+            except Exception as exc:
+                breaker.record_failure()
+                record_model_telemetry(model_id, latency_ms=0, success=False)
+                raise NIMUnavailableError(f"{prov_norm} inference failed: {exc}") from exc
 
         if not self.is_configured():
             raise NIMUnavailableError("NVIDIA_API_KEY is not configured", code="NIM_NOT_CONFIGURED")
@@ -279,7 +425,9 @@ class NvidiaNIMClient:
                 },
             ],
         }
-        if _supports_disable_thinking(model_id):
+        if enable_thinking and _supports_enable_thinking_flag(model_id):
+            body["chat_template_kwargs"] = {"enable_thinking": True}
+        elif not enable_thinking and _supports_disable_thinking(model_id):
             body["chat_template_kwargs"] = {"enable_thinking": False}
 
         max_attempts = max(2, self.settings.nvidia_max_retries)
@@ -287,23 +435,38 @@ class NvidiaNIMClient:
         started = time.perf_counter()
         last_error: Exception | None = None
         sem = _get_live_nim_semaphore() if self._transport is None else None
-
-        async with httpx.AsyncClient(
+        client, should_close = get_shared_http_client(
             base_url=self.settings.nvidia_base_url,
-            timeout=eff_timeout,
+            timeout_seconds=eff_timeout,
             transport=self._transport,
-        ) as client:
+        )
+
+        try:
             for attempt in range(max_attempts):
                 try:
                     if sem is not None:
                         async with sem:
-                            response = await client.post("/chat/completions", headers=self._headers(), json=body)
+                            response = await client.post(
+                                "/chat/completions",
+                                headers=self._headers(),
+                                json=body,
+                                timeout=eff_timeout,
+                            )
                     else:
-                        response = await client.post("/chat/completions", headers=self._headers(), json=body)
+                        response = await client.post(
+                            "/chat/completions",
+                            headers=self._headers(),
+                            json=body,
+                            timeout=eff_timeout,
+                        )
 
-                    if response.status_code == 400 and "chat_template_kwargs" in body and attempt < max_attempts - 1:
-                        body.pop("chat_template_kwargs", None)
-                        continue
+                    if response.status_code == 400 and attempt < max_attempts - 1:
+                        if "chat_template_kwargs" in body:
+                            body.pop("chat_template_kwargs", None)
+                            continue
+                        if "response_format" in body:
+                            body.pop("response_format", None)
+                            continue
 
                     if response.status_code in {429, 500, 502, 503, 504}:
                         last_error = NIMUnavailableError(
@@ -320,11 +483,13 @@ class NvidiaNIMClient:
                             await asyncio.sleep(delay)
                             continue
                         breaker.record_failure()
+                        record_model_telemetry(model_id, latency_ms=0, success=False)
                         nim_inference_errors_total.labels(profile.value, f"http_{response.status_code}").inc()
                         raise last_error
 
                     if response.status_code == 404:
                         breaker.record_failure()
+                        record_model_telemetry(model_id, latency_ms=0, success=False)
                         nim_inference_errors_total.labels(profile.value, "http_404").inc()
                         raise NIMUnavailableError(
                             f"NIM model '{model_id}' not found (404)",
@@ -333,6 +498,7 @@ class NvidiaNIMClient:
 
                     if response.status_code >= 400:
                         breaker.record_failure()
+                        record_model_telemetry(model_id, latency_ms=0, success=False)
                         nim_inference_errors_total.labels(profile.value, f"http_{response.status_code}").inc()
                         raise NIMUnavailableError(
                             f"NIM rejected request ({response.status_code})",
@@ -355,8 +521,10 @@ class NvidiaNIMClient:
                     )
 
                     elapsed = time.perf_counter() - started
+                    lat_ms = int(elapsed * 1000)
                     nim_inference_latency_seconds.labels(profile.value).observe(elapsed)
                     breaker.record_success()
+                    record_model_telemetry(model_id, latency_ms=lat_ms, success=True)
 
                     return NIMCompletionResult(
                         content=content,
@@ -366,7 +534,7 @@ class NvidiaNIMClient:
                         completion_tokens=comp_tok,
                         total_tokens=total_tok,
                         estimated_cost_usd=est_cost,
-                        latency_ms=int(elapsed * 1000),
+                        latency_ms=lat_ms,
                         is_mock=False,
                     )
                 except (httpx.TimeoutException, httpx.TransportError) as exc:
@@ -375,6 +543,7 @@ class NvidiaNIMClient:
                         await asyncio.sleep((0.7 * (2**attempt)) + random.uniform(0.1, 0.35))  # noqa: S311
                         continue
                     breaker.record_failure()
+                    record_model_telemetry(model_id, latency_ms=0, success=False)
                     nim_inference_errors_total.labels(profile.value, type(exc).__name__).inc()
                     raise NIMUnavailableError(f"NIM inference failed: {type(exc).__name__}") from exc
                 except (json.JSONDecodeError, ValueError) as exc:
@@ -382,8 +551,13 @@ class NvidiaNIMClient:
                     if attempt < max_attempts - 1:
                         body.pop("chat_template_kwargs", None)
                         continue
+                    record_model_telemetry(model_id, latency_ms=0, success=False)
                     nim_inference_errors_total.labels(profile.value, type(exc).__name__).inc()
                     raise NIMUnavailableError(f"NIM inference failed: {type(exc).__name__}") from exc
+        finally:
+            if should_close:
+                await client.aclose()
 
         breaker.record_failure()
+        record_model_telemetry(model_id, latency_ms=0, success=False)
         raise NIMUnavailableError(f"NIM inference failed after retries: {last_error}")

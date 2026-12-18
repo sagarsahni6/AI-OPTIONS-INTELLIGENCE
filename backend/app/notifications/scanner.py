@@ -9,12 +9,16 @@ from weakref import WeakKeyDictionary
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.learning import compute_learning_scoreboard
 from app.ai.orchestration.pipeline import MultiAgentOrchestrator
+from app.analytics.service import AnalyticsService
 from app.brokers.factory import get_broker_adapter
 from app.core.config import TradingMode, get_settings
 from app.core.logging import get_logger
 from app.core.time_utils import IST, to_utc, utc_now
 from app.database.session import get_session_factory
+from app.intel.market_pulse import get_market_pulse
+from app.intel.service import get_intel_context
 from app.models.ai import AIAnalysis
 from app.models.market import Instrument, InstrumentExpiry
 from app.models.user import User
@@ -23,6 +27,7 @@ from app.paper_trading.auto_trader import DEFAULT_AUTO_WATCHLIST, get_auto_trade
 from app.risk.kill_switch import get_or_create_risk_profile
 from app.strategies.engine import StrategyEngine
 from app.strategies.gamma_blast import rank_symbols_by_expiry_dte
+from app.strategies.registry import sync_strategy_catalog
 
 logger = get_logger(__name__)
 
@@ -323,6 +328,46 @@ async def _execute_scan_with_session(
     eff_cap = profile.capital_inr if profile is not None else None
     eff_risk_pct = min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct) if profile is not None else None
 
+    versions_by_code = await sync_strategy_catalog(db)
+    shared_intel: dict[str, Any] = {}
+    try:
+        shared_intel = await get_intel_context(db)
+    except Exception:
+        shared_intel = {}
+    shared_pulse: dict[str, Any] = {}
+    try:
+        shared_pulse = await get_market_pulse(db, broker)
+    except Exception:
+        shared_pulse = {}
+    shared_scoreboard: dict[str, Any] = {}
+    if get_settings().adaptive_learning_enabled:
+        try:
+            shared_scoreboard = await compute_learning_scoreboard(db, lookback_days=45)
+        except Exception:
+            shared_scoreboard = {}
+
+    preloaded_contexts: dict[str, dict[str, Any]] = {}
+    if len(effective_targets) > 1 and get_settings().environment != "test":
+        ctx_sem = asyncio.Semaphore(6)
+        ctx_factory = get_session_factory()
+        analytics_svc = AnalyticsService(broker)
+
+        async def _build_ctx_task(sym: str) -> tuple[str, dict[str, Any] | None]:
+            async with ctx_sem:
+                async with ctx_factory() as ctx_db:
+                    try:
+                        return sym.upper(), await analytics_svc.build_symbol_context(
+                            ctx_db, sym, timeframe=timeframe
+                        )
+                    except Exception as exc:
+                        logger.debug("symbol_context_preload_failed", symbol=sym, error=str(exc))
+                        return sym.upper(), None
+
+        ctx_results = await asyncio.gather(*(_build_ctx_task(s) for s in effective_targets))
+        for k_sym, ctx_val in ctx_results:
+            if ctx_val is not None:
+                preloaded_contexts[k_sym] = ctx_val
+
     candidates_by_sym: dict[str, list[dict[str, Any]]] = {}
     strategy_out_by_sym: dict[str, dict[str, Any]] = {}
     notified_pairs: set[tuple[str, str]] = set()
@@ -335,6 +380,11 @@ async def _execute_scan_with_session(
                 capital_inr=eff_cap,
                 risk_pct=eff_risk_pct,
                 use_fast_cost_estimate=True,
+                versions_by_code=versions_by_code,
+                preloaded_context=preloaded_contexts.get(sym.upper()),
+                preloaded_pulse=shared_pulse,
+                preloaded_intel=shared_intel,
+                preloaded_scoreboard=shared_scoreboard,
             )
             cands = list(strat_out.get("candidates") or [])
             candidates_by_sym[sym.upper()] = cands
@@ -396,15 +446,18 @@ async def _execute_scan_with_session(
         is_idx = 1 if sym.upper() in {"NIFTY", "BANKNIFTY", "FINNIFTY"} else 0
         has_gamma = 1 if any(c.get("strategy_code") == "EXPIRY_GAMMA_BLAST" for c in tradable_cands) else 0
         best_score = max(float(c.get("quality_score") or 0.0) for c in tradable_cands)
-        freshness_bonus = -8.0 if (sym.upper() in fresh_ai_syms and not has_gamma) else 0.0
+        freshness_bonus = -14.0 if (sym.upper() in fresh_ai_syms and not has_gamma) else 0.0
         rank_score = best_score + (15.0 * has_gamma) + (4.0 * is_idx) + freshness_bonus
         scored_ai_targets.append((rank_score, is_idx, sym))
 
     scored_ai_targets.sort(key=lambda item: (item[0], item[1]), reverse=True)
     qualifying_ai_targets = [sym for _, _, sym in scored_ai_targets]
+    max_cfg_targets = max(1, int(get_settings().ai_max_deep_candidates_per_scan))
     if len(effective_targets) > 12:
-        max_ai_targets = 15 if force else 10
+        max_ai_targets = max(max_cfg_targets, 12) if force else max(max_cfg_targets, 8)
         qualifying_ai_targets = qualifying_ai_targets[:max_ai_targets]
+    elif len(qualifying_ai_targets) > max_cfg_targets and not force:
+        qualifying_ai_targets = qualifying_ai_targets[:max_cfg_targets]
     if force and len(qualifying_ai_targets) < min(3, len(effective_targets)):
         for sym in effective_targets:
             if sym not in qualifying_ai_targets:
@@ -422,9 +475,15 @@ async def _execute_scan_with_session(
             underlying=sym,
             timeframe=timeframe,
             force=force,
+            deep_mode=True,
             capital_inr=eff_cap,
             risk_pct=eff_risk_pct,
             precomputed_strategy_out=strategy_out_by_sym.get(sym.upper()),
+            preloaded_context=preloaded_contexts.get(sym.upper()),
+            preloaded_pulse=shared_pulse,
+            preloaded_intel=shared_intel,
+            preloaded_scoreboard=shared_scoreboard,
+            versions_by_code=versions_by_code,
         )
         opp_strat = str((res.get("opportunity") or {}).get("strategy_code") or "")
         opp_decision = str((res.get("analysis") or {}).get("decision") or "")
@@ -442,7 +501,7 @@ async def _execute_scan_with_session(
 
     if len(ai_targets) > 1 and get_settings().environment != "test":
         await orch.ensure_agent_metadata(db)
-        sem = asyncio.Semaphore(2)
+        sem = asyncio.Semaphore(4)
         session_factory = get_session_factory()
 
         async def _run_concurrent(sym: str) -> tuple[dict[str, Any] | None, int]:

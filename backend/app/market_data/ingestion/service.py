@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime, timedelta
+from datetime import time as dt_time
 from decimal import Decimal
 from typing import Any, cast
 
@@ -11,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.brokers.base import BrokerAdapter, BrokerCandle, BrokerQuote, DepthLevel
 from app.core.cache import shared_cache
 from app.core.config import DataProvenance, get_settings
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import BrokerError, NotFoundError
 from app.core.time_utils import IST, to_utc, utc_now
 from app.indicators.engine import compute_order_flow_imbalance
 from app.market_data.quality.validator import validate_quote_quality
@@ -20,7 +21,7 @@ from app.models.market import Instrument, InstrumentExpiry, MarketCandle, Market
 INDEX_SYMBOLS = ("NIFTY", "BANKNIFTY", "FINNIFTY")
 SUPPORTED_TIMEFRAMES = {"1m", "3m", "5m", "15m", "30m", "60m", "1D"}
 _CANDLE_WRITE_LOCK = asyncio.Lock()
-_CANDLE_FETCH_LOCKS: dict[tuple[str, str, str], asyncio.Lock] = {}
+_CANDLE_FETCH_LOCKS: dict[tuple[int, str, str, str], asyncio.Lock] = {}
 _QUOTE_FETCH_LOCKS: dict[int, asyncio.Lock] = {}
 _LIVE_CANDLE_CACHE_TTL_S = 15
 
@@ -35,12 +36,22 @@ def _get_quote_fetch_lock() -> asyncio.Lock:
 
 
 def _get_candle_fetch_lock(exchange: str, token: str, timeframe: str) -> asyncio.Lock:
-    key = (exchange, token, timeframe)
+    key = (id(asyncio.get_running_loop()), exchange, token, timeframe)
     lock = _CANDLE_FETCH_LOCKS.get(key)
     if lock is None:
         lock = asyncio.Lock()
         _CANDLE_FETCH_LOCKS[key] = lock
     return lock
+
+
+def _expected_latest_daily_session_date(now_ist: datetime) -> date:
+    """Latest completed NSE daily session date expected in historical 1D bars."""
+    wd = now_ist.weekday()
+    if wd >= 5:  # Saturday / Sunday -> Friday
+        return now_ist.date() - timedelta(days=wd - 4)
+    if now_ist.time() < dt_time(15, 45):
+        return now_ist.date() - timedelta(days=3 if wd == 0 else 1)
+    return now_ist.date()
 
 
 class MarketDataService:
@@ -440,8 +451,34 @@ class MarketDataService:
             cached_raw = await shared_cache.get_json(cache_key)
             cached = _deserialize_candles(cached_raw)
             if cached:
-                return inst, await self._overlay_live_tick_on_candles(inst, cached[-limit:], settings_stale_ms=30_000)
+                return inst, await self._overlay_live_tick_on_candles(
+                    inst, cached[-limit:], settings_stale_ms=30_000, timeframe=timeframe
+                )
 
+        async def _load_db_candles(provenance: DataProvenance) -> list[BrokerCandle]:
+            db_rows = (
+                await db.scalars(
+                    select(MarketCandle)
+                    .where(MarketCandle.instrument_id == inst.id, MarketCandle.timeframe == timeframe)
+                    .order_by(MarketCandle.candle_ts.desc())
+                    .limit(limit)
+                )
+            ).all()
+            return [
+                BrokerCandle(
+                    candle_ts_utc=to_utc(r.candle_ts),
+                    open_price=r.open_price,
+                    high_price=r.high_price,
+                    low_price=r.low_price,
+                    close_price=r.close_price,
+                    volume=int(r.volume or 0),
+                    open_interest=int(r.open_interest) if r.open_interest is not None else None,
+                    provenance=provenance,
+                )
+                for r in reversed(db_rows)
+            ]
+
+        hist_rl_key = "candles:hist_rate_limited"
         fetch_lock = _get_candle_fetch_lock(inst.exchange, inst.token, timeframe)
         async with fetch_lock:
             if is_live_broker:
@@ -449,8 +486,24 @@ class MarketDataService:
                 cached = _deserialize_candles(cached_raw)
                 if cached:
                     return inst, await self._overlay_live_tick_on_candles(
-                        inst, cached[-limit:], settings_stale_ms=30_000
+                        inst, cached[-limit:], settings_stale_ms=30_000, timeframe=timeframe
                     )
+                if timeframe == "1D":
+                    db_daily = await _load_db_candles(DataProvenance.LIVE)
+                    expected_date = _expected_latest_daily_session_date(utc_now().astimezone(IST))
+                    if (
+                        len(db_daily) >= min(25, limit)
+                        and to_utc(db_daily[-1].candle_ts_utc).astimezone(IST).date() >= expected_date
+                    ):
+                        await shared_cache.set_json(cache_key, _serialize_candles(db_daily), 1800)
+                        return inst, await self._overlay_live_tick_on_candles(
+                            inst, db_daily[-limit:], settings_stale_ms=30_000, timeframe=timeframe
+                        )
+                if await shared_cache.get_json(hist_rl_key):
+                    fallback_bars = await _load_db_candles(DataProvenance.DELAYED)
+                    if len(fallback_bars) >= 5:
+                        await shared_cache.set_json(cache_key, _serialize_candles(fallback_bars), 30)
+                        return inst, fallback_bars
                 min_lookback = timedelta(days=180 if timeframe == "1D" else 5)
                 from_dt = min(to_dt - timedelta(minutes=step_min * limit), to_dt - min_lookback)
             else:
@@ -458,30 +511,15 @@ class MarketDataService:
 
             try:
                 candles = await self.broker.get_historical_candles(inst.exchange, inst.token, timeframe, from_dt, to_dt)
-            except Exception:
-                db_rows = (
-                    await db.scalars(
-                        select(MarketCandle)
-                        .where(MarketCandle.instrument_id == inst.id, MarketCandle.timeframe == timeframe)
-                        .order_by(MarketCandle.candle_ts.desc())
-                        .limit(limit)
-                    )
-                ).all()
-                if len(db_rows) >= 5:
-                    ordered_rows = list(reversed(db_rows))
-                    fallback_bars = [
-                        BrokerCandle(
-                            candle_ts_utc=to_utc(r.candle_ts),
-                            open_price=r.open_price,
-                            high_price=r.high_price,
-                            low_price=r.low_price,
-                            close_price=r.close_price,
-                            volume=int(r.volume or 0),
-                            open_interest=int(r.open_interest) if r.open_interest is not None else None,
-                            provenance=DataProvenance.DELAYED,
-                        )
-                        for r in ordered_rows
-                    ]
+            except Exception as exc:
+                if (
+                    is_live_broker
+                    and isinstance(exc, BrokerError)
+                    and exc.code in {"HTTP_403", "HTTP_429", "RATE_LIMITED"}
+                ):
+                    await shared_cache.set_json(hist_rl_key, {"active": True}, ttl_seconds=12)
+                fallback_bars = await _load_db_candles(DataProvenance.DELAYED)
+                if len(fallback_bars) >= 5:
                     if is_live_broker:
                         await shared_cache.set_json(cache_key, _serialize_candles(fallback_bars), 30)
                     return inst, fallback_bars
@@ -537,7 +575,9 @@ class MarketDataService:
                             await db.rollback()
         result_candles = candles[-limit:]
         if is_live_broker:
-            return inst, await self._overlay_live_tick_on_candles(inst, result_candles, settings_stale_ms=30_000)
+            return inst, await self._overlay_live_tick_on_candles(
+                inst, result_candles, settings_stale_ms=30_000, timeframe=timeframe
+            )
         return inst, result_candles
 
     async def get_nearest_future_instrument(self, db: AsyncSession, underlying_name: str) -> Instrument | None:
@@ -590,15 +630,44 @@ class MarketDataService:
         candles: list[BrokerCandle],
         *,
         settings_stale_ms: int = 30_000,
+        timeframe: str = "5m",
     ) -> list[BrokerCandle]:
         if not candles:
             return candles
+        merged = list(candles)
+        # Merge tick-aggregated live bars from SmartWebSocketV2 if available
+        if timeframe in {"1m", "3m", "5m", "15m", "30m", "60m"}:
+            try:
+                from app.market_data.ingestion.streamer import live_streamer
+
+                stream_bars = live_streamer.get_recent_candles(inst.token, timeframe=timeframe)
+                if stream_bars:
+                    by_ts = {to_utc(b.candle_ts_utc): b for b in merged}
+                    for sb in stream_bars:
+                        s_ts = to_utc(sb.candle_ts_utc)
+                        if s_ts in by_ts:
+                            prev = by_ts[s_ts]
+                            by_ts[s_ts] = prev.model_copy(
+                                update={
+                                    "high_price": max(prev.high_price, sb.high_price),
+                                    "low_price": min(prev.low_price, sb.low_price),
+                                    "close_price": sb.close_price,
+                                    "volume": max(prev.volume, sb.volume),
+                                    "provenance": sb.provenance,
+                                }
+                            )
+                        elif merged and s_ts > to_utc(merged[-1].candle_ts_utc):
+                            by_ts[s_ts] = sb
+                    merged = [by_ts[k] for k in sorted(by_ts.keys())][-len(candles) :]
+            except Exception:
+                pass
+
         live_q = await self._get_cached_live_quote(inst, settings_stale_ms)
         if live_q is None or live_q.ltp <= Decimal("0"):
-            return candles
-        last = candles[-1]
+            return merged
+        last = merged[-1]
         if to_utc(live_q.quote_ts_utc) < to_utc(last.candle_ts_utc):
-            return candles
+            return merged
         updated = last.model_copy(
             update={
                 "close_price": live_q.ltp,
@@ -607,7 +676,7 @@ class MarketDataService:
                 "provenance": live_q.provenance,
             }
         )
-        return [*candles[:-1], updated]
+        return [*merged[:-1], updated]
 
     async def get_quote_for_symbol(self, db: AsyncSession, symbol: str) -> dict[str, Any]:
         settings = get_settings()

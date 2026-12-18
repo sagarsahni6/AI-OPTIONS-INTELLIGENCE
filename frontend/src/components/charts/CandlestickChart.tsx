@@ -9,6 +9,7 @@ import {
   TickMarkType,
   createChart,
   type IChartApi,
+  type IPriceLine,
   type ISeriesApi,
   type Time,
 } from "lightweight-charts";
@@ -28,6 +29,13 @@ export interface OverlayLinePoint {
   value: number;
 }
 
+export interface ChartPriceLine {
+  price: number;
+  color: string;
+  title: string;
+  lineStyle?: number;
+}
+
 const toUnix = (iso: string): Time =>
   Math.floor(new Date(iso).getTime() / 1000) as unknown as Time;
 
@@ -36,12 +44,14 @@ export function CandlestickChart({
   ema9 = [],
   ema20 = [],
   vwap = [],
+  priceLines = [],
   height = 400,
 }: {
   candles: CandlePoint[];
   ema9?: OverlayLinePoint[];
   ema20?: OverlayLinePoint[];
   vwap?: OverlayLinePoint[];
+  priceLines?: ChartPriceLine[];
   height?: number;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -51,6 +61,7 @@ export function CandlestickChart({
   const ema9SeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const ema20SeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const vwapSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const priceLineRefs = useRef<IPriceLine[]>([]);
   const baseKeyRef = useRef<string>("");
   const lastCountRef = useRef<number>(0);
   const lastOverlayKeyRef = useRef<string>("");
@@ -158,6 +169,7 @@ export function CandlestickChart({
 
     return () => {
       resizeObserver.disconnect();
+      priceLineRefs.current = [];
       chartRef.current = null;
       candleSeriesRef.current = null;
       volumeSeriesRef.current = null;
@@ -248,6 +260,31 @@ export function CandlestickChart({
     ema20SeriesRef.current?.setData(ema20.map((p) => ({ time: toUnix(p.time), value: p.value })));
     vwapSeriesRef.current?.setData(vwap.map((p) => ({ time: toUnix(p.time), value: p.value })));
   }, [ema9, ema20, vwap]);
+
+  useEffect(() => {
+    const series = candleSeriesRef.current;
+    if (!series) return;
+    for (const existing of priceLineRefs.current) {
+      try {
+        series.removePriceLine(existing);
+      } catch {
+        // Ignore stale line refs if chart recreated
+      }
+    }
+    priceLineRefs.current = [];
+    for (const pl of priceLines) {
+      if (!Number.isFinite(pl.price) || pl.price <= 0) continue;
+      const line = series.createPriceLine({
+        price: pl.price,
+        color: pl.color,
+        lineWidth: 1,
+        lineStyle: pl.lineStyle ?? 2,
+        axisLabelVisible: true,
+        title: pl.title,
+      });
+      priceLineRefs.current.push(line);
+    }
+  }, [priceLines, candles]);
 
   return (
     <div className="relative w-full rounded-lg border border-terminal-border bg-terminal-panel overflow-hidden">

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -13,8 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.nim.client import NvidiaNIMClient
 from app.brokers.base import BrokerAdapter, BrokerCandle
-from app.core.config import DataProvenance
+from app.core.cache import shared_cache
+from app.core.config import DataProvenance, get_settings
+from app.core.exceptions import BrokerError
 from app.core.logging import get_logger
+from app.core.time_utils import utc_now
 from app.equity_delivery.agents import CommitteeEvaluation, DeliveryAgentOrchestrator
 from app.equity_delivery.ensemble import (
     DeliveryHorizon,
@@ -23,12 +26,16 @@ from app.equity_delivery.ensemble import (
     MultiFactorDeliveryEnsemble,
     _clamp,
 )
+from app.equity_delivery.market_enrichment import LiveFundamentalFetcher, NSEDeliveryFetcher
+from app.equity_delivery.mtf import analyze_weekly_daily_mtf
 from app.equity_delivery.risk_manager import DeliveryRiskManager, DeliveryRiskPlan
 from app.equity_delivery.sentiment_feeds import NewsAndSocialBundle, NewsAndSocialCollector
 from app.equity_delivery.universe import EquityCandidate, get_delivery_universe
 from app.indicators.engine import calculate_indicators, compute_ema_series
 from app.intel.service import get_intel_context
 from app.market_data.ingestion.service import MarketDataService
+from app.ml.features import extract_delivery_features_from_inputs
+from app.ml.models import get_delivery_meta_model
 from app.regimes.classifier import classify_market_regime
 
 logger = get_logger(__name__)
@@ -54,12 +61,16 @@ class EquityDeliveryScanner:
         nim_client: NvidiaNIMClient | None = None,
         orchestrator: DeliveryAgentOrchestrator | None = None,
         sentiment_collector: NewsAndSocialCollector | None = None,
+        delivery_fetcher: NSEDeliveryFetcher | None = None,
+        fundamental_fetcher: LiveFundamentalFetcher | None = None,
     ) -> None:
         self.ensemble = ensemble or MultiFactorDeliveryEnsemble()
         self.risk_manager = risk_manager or DeliveryRiskManager()
         self.nim_client = nim_client or NvidiaNIMClient()
         self.orchestrator = orchestrator or DeliveryAgentOrchestrator(self.nim_client)
         self.sentiment_collector = sentiment_collector or NewsAndSocialCollector()
+        self.delivery_fetcher = delivery_fetcher or NSEDeliveryFetcher()
+        self.fundamental_fetcher = fundamental_fetcher or LiveFundamentalFetcher()
 
     def scan(
         self,
@@ -90,6 +101,7 @@ class EquityDeliveryScanner:
                 entry_price=price,
                 atr14=atr14,
                 horizon=horizon,
+                nifty_regime_label=inputs.regime_label,
             )
             results.append(
                 DeliveryScanResult(
@@ -149,42 +161,77 @@ class EquityDeliveryScanner:
                     nifty_ret_20d = (c1 - c0) / c0
 
         intel_ctx: dict[str, Any] = {}
+        delivery_map: dict[str, dict[str, Any]] = {}
         with contextlib.suppress(Exception):
-            intel_ctx = await get_intel_context(db)
+            intel_ctx, delivery_map = await asyncio.gather(
+                get_intel_context(db),
+                self.delivery_fetcher.get_delivery_map(),
+            )
         fii_bias = str((intel_ctx.get("fii_dii") or {}).get("net_bias") or "NEUTRAL").upper()
         event_risk_active = bool(intel_ctx.get("event_risk_active", False))
 
-        # 2. Fetch candidate daily candles & compute quantitative multi-factor scores
+        avg_del = (
+            round(sum(v["delivery_pct"] for v in delivery_map.values()) / max(1, len(delivery_map)), 1)
+            if delivery_map
+            else None
+        )
+        with contextlib.suppress(Exception):
+            await shared_cache.set_json(
+                "delivery:regime_ctx",
+                {
+                    "nifty_regime": nifty_regime_label,
+                    "fii_bias": fii_bias,
+                    "event_risk_active": event_risk_active,
+                    "nse_bhav_symbols": len(delivery_map),
+                    "avg_delivery_pct": avg_del,
+                    "updated_at": utc_now().isoformat(),
+                },
+                ttl_seconds=3600,
+            )
+
+        # 2. Fetch candidate daily candles & compute quantitative multi-factor scores sequentially
+        # (AsyncSession is not concurrency-safe across gathered tasks and Angel One historical is <=1 req/s).
         is_angel = getattr(broker, "adapter_name", "mock") == "angel_one"
-        sem = asyncio.Semaphore(1 if is_angel else 8)
         preliminary: list[tuple[EquityCandidate, FactorInputs, float, float, str, str, str]] = []
+        consecutive_rl_failures = 0
 
-        async def _eval_candidate(cand: EquityCandidate) -> None:
-            async with sem:
-                try:
-                    inst, candles = await market_svc.get_candles(db, cand.symbol, timeframe="1D", limit=220)
-                except Exception:
-                    return
-                if len(candles) < 25:
-                    return
-                inputs, price, atr14, prov = self._compute_candidate_inputs(
-                    cand,
-                    candles,
-                    horizon=horizon,
-                    is_live_broker=is_angel,
-                    nifty_regime_label=nifty_regime_label,
-                    nifty_regime_score=nifty_regime_score,
-                    nifty_ret_20d=nifty_ret_20d,
-                    fii_bias=fii_bias,
-                    event_risk_active=event_risk_active,
-                )
-                if inputs is None:
-                    return
-                preliminary.append(
-                    (cand, inputs, price, atr14, inst.trading_symbol, inst.token, prov)
-                )
-
-        await asyncio.gather(*(_eval_candidate(c) for c in universe))
+        for cand in universe:
+            try:
+                inst, candles = await market_svc.get_candles(db, cand.symbol, timeframe="1D", limit=220)
+                consecutive_rl_failures = 0
+            except BrokerError as exc:
+                if is_angel and exc.code in {"HTTP_403", "HTTP_429", "RATE_LIMITED"}:
+                    consecutive_rl_failures += 1
+                    if consecutive_rl_failures >= 5:
+                        logger.warning(
+                            "delivery_scan_aborted_rate_limit",
+                            symbol=cand.symbol,
+                            consecutive_failures=consecutive_rl_failures,
+                        )
+                        break
+                continue
+            except Exception as exc:
+                logger.debug("delivery_candidate_candles_skipped", symbol=cand.symbol, error=str(exc))
+                continue
+            if len(candles) < 25:
+                continue
+            inputs, price, atr14, prov = self._compute_candidate_inputs(
+                cand,
+                candles,
+                horizon=horizon,
+                is_live_broker=is_angel,
+                nifty_regime_label=nifty_regime_label,
+                nifty_regime_score=nifty_regime_score,
+                nifty_ret_20d=nifty_ret_20d,
+                fii_bias=fii_bias,
+                event_risk_active=event_risk_active,
+                delivery_info=delivery_map.get(cand.symbol),
+            )
+            if inputs is None:
+                continue
+            preliminary.append(
+                (cand, inputs, price, atr14, inst.trading_symbol, inst.token, prov)
+            )
 
         # Score quantitatively first so NIM only reviews top candidates
         scored_pre: list[tuple[DeliverySignalScore, EquityCandidate, FactorInputs, float, float, str, str, str]] = []
@@ -198,9 +245,24 @@ class EquityDeliveryScanner:
             scored_pre.append((sig, cand, inputs, price, atr14, t_sym, tok, prov))
 
         scored_pre.sort(key=lambda x: x[0].ai_score, reverse=True)
-        top_slice = scored_pre[: min(len(scored_pre), 5)]
+        top_slice = scored_pre[: min(len(scored_pre), 8)]
 
-        # 3. Collect live News & Social Sentiment (15m cached) + run 7-Agent Committee on top candidates
+        # 3. Enrich live Fundamentals + collect live News/Social Sentiment + run 7-Agent Committee on top candidates
+        live_funds = await asyncio.gather(
+            *(
+                self.fundamental_fetcher.get_fundamentals(cand.symbol, fallback=cand.fundamentals)
+                for _, cand, _, _, _, _, _, _ in top_slice
+            )
+        )
+        enriched_top: list[tuple[DeliverySignalScore, EquityCandidate, FactorInputs, float, float, str, str, str]] = []
+        for idx, (sig, cand, inputs, price, atr14, t_sym, tok, prov) in enumerate(top_slice):
+            fp = live_funds[idx]
+            if fp is not None and fp != cand.fundamentals:
+                cand = replace(cand, fundamentals=fp)
+                inputs = replace(inputs, fundamental_score=self.ensemble.compute_fundamental_score(fp))
+            enriched_top.append((sig, cand, inputs, price, atr14, t_sym, tok, prov))
+        top_slice = enriched_top
+
         sentiment_bundles = await asyncio.gather(
             *(
                 self.sentiment_collector.collect(
@@ -213,39 +275,59 @@ class EquityDeliveryScanner:
         sentiment_map: dict[str, NewsAndSocialBundle] = {
             cand.symbol: sb for (_, cand, _, _, _, _, _, _), sb in zip(top_slice, sentiment_bundles, strict=False)
         }
+        top_inputs_map: dict[str, FactorInputs] = {
+            cand.symbol: inputs for _, cand, inputs, _, _, _, _, _ in top_slice
+        }
 
-        committee_map: dict[str, CommitteeEvaluation] = {}
-        for _sig, cand, inputs, price, atr14, _, _, _ in top_slice:
-            sb = sentiment_map.get(cand.symbol)
-            blended_inputs = self._blend_sentiment_inputs(inputs, sb)
-            blended_sig = self.ensemble.score_candidate(
-                symbol=cand.symbol,
-                sector=cand.sector,
-                horizon=horizon,
-                inputs=blended_inputs,
-            )
-            plan = self.risk_manager.build_risk_plan(entry_price=price, atr14=atr14, horizon=horizon)
-            committee = await self.orchestrator.evaluate_candidate(
-                db,
-                candidate=cand,
-                score=blended_sig,
-                inputs=blended_inputs,
-                risk_plan=plan,
-                horizon=horizon,
-                nifty_regime=nifty_regime_label,
-                fii_bias=fii_bias,
-                event_risk_active=event_risk_active,
-                sentiment_bundle=sb,
-                use_nim_ai=use_nim_ai,
-            )
-            committee_map[cand.symbol] = committee
+        resolved_runtime = await self.orchestrator.resolve_runtime_profiles(db, use_nim_ai=use_nim_ai)
+        comm_sem = asyncio.Semaphore(4)
+
+        async def _eval_comm_item(
+            cand: EquityCandidate, inputs: FactorInputs, price: float, atr14: float
+        ) -> tuple[str, CommitteeEvaluation]:
+            async with comm_sem:
+                sb = sentiment_map.get(cand.symbol)
+                blended_inputs = self._blend_sentiment_inputs(inputs, sb)
+                blended_sig = self.ensemble.score_candidate(
+                    symbol=cand.symbol,
+                    sector=cand.sector,
+                    horizon=horizon,
+                    inputs=blended_inputs,
+                )
+                plan = self.risk_manager.build_risk_plan(
+                    entry_price=price,
+                    atr14=atr14,
+                    horizon=horizon,
+                    nifty_regime_label=nifty_regime_label,
+                )
+                comm_res = await self.orchestrator.evaluate_candidate(
+                    db,
+                    candidate=cand,
+                    score=blended_sig,
+                    inputs=blended_inputs,
+                    risk_plan=plan,
+                    horizon=horizon,
+                    nifty_regime=nifty_regime_label,
+                    fii_bias=fii_bias,
+                    event_risk_active=event_risk_active,
+                    sentiment_bundle=sb,
+                    use_nim_ai=use_nim_ai,
+                    resolved_runtime=resolved_runtime,
+                )
+                return cand.symbol, comm_res
+
+        comm_pairs = await asyncio.gather(
+            *(_eval_comm_item(cand, inputs, price, atr14) for _sig, cand, inputs, price, atr14, _, _, _ in top_slice)
+        )
+        committee_map: dict[str, CommitteeEvaluation] = dict(comm_pairs)
 
         final_results: list[DeliveryScanResult] = []
         for sig, cand, inputs, price, atr14, t_sym, tok, prov in scored_pre:
             comm = committee_map.get(cand.symbol)
             sb = sentiment_map.get(cand.symbol)
+            active_inputs = top_inputs_map.get(cand.symbol, inputs)
             if comm is not None:
-                refined_inputs = self._apply_committee_and_sentiment(inputs, comm, sb)
+                refined_inputs = self._apply_committee_and_sentiment(active_inputs, comm, sb)
                 sig = self.ensemble.score_candidate(
                     symbol=cand.symbol,
                     sector=cand.sector,
@@ -260,6 +342,7 @@ class EquityDeliveryScanner:
                 entry_price=price,
                 atr14=atr14,
                 horizon=horizon,
+                nifty_regime_label=inputs.regime_label,
             )
             final_results.append(
                 DeliveryScanResult(
@@ -302,7 +385,7 @@ class EquityDeliveryScanner:
                 if res.score.symbol == clean_sym and res.score.ai_thesis.get("agent_committee"):
                     return res
 
-        # Direct evaluation with live News & Social fetch
+        # Direct evaluation with live Delivery%, Fundamentals, News & Social fetch
         market_svc = MarketDataService(broker)
         await market_svc.ensure_instruments_synced(db)
         pool = get_delivery_universe(custom_watchlist=[clean_sym], breakout_radar=True)
@@ -310,7 +393,13 @@ class EquityDeliveryScanner:
             (c for c in pool if c.symbol == clean_sym),
             EquityCandidate(symbol=clean_sym, sector="Watchlist", min_avg_turnover_cr=5.0),
         )
-        inst, candles = await market_svc.get_candles(db, clean_sym, timeframe="1D", limit=220)
+        (inst, candles), delivery_map, live_fp = await asyncio.gather(
+            market_svc.get_candles(db, clean_sym, timeframe="1D", limit=220),
+            self.delivery_fetcher.get_delivery_map(),
+            self.fundamental_fetcher.get_fundamentals(clean_sym, fallback=cand.fundamentals),
+        )
+        if live_fp is not None:
+            cand = replace(cand, fundamentals=live_fp)
         inputs, price, atr14, prov = self._compute_candidate_inputs(
             cand,
             candles,
@@ -321,6 +410,7 @@ class EquityDeliveryScanner:
             nifty_ret_20d=0.0,
             fii_bias="NEUTRAL",
             event_risk_active=False,
+            delivery_info=delivery_map.get(cand.symbol),
         )
         assert inputs is not None
         sb = await self.sentiment_collector.collect(
@@ -387,6 +477,13 @@ class EquityDeliveryScanner:
             daily_change_pct=inputs.daily_change_pct,
             bb_width_pct=inputs.bb_width_pct,
             volume_surge_ratio=inputs.volume_surge_ratio,
+            mtf=inputs.mtf,
+            delivery_pct=inputs.delivery_pct,
+            delivery_source=inputs.delivery_source,
+            ml_win_prob_pct=inputs.ml_win_prob_pct,
+            ml_quality_delta=inputs.ml_quality_delta,
+            ml_model_active=inputs.ml_model_active,
+            ml_top_drivers=inputs.ml_top_drivers,
         )
 
     @classmethod
@@ -439,6 +536,13 @@ class EquityDeliveryScanner:
             contradictions=tuple(comm.contradictions),
             live_news=tuple(sb.headlines[:5]) if sb is not None else (),
             social_metrics=social_metrics,
+            mtf=base.mtf,
+            delivery_pct=base.delivery_pct,
+            delivery_source=base.delivery_source,
+            ml_win_prob_pct=base.ml_win_prob_pct,
+            ml_quality_delta=base.ml_quality_delta,
+            ml_model_active=base.ml_model_active,
+            ml_top_drivers=base.ml_top_drivers,
         )
 
     def _compute_candidate_inputs(
@@ -453,6 +557,7 @@ class EquityDeliveryScanner:
         nifty_ret_20d: float,
         fii_bias: str,
         event_risk_active: bool,
+        delivery_info: dict[str, Any] | None = None,
     ) -> tuple[FactorInputs | None, float, float, str]:
         bars = sorted(candles, key=lambda c: c.candle_ts_utc)
         ind = calculate_indicators(bars, timeframe="1D")
@@ -492,12 +597,19 @@ class EquityDeliveryScanner:
         up_vol = float(np.sum(vols[-recent_n:][closes[-recent_n:] >= opens[-recent_n:]]))
         dn_vol = float(np.sum(vols[-recent_n:][closes[-recent_n:] < opens[-recent_n:]]))
         up_dn_ratio = (up_vol / max(1.0, dn_vol)) if dn_vol > 0 else 1.5
-        # Proxy delivery conviction from steady accumulation & non-exhaustion volume
+        # Use live NSE Bhavcopy Delivery% when available, else fallback to candle volume ratio proxy
         est_del_pct = min(78.0, 38.0 + (up_dn_ratio * 12.0))
+        if delivery_info and delivery_info.get("delivery_pct") is not None:
+            actual_del_pct = float(delivery_info["delivery_pct"])
+            delivery_source = "NSE_BHAVCOPY"
+        else:
+            actual_del_pct = est_del_pct
+            delivery_source = "CANDLE_PROXY"
         avg_del_pct = 44.0
 
+        mtf = analyze_weekly_daily_mtf(bars, daily_price=price, daily_ema20=ema20)
         if horizon == DeliveryHorizon.BREAKOUT_RADAR:
-            tech_score = self.ensemble.compute_breakout_radar_score(
+            raw_tech = self.ensemble.compute_breakout_radar_score(
                 price=price,
                 ema20=ema20,
                 ema50=ema50,
@@ -509,7 +621,7 @@ class EquityDeliveryScanner:
                 daily_change_pct=daily_change_pct,
             )
         else:
-            tech_score = self.ensemble.compute_technical_score(
+            raw_tech = self.ensemble.compute_technical_score(
                 price=price,
                 ema20=ema20,
                 ema50=ema50,
@@ -520,8 +632,9 @@ class EquityDeliveryScanner:
                 supertrend_dir=ind.supertrend_direction,
                 breakout_signal=ind.breakout_signal,
             )
+        tech_score = _clamp(raw_tech * 0.78 + mtf.mtf_score * 0.22)
         vol_del_score = self.ensemble.compute_volume_delivery_score(
-            delivery_pct=est_del_pct,
+            delivery_pct=actual_del_pct,
             avg_delivery_pct_20d=avg_del_pct,
             volume_ratio=vol_ratio,
             up_down_volume_ratio=up_dn_ratio,
@@ -574,6 +687,10 @@ class EquityDeliveryScanner:
             if price > ema200:
                 evidence.append(f"Above 200-EMA long-term trend (₹{ema200:.2f})")
 
+        if mtf.observations:
+            evidence.append(mtf.observations[0])
+        if delivery_source == "NSE_BHAVCOPY":
+            evidence.append(f"NSE Delivery {actual_del_pct:.1f}% (Bhavcopy verified)")
         if up_dn_ratio >= 1.2:
             evidence.append(f"Accumulation volume ratio {up_dn_ratio:.2f}x on up-days")
         if rel_strength > 0.01:
@@ -591,6 +708,43 @@ class EquityDeliveryScanner:
         if nifty_regime_label == "BEARISH_TREND":
             flags.append("Broad market NIFTY in bearish trend — keep tight ATR SL")
 
+        ml_win_prob: float | None = None
+        ml_delta = 0.0
+        ml_active = False
+        ml_drivers: tuple[dict[str, Any], ...] = ()
+        if get_settings().ml_meta_filter_enabled:
+            try:
+                feat_vec, _ = extract_delivery_features_from_inputs(
+                    price=price,
+                    ema20=ema20,
+                    ema50=ema50,
+                    ema200=ema200,
+                    weekly_daily_mtf=mtf.mtf_score,
+                    rsi_14=rsi14,
+                    adx_14=adx14,
+                    bb_width_pct=bb_width,
+                    atr_14=atr14,
+                    volume_ratio=vol_ratio,
+                    up_down_vol_ratio=up_dn_ratio,
+                    delivery_pct=actual_del_pct,
+                    range_pos_20d=range_pos_20d,
+                    rs_vs_nifty_20d=rel_strength,
+                    roe_pct=candidate.fundamentals.roe_pct,
+                    debt_to_equity=candidate.fundamentals.debt_to_equity,
+                    eps_growth_pct=candidate.fundamentals.eps_growth_yoy_pct,
+                    pe_vs_sector=candidate.fundamentals.pe_vs_sector_ratio,
+                    horizon=horizon.value,
+                )
+                ml_pred = get_delivery_meta_model().predict_one(feat_vec, fallback_prob_pct=55.0)
+                ml_win_prob = ml_pred.win_prob_pct
+                ml_delta = ml_pred.quality_delta
+                ml_active = ml_pred.model_active
+                ml_drivers = tuple(ml_pred.top_drivers)
+                if ml_active and ml_win_prob is not None:
+                    evidence.append(f"LightGBM calibrated probability {ml_win_prob:.1f}%")
+            except Exception:
+                pass
+
         provenance = bars[-1].provenance.value
         return (
             FactorInputs(
@@ -607,6 +761,13 @@ class EquityDeliveryScanner:
                 daily_change_pct=daily_change_pct,
                 bb_width_pct=round(bb_width, 2) if bb_width is not None else None,
                 volume_surge_ratio=round(vol_ratio, 2),
+                mtf=mtf.to_dict(),
+                delivery_pct=round(actual_del_pct, 2),
+                delivery_source=delivery_source,
+                ml_win_prob_pct=ml_win_prob,
+                ml_quality_delta=ml_delta,
+                ml_model_active=ml_active,
+                ml_top_drivers=ml_drivers,
             ),
             round(price, 2),
             round(atr14, 2),

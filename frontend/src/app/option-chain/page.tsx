@@ -8,7 +8,7 @@ import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
 import { useTerminal } from "@/components/common/TerminalProvider";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
-import { apiRequest, getStoredAccessToken } from "@/lib/api";
+import { ApiError, apiRequest, getStoredAccessToken } from "@/lib/api";
 import type { DataProvenance } from "@/types/trading";
 import type { GammaBlastSignal } from "@/types/v2";
 
@@ -143,10 +143,16 @@ export default function OptionChainPage() {
       return;
     }
     let cancelled = false;
+    let inFlight = false;
+    const controller = new AbortController();
     const loadChain = () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
       const qs = new URLSearchParams({ underlying });
       if (expiry) qs.set("expiry_date", expiry);
-      apiRequest<OptionChainData>(`/market/options/chain?${qs.toString()}`)
+      apiRequest<OptionChainData>(`/market/options/chain?${qs.toString()}`, {
+        signal: controller.signal,
+      })
         .then((res) => {
           if (cancelled) return;
           setChain(res);
@@ -154,15 +160,19 @@ export default function OptionChainPage() {
           if (!expiry && res.expiry_date) setExpiry(res.expiry_date);
         })
         .catch((e) => {
-          if (!cancelled) {
+          if (!cancelled && !(e instanceof ApiError && e.code === "ABORTED")) {
             setNotice(e instanceof Error ? e.message : "Failed to load option chain");
           }
+        })
+        .finally(() => {
+          inFlight = false;
         });
     };
     loadChain();
     const timer = window.setInterval(loadChain, wsConnected ? 15000 : 5000);
     return () => {
       cancelled = true;
+      controller.abort();
       window.clearInterval(timer);
     };
   }, [underlying, expiry, wsConnected]);

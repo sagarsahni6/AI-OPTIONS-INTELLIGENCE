@@ -41,6 +41,13 @@ class FactorInputs:
     contradictions: tuple[str, ...] = ()
     live_news: tuple[dict[str, Any], ...] = ()
     social_metrics: dict[str, Any] | None = None
+    mtf: dict[str, Any] | None = None
+    delivery_pct: float | None = None
+    delivery_source: str = "CANDLE_PROXY"
+    ml_win_prob_pct: float | None = None
+    ml_quality_delta: float = 0.0
+    ml_model_active: bool = False
+    ml_top_drivers: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -140,8 +147,9 @@ class MultiFactorDeliveryEnsemble:
         )
 
         nim_adj = max(-12.0, min(12.0, float(inputs.nim_adjustment)))
+        ml_delta = max(-8.0, min(8.0, float(inputs.ml_quality_delta))) if inputs.ml_model_active else 0.0
         circuit_pen = max(0.0, min(25.0, float(inputs.circuit_penalty)))
-        ai_score = round(_clamp(raw_score + confluence_delta + nim_adj - circuit_pen), 2)
+        ai_score = round(_clamp(raw_score + confluence_delta + nim_adj + ml_delta - circuit_pen), 2)
 
         if ai_score >= 75.0:
             conviction = "HIGH"
@@ -188,6 +196,13 @@ class MultiFactorDeliveryEnsemble:
             "contradictions": list(inputs.contradictions),
             "live_news": list(inputs.live_news),
             "social_metrics": inputs.social_metrics or {},
+            "mtf": inputs.mtf or {},
+            "delivery_pct": round(inputs.delivery_pct, 2) if inputs.delivery_pct is not None else None,
+            "delivery_source": inputs.delivery_source,
+            "ml_win_prob_pct": round(inputs.ml_win_prob_pct, 2) if inputs.ml_win_prob_pct is not None else None,
+            "ml_quality_delta": round(inputs.ml_quality_delta, 2),
+            "ml_model_active": bool(inputs.ml_model_active),
+            "ml_top_drivers": list(inputs.ml_top_drivers),
             "agent_committee": list(inputs.agent_committee),
         }
 

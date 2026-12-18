@@ -1,0 +1,52 @@
+{
+  "artifact": "options_meta_lgbm",
+  "version": "lgbm-202612160730",
+  "trained_at_utc": "2026-12-16T07:30:20.554730+00:00",
+  "promoted": true,
+  "sample_count": 33723,
+  "oof_samples": 28100,
+  "oos_roc_auc": 0.606,
+  "oos_brier_score": 0.2026,
+  "baseline_win_rate_pct": 30.65,
+  "filtered_win_rate_pct": 74.78,
+  "oos_profit_factor": 4.479,
+  "filtered_trades_count": 337,
+  "top_features": [
+    {
+      "feature": "gamma_flip_dist_pct",
+      "importance": 18219
+    },
+    {
+      "feature": "atr_pct",
+      "importance": 11285
+    },
+    {
+      "feature": "choppiness_index",
+      "importance": 5375
+    },
+    {
+      "feature": "bb_width_pct",
+      "importance": 4213
+    },
+    {
+      "feature": "di_spread",
+      "importance": 3171
+    },
+    {
+      "feature": "adx_14",
+      "importance": 3083
+    },
+    {
+      "feature": "vwap_dist_pct",
+      "importance": 2392
+    },
+    {
+      "feature": "macd_hist_pct",
+      "importance": 2207
+    }
+  ],
+  "gate_thresholds": {
+    "min_roc_auc": 0.54,
+    "min_profit_factor": 1.1
+  }
+}

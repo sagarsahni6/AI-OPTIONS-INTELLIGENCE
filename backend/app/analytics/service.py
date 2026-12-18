@@ -288,11 +288,17 @@ class AnalyticsService:
         db: AsyncSession,
         underlying: str,
         expiry_date: date | None = None,
+        *,
+        preloaded_daily_candles: tuple[Any, list[Any]] | None = None,
+        preloaded_chain: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        inst, candles = await self.market_svc.get_candles(db, underlying, timeframe="1D", limit=60)
+        if preloaded_daily_candles is not None:
+            inst, candles = preloaded_daily_candles
+        else:
+            inst, candles = await self.market_svc.get_candles(db, underlying, timeframe="1D", limit=60)
         hv_20 = compute_historical_volatility(candles, window=20)
         parkinson_hv = compute_parkinson_volatility(candles, window=20)
-        chain = await self.get_enriched_option_chain(db, underlying, expiry_date=expiry_date)
+        chain = preloaded_chain or await self.get_enriched_option_chain(db, underlying, expiry_date=expiry_date)
         atm_iv = Decimal(chain["atm_iv"]) if chain.get("atm_iv") is not None else None
         exp_dt = date.fromisoformat(chain["expiry_date"])
         t_years = time_to_expiry_years(exp_dt)
@@ -380,25 +386,39 @@ class AnalyticsService:
         db: AsyncSession,
         symbol: str,
         timeframe: str = "5m",
+        *,
+        preloaded_bundles: dict[str, tuple[Any, list[Any], IndicatorBundle]] | None = None,
     ) -> tuple[RegimeClassification, IndicatorBundle]:
-        inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=timeframe, limit=100)
-        candles = await self.market_svc.attach_index_futures_proxy(db, inst, candles, timeframe)
-        indicators = calculate_indicators(candles, timeframe=timeframe)
+        if preloaded_bundles and timeframe in preloaded_bundles:
+            inst, candles, indicators = preloaded_bundles[timeframe]
+        else:
+            inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=timeframe, limit=100)
+            candles = await self.market_svc.attach_index_futures_proxy(db, inst, candles, timeframe)
+            indicators = calculate_indicators(candles, timeframe=timeframe)
         hv_20 = compute_historical_volatility(candles, window=20, timeframe=timeframe)
 
         higher_tf_ind: IndicatorBundle | None = None
         secondary_htf_ind: IndicatorBundle | None = None
         if timeframe in {"1m", "3m", "5m"}:
-            _, htf_candles = await self.market_svc.get_candles(db, symbol, timeframe="15m", limit=80)
-            htf_candles = await self.market_svc.attach_index_futures_proxy(db, inst, htf_candles, "15m")
-            higher_tf_ind = calculate_indicators(htf_candles, timeframe="15m")
-            _, htf60_candles = await self.market_svc.get_candles(db, symbol, timeframe="60m", limit=60)
-            htf60_candles = await self.market_svc.attach_index_futures_proxy(db, inst, htf60_candles, "60m")
-            secondary_htf_ind = calculate_indicators(htf60_candles, timeframe="60m")
+            if preloaded_bundles and "15m" in preloaded_bundles:
+                higher_tf_ind = preloaded_bundles["15m"][2]
+            else:
+                _, htf_candles = await self.market_svc.get_candles(db, symbol, timeframe="15m", limit=80)
+                htf_candles = await self.market_svc.attach_index_futures_proxy(db, inst, htf_candles, "15m")
+                higher_tf_ind = calculate_indicators(htf_candles, timeframe="15m")
+            if preloaded_bundles and "60m" in preloaded_bundles:
+                secondary_htf_ind = preloaded_bundles["60m"][2]
+            else:
+                _, htf60_candles = await self.market_svc.get_candles(db, symbol, timeframe="60m", limit=60)
+                htf60_candles = await self.market_svc.attach_index_futures_proxy(db, inst, htf60_candles, "60m")
+                secondary_htf_ind = calculate_indicators(htf60_candles, timeframe="60m")
         elif timeframe in {"15m", "30m"}:
-            _, htf60_candles = await self.market_svc.get_candles(db, symbol, timeframe="60m", limit=60)
-            htf60_candles = await self.market_svc.attach_index_futures_proxy(db, inst, htf60_candles, "60m")
-            higher_tf_ind = calculate_indicators(htf60_candles, timeframe="60m")
+            if preloaded_bundles and "60m" in preloaded_bundles:
+                higher_tf_ind = preloaded_bundles["60m"][2]
+            else:
+                _, htf60_candles = await self.market_svc.get_candles(db, symbol, timeframe="60m", limit=60)
+                htf60_candles = await self.market_svc.attach_index_futures_proxy(db, inst, htf60_candles, "60m")
+                higher_tf_ind = calculate_indicators(htf60_candles, timeframe="60m")
 
         regime = classify_market_regime(
             indicators,
@@ -475,7 +495,13 @@ class AnalyticsService:
             "provenance": quote["provenance"],
         }
 
-    async def get_mtf_confluence(self, db: AsyncSession, symbol: str) -> dict[str, Any]:
+    async def get_mtf_confluence(
+        self,
+        db: AsyncSession,
+        symbol: str,
+        *,
+        preloaded_bundles: dict[str, tuple[Any, list[Any], IndicatorBundle]] | None = None,
+    ) -> dict[str, Any]:
         adapter = getattr(self.market_svc.broker, "adapter_name", "mock")
         cache_key = f"analytics:mtf:{adapter}:{symbol.strip().upper()}"
         cached = await shared_cache.get_json(cache_key)
@@ -485,6 +511,11 @@ class AnalyticsService:
         bundles: dict[str, IndicatorBundle] = {}
         inst_sym = symbol.upper()
         for tf in ("5m", "15m", "60m", "1D"):
+            if preloaded_bundles and tf in preloaded_bundles:
+                inst_obj, _bars, ind_b = preloaded_bundles[tf]
+                inst_sym = getattr(inst_obj, "trading_symbol", inst_sym)
+                bundles[tf] = ind_b
+                continue
             try:
                 inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=tf, limit=80)
                 inst_sym = inst.trading_symbol
@@ -499,6 +530,50 @@ class AnalyticsService:
         }
         await shared_cache.set_json(cache_key, payload, ttl_seconds=20)
         return payload
+
+    async def build_symbol_context(
+        self,
+        db: AsyncSession,
+        underlying: str,
+        timeframe: str = "5m",
+    ) -> dict[str, Any]:
+        """Fetch and compute indicators, MTF, regime, option chain, volatility, and spot quote once."""
+        u_name = underlying.strip().upper()
+        tfs = tuple(dict.fromkeys([timeframe, "5m", "15m", "60m", "1D"]))
+        preloaded: dict[str, tuple[Any, list[Any], IndicatorBundle]] = {}
+        for tf in tfs:
+            try:
+                lim = 100 if tf == timeframe else (60 if tf in {"60m", "1D"} else 80)
+                inst, candles = await self.market_svc.get_candles(db, u_name, timeframe=tf, limit=lim)
+                if tf != "1D":
+                    candles = await self.market_svc.attach_index_futures_proxy(db, inst, candles, tf)
+                preloaded[tf] = (inst, candles, calculate_indicators(candles, timeframe=tf))
+            except Exception as exc:
+                _analytics_logger.debug("symbol_context_tf_skipped", symbol=u_name, tf=tf, error=str(exc))
+
+        chain = await self.get_enriched_option_chain(db, u_name)
+        regime, indicators = await self.get_market_regime(db, u_name, timeframe=timeframe, preloaded_bundles=preloaded)
+        daily_pair = (preloaded["1D"][0], preloaded["1D"][1]) if "1D" in preloaded else None
+        vol = await self.get_volatility(
+            db,
+            u_name,
+            preloaded_daily_candles=daily_pair,
+            preloaded_chain=chain,
+        )
+        mtf = await self.get_mtf_confluence(db, u_name, preloaded_bundles=preloaded)
+        spot_inst = await self.market_svc.get_instrument(db, u_name)
+        spot_quote = await self.market_svc.get_quote_for_symbol(db, spot_inst.trading_symbol)
+        return {
+            "underlying_name": u_name,
+            "timeframe": timeframe,
+            "spot_inst": spot_inst,
+            "spot_quote": spot_quote,
+            "indicators": indicators,
+            "regime": regime,
+            "chain": chain,
+            "volatility": vol,
+            "mtf": mtf,
+        }
 
     async def get_sector_correlation(self, db: AsyncSession) -> dict[str, Any]:
         cache_key = "analytics:sector_correlation"

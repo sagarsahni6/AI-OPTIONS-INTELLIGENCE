@@ -34,11 +34,11 @@ async def resolve_model_profile_full(
     return env_map.get(profile, "").strip(), 0.1, 2000, int(cfg.nvidia_request_timeout_seconds)
 
 
-async def resolve_all_model_profiles(
+async def resolve_all_model_profiles_with_provider(
     db: AsyncSession,
     settings: Settings | None = None,
-) -> dict[ModelProfile, tuple[str, float, int, int]]:
-    """Batch-resolve all ModelProfiles in a single DB query."""
+) -> dict[ModelProfile, tuple[str, str, float, int, int]]:
+    """Batch-resolve all ModelProfiles -> (provider, model_id, temperature, max_tokens, timeout_seconds)."""
     cfg = settings or get_settings()
     rows = (await db.scalars(select(AIModelConfig).where(AIModelConfig.is_active.is_(True)))).all()
     by_name = {r.profile_name: r for r in rows if r.model_id}
@@ -48,14 +48,35 @@ async def resolve_all_model_profiles(
         ModelProfile.INDEPENDENT_REVIEWER: cfg.nim_model_independent_reviewer,
         ModelProfile.FALLBACK: cfg.nim_model_fallback,
     }
-    out: dict[ModelProfile, tuple[str, float, int, int]] = {}
+    out: dict[ModelProfile, tuple[str, str, float, int, int]] = {}
     for prof in ModelProfile:
         row = by_name.get(prof.value)
         if row is not None:
-            out[prof] = (row.model_id, float(row.temperature), int(row.max_tokens), int(row.timeout_seconds))
+            out[prof] = (
+                str(row.provider or "nvidia_nim").strip().lower(),
+                row.model_id,
+                float(row.temperature),
+                int(row.max_tokens),
+                int(row.timeout_seconds),
+            )
         else:
-            out[prof] = (env_map.get(prof, "").strip(), 0.1, 2000, int(cfg.nvidia_request_timeout_seconds))
+            out[prof] = (
+                "nvidia_nim",
+                env_map.get(prof, "").strip(),
+                0.1,
+                2400,
+                int(cfg.nvidia_request_timeout_seconds),
+            )
     return out
+
+
+async def resolve_all_model_profiles(
+    db: AsyncSession,
+    settings: Settings | None = None,
+) -> dict[ModelProfile, tuple[str, float, int, int]]:
+    """Batch-resolve all ModelProfiles in a single DB query."""
+    full = await resolve_all_model_profiles_with_provider(db, settings)
+    return {prof: (m_id, temp, max_tok, timeout_s) for prof, (_prov, m_id, temp, max_tok, timeout_s) in full.items()}
 
 
 async def resolve_model_for_profile(
@@ -73,15 +94,17 @@ async def upsert_model_profile_config(
     *,
     profile: ModelProfile,
     model_id: str,
+    provider: str = "nvidia_nim",
     temperature: str = "0.10",
-    max_tokens: int = 2000,
+    max_tokens: int = 2400,
     timeout_seconds: int = 35,
 ) -> AIModelConfig:
     existing = await db.scalar(select(AIModelConfig).where(AIModelConfig.profile_name == profile.value))
+    clean_prov = (provider or "nvidia_nim").strip().lower()
     if existing is None:
         existing = AIModelConfig(
             profile_name=profile.value,
-            provider="nvidia_nim",
+            provider=clean_prov,
             model_id=model_id.strip(),
             temperature=temperature,
             max_tokens=max_tokens,
@@ -90,6 +113,7 @@ async def upsert_model_profile_config(
         )
         db.add(existing)
     else:
+        existing.provider = clean_prov
         existing.model_id = model_id.strip()
         existing.temperature = temperature
         existing.max_tokens = max_tokens

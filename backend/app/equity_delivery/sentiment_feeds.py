@@ -6,7 +6,7 @@ import asyncio
 import html
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -286,9 +286,76 @@ class NewsAndSocialCollector:
             stocktwits_count=len(st_posts),
             delivery_accumulation_score=delivery_accumulation_score,
         )
+        if self._transport is None and len(all_news) >= 2:
+            bundle = await self._refine_news_with_nim(clean_sym, all_news, bundle)
         if self._transport is None:
             await shared_cache.set_json(cache_key, bundle.to_dict(), ttl_seconds=_CACHE_TTL_SECONDS)
         return bundle
+
+    async def _refine_news_with_nim(
+        self,
+        symbol: str,
+        headlines: list[dict[str, str]],
+        bundle: NewsAndSocialBundle,
+    ) -> NewsAndSocialBundle:
+        """Optionally refine headline catalyst/sentiment using configured fast LLM model (non-blocking 4s cap)."""
+        try:
+            from app.ai.agents.definitions import ModelProfile
+            from app.ai.nim.client import NvidiaNIMClient
+            from app.core.config import get_settings
+
+            settings = get_settings()
+            if settings.environment == "test":
+                return bundle
+            client = NvidiaNIMClient(settings)
+            if not client.is_configured():
+                return bundle
+            model_id = (
+                settings.nim_model_fast_analytical
+                or settings.nim_model_primary_reasoning
+                or "qwen/qwen4-35b-a3b"
+            ).strip()
+            if not model_id:
+                return bundle
+            titles = [str(h.get("title") or "")[:180] for h in headlines[:6] if h.get("title")]
+            if not titles:
+                return bundle
+            res = await client.chat_completion(
+                profile=ModelProfile.FAST_ANALYTICAL,
+                model_id=model_id,
+                system_prompt=(
+                    "Classify Indian equity stock headlines for swing/positional investors. "
+                    'Respond ONLY with JSON: {"news_score": 0-100, "hard_negative": bool, '
+                    '"hard_positive": bool, "catalyst_note": "..."}.'
+                ),
+                user_payload={"symbol": symbol, "headlines": titles},
+                temperature=0.05,
+                max_tokens=160,
+                timeout_seconds=4.5,
+                enable_thinking=False,
+            )
+            parsed = res.parsed_json if isinstance(res.parsed_json, dict) else {}
+            if "news_score" not in parsed:
+                return bundle
+            llm_news = max(0.0, min(100.0, float(parsed["news_score"])))
+            blended_news = round((bundle.news_score * 0.55) + (llm_news * 0.45), 2)
+            blended_comb = round((blended_news * 0.65) + (bundle.social_score * 0.35), 2)
+            hard_neg = bundle.hard_negative_catalyst or bool(parsed.get("hard_negative"))
+            hard_pos = bundle.hard_positive_catalyst or (bool(parsed.get("hard_positive")) and not hard_neg)
+            alerts = list(bundle.catalyst_alerts)
+            note = str(parsed.get("catalyst_note") or "").strip()[:120]
+            if note and note not in alerts:
+                alerts.append(f"AI: {note}")
+            return replace(
+                bundle,
+                news_score=blended_news,
+                combined_sentiment_score=blended_comb,
+                hard_negative_catalyst=hard_neg,
+                hard_positive_catalyst=hard_pos,
+                catalyst_alerts=alerts[:6],
+            )
+        except Exception:
+            return bundle
 
     async def _fetch_google_news(self, client: httpx.AsyncClient, symbol: str) -> list[dict[str, str]]:
         q = quote_plus(f"{symbol} NSE share price stock")

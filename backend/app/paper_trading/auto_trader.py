@@ -843,6 +843,22 @@ async def manage_open_auto_positions(
                 action_status = g_status
                 detail_msg = g_detail
 
+        if exit_reason is None and b_id is None and head.side.upper() == "BUY" and h_mode != "SWING":
+            if age_minutes >= 45.0 and not head.breakeven_triggered and strat != "EXPIRY_GAMMA_BLAST":
+                deployed_inr = max(1.0, float(head.average_entry_price * head.quantity))
+                mtm_val = float(head.unrealized_pnl_inr or 0.0)
+                roi_pct = (mtm_val / deployed_inr) * 100.0
+                fav_px = float(head.highest_favorable_price or head.average_entry_price)
+                entry_f = max(0.05, float(head.average_entry_price))
+                fav_expansion_pct = ((fav_px - entry_f) / entry_f) * 100.0
+                if -15.0 <= roi_pct <= 8.0 and fav_expansion_pct < 12.0:
+                    exit_reason = "THETA_STAGNATION_EXIT"
+                    action_status = "THETA_STAGNATION_EXIT"
+                    detail_msg = (
+                        f"Theta stagnation after {int(age_minutes)}m ({roi_pct:+.1f}% MTM, "
+                        f"peak +{fav_expansion_pct:.1f}%): liberating capital from flat option"
+                    )
+
         if exit_reason is None:
             # Post-entry dynamic management: +1R/+1.2R partial scale-out or untested wing rolling
             init_sl_px = (
@@ -1079,9 +1095,9 @@ async def _execute_candidate_paper(
     if is_credit:
         if raw_max_profit is not None and raw_max_profit > Decimal("0"):
             basket_tgt = (raw_max_profit * Decimal("0.55") * lots_dec).quantize(Decimal("0.01"))
-            sl_per_lot = max(Decimal("300.00"), raw_max_profit * Decimal("1.25"))
+            sl_per_lot = max(Decimal("300.00"), raw_max_profit * Decimal("1.00"))
             if raw_max_loss is not None and raw_max_loss > Decimal("0"):
-                sl_per_lot = min(raw_max_loss * Decimal("0.85"), sl_per_lot)
+                sl_per_lot = min(raw_max_loss * Decimal("0.75"), sl_per_lot)
             basket_sl = -(sl_per_lot * lots_dec).quantize(Decimal("0.01"))
         elif raw_max_loss is not None and raw_max_loss > Decimal("0"):
             basket_sl = -(raw_max_loss * Decimal("0.65") * lots_dec).quantize(Decimal("0.01"))
@@ -1473,7 +1489,6 @@ def _select_best_candidate_for_symbol(
             "SWING_BEAR_PUT_SPREAD",
             "BULL_PUT_SPREAD",
             "BEAR_CALL_SPREAD",
-            "BROKEN_WING_BUTTERFLY",
         }
         single_dir_codes = {"LONG_CALL_MOMENTUM", "LONG_PUT_MOMENTUM", "VWAP_CPR_PULLBACK"}
         hedged_dirs: set[str] = set()

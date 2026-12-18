@@ -20,6 +20,8 @@ from app.core.logging import get_logger
 from app.core.time_utils import IST, utc_now
 from app.intel.market_pulse import get_market_pulse
 from app.intel.service import get_intel_context
+from app.ml.features import extract_options_features_from_context
+from app.ml.models import get_options_meta_model
 from app.models.backtest import BacktestMetric, BacktestParameter, BacktestRun
 from app.models.market import Instrument
 from app.models.risk import RiskProfile
@@ -797,16 +799,30 @@ class StrategyEngine:
         asset_filter: str | None = None,
         now_ist: datetime | None = None,
         use_fast_cost_estimate: bool = False,
+        versions_by_code: dict[str, StrategyVersion] | None = None,
+        preloaded_context: dict[str, Any] | None = None,
+        preloaded_pulse: dict[str, Any] | None = None,
+        preloaded_intel: dict[str, Any] | None = None,
+        preloaded_scoreboard: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        versions_by_code = await sync_strategy_catalog(db)
+        versions_by_code = versions_by_code or await sync_strategy_catalog(db)
         u_name = underlying.strip().upper()
-        regime, indicators = await self.analytics.get_market_regime(db, u_name, timeframe=timeframe)
-        chain = await self.analytics.get_enriched_option_chain(db, u_name)
-        vol = await self.analytics.get_volatility(db, u_name)
-        mtf = await self.analytics.get_mtf_confluence(db, u_name)
+        if preloaded_context is not None:
+            regime = preloaded_context["regime"]
+            indicators = preloaded_context["indicators"]
+            chain = preloaded_context["chain"]
+            vol = preloaded_context["volatility"]
+            mtf = preloaded_context["mtf"]
+            spot_inst = preloaded_context["spot_inst"]
+            spot_quote = preloaded_context["spot_quote"]
+        else:
+            regime, indicators = await self.analytics.get_market_regime(db, u_name, timeframe=timeframe)
+            chain = await self.analytics.get_enriched_option_chain(db, u_name)
+            vol = await self.analytics.get_volatility(db, u_name)
+            mtf = await self.analytics.get_mtf_confluence(db, u_name)
 
-        spot_inst = await self.analytics.market_svc.get_instrument(db, u_name)
-        spot_quote = await self.analytics.market_svc.get_quote_for_symbol(db, spot_inst.trading_symbol)
+            spot_inst = await self.analytics.market_svc.get_instrument(db, u_name)
+            spot_quote = await self.analytics.market_svc.get_quote_for_symbol(db, spot_inst.trading_symbol)
         of_ratio = float((spot_quote.get("order_flow") or {}).get("imbalance_ratio") or 0.0)
 
         profile = await db.scalar(select(RiskProfile).limit(1))
@@ -828,24 +844,34 @@ class StrategyEngine:
 
         greeks_flow = chain.get("greeks_flow") or {}
         pulse: dict[str, Any] = {}
-        try:
-            pulse = await get_market_pulse(db, self.broker)
-        except Exception:
-            pulse = {}
+        if preloaded_pulse is not None:
+            pulse = preloaded_pulse
+        else:
+            try:
+                pulse = await get_market_pulse(db, self.broker)
+            except Exception:
+                pulse = {}
         cal_map: dict[str, float] = {}
         pair_cal_map: dict[tuple[str, str], dict[str, Any]] = {}
         quarantined_pairs: set[tuple[str, str]] = set()
         if get_settings().adaptive_learning_enabled:
             try:
-                sb = await compute_learning_scoreboard(db, lookback_days=45)
+                sb = (
+                    preloaded_scoreboard
+                    if preloaded_scoreboard is not None
+                    else await compute_learning_scoreboard(db, lookback_days=45)
+                )
                 if sb.get("adaptive_ready"):
                     cal_map = dict(sb.get("calibration_by_strategy") or {})
                     for row in sb.get("by_strategy_regime") or []:
                         k = (str(row.get("strategy_code") or "").upper(), str(row.get("market_regime") or "").upper())
                         pair_cal_map[k] = row
-                        if int(row.get("trades") or 0) >= 10 and (
-                            float(row.get("profit_factor") or 1.0) < 0.85
-                            or float(row.get("net_pnl_inr") or 0.0) < 0
+                        if bool(row.get("quarantined")) or (
+                            int(row.get("trades") or 0) >= 10
+                            and (
+                                float(row.get("profit_factor") or 1.0) < 0.85
+                                or float(row.get("net_pnl_inr") or 0.0) < 0
+                            )
                         ):
                             quarantined_pairs.add(k)
             except Exception:
@@ -853,7 +879,7 @@ class StrategyEngine:
 
         fii_net_bias = "NEUTRAL"
         try:
-            intel_ctx = await get_intel_context(db)
+            intel_ctx = preloaded_intel if preloaded_intel is not None else await get_intel_context(db)
             fii_obj = intel_ctx.get("fii_dii") or {}
             if fii_obj.get("status") == "AVAILABLE":
                 fii_net_bias = str(fii_obj.get("net_bias") or "NEUTRAL").upper()
@@ -1113,7 +1139,6 @@ class StrategyEngine:
                     continue
                 legs = [short_leg, long_leg]
                 direction = "NEUTRAL"
-                total_charges = Decimal("50.00")
                 per_leg_chg = await self._cached_total_charges(
                     BrokerOrderRequest(
                         exchange="NFO",
@@ -1142,15 +1167,9 @@ class StrategyEngine:
                     ],
                     fast_estimate=use_fast_cost_estimate,
                 )
-                net_debit = max(Decimal("1.00"), long_leg.entry_price - short_leg.entry_price)
                 raw_debit = long_leg.entry_price - short_leg.entry_price
                 net_debit = max(Decimal("1.00"), raw_debit)
                 net_entry = net_debit
-                sl_px = max(Decimal("0.05"), (net_debit * Decimal("0.65")).quantize(Decimal("0.05")))
-                tgt_px = (net_debit * Decimal("1.45")).quantize(Decimal("0.05"))
-                max_loss_lot = ((net_debit - sl_px) * Decimal(long_leg.lot_size)) + total_charges
-                max_profit_lot = ((tgt_px - net_debit) * Decimal(long_leg.lot_size)) - total_charges
-                rr = (max_profit_lot / max_loss_lot).quantize(Decimal("0.01")) if max_loss_lot > 0 else Decimal("1.10")
                 sl_px = max(Decimal("0.05"), (net_debit * Decimal("0.70")).quantize(Decimal("0.05")))
                 tgt_px = (net_debit * Decimal("1.35")).quantize(Decimal("0.05"))
                 max_loss_lot = (max(Decimal("0.05"), net_debit - sl_px) * Decimal(long_leg.lot_size)) + total_charges
@@ -1163,8 +1182,6 @@ class StrategyEngine:
                     if u_name == "BANKNIFTY"
                     else ("BANKNIFTY" if u_name == "NIFTY" else ("INFY" if u_name == "TCS" else "NIFTY"))
                 )
-                lead_opt = "PE" if direction == "BEARISH" else "CE"
-                lag_opt = "CE" if lead_opt == "PE" else "PE"
                 peer_has_inst = await db.scalar(
                     select(Instrument.id).where(
                         Instrument.underlying_name == peer_sym,
@@ -1212,16 +1229,9 @@ class StrategyEngine:
                 n2 = max(Decimal("1"), l2.entry_price * Decimal(l2.lot_size))
                 l2.lots = max(1, min(3, round(float(n1 / n2))))
                 legs = [l1, l2]
-                total_charges = Decimal("50.00")
-                margin_total = (l1.entry_price * Decimal(l1.lot_size)) + (l2.entry_price * Decimal(l2.lot_size))
                 total_charges = Decimal("80.00")
                 margin_total = n1 + (l2.entry_price * Decimal(l2.lot_size * l2.lots))
                 net_entry = l1.entry_price + l2.entry_price
-                sl_px = max(Decimal("0.05"), (net_entry * Decimal("0.70")).quantize(Decimal("0.05")))
-                tgt_px = (net_entry * Decimal("1.45")).quantize(Decimal("0.05"))
-                avg_lot = (l1.lot_size + l2.lot_size) // 2
-                max_loss_lot = ((net_entry - sl_px) * Decimal(avg_lot)) + total_charges
-                max_profit_lot = ((tgt_px - net_entry) * Decimal(avg_lot)) - total_charges
                 sl_px = max(Decimal("0.05"), (net_entry * Decimal("0.72")).quantize(Decimal("0.05")))
                 tgt_px = (net_entry * Decimal("1.42")).quantize(Decimal("0.05"))
                 max_loss_lot = (margin_total * Decimal("0.28")) + total_charges
@@ -1495,14 +1505,6 @@ class StrategyEngine:
                         break
 
             net_greeks, pop_pct = self._compute_portfolio_greeks_and_pop(legs, spec.strategy_code)
-            pop_frac = (pop_pct / Decimal("100")) if pop_pct is not None else Decimal("0.50")
-            if spec.category == "DEFINED_RISK_SELLING" and net_entry < Decimal("0") and legs:
-                est_win_inr = (abs(net_entry) * Decimal("0.55") * Decimal(legs[0].lot_size)) - total_charges
-                est_stop_inr = (abs(net_entry) * Decimal("1.00") * Decimal(legs[0].lot_size)) + total_charges
-            else:
-                est_win_inr = max_profit_lot if max_profit_lot is not None else max_loss_lot
-                est_stop_inr = max_loss_lot
-            ev_inr = ((pop_frac * est_win_inr) - ((Decimal("1") - pop_frac) * est_stop_inr)).quantize(Decimal("0.01"))
 
             # Estimate round-trip bid-ask slippage and breakeven distance vs remaining session expected move
             est_slippage_inr = sum(
@@ -1516,6 +1518,63 @@ class StrategyEngine:
             be_dist_pts: Decimal | None = None
             if payoff_breakevens and spot_dec > Decimal("0") and spec.asset_class == "OPTIONS":
                 be_dist_pts = min(abs(be - spot_dec) for be in payoff_breakevens).quantize(Decimal("0.01"))
+
+            # Calibrated LightGBM Options Meta-Model prediction + POP blending
+            settings_obj = get_settings()
+            ml_pred = None
+            if settings_obj.ml_meta_filter_enabled:
+                try:
+                    feat_vec, _ = extract_options_features_from_context(
+                        spot_price=spot_dec,
+                        direction=direction,
+                        strategy_category=spec.category,
+                        leg_count=len(legs),
+                        reward_to_risk=rr,
+                        mtf_alignment_score=mtf.get("alignment_score"),
+                        adx_14=indicators.adx_14,
+                        adx_rising=getattr(indicators, "adx_rising", None),
+                        plus_di=getattr(indicators, "plus_di", None),
+                        minus_di=getattr(indicators, "minus_di", None),
+                        rsi_14=indicators.rsi_14,
+                        macd_histogram=indicators.macd_histogram,
+                        vwap=indicators.vwap,
+                        vwap_cross_count_12=getattr(indicators, "vwap_cross_count_12", 0),
+                        choppiness_index=getattr(indicators, "choppiness_index", None),
+                        bb_width_pct=indicators.bb_width_pct,
+                        atr_14=indicators.atr_14,
+                        volume_ratio=indicators.volume_ratio,
+                        order_flow_ratio=of_ratio,
+                        total_net_gex=quant_ctx.total_net_gex,
+                        gamma_flip_strike=quant_ctx.gamma_flip_strike,
+                        pcr_oi=quant_ctx.pcr_oi,
+                        iv_skew_25d=quant_ctx.iv_skew_25d,
+                        vrp_pct=vrp_val,
+                        iv_percentile=quant_ctx.iv_percentile,
+                        oi_resistance_strike=quant_ctx.oi_resistance_strike,
+                        oi_support_strike=quant_ctx.oi_support_strike,
+                        dte_days=strat_dte,
+                        vix_level=quant_ctx.vix_level,
+                        vix_change_pct=quant_ctx.vix_change_pct,
+                        breadth_score=quant_ctx.constituent_breadth_score,
+                        breakeven_dist_pts=be_dist_pts,
+                        remaining_em_pts=quant_ctx.remaining_expected_move_pts,
+                    )
+                    fallback_p = float(pop_pct) if pop_pct is not None else 52.0
+                    ml_pred = get_options_meta_model().predict_one(feat_vec, fallback_prob_pct=fallback_p)
+                    if ml_pred.model_active:
+                        bsm_p = float(pop_pct) if pop_pct is not None else 50.0
+                        pop_pct = Decimal(str(round(0.40 * bsm_p + 0.60 * ml_pred.win_prob_pct, 2)))
+                except Exception:
+                    ml_pred = None
+
+            pop_frac = (pop_pct / Decimal("100")) if pop_pct is not None else Decimal("0.50")
+            if spec.category == "DEFINED_RISK_SELLING" and net_entry < Decimal("0") and legs:
+                est_win_inr = (abs(net_entry) * Decimal("0.55") * Decimal(legs[0].lot_size)) - total_charges
+                est_stop_inr = (abs(net_entry) * Decimal("1.00") * Decimal(legs[0].lot_size)) + total_charges
+            else:
+                est_win_inr = max_profit_lot if max_profit_lot is not None else max_loss_lot
+                est_stop_inr = max_loss_lot
+            ev_inr = ((pop_frac * est_win_inr) - ((Decimal("1") - pop_frac) * est_stop_inr)).quantize(Decimal("0.01"))
 
             # Automatic hedged-spread preference when IV is elevated, VIX >= 17, or opposing OI wall is < 0.75%
             hedge_rec = False
@@ -1597,6 +1656,24 @@ class StrategyEngine:
             quant_ctx.quarantined = is_quarantined
             quant_ctx.quarantine_reason = (
                 f"QUARANTINED_{spec.strategy_code}_IN_{regime.regime}" if is_quarantined else None
+            )
+            quant_ctx.ml_win_prob_pct = ml_pred.win_prob_pct if ml_pred is not None else None
+            quant_ctx.ml_quality_delta = ml_pred.quality_delta if ml_pred is not None else 0.0
+            quant_ctx.ml_model_active = bool(ml_pred.model_active) if ml_pred is not None else False
+            quant_ctx.ml_top_drivers = list(ml_pred.top_drivers) if ml_pred is not None else []
+            quant_ctx.ml_min_win_prob_pct = float(settings_obj.ml_min_win_prob_pct)
+            ml_meta_dict = (
+                {
+                    "win_prob_pct": ml_pred.win_prob_pct,
+                    "raw_prob": ml_pred.raw_prob,
+                    "model_active": ml_pred.model_active,
+                    "model_version": ml_pred.model_version,
+                    "oos_roc_auc": ml_pred.oos_roc_auc,
+                    "quality_delta": ml_pred.quality_delta,
+                    "top_drivers": list(ml_pred.top_drivers),
+                }
+                if ml_pred is not None
+                else None
             )
             score_res = score_strategy_candidate(
                 spec=spec,
@@ -1768,6 +1845,7 @@ class StrategyEngine:
                 },
                 "veto_reasons": score_res.breakdown.get("veto_reasons", []),
                 "invalidation_rules": candidate_obj.invalidation_rules,
+                **({"ml_prediction": ml_meta_dict} if ml_meta_dict is not None else {}),
             }
             pending_persist.append(
                 {

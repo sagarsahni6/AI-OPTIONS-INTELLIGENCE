@@ -61,7 +61,7 @@ async def _resolve_latest_regime(db: AsyncSession, underlying: str) -> str:
     )
     if ai_row is not None and ai_row.market_regime and ai_row.market_regime != "INSUFFICIENT_DATA":
         return str(ai_row.market_regime)
-    return "PAPER_SESSION"
+    return "UNKNOWN"
 
 
 class PaperTradingEngine:
@@ -164,13 +164,9 @@ class PaperTradingEngine:
             else ((quote.ask_price or quote.ltp) if side.upper() == "BUY" else (quote.bid_price or quote.ltp))
         )
         if side.upper() == "BUY":
-            sl_px = stop_loss_price or (entry_px * Decimal("0.97")).quantize(Decimal("0.05"))
-            tgt_px = target_price or (entry_px * Decimal("1.10")).quantize(Decimal("0.05"))
             sl_px = stop_loss_price or max(Decimal("0.05"), round_to_tick(entry_px * Decimal("0.80")))
             tgt_px = target_price or round_to_tick(entry_px * Decimal("1.35"))
         else:
-            sl_px = stop_loss_price or (entry_px * Decimal("1.03")).quantize(Decimal("0.05"))
-            tgt_px = target_price or max(Decimal("0.05"), (entry_px * Decimal("0.90")).quantize(Decimal("0.05")))
             sl_px = stop_loss_price or round_to_tick(entry_px * Decimal("1.20"))
             tgt_px = target_price or max(Decimal("0.05"), round_to_tick(entry_px * Decimal("0.65")))
 
@@ -704,49 +700,76 @@ class PaperTradingEngine:
                     pos.highest_favorable_price = ltp
                     fav = ltp
 
-                # 1. Auto-shift SL to breakeven once +1R favorable move (using immutable initial SL) is reached
+                # Progressive 4-Stage Profit Lock (strictly monotonic: SL never widens loss)
                 init_sl = (
                     pos.initial_stop_loss_price
                     if pos.initial_stop_loss_price is not None
                     else pos.stop_loss_price
                 )
-                if not pos.breakeven_triggered and init_sl is not None:
+                charge_pad = max(Decimal("0.05"), round_to_tick(pos.average_entry_price * Decimal("0.0025")))
+                if init_sl is not None:
                     init_risk = abs(pos.average_entry_price - init_sl)
                     if init_risk > Decimal("0"):
-                        if (
-                            is_buy
-                            and ltp >= pos.average_entry_price + init_risk
-                            and (pos.stop_loss_price is None or pos.stop_loss_price < pos.average_entry_price)
-                        ):
-                            pos.stop_loss_price = pos.average_entry_price
-                            pos.breakeven_triggered = True
-                        elif (
-                            (not is_buy)
-                            and ltp <= pos.average_entry_price - init_risk
-                            and (pos.stop_loss_price is None or pos.stop_loss_price > pos.average_entry_price)
-                        ):
-                            pos.stop_loss_price = pos.average_entry_price
-                            pos.breakeven_triggered = True
+                        # Stage 1: +0.55R Half-Risk Cut (halves worst-case stop loss early)
+                        if is_buy and ltp >= pos.average_entry_price + (init_risk * Decimal("0.55")):
+                            half_sl = max(
+                                Decimal("0.05"),
+                                round_to_tick(pos.average_entry_price - (init_risk * Decimal("0.45"))),
+                            )
+                            if pos.stop_loss_price is None or half_sl > pos.stop_loss_price:
+                                pos.stop_loss_price = half_sl
+                        elif (not is_buy) and ltp <= pos.average_entry_price - (init_risk * Decimal("0.55")):
+                            half_sl = round_to_tick(pos.average_entry_price + (init_risk * Decimal("0.45")))
+                            if pos.stop_loss_price is None or half_sl < pos.stop_loss_price:
+                                pos.stop_loss_price = half_sl
 
-                # 2. Stage 2 profit lock: once price reaches 65% of target distance, lock a +25% target floor
+                        # Stage 2: +0.90R Breakeven + Charges Lock
+                        if not pos.breakeven_triggered:
+                            if is_buy and ltp >= pos.average_entry_price + (init_risk * Decimal("0.90")):
+                                be_px = round_to_tick(pos.average_entry_price + charge_pad)
+                                if pos.stop_loss_price is None or pos.stop_loss_price < be_px:
+                                    pos.stop_loss_price = be_px
+                                    pos.breakeven_triggered = True
+                            elif (not is_buy) and ltp <= pos.average_entry_price - (init_risk * Decimal("0.90")):
+                                be_px = max(Decimal("0.05"), round_to_tick(pos.average_entry_price - charge_pad))
+                                if pos.stop_loss_price is None or pos.stop_loss_price > be_px:
+                                    pos.stop_loss_price = be_px
+                                    pos.breakeven_triggered = True
+
+                # Stages 3 & 4: Target-distance ratchets (60% -> +35% floor, 85% -> +65% floor)
                 if pos.target_price is not None:
                     tgt_dist = abs(pos.target_price - pos.average_entry_price)
                     if tgt_dist > Decimal("0"):
-                        if is_buy and ltp >= pos.average_entry_price + (tgt_dist * Decimal("0.65")):
-                            profit_floor = round_to_tick(pos.average_entry_price + (tgt_dist * Decimal("0.25")))
-                            if pos.stop_loss_price is None or profit_floor > pos.stop_loss_price:
-                                pos.stop_loss_price = profit_floor
-                                pos.breakeven_triggered = True
-                        elif (not is_buy) and ltp <= pos.average_entry_price - (tgt_dist * Decimal("0.65")):
-                            profit_floor = max(
-                                Decimal("0.05"),
-                                round_to_tick(pos.average_entry_price - (tgt_dist * Decimal("0.25"))),
-                            )
-                            if pos.stop_loss_price is None or profit_floor < pos.stop_loss_price:
-                                pos.stop_loss_price = profit_floor
-                                pos.breakeven_triggered = True
+                        if is_buy:
+                            if ltp >= pos.average_entry_price + (tgt_dist * Decimal("0.85")):
+                                lock_px = round_to_tick(pos.average_entry_price + (tgt_dist * Decimal("0.65")))
+                                if pos.stop_loss_price is None or lock_px > pos.stop_loss_price:
+                                    pos.stop_loss_price = lock_px
+                                    pos.breakeven_triggered = True
+                            elif ltp >= pos.average_entry_price + (tgt_dist * Decimal("0.60")):
+                                lock_px = round_to_tick(pos.average_entry_price + (tgt_dist * Decimal("0.35")))
+                                if pos.stop_loss_price is None or lock_px > pos.stop_loss_price:
+                                    pos.stop_loss_price = lock_px
+                                    pos.breakeven_triggered = True
+                        else:
+                            if ltp <= pos.average_entry_price - (tgt_dist * Decimal("0.85")):
+                                lock_px = max(
+                                    Decimal("0.05"),
+                                    round_to_tick(pos.average_entry_price - (tgt_dist * Decimal("0.65"))),
+                                )
+                                if pos.stop_loss_price is None or lock_px < pos.stop_loss_price:
+                                    pos.stop_loss_price = lock_px
+                                    pos.breakeven_triggered = True
+                            elif ltp <= pos.average_entry_price - (tgt_dist * Decimal("0.60")):
+                                lock_px = max(
+                                    Decimal("0.05"),
+                                    round_to_tick(pos.average_entry_price - (tgt_dist * Decimal("0.35"))),
+                                )
+                                if pos.stop_loss_price is None or lock_px < pos.stop_loss_price:
+                                    pos.stop_loss_price = lock_px
+                                    pos.breakeven_triggered = True
 
-                # 3. Trailing stop-loss activates ONLY after +1R breakeven has been secured
+                # Trailing stop-loss activates ONLY after breakeven has been secured
                 if pos.breakeven_triggered and pos.trailing_sl_pct is not None and pos.trailing_sl_pct > Decimal("0"):
                     trail_frac = pos.trailing_sl_pct / Decimal("100")
                     if is_buy:
@@ -812,7 +835,7 @@ class PaperTradingEngine:
             if peak_mtm > Decimal("0.00"):
                 head_leg.highest_favorable_price = peak_mtm.quantize(Decimal("0.01"))
 
-            # Stage 1: +1R breakeven lock when net MTM reaches initial 1R risk (or 40% of target)
+            # Stage 1: +0.55R Half-Risk Cut on multi-leg basket
             init_b_sl = head_leg.initial_stop_loss_price
             one_r_trigger = (
                 init_b_sl
@@ -823,12 +846,26 @@ class PaperTradingEngine:
                 not head_leg.breakeven_triggered
                 and one_r_trigger is not None
                 and one_r_trigger > Decimal("0")
-                and net_mtm >= one_r_trigger
+                and net_mtm >= (one_r_trigger * Decimal("0.55"))
             ):
-                be_floor = (
+                half_loss_floor = -(one_r_trigger * Decimal("0.45")).quantize(Decimal("0.01"))
+                if b_sl is None or b_sl < half_loss_floor:
+                    b_sl = half_loss_floor
+                    for leg in legs:
+                        leg.basket_stop_loss_inr = half_loss_floor
+
+            # Stage 2: +0.90R Breakeven + charges floor lock
+            if (
+                not head_leg.breakeven_triggered
+                and one_r_trigger is not None
+                and one_r_trigger > Decimal("0")
+                and net_mtm >= (one_r_trigger * Decimal("0.90"))
+            ):
+                be_floor = max(
+                    Decimal("60.00"),
                     (b_tgt * Decimal("0.05")).quantize(Decimal("0.01"))
                     if (b_tgt and b_tgt > 0)
-                    else Decimal("0.00")
+                    else Decimal("60.00"),
                 )
                 if b_sl is None or b_sl < be_floor:
                     b_sl = be_floor
@@ -836,17 +873,28 @@ class PaperTradingEngine:
                         leg.basket_stop_loss_inr = be_floor
                         leg.breakeven_triggered = True
 
-            # Stage 2: Dynamic peak-MTM trailing profit lock once >= 50% of target reached
-            if b_tgt is not None and b_tgt > Decimal("0") and net_mtm >= (b_tgt * Decimal("0.50")):
-                trailing_floor = max(
-                    (b_tgt * Decimal("0.15")).quantize(Decimal("0.01")),
-                    (peak_mtm * Decimal("0.55")).quantize(Decimal("0.01")),
-                )
-                if b_sl is None or b_sl < trailing_floor:
-                    b_sl = trailing_floor
-                    for leg in legs:
-                        leg.basket_stop_loss_inr = trailing_floor
-                        leg.breakeven_triggered = True
+            # Stage 3 & 4: Dynamic peak-MTM ratchets at 60% and 85% of target
+            if b_tgt is not None and b_tgt > Decimal("0"):
+                if net_mtm >= (b_tgt * Decimal("0.85")):
+                    trailing_floor = max(
+                        (b_tgt * Decimal("0.55")).quantize(Decimal("0.01")),
+                        (peak_mtm * Decimal("0.72")).quantize(Decimal("0.01")),
+                    )
+                    if b_sl is None or b_sl < trailing_floor:
+                        b_sl = trailing_floor
+                        for leg in legs:
+                            leg.basket_stop_loss_inr = trailing_floor
+                            leg.breakeven_triggered = True
+                elif net_mtm >= (b_tgt * Decimal("0.60")):
+                    trailing_floor = max(
+                        (b_tgt * Decimal("0.25")).quantize(Decimal("0.01")),
+                        (peak_mtm * Decimal("0.55")).quantize(Decimal("0.01")),
+                    )
+                    if b_sl is None or b_sl < trailing_floor:
+                        b_sl = trailing_floor
+                        for leg in legs:
+                            leg.basket_stop_loss_inr = trailing_floor
+                            leg.breakeven_triggered = True
             if b_sl is not None and net_mtm <= b_sl:
                 baskets_to_exit_reasons[b_id] = "BASKET_STOP_LOSS_TRIGGERED"
                 await self.notifier.emit(

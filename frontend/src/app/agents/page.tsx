@@ -815,7 +815,59 @@ export default function AgentsPage() {
             </div>
           </div>
         )}
+        <MLMetaTelemetryStrip />
       </div>
     </AppShell>
+  );
+}
+
+function MLMetaTelemetryStrip() {
+  const [mlStatus, setMlStatus] = useState<
+    Record<string, { model_active?: boolean; oos_roc_auc?: number | null; brier_score?: number | null; sample_count?: number | null }>
+  >({});
+
+  useEffect(() => {
+    apiRequest<
+      Record<string, { model_active?: boolean; oos_roc_auc?: number | null; brier_score?: number | null; sample_count?: number | null }>
+    >("/ai/ml/status")
+      .then(setMlStatus)
+      .catch(() => {});
+  }, []);
+
+  const entries = Object.entries(mlStatus);
+  if (entries.length === 0) return null;
+
+  return (
+    <div className="terminal-card p-4 space-y-2">
+      <div className="text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted">
+        Calibrated LightGBM Meta-Models &amp; Walk-Forward Gates
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs font-mono">
+        {entries.map(([key, info]) => (
+          <div
+            key={key}
+            className="rounded border border-terminal-border bg-terminal-bg/60 p-3 flex items-center justify-between gap-2"
+          >
+            <div>
+              <div className="font-semibold text-terminal-text">{key}</div>
+              <div className="text-[11px] text-terminal-muted">
+                OOS ROC-AUC: {typeof info.oos_roc_auc === "number" ? info.oos_roc_auc.toFixed(3) : "-"} · Brier:{" "}
+                {typeof info.brier_score === "number" ? info.brier_score.toFixed(3) : "-"} · Samples:{" "}
+                {info.sample_count ?? 0}
+              </div>
+            </div>
+            <span
+              className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${
+                info.model_active
+                  ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                  : "bg-slate-100 border-slate-200 text-slate-600"
+              }`}
+            >
+              {info.model_active ? "ACTIVE" : "STANDBY"}
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
   );
 }

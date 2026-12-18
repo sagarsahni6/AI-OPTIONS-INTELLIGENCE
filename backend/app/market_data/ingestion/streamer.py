@@ -15,12 +15,13 @@ from app.brokers.angel_one.websocket import (
     TickCandleAggregator,
     normalize_smartapi_tick,
 )
+from app.brokers.base import BrokerCandle
 from app.core.cache import shared_cache
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.core.time_utils import IST, to_utc, utc_now
 from app.database.session import get_session_factory
-from app.indicators.engine import compute_order_flow_imbalance
+from app.indicators.engine import aggregate_candles, compute_order_flow_imbalance
 from app.market_data.ingestion.service import MarketDataService
 from app.models.market import Instrument
 from app.websocket.hub import ws_hub
@@ -48,11 +49,34 @@ class AngelOneLiveStreamer:
         self._dedup = DuplicateTickFilter()
         self._candles = TickCandleAggregator(timeframe_minutes=1)
         self._token_meta: dict[str, dict[str, str]] = {}
+        self._subscribed_tokens: set[str] = set()
         self._last_broadcast_mono: dict[str, float] = {}
+        self._last_cache_write_mono: dict[str, float] = {}
+        self._last_global_ts_write_mono: float = 0.0
+        self._position_triggers: dict[str, tuple[Decimal | None, Decimal | None]] = {}
+        self._breach_event: asyncio.Event | None = None
         self._last_start_attempt_mono: float = 0.0
         self._start_lock = asyncio.Lock()
         self._connected = False
         self._shutting_down = False
+
+    def get_breach_event(self) -> asyncio.Event:
+        if self._breach_event is None:
+            self._breach_event = asyncio.Event()
+        return self._breach_event
+
+    def set_position_triggers(self, triggers: dict[str, tuple[Decimal | None, Decimal | None]]) -> None:
+        """Register active (sl_floor, tgt_ceil) thresholds per symbol_token for sub-second tick wakeups."""
+        self._position_triggers = dict(triggers)
+
+    def get_recent_candles(self, token: str, timeframe: str = "1m") -> list[BrokerCandle]:
+        """Return live tick-aggregated candles for token in the requested timeframe."""
+        bars_1m = self._candles.get_candles(token, include_forming=True)
+        if not bars_1m or timeframe == "1m":
+            return bars_1m
+        if timeframe in {"3m", "5m", "15m", "30m", "60m"}:
+            return aggregate_candles(bars_1m, timeframe)
+        return []
 
     @property
     def is_connected(self) -> bool:
@@ -200,13 +224,23 @@ class AngelOneLiveStreamer:
 
         def on_open(_wsapp: Any) -> None:
             self._connected = True
-            total_toks = sum(len(toks) for toks in grouped.values() if toks)
-            logger.info("smartwebsocket_v2_connected", token_count=total_toks)
-            sws.subscribe(
-                "aioi_watchlist",
-                SmartWebSocketV2.SNAP_QUOTE,
-                token_list,
-            )
+            current_grouped: dict[int, list[str]] = {}
+            all_tokens: list[str] = []
+            for tok, meta in list(self._token_meta.items()):
+                ex_type = _EXCHANGE_TO_SWS_TYPE.get(meta["exchange"].upper())
+                if ex_type is not None:
+                    current_grouped.setdefault(ex_type, []).append(tok)
+                    all_tokens.append(tok)
+            logger.info("smartwebsocket_v2_connected", token_count=len(all_tokens))
+            for ex_t, toks in current_grouped.items():
+                for i in range(0, len(toks), 100):
+                    batch = toks[i : i + 100]
+                    sws.subscribe(
+                        f"aioi_init_{ex_t}_{i}",
+                        SmartWebSocketV2.SNAP_QUOTE,
+                        [{"exchangeType": ex_t, "tokens": batch}],
+                    )
+            self._subscribed_tokens.update(all_tokens)
 
         def on_data(_wsapp: Any, raw_msg: dict[str, Any]) -> None:
             if self._stop_event.is_set() or not isinstance(raw_msg, dict):
@@ -296,12 +330,27 @@ class AngelOneLiveStreamer:
             "bids": bids_json,
             "asks": asks_json,
         }
-        await shared_cache.set_json(f"quote:{tick.token}", cache_payload, ttl_seconds=6)
-        await shared_cache.set_json(
-            "market:latest_quote_ts",
-            {"ts_utc": ts_iso, "ts_ist": q_ts.astimezone(IST).isoformat()},
-            ttl_seconds=30,
-        )
+        now_mono = time.monotonic()
+        last_cache_w = self._last_cache_write_mono.get(tick.token, 0.0)
+        trig = self._position_triggers.get(tick.token)
+        breached = False
+        if trig is not None:
+            low_trig, high_trig = trig
+            if (low_trig is not None and tick.ltp <= low_trig) or (high_trig is not None and tick.ltp >= high_trig):
+                breached = True
+                if self._breach_event is not None:
+                    self._breach_event.set()
+
+        if breached or (now_mono - last_cache_w) >= 0.25:
+            self._last_cache_write_mono[tick.token] = now_mono
+            await shared_cache.set_json(f"quote:{tick.token}", cache_payload, ttl_seconds=6)
+        if (now_mono - self._last_global_ts_write_mono) >= 1.0:
+            self._last_global_ts_write_mono = now_mono
+            await shared_cache.set_json(
+                "market:latest_quote_ts",
+                {"ts_utc": ts_iso, "ts_ist": q_ts.astimezone(IST).isoformat()},
+                ttl_seconds=30,
+            )
 
         if not should_broadcast or not ws_hub.has_subscribers("market:quotes"):
             return
@@ -349,34 +398,43 @@ class AngelOneLiveStreamer:
         if not instruments:
             return
         new_grouped: dict[int, list[str]] = {}
+        new_tokens: list[str] = []
         for inst in instruments:
-            if not inst.token or inst.token in self._token_meta:
+            if not inst.token:
                 continue
-            self._token_meta[inst.token] = {
-                "exchange": inst.exchange,
-                "token": inst.token,
-                "trading_symbol": inst.trading_symbol,
-                "underlying_name": inst.underlying_name,
-                "instrument_type": inst.instrument_type,
-            }
+            if inst.token not in self._token_meta:
+                self._token_meta[inst.token] = {
+                    "exchange": inst.exchange,
+                    "token": inst.token,
+                    "trading_symbol": inst.trading_symbol,
+                    "underlying_name": inst.underlying_name,
+                    "instrument_type": inst.instrument_type,
+                }
+            if inst.token in self._subscribed_tokens:
+                continue
             ex_type = _EXCHANGE_TO_SWS_TYPE.get(inst.exchange.upper())
             if ex_type is not None:
                 new_grouped.setdefault(ex_type, []).append(inst.token)
+                new_tokens.append(inst.token)
 
         if not new_grouped or not self._connected or self._sws is None:
             return
-        token_list: list[dict[str, Any]] = [
-            {"exchangeType": ex_t, "tokens": toks} for ex_t, toks in new_grouped.items() if toks
-        ]
-        if token_list:
-            try:
-                self._sws.subscribe("aioi_dynamic", SmartWebSocketV2.SNAP_QUOTE, token_list)
-                logger.info(
-                    "smartwebsocket_v2_dynamic_subscribed",
-                    new_tokens=sum(len(toks) for toks in new_grouped.values() if toks),
-                )
-            except Exception as exc:
-                logger.warning("smartwebsocket_v2_dynamic_sub_failed", error=str(exc))
+        try:
+            for ex_t, toks in new_grouped.items():
+                for i in range(0, len(toks), 100):
+                    batch = toks[i : i + 100]
+                    self._sws.subscribe(
+                        f"aioi_dyn_{ex_t}_{i}",
+                        SmartWebSocketV2.SNAP_QUOTE,
+                        [{"exchangeType": ex_t, "tokens": batch}],
+                    )
+            self._subscribed_tokens.update(new_tokens)
+            logger.info(
+                "smartwebsocket_v2_dynamic_subscribed",
+                new_tokens=len(new_tokens),
+            )
+        except Exception as exc:
+            logger.warning("smartwebsocket_v2_dynamic_sub_failed", error=str(exc))
 
     async def pause_for_market_closed(self) -> None:
         """Disconnect SmartWebSocketV2 while market is closed while allowing future session reopen."""
@@ -390,11 +448,12 @@ class AngelOneLiveStreamer:
             self._shutting_down = True
         self._stop_event.set()
         self._connected = False
+        self._subscribed_tokens.clear()
         if self._sws is not None:
             try:
                 self._sws.close_connection()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("smartwebsocket_v2_close_ignored", error=str(exc))
             self._sws = None
 
 

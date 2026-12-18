@@ -229,12 +229,16 @@ class SlidingWindowRateLimiter:
             redis_key = f"rl:{key}"
             pipe = self._redis.pipeline()
             pipe.zremrangebyscore(redis_key, 0, now - window_seconds)
-            pipe.zadd(redis_key, {f"{now}:{secrets.token_hex(4)}": now})
             pipe.zcard(redis_key)
-            pipe.expire(redis_key, window_seconds)
             results = await pipe.execute()
-            count = int(results[2])
-            return count <= limit
+            count = int(results[1])
+            if count >= limit:
+                return False
+            add_pipe = self._redis.pipeline()
+            add_pipe.zadd(redis_key, {f"{now}:{secrets.token_hex(4)}": now})
+            add_pipe.expire(redis_key, window_seconds)
+            await add_pipe.execute()
+            return True
 
         bucket = [ts for ts in self._mem_buckets.get(key, []) if ts > now - window_seconds]
         if len(bucket) >= limit:

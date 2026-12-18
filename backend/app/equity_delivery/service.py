@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import time
 import uuid
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -12,21 +15,47 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
 from app.brokers.base import BrokerAdapter, BrokerOrderRequest, BrokerQuote
+from app.core.cache import shared_cache
 from app.core.config import TradingMode, get_settings
 from app.core.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
 from app.core.logging import get_logger
-from app.core.time_utils import utc_now
+from app.core.time_utils import IST, to_utc, utc_now
+from app.equity_delivery.backtester import DeliveryBacktester
 from app.equity_delivery.ensemble import DeliveryHorizon
-from app.equity_delivery.risk_manager import DeliveryRiskManager
+from app.equity_delivery.risk_manager import (
+    DeliveryRiskManager,
+    calculate_cnc_charges,
+    check_sector_exposure,
+)
 from app.equity_delivery.scanner import EquityDeliveryScanner
+from app.equity_delivery.universe import EquityCandidate, get_delivery_universe
+from app.indicators.engine import calculate_indicators
 from app.market_data.ingestion.service import MarketDataService
 from app.models.equity_delivery import DeliveryPosition, DeliverySignal
 from app.models.market import Instrument
 from app.models.trading import BrokerOrder
 from app.notifications.service import NotificationService, NotificationType
+from app.regimes.classifier import classify_market_regime
 from app.risk.kill_switch import get_or_create_risk_profile
 
 logger = get_logger(__name__)
+_SCAN_LOCKS: dict[tuple[int, str, str], asyncio.Lock] = {}
+_AUTO_SCAN_COOLDOWN_UNTIL: dict[tuple[int, str, str], float] = {}
+_AUTO_SCAN_COOLDOWN_S = 120.0
+_SIGNAL_MAX_AGE_HOURS = 12
+
+
+def _scan_key(user_id: uuid.UUID, horizon: DeliveryHorizon) -> tuple[int, str, str]:
+    return (id(asyncio.get_running_loop()), str(user_id), horizon.value)
+
+
+def _get_scan_lock(user_id: uuid.UUID, horizon: DeliveryHorizon) -> asyncio.Lock:
+    key = _scan_key(user_id, horizon)
+    lock = _SCAN_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SCAN_LOCKS[key] = lock
+    return lock
 
 
 def _dec(val: float | int | str | Decimal, places: str = "0.01") -> Decimal:
@@ -58,6 +87,7 @@ def serialize_signal(sig: DeliverySignal) -> dict[str, Any]:
         "reward_risk_t2": float(sig.reward_risk_t2),
         "status": sig.status,
         "rationale": sig.rationale,
+        "est_charges_buy": calculate_cnc_charges(sig.suggested_qty, float(sig.entry_price), "BUY"),
         "created_at": sig.created_at.isoformat() if sig.created_at else None,
     }
 
@@ -105,6 +135,15 @@ class EquityDeliveryService:
         self.market_svc = MarketDataService(broker)
         self.notifier = NotificationService()
 
+    def is_scan_locked(self, user_id: uuid.UUID, horizon: DeliveryHorizon) -> bool:
+        return _get_scan_lock(user_id, horizon).locked()
+
+    def should_auto_scan(self, user_id: uuid.UUID, horizon: DeliveryHorizon) -> bool:
+        if self.is_scan_locked(user_id, horizon):
+            return False
+        cooldown_until = _AUTO_SCAN_COOLDOWN_UNTIL.get(_scan_key(user_id, horizon), 0.0)
+        return time.monotonic() >= cooldown_until
+
     async def scan_and_persist(
         self,
         db: AsyncSession,
@@ -118,83 +157,121 @@ class EquityDeliveryService:
         capital_inr: float = 500_000.0,
         use_nim_ai: bool = True,
     ) -> list[dict[str, Any]]:
-        risk_mgr = DeliveryRiskManager(total_delivery_capital=capital_inr)
-        scanner = EquityDeliveryScanner(risk_manager=risk_mgr)
+        async with _get_scan_lock(user_id, horizon):
+            try:
+                risk_mgr = DeliveryRiskManager(total_delivery_capital=capital_inr)
+                scanner = EquityDeliveryScanner(risk_manager=risk_mgr)
 
-        results = await scanner.scan_live(
-            db,
-            self.broker,
-            horizon=horizon,
-            custom_watchlist=custom_watchlist,
-            sector_filter=sector_filter,
-            min_score=min_score,
-            limit=limit,
-            use_nim_ai=use_nim_ai,
-        )
-
-        # Expire older PENDING signals for this user & horizon so the queue stays fresh
-        old_pending = (
-            await db.scalars(
-                select(DeliverySignal).where(
-                    DeliverySignal.user_id == user_id,
-                    DeliverySignal.horizon == horizon.value,
-                    DeliverySignal.status == "PENDING",
-                )
-            )
-        ).all()
-        for old in old_pending:
-            old.status = "EXPIRED"
-
-        created_rows: list[DeliverySignal] = []
-        for res in results:
-            row = DeliverySignal(
-                user_id=user_id,
-                symbol=res.score.symbol,
-                trading_symbol=res.trading_symbol or f"{res.score.symbol}-EQ",
-                exchange=res.exchange,
-                symbol_token=res.symbol_token,
-                sector=res.score.sector,
-                horizon=res.score.horizon.value,
-                ai_score=_dec(res.score.ai_score, "0.01"),
-                conviction=res.score.conviction,
-                data_provenance=res.data_provenance,
-                factor_breakdown=res.score.factors.to_dict(),
-                ai_thesis=res.score.ai_thesis,
-                entry_price=_dec(res.risk_plan.entry_price),
-                stop_loss=_dec(res.risk_plan.stop_loss),
-                target_1=_dec(res.risk_plan.target_1),
-                target_2=_dec(res.risk_plan.target_2),
-                atr_14=_dec(res.risk_plan.atr_14),
-                suggested_qty=res.risk_plan.suggested_qty,
-                max_risk_inr=_dec(res.risk_plan.max_risk_amount),
-                reward_risk_t1=_dec(res.risk_plan.reward_risk_t1, "0.01"),
-                reward_risk_t2=_dec(res.risk_plan.reward_risk_t2, "0.01"),
-                status="PENDING",
-                rationale=res.score.rationale,
-            )
-            db.add(row)
-            created_rows.append(row)
-
-        await db.flush()
-
-        for row in created_rows[:3]:
-            if float(row.ai_score) >= 75.0:
-                await self.notifier.emit(
+                results = await scanner.scan_live(
                     db,
-                    user_id=user_id,
-                    event_type=NotificationType.NEW_OPPORTUNITY,
-                    severity="INFO",
-                    title=f"Delivery {row.horizon}: {row.symbol}",
-                    message=(
-                        f"AI Score {float(row.ai_score):.1f}/100 · Entry ₹{row.entry_price} · "
-                        f"SL ₹{row.stop_loss} · T1 ₹{row.target_1} / T2 ₹{row.target_2}"
-                    ),
-                    dedup_key=f"delivery-scan-{row.id}",
-                    payload={"symbol": row.symbol, "horizon": row.horizon, "signal_id": str(row.id)},
+                    self.broker,
+                    horizon=horizon,
+                    custom_watchlist=custom_watchlist,
+                    sector_filter=sector_filter,
+                    min_score=min_score,
+                    limit=limit,
+                    use_nim_ai=use_nim_ai,
                 )
 
-        await db.commit()
-        return [serialize_signal(r) for r in created_rows]
+                # Expire older PENDING signals for this user & horizon so the queue stays fresh
+                old_pending = (
+                    await db.scalars(
+                        select(DeliverySignal).where(
+                            DeliverySignal.user_id == user_id,
+                            DeliverySignal.horizon == horizon.value,
+                            DeliverySignal.status == "PENDING",
+                        )
+                    )
+                ).all()
+                for old in old_pending:
+                    old.status = "EXPIRED"
+
+                created_rows: list[DeliverySignal] = []
+                for res in results:
+                    row = DeliverySignal(
+                        user_id=user_id,
+                        symbol=res.score.symbol,
+                        trading_symbol=res.trading_symbol or f"{res.score.symbol}-EQ",
+                        exchange=res.exchange,
+                        symbol_token=res.symbol_token,
+                        sector=res.score.sector,
+                        horizon=res.score.horizon.value,
+                        ai_score=_dec(res.score.ai_score, "0.01"),
+                        conviction=res.score.conviction,
+                        data_provenance=res.data_provenance,
+                        factor_breakdown=res.score.factors.to_dict(),
+                        ai_thesis=res.score.ai_thesis,
+                        entry_price=_dec(res.risk_plan.entry_price),
+                        stop_loss=_dec(res.risk_plan.stop_loss),
+                        target_1=_dec(res.risk_plan.target_1),
+                        target_2=_dec(res.risk_plan.target_2),
+                        atr_14=_dec(res.risk_plan.atr_14),
+                        suggested_qty=res.risk_plan.suggested_qty,
+                        max_risk_inr=_dec(res.risk_plan.max_risk_amount),
+                        reward_risk_t1=_dec(res.risk_plan.reward_risk_t1, "0.01"),
+                        reward_risk_t2=_dec(res.risk_plan.reward_risk_t2, "0.01"),
+                        status="PENDING",
+                        rationale=res.score.rationale,
+                    )
+                    db.add(row)
+                    created_rows.append(row)
+
+                await db.flush()
+
+                for row in created_rows[:3]:
+                    if float(row.ai_score) >= 75.0:
+                        await self.notifier.emit(
+                            db,
+                            user_id=user_id,
+                            event_type=NotificationType.NEW_OPPORTUNITY,
+                            severity="INFO",
+                            title=f"Delivery {row.horizon}: {row.symbol}",
+                            message=(
+                                f"AI Score {float(row.ai_score):.1f}/100 · Entry ₹{row.entry_price} · "
+                                f"SL ₹{row.stop_loss} · T1 ₹{row.target_1} / T2 ₹{row.target_2}"
+                            ),
+                            dedup_key=f"delivery-scan-{row.id}",
+                            payload={"symbol": row.symbol, "horizon": row.horizon, "signal_id": str(row.id)},
+                        )
+
+                await db.commit()
+
+                # Immediately subscribe scanned symbols for live ticks
+                await self._resolve_live_quotes_for_symbols(db, [r.symbol for r in created_rows])
+
+                # Optional strictly PAPER-only Auto-Pilot for high-agreement STRONG_BUY setups
+                prefs = await self.get_delivery_settings(user_id)
+                if prefs.get("auto_trade_paper"):
+                    auto_count = 0
+                    for row in created_rows:
+                        if auto_count >= 2:
+                            break
+                        thesis = row.ai_thesis or {}
+                        social_m = thesis.get("social_metrics") or {}
+                        verdict = str(thesis.get("ai_verdict") or "").upper()
+                        agreement = float(thesis.get("agreement_pct") or 0.0)
+                        if (
+                            verdict == "STRONG_BUY"
+                            and agreement >= 80.0
+                            and not social_m.get("hard_negative_catalyst")
+                            and not social_m.get("pump_trap_risk")
+                        ):
+                            with contextlib.suppress(AuthorizationError, ValidationError, ConflictError):
+                                await self.approve_signal(
+                                    db,
+                                    user_id=user_id,
+                                    signal_id=row.id,
+                                    mode="PAPER",
+                                    bypass_sector_cap=False,
+                                )
+                                await db.refresh(row)
+                                auto_count += 1
+
+                return [serialize_signal(r) for r in created_rows]
+            finally:
+                _AUTO_SCAN_COOLDOWN_UNTIL[_scan_key(user_id, horizon)] = (
+                    time.monotonic() + _AUTO_SCAN_COOLDOWN_S
+                )
 
     async def analyze_symbol_with_agents(
         self,
@@ -306,6 +383,36 @@ class EquityDeliveryService:
                 by_sym[inst.underlying_name.upper()] = q
         return by_sym
 
+    async def _expire_stale_pending_signals(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        horizon: DeliveryHorizon | None = None,
+    ) -> int:
+        """Expire stale PENDING signals from prior IST trading dates or older than 12h."""
+        now_utc = utc_now()
+        today_ist = now_utc.astimezone(IST).date()
+        cutoff_utc = now_utc - timedelta(hours=_SIGNAL_MAX_AGE_HOURS)
+        stmt = select(DeliverySignal).where(
+            DeliverySignal.user_id == user_id,
+            DeliverySignal.status == "PENDING",
+        )
+        if horizon is not None:
+            stmt = stmt.where(DeliverySignal.horizon == horizon.value)
+        pending_rows = (await db.scalars(stmt)).all()
+        expired_count = 0
+        for row in pending_rows:
+            if row.created_at is None:
+                continue
+            created_utc = to_utc(row.created_at)
+            if created_utc.astimezone(IST).date() < today_ist or created_utc < cutoff_utc:
+                row.status = "EXPIRED"
+                expired_count += 1
+        if expired_count > 0:
+            await db.commit()
+        return expired_count
+
     async def list_signals(
         self,
         db: AsyncSession,
@@ -316,15 +423,19 @@ class EquityDeliveryService:
         min_score: float = 0.0,
         status: str | None = None,
     ) -> list[dict[str, Any]]:
+        norm_status = status.strip().upper() if status else "PENDING"
+        if norm_status == "PENDING":
+            await self._expire_stale_pending_signals(db, user_id=user_id, horizon=horizon)
+
         stmt = select(DeliverySignal).where(DeliverySignal.user_id == user_id)
         if horizon is not None:
             stmt = stmt.where(DeliverySignal.horizon == horizon.value)
         if sector:
             stmt = stmt.where(DeliverySignal.sector == sector)
-        if status:
-            stmt = stmt.where(DeliverySignal.status == status.upper())
-        else:
+        if norm_status == "ALL":
             stmt = stmt.where(DeliverySignal.status != "EXPIRED")
+        else:
+            stmt = stmt.where(DeliverySignal.status == norm_status)
         stmt = stmt.order_by(desc(DeliverySignal.ai_score), desc(DeliverySignal.created_at)).limit(100)
         rows = [r for r in (await db.scalars(stmt)).all() if float(r.ai_score) >= min_score]
         live_quotes = await self._resolve_live_quotes_for_symbols(db, [r.symbol for r in rows])
@@ -353,6 +464,7 @@ class EquityDeliveryService:
         signal_id: uuid.UUID,
         mode: str = "PAPER",
         qty_override: int | None = None,
+        bypass_sector_cap: bool = False,
     ) -> dict[str, Any]:
         sig = await db.scalar(
             select(DeliverySignal).where(DeliverySignal.id == signal_id, DeliverySignal.user_id == user_id)
@@ -366,17 +478,15 @@ class EquityDeliveryService:
         if profile.kill_switch_active:
             raise AuthorizationError("Global kill switch is active — new Equity Delivery orders are blocked")
 
-        open_count = len(
-            (
-                await db.scalars(
-                    select(DeliveryPosition.id).where(
-                        DeliveryPosition.user_id == user_id,
-                        DeliveryPosition.status == "OPEN",
-                    )
+        open_positions = (
+            await db.scalars(
+                select(DeliveryPosition).where(
+                    DeliveryPosition.user_id == user_id,
+                    DeliveryPosition.status == "OPEN",
                 )
-            ).all()
-        )
-        if open_count >= max(profile.max_simultaneous_positions, 12):
+            )
+        ).all()
+        if len(open_positions) >= max(profile.max_simultaneous_positions, 12):
             raise ValidationError("Maximum open Equity Delivery positions reached")
 
         qty = int(qty_override or sig.suggested_qty)
@@ -409,6 +519,29 @@ class EquityDeliveryService:
             quote = await self.broker.get_quote(exchange, symbol_token, trading_symbol)
             if quote.ltp > Decimal("0"):
                 fill_price = quote.ltp
+
+        prefs = await self.get_delivery_settings(user_id)
+        exposure = check_sector_exposure(
+            proposed_value=float(fill_price) * qty,
+            sector=sig.sector,
+            open_positions=[
+                {"sector": p.sector, "avg_price": float(p.avg_price), "qty": p.qty}
+                for p in open_positions
+            ],
+            total_capital_inr=float(prefs["capital_inr"]),
+            max_sector_pct=float(prefs["max_sector_pct"]),
+            max_deployed_pct=float(prefs["max_deployed_pct"]),
+        )
+        if not exposure["allowed"] and not bypass_sector_cap:
+            if exposure["sector_breached"]:
+                raise ValidationError(
+                    f"Sector cap exceeded for {sig.sector}: projected {exposure['projected_sector_pct']}% > "
+                    f"limit {exposure['max_sector_pct']}%. Reduce qty or raise Max Sector % in settings."
+                )
+            raise ValidationError(
+                f"Portfolio deployment cap exceeded: projected {exposure['projected_deployed_pct']}% > "
+                f"limit {exposure['max_deployed_pct']}%."
+            )
 
         idemp_key = f"del-buy-{sig.id}-{uuid.uuid4().hex[:8]}"
         order_tag = f"DEL_{sig.symbol}"[:20]
@@ -788,3 +921,264 @@ class EquityDeliveryService:
         if not res.accepted:
             raise ValidationError(f"Broker rejected CNC exit order: {res.message}")
         return res.broker_order_id or f"CNC-SELL-{uuid.uuid4().hex[:8].upper()}"
+
+    @staticmethod
+    async def get_delivery_settings(user_id: uuid.UUID) -> dict[str, Any]:
+        defaults = {
+            "capital_inr": 500_000.0,
+            "max_sector_pct": 35.0,
+            "max_deployed_pct": 85.0,
+            "auto_trade_paper": False,
+        }
+        cached = await shared_cache.get_json(f"delivery:prefs:{user_id}")
+        if isinstance(cached, dict):
+            return {
+                "capital_inr": float(cached.get("capital_inr", defaults["capital_inr"])),
+                "max_sector_pct": float(cached.get("max_sector_pct", defaults["max_sector_pct"])),
+                "max_deployed_pct": float(cached.get("max_deployed_pct", defaults["max_deployed_pct"])),
+                "auto_trade_paper": bool(cached.get("auto_trade_paper", defaults["auto_trade_paper"])),
+            }
+        return defaults
+
+    @staticmethod
+    async def update_delivery_settings(
+        user_id: uuid.UUID,
+        *,
+        capital_inr: float,
+        max_sector_pct: float,
+        max_deployed_pct: float,
+        auto_trade_paper: bool,
+    ) -> dict[str, Any]:
+        clean = {
+            "capital_inr": round(max(10_000.0, float(capital_inr)), 2),
+            "max_sector_pct": round(max(10.0, min(100.0, float(max_sector_pct))), 1),
+            "max_deployed_pct": round(max(20.0, min(100.0, float(max_deployed_pct))), 1),
+            "auto_trade_paper": bool(auto_trade_paper),
+        }
+        await shared_cache.set_json(f"delivery:prefs:{user_id}", clean, ttl_seconds=2_592_000)
+        return clean
+
+    async def search_instruments(self, db: AsyncSession, *, query: str = "", limit: int = 15) -> list[dict[str, str]]:
+        await self.market_svc.ensure_instruments_synced(db)
+        q_clean = query.strip().upper()
+        stmt = select(Instrument).where(Instrument.is_active.is_(True), Instrument.instrument_type == "EQ")
+        if q_clean:
+            pattern = f"%{q_clean}%"
+            stmt = stmt.where(
+                func.upper(Instrument.underlying_name).like(pattern)
+                | func.upper(Instrument.trading_symbol).like(pattern)
+            )
+        rows = (await db.scalars(stmt.order_by(Instrument.underlying_name).limit(limit))).all()
+        return [
+            {
+                "symbol": r.underlying_name.upper(),
+                "trading_symbol": r.trading_symbol,
+                "exchange": r.exchange,
+                "token": r.token,
+            }
+            for r in rows
+        ]
+
+    async def run_backtest(
+        self,
+        db: AsyncSession,
+        *,
+        symbol: str,
+        horizon: DeliveryHorizon = DeliveryHorizon.SWING,
+        lookback_days: int = 90,
+        capital_inr: float = 500_000.0,
+    ) -> dict[str, Any]:
+        clean_sym = symbol.strip().upper().removesuffix("-EQ")
+        await self.market_svc.ensure_instruments_synced(db)
+        pool = get_delivery_universe(custom_watchlist=[clean_sym], breakout_radar=True)
+        cand = next(
+            (c for c in pool if c.symbol == clean_sym),
+            EquityCandidate(symbol=clean_sym, sector="Watchlist", min_avg_turnover_cr=5.0),
+        )
+        _, candles = await self.market_svc.get_candles(
+            db, clean_sym, timeframe="1D", limit=max(140, lookback_days + 50)
+        )
+        bt = DeliveryBacktester(risk_manager=DeliveryRiskManager(total_delivery_capital=capital_inr))
+        return bt.run(candidate=cand, candles=candles, horizon=horizon, lookback_days=lookback_days)
+
+    async def get_analytics(self, db: AsyncSession, *, user_id: uuid.UUID) -> dict[str, Any]:
+        prefs = await self.get_delivery_settings(user_id)
+        positions = (
+            await db.scalars(
+                select(DeliveryPosition).where(DeliveryPosition.user_id == user_id)
+            )
+        ).all()
+        open_pos = [p for p in positions if p.status == "OPEN"]
+        closed_pos = [p for p in positions if p.status == "CLOSED"]
+        wins = [p for p in closed_pos if p.realized_pnl > Decimal("0")]
+        gross_win = sum(float(p.realized_pnl) for p in wins)
+        gross_loss = abs(sum(float(p.realized_pnl) for p in closed_pos if p.realized_pnl < Decimal("0")))
+        profit_factor = round(gross_win / gross_loss, 2) if gross_loss > 0 else round(max(1.0, gross_win), 2)
+
+        cap = max(10_000.0, float(prefs["capital_inr"]))
+        deployed = sum(float(p.avg_price) * p.qty for p in open_pos)
+        sector_totals: dict[str, float] = {}
+        for p in open_pos:
+            sec = p.sector or "General"
+            sector_totals[sec] = sector_totals.get(sec, 0.0) + (float(p.avg_price) * p.qty)
+
+        sector_exposure = [
+            {
+                "sector": sec,
+                "allocated_inr": round(val, 2),
+                "pct_of_capital": round((val / cap) * 100.0, 1),
+            }
+            for sec, val in sorted(sector_totals.items(), key=lambda kv: kv[1], reverse=True)
+        ]
+        regime = await shared_cache.get_json("delivery:regime_ctx") or {
+            "nifty_regime": "NEUTRAL",
+            "fii_bias": "NEUTRAL",
+            "event_risk_active": False,
+            "nse_bhav_symbols": 0,
+            "avg_delivery_pct": None,
+        }
+        return {
+            "closed_trades": len(closed_pos),
+            "open_trades": len(open_pos),
+            "win_rate_pct": round((len(wins) / len(closed_pos)) * 100.0, 1) if closed_pos else 0.0,
+            "profit_factor": profit_factor if closed_pos else 0.0,
+            "total_realized_pnl": round(sum(float(p.realized_pnl) for p in positions), 2),
+            "deployed_inr": round(deployed, 2),
+            "deployed_pct": round((deployed / cap) * 100.0, 1),
+            "sector_exposure": sector_exposure,
+            "regime": regime,
+        }
+
+    async def update_position_risk(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        position_id: uuid.UUID,
+        stop_loss: float,
+        target_1: float,
+        target_2: float,
+    ) -> dict[str, Any]:
+        pos = await db.scalar(
+            select(DeliveryPosition).where(DeliveryPosition.id == position_id, DeliveryPosition.user_id == user_id)
+        )
+        if pos is None:
+            raise NotFoundError("DeliveryPosition", str(position_id))
+        if pos.status != "OPEN":
+            raise ConflictError("Cannot update risk on a closed Delivery position")
+        if stop_loss <= 0 or target_1 <= stop_loss or target_2 < target_1:
+            raise ValidationError("Must satisfy 0 < Stop-Loss < Target 1 <= Target 2")
+
+        pos.stop_loss = _dec(stop_loss)
+        pos.trailing_sl = _dec(stop_loss)
+        pos.target_1 = _dec(target_1)
+        pos.target_2 = _dec(target_2)
+        await record_audit_log(
+            db,
+            actor_user_id=user_id,
+            action="EQUITY_DELIVERY_RISK_UPDATED",
+            resource_type="DeliveryPosition",
+            resource_id=str(pos.id),
+            details={"stop_loss": stop_loss, "target_1": target_1, "target_2": target_2},
+        )
+        await db.commit()
+        await db.refresh(pos)
+        return serialize_position(pos)
+
+    async def recheck_position_with_agents(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        position_id: uuid.UUID,
+        use_nim_ai: bool = True,
+    ) -> dict[str, Any]:
+        pos = await db.scalar(
+            select(DeliveryPosition).where(DeliveryPosition.id == position_id, DeliveryPosition.user_id == user_id)
+        )
+        if pos is None:
+            raise NotFoundError("DeliveryPosition", str(position_id))
+        if pos.status != "OPEN":
+            raise ConflictError("Delivery position is already closed")
+
+        horizon = DeliveryHorizon(pos.horizon)
+        scanner = EquityDeliveryScanner(risk_manager=DeliveryRiskManager())
+        clean_sym = pos.symbol.strip().upper().removesuffix("-EQ")
+        await self.market_svc.ensure_instruments_synced(db)
+        pool = get_delivery_universe(custom_watchlist=[clean_sym], breakout_radar=True)
+        cand = next(
+            (c for c in pool if c.symbol == clean_sym),
+            EquityCandidate(symbol=clean_sym, sector=pos.sector or "General", min_avg_turnover_cr=5.0),
+        )
+        (_, candles), delivery_map = await asyncio.gather(
+            self.market_svc.get_candles(db, clean_sym, timeframe="1D", limit=220),
+            scanner.delivery_fetcher.get_delivery_map(),
+        )
+        cached_regime = await shared_cache.get_json("delivery:regime_ctx") or {}
+        nifty_regime_label = str(cached_regime.get("nifty_regime") or "NEUTRAL")
+        fii_bias = str(cached_regime.get("fii_bias") or "NEUTRAL")
+        event_risk_active = bool(cached_regime.get("event_risk_active", False))
+        nifty_regime_score = 60.0
+        nifty_ret_20d = 0.0
+        try:
+            _, nifty_bars = await self.market_svc.get_candles(db, "NIFTY", timeframe="1D", limit=90)
+            if len(nifty_bars) >= 20:
+                nifty_ind = calculate_indicators(nifty_bars, timeframe="1D")
+                nifty_reg = classify_market_regime(nifty_ind)
+                nifty_regime_label = nifty_reg.regime
+                nifty_regime_score = (
+                    78.0 if nifty_reg.bias == "BULLISH" else (38.0 if nifty_reg.bias == "BEARISH" else 58.0)
+                )
+                c0 = float(nifty_bars[-20].close_price)
+                c1 = float(nifty_bars[-1].close_price)
+                if c0 > 0:
+                    nifty_ret_20d = (c1 - c0) / c0
+        except Exception:
+            pass
+
+        inputs, price, atr14, _ = scanner._compute_candidate_inputs(
+            cand,
+            candles,
+            horizon=horizon,
+            is_live_broker=False,
+            nifty_regime_label=nifty_regime_label,
+            nifty_regime_score=nifty_regime_score,
+            nifty_ret_20d=nifty_ret_20d,
+            fii_bias=fii_bias,
+            event_risk_active=event_risk_active,
+            delivery_info=delivery_map.get(cand.symbol),
+        )
+        assert inputs is not None
+        sb = await scanner.sentiment_collector.collect(
+            cand.symbol,
+            force_refresh=True,
+            delivery_accumulation_score=inputs.volume_delivery_score,
+        )
+        blended = scanner._blend_sentiment_inputs(inputs, sb)
+        sig = scanner.ensemble.score_candidate(symbol=cand.symbol, sector=cand.sector, horizon=horizon, inputs=blended)
+        plan = scanner.risk_manager.build_risk_plan(
+            entry_price=price,
+            atr14=atr14,
+            horizon=horizon,
+            nifty_regime_label=nifty_regime_label,
+        )
+        hold_days = max(0, (utc_now() - to_utc(pos.created_at)).days) if pos.created_at else 0
+        return await scanner.orchestrator.evaluate_holding_recheck(
+            db,
+            candidate=cand,
+            score=sig,
+            inputs=blended,
+            risk_plan=plan,
+            horizon=horizon,
+            nifty_regime=nifty_regime_label,
+            fii_bias=fii_bias,
+            event_risk_active=event_risk_active,
+            sentiment_bundle=sb,
+            avg_price=float(pos.avg_price),
+            current_price=float(price),
+            trailing_sl=float(pos.trailing_sl),
+            target_1=float(pos.target_1),
+            t1_hit=bool(pos.t1_hit),
+            hold_days=hold_days,
+            use_nim_ai=use_nim_ai,
+        )

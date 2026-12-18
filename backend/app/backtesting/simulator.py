@@ -459,9 +459,10 @@ def _select_legs_for_strategy(
     if strategy_code == "BROKEN_WING_BUTTERFLY" and regime_name in {
         "BULLISH_TREND",
         "BEARISH_TREND",
-        "SIDEWAYS_RANGE",
         "HIGH_VOLATILITY",
     }:
+        if apply_filters and adx_val < 22.0:
+            return []
         if regime_name == "BEARISH_TREND" and bear_ok and ce_atm_idx + 4 < len(ces):
             return [
                 ("BUY", ces[ce_atm_idx + 1][1]),
@@ -803,13 +804,36 @@ class EventDrivenBacktester:
                         exit_reason = "END_OF_DATASET_SQUAREOFF"
                     else:
                         open_pos["peak_mtm_pnl"] = max(open_pos.get("peak_mtm_pnl", Decimal("0.00")), mtm_pnl)
-                        if (
-                            cfg.enable_quant_filters
-                            and open_pos["peak_mtm_pnl"] >= open_pos["target_inr"] * Decimal("0.65")
-                        ):
-                            breakeven_floor = (open_pos["target_inr"] * Decimal("0.10")).quantize(Decimal("0.01"))
-                            if breakeven_floor > active_sl_floor:
-                                open_pos["active_sl_floor"] = breakeven_floor
+                        if cfg.enable_quant_filters:
+                            init_risk_inr = open_pos["sl_inr"]
+                            tgt_inr = open_pos["target_inr"]
+                            if open_pos["peak_mtm_pnl"] >= tgt_inr * Decimal("0.85"):
+                                floor_val = max(
+                                    (tgt_inr * Decimal("0.55")).quantize(Decimal("0.01")),
+                                    (open_pos["peak_mtm_pnl"] * Decimal("0.70")).quantize(Decimal("0.01")),
+                                )
+                            elif open_pos["peak_mtm_pnl"] >= tgt_inr * Decimal("0.60"):
+                                floor_val = max(
+                                    (tgt_inr * Decimal("0.25")).quantize(Decimal("0.01")),
+                                    (open_pos["peak_mtm_pnl"] * Decimal("0.50")).quantize(Decimal("0.01")),
+                                )
+                            elif (
+                                init_risk_inr > Decimal("0")
+                                and open_pos["peak_mtm_pnl"] >= init_risk_inr * Decimal("0.90")
+                            ):
+                                floor_val = max(
+                                    Decimal("50.00"),
+                                    (tgt_inr * Decimal("0.05")).quantize(Decimal("0.01")),
+                                )
+                            elif (
+                                init_risk_inr > Decimal("0")
+                                and open_pos["peak_mtm_pnl"] >= init_risk_inr * Decimal("0.55")
+                            ):
+                                floor_val = -(init_risk_inr * Decimal("0.45")).quantize(Decimal("0.01"))
+                            else:
+                                floor_val = active_sl_floor
+                            if floor_val > active_sl_floor:
+                                open_pos["active_sl_floor"] = floor_val
                     if exit_reason is not None:
                         leg_exit_prices = cur_prices
 

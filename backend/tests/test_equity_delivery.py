@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import httpx
@@ -12,20 +13,30 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.brokers.angel_one.client import AngelOneAdapter
 from app.brokers.angel_one.mock_adapter import MockBrokerAdapter
-from app.brokers.base import BrokerOrderRequest
-from app.core.config import Settings
+from app.brokers.base import BrokerCandle, BrokerOrderRequest
+from app.core.config import DataProvenance, Settings
 from app.equity_delivery.agents import DeliveryAgentOrchestrator
+from app.equity_delivery.backtester import DeliveryBacktester
 from app.equity_delivery.ensemble import (
     DeliveryHorizon,
     FactorInputs,
     MultiFactorDeliveryEnsemble,
 )
-from app.equity_delivery.risk_manager import DeliveryRiskManager
+from app.equity_delivery.market_enrichment import LiveFundamentalFetcher, NSEDeliveryFetcher
+from app.equity_delivery.mtf import analyze_weekly_daily_mtf
+from app.equity_delivery.risk_manager import (
+    DeliveryRiskManager,
+    calculate_cnc_charges,
+    check_sector_exposure,
+)
 from app.equity_delivery.scanner import EquityDeliveryScanner
 from app.equity_delivery.sentiment_feeds import NewsAndSocialBundle, NewsAndSocialCollector
 from app.equity_delivery.service import EquityDeliveryService
 from app.equity_delivery.universe import EquityCandidate
-from app.models.equity_delivery import DeliveryPosition
+from app.market_data.ingestion.streamer import AngelOneLiveStreamer
+from app.models.equity_delivery import DeliveryPosition, DeliverySignal
+from app.models.market import Instrument
+from app.models.user import User
 
 
 def test_ensemble_swing_vs_positional_weights() -> None:
@@ -527,3 +538,448 @@ async def test_7_agent_hard_news_veto_and_pump_trap_debate(db_session: AsyncSess
     assert pump_eval.verdict != "STRONG_BUY"
     assert pump_eval.verdict in {"WATCH", "AVOID"}
     assert any("PUMP" in c for c in pump_eval.contradictions)
+
+
+@pytest.mark.asyncio
+async def test_nse_delivery_fetcher_and_live_fundamentals() -> None:
+    csv_body = (
+        "SYMBOL, SERIES, DATE1, PREV_CLOSE, OPEN_PRICE, HIGH_PRICE, LOW_PRICE, LAST_PRICE, "
+        "CLOSE_PRICE, AVG_PRICE, TTL_TRD_QNTY, TURNOVER_LACS, NO_OF_TRADES, DELIV_QTY, DELIV_PER\n"
+        "IRFC, EQ, 15-Dec-2026, 145.0, 146.0, 152.0, 145.0, 150.0, 150.0, 148.5, "
+        "1000000, 14850.0, 45000, 624000, 62.4\n"
+        "IRFC, BE, 15-Dec-2026, 145.0, 146.0, 152.0, 145.0, 150.0, 150.0, 148.5, 1000, 1.0, 10, 1000, 100.0\n"
+    )
+    screener_html = """
+    <html><title>Screener IRFC</title><body>
+    <ul>
+      <li class="flex flex-space-between"><span class="name">Stock P/E</span>
+          <span class="nowrap value"><span class="number">21.5</span></span></li>
+      <li class="flex flex-space-between"><span class="name">ROE</span>
+          <span class="nowrap value"><span class="number">19.8</span> %</span></li>
+      <li class="flex flex-space-between"><span class="name">Debt to equity</span>
+          <span class="nowrap value"><span class="number">0.35</span></span></li>
+    </ul>
+    <table><tr><td>Compounded Profit Growth</td></tr><tr><td>TTM:</td><td>28%</td></tr></table>
+    </body></html>
+    """
+
+    def _nse_handler(request: httpx.Request) -> httpx.Response:
+        if "sec_bhavdata_full_" in request.url.path:
+            return httpx.Response(200, text=csv_body)
+        if "screener.in" in request.url.host:
+            return httpx.Response(200, text=screener_html)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_nse_handler)
+    del_map = await NSEDeliveryFetcher(transport=transport).get_delivery_map(force_refresh=True)
+    assert "IRFC" in del_map
+    assert del_map["IRFC"]["delivery_pct"] == 62.4
+    assert del_map["IRFC"]["turnover_cr"] == 148.5
+
+    fp = await LiveFundamentalFetcher(transport=transport).get_fundamentals("IRFC", force_refresh=True)
+    assert fp is not None
+    assert fp.roe_pct == 19.8
+    assert fp.debt_to_equity == 0.35
+    assert fp.eps_growth_yoy_pct == 28.0
+
+
+def test_weekly_daily_mtf_and_90d_backtester() -> None:
+    start_dt = datetime(2026, 6, 1, 9, 15, tzinfo=UTC)
+    bars: list[BrokerCandle] = []
+    px = 100.0
+    for idx in range(130):
+        # Smooth upward bias with realistic pullbacks
+        px = round(px * (1.0045 if idx % 5 != 0 else 0.996), 2)
+        bars.append(
+            BrokerCandle(
+                candle_ts_utc=start_dt + timedelta(days=idx),
+                open_price=Decimal(str(round(px * 0.995, 2))),
+                high_price=Decimal(str(round(px * 1.015, 2))),
+                low_price=Decimal(str(round(px * 0.985, 2))),
+                close_price=Decimal(str(px)),
+                volume=500_000 + (idx % 7) * 50_000,
+                provenance=DataProvenance.PAPER,
+            )
+        )
+
+    mtf = analyze_weekly_daily_mtf(
+        bars,
+        daily_price=float(bars[-1].close_price),
+        daily_ema20=float(bars[-5].close_price),
+    )
+    assert mtf.weekly_bias == "BULLISH"
+    assert mtf.alignment_label in {"WEEKLY_DAILY_ALIGNED", "WEEKLY_PULLBACK"}
+    assert mtf.mtf_score > 65.0
+
+    bt = DeliveryBacktester().run(
+        candidate=EquityCandidate(symbol="BEL", sector="Defence"),
+        candles=bars,
+        horizon=DeliveryHorizon.SWING,
+        lookback_days=90,
+        entry_threshold=55.0,
+    )
+    assert bt["symbol"] == "BEL"
+    assert bt["total_trades"] >= 1
+    assert 0.0 <= bt["win_rate_pct"] <= 100.0
+
+
+@pytest.mark.asyncio
+async def test_pro_guardrails_charges_edit_risk_recheck_and_streamer(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    charges_buy = calculate_cnc_charges(qty=100, price=500.0, side="BUY")
+    charges_sell = calculate_cnc_charges(qty=100, price=500.0, side="SELL")
+    assert charges_buy["stt"] == 50.0
+    assert charges_buy["dp_charge"] == 0.0
+    assert charges_sell["dp_charge"] == 15.93
+    assert charges_buy["breakeven_pct"] > 0.0
+
+    exp = check_sector_exposure(
+        proposed_value=200_000.0,
+        sector="Defence",
+        open_positions=[{"sector": "Defence", "avg_price": 100.0, "qty": 1000}],
+        total_capital_inr=500_000.0,
+        max_sector_pct=35.0,
+    )
+    assert exp["sector_breached"] is True
+    assert exp["allowed"] is False
+
+    # Verify streamer subscription reset across stop/reconnect
+    streamer = AngelOneLiveStreamer()
+    inst = Instrument(
+        exchange="NSE",
+        token="12345",
+        trading_symbol="IRFC-EQ",
+        underlying_name="IRFC",
+        instrument_type="EQ",
+        lot_size=1,
+        tick_size=Decimal("0.05"),
+        freeze_quantity=100000,
+    )
+    await streamer.ensure_instruments_subscribed([inst])
+    assert "12345" in streamer._token_meta
+    assert "12345" not in streamer._subscribed_tokens
+    await streamer.stop(shutdown=False)
+    assert len(streamer._subscribed_tokens) == 0
+
+    async def _fast_del(self: NSEDeliveryFetcher, *, force_refresh: bool = False) -> dict:
+        return {
+            "IRFC": {
+                "delivery_pct": 61.5,
+                "delivery_qty": 500000,
+                "turnover_cr": 120.0,
+                "trade_date": "2026-12-15",
+            }
+        }
+
+    async def _fast_fp(self: LiveFundamentalFetcher, symbol: str, *, fallback=None, force_refresh: bool = False):
+        return fallback
+
+    async def _fast_collect(
+        self: NewsAndSocialCollector,
+        symbol: str,
+        *,
+        force_refresh: bool = False,
+        delivery_accumulation_score: float = 60.0,
+    ) -> NewsAndSocialBundle:
+        return NewsAndSocialBundle(
+            symbol=symbol,
+            news_score=74.0,
+            social_score=68.0,
+            combined_sentiment_score=71.6,
+            buzz_score=40.0,
+            news_count=1,
+            social_mentions=1,
+            reddit_mentions=1,
+            stocktwits_mentions=0,
+            hard_positive_catalyst=False,
+            hard_negative_catalyst=False,
+            pump_trap_risk=False,
+            hype_score=5.0,
+            headlines=[{"title": f"{symbol} strong quarter momentum", "source": "Mint", "sentiment": "BULLISH"}],
+            social_posts=[
+                {
+                    "platform": "reddit",
+                    "community": "r/IndianStockMarket",
+                    "text": "Bullish",
+                    "sentiment": "BULLISH",
+                }
+            ],
+            source_status="LIVE",
+        )
+
+    monkeypatch.setattr(NSEDeliveryFetcher, "get_delivery_map", _fast_del)
+    monkeypatch.setattr(LiveFundamentalFetcher, "get_fundamentals", _fast_fp)
+    monkeypatch.setattr(NewsAndSocialCollector, "collect", _fast_collect)
+
+    await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "pro_del@aioptions.in",
+            "username": "pro_del_trader",
+            "full_name": "Pro Delivery Trader",
+            "password": "StrongPassword#2026",
+        },
+    )
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "pro_del_trader", "password": "StrongPassword#2026"},
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    inst_res = await client.get("/api/v1/equity-delivery/instruments?q=REL", headers=headers)
+    assert inst_res.status_code == 200
+    assert inst_res.json()["count"] >= 1
+
+    chg_res = await client.get("/api/v1/equity-delivery/charges-preview?qty=20&price=500&side=BUY", headers=headers)
+    assert chg_res.status_code == 200
+    assert chg_res.json()["total_charges"] > 0
+
+    set_res = await client.put(
+        "/api/v1/equity-delivery/settings",
+        headers=headers,
+        json={"capital_inr": 500000, "max_sector_pct": 12.0, "max_deployed_pct": 85.0, "auto_trade_paper": False},
+    )
+    assert set_res.status_code == 200
+    assert set_res.json()["max_sector_pct"] == 12.0
+
+    an_res = await client.post(
+        "/api/v1/equity-delivery/analyze/IRFC",
+        headers=headers,
+        json={"horizon": "SWING", "use_nim_ai": False},
+    )
+    assert an_res.status_code == 200
+    sig = an_res.json()["signal"]
+    assert sig["ai_thesis"]["delivery_source"] == "NSE_BHAVCOPY"
+    assert "alignment_label" in sig["ai_thesis"]["mtf"]
+
+    # Exceeds 12% sector cap unless bypass_sector_cap=True
+    big_qty = max(1, int((500000 * 0.20) // max(1.0, sig["entry_price"])))
+    blocked_res = await client.post(
+        f"/api/v1/equity-delivery/signals/{sig['id']}/approve",
+        headers=headers,
+        json={"mode": "PAPER", "qty_override": big_qty, "bypass_sector_cap": False},
+    )
+    assert blocked_res.status_code == 422
+
+    app_res = await client.post(
+        f"/api/v1/equity-delivery/signals/{sig['id']}/approve",
+        headers=headers,
+        json={"mode": "PAPER", "qty_override": big_qty, "bypass_sector_cap": True},
+    )
+    assert app_res.status_code == 200
+    pos = app_res.json()["position"]
+
+    # Edit SL/T1/T2
+    new_sl = round(pos["trailing_sl"] * 1.01, 2)
+    risk_res = await client.patch(
+        f"/api/v1/equity-delivery/positions/{pos['id']}/risk",
+        headers=headers,
+        json={"stop_loss": new_sl, "target_1": pos["target_1"], "target_2": pos["target_2"]},
+    )
+    assert risk_res.status_code == 200
+    assert abs(risk_res.json()["position"]["trailing_sl"] - new_sl) < 0.05
+
+    # Holding AI Re-Check
+    recheck_res = await client.post(
+        f"/api/v1/equity-delivery/positions/{pos['id']}/recheck",
+        headers=headers,
+        json={"use_nim_ai": False},
+    )
+    assert recheck_res.status_code == 200
+    assert recheck_res.json()["recommendation"] in {"HOLD", "TRAIL_SL_TIGHTER", "BOOK_PARTIAL", "EXIT_NOW"}
+    assert len(recheck_res.json()["agent_committee"]) == 7
+
+    # Backtest + Analytics
+    bt_res = await client.post(
+        "/api/v1/equity-delivery/backtest/IRFC",
+        headers=headers,
+        json={"horizon": "SWING", "lookback_days": 90},
+    )
+    assert bt_res.status_code == 200
+    assert "win_rate_pct" in bt_res.json()
+
+    ana_res = await client.get("/api/v1/equity-delivery/analytics", headers=headers)
+    assert ana_res.status_code == 200
+    assert ana_res.json()["open_trades"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_stale_pending_signals_auto_expire_and_status_filtering(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _fast_del(self: NSEDeliveryFetcher, *, force_refresh: bool = False) -> dict:
+        return {}
+
+    async def _fast_fp(self: LiveFundamentalFetcher, symbol: str, *, fallback=None, force_refresh: bool = False):
+        return fallback
+
+    async def _fast_collect(
+        self: NewsAndSocialCollector,
+        symbol: str,
+        *,
+        force_refresh: bool = False,
+        delivery_accumulation_score: float = 60.0,
+    ) -> NewsAndSocialBundle:
+        return NewsAndSocialBundle(
+            symbol=symbol,
+            news_score=65.0,
+            social_score=62.0,
+            combined_sentiment_score=63.8,
+            buzz_score=25.0,
+            news_count=0,
+            social_mentions=0,
+            reddit_mentions=0,
+            stocktwits_mentions=0,
+            hard_positive_catalyst=False,
+            hard_negative_catalyst=False,
+            pump_trap_risk=False,
+            hype_score=0.0,
+            source_status="UNAVAILABLE",
+        )
+
+    monkeypatch.setattr(NSEDeliveryFetcher, "get_delivery_map", _fast_del)
+    monkeypatch.setattr(LiveFundamentalFetcher, "get_fundamentals", _fast_fp)
+    monkeypatch.setattr(NewsAndSocialCollector, "collect", _fast_collect)
+
+    await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "stale_del@aioptions.in",
+            "username": "stale_del_trader",
+            "full_name": "Stale Signal Trader",
+            "password": "StrongPassword#2026",
+        },
+    )
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "stale_del_trader", "password": "StrongPassword#2026"},
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    user = await db_session.scalar(select(User).where(User.username == "stale_del_trader"))
+    assert user is not None
+
+    stale_dt = datetime.now(UTC) - timedelta(days=2)
+    old_pending = DeliverySignal(
+        user_id=user.id,
+        symbol="OLDSTOCK",
+        trading_symbol="OLDSTOCK-EQ",
+        exchange="NSE",
+        symbol_token="999999",
+        sector="IT",
+        horizon="SWING",
+        ai_score=Decimal("91.50"),
+        conviction="HIGH",
+        data_provenance="PAPER",
+        factor_breakdown={},
+        ai_thesis={},
+        entry_price=Decimal("100.00"),
+        stop_loss=Decimal("95.00"),
+        target_1=Decimal("110.00"),
+        target_2=Decimal("120.00"),
+        atr_14=Decimal("2.50"),
+        suggested_qty=10,
+        max_risk_inr=Decimal("50.00"),
+        reward_risk_t1=Decimal("1.50"),
+        reward_risk_t2=Decimal("3.00"),
+        status="PENDING",
+        rationale="Stale pending row",
+        created_at=stale_dt,
+    )
+    old_approved = DeliverySignal(
+        user_id=user.id,
+        symbol="OLDAPPROVED",
+        trading_symbol="OLDAPPROVED-EQ",
+        exchange="NSE",
+        symbol_token="999998",
+        sector="IT",
+        horizon="SWING",
+        ai_score=Decimal("95.00"),
+        conviction="HIGH",
+        data_provenance="PAPER",
+        factor_breakdown={},
+        ai_thesis={},
+        entry_price=Decimal("200.00"),
+        stop_loss=Decimal("190.00"),
+        target_1=Decimal("220.00"),
+        target_2=Decimal("240.00"),
+        atr_14=Decimal("5.00"),
+        suggested_qty=10,
+        max_risk_inr=Decimal("100.00"),
+        reward_risk_t1=Decimal("1.50"),
+        reward_risk_t2=Decimal("3.00"),
+        status="APPROVED",
+        rationale="Old approved row",
+        created_at=stale_dt,
+    )
+    db_session.add_all([old_pending, old_approved])
+    await db_session.commit()
+
+    # Default fetch must expire 2-day-old PENDING, exclude old APPROVED, and return fresh SWING setups
+    default_res = await client.get("/api/v1/equity-delivery/signals?horizon=SWING", headers=headers)
+    assert default_res.status_code == 200
+    sigs = default_res.json()["signals"]
+    assert len(sigs) > 0
+    symbols = {s["symbol"] for s in sigs}
+    assert "OLDSTOCK" not in symbols
+    assert "OLDAPPROVED" not in symbols
+    assert all(s["status"] == "PENDING" for s in sigs)
+
+    await db_session.refresh(old_pending)
+    assert old_pending.status == "EXPIRED"
+
+    # Explicit status=APPROVED returns historical approved signals cleanly
+    app_list = await client.get(
+        "/api/v1/equity-delivery/signals?horizon=SWING&status=APPROVED",
+        headers=headers,
+    )
+    assert app_list.status_code == 200
+    assert any(s["symbol"] == "OLDAPPROVED" for s in app_list.json()["signals"])
+
+
+@pytest.mark.asyncio
+async def test_signals_list_respects_auto_scan_false_and_nonblocking_lock(client, db_session) -> None:
+    from app.equity_delivery.ensemble import DeliveryHorizon
+    from app.equity_delivery.service import _get_scan_lock
+
+    await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "lock_del@aioptions.in",
+            "username": "lock_del_trader",
+            "full_name": "Lock Test Trader",
+            "password": "StrongPassword#2026",
+        },
+    )
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "lock_del_trader", "password": "StrongPassword#2026"},
+    )
+    assert login.status_code == 200
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    user = await db_session.scalar(select(User).where(User.username == "lock_del_trader"))
+    assert user is not None
+
+    # auto_scan=false on empty horizon must return immediately without scanning
+    poll_res = await client.get(
+        "/api/v1/equity-delivery/signals?horizon=BREAKOUT_RADAR&status=PENDING&auto_scan=false",
+        headers=headers,
+    )
+    assert poll_res.status_code == 200
+    assert poll_res.json()["signals"] == []
+    assert poll_res.json()["scan_in_progress"] is False
+
+    # Holding the scan lock must cause GET /signals to return immediately with scan_in_progress=True
+    lock = _get_scan_lock(user.id, DeliveryHorizon.BREAKOUT_RADAR)
+    async with lock:
+        locked_res = await client.get(
+            "/api/v1/equity-delivery/signals?horizon=BREAKOUT_RADAR&status=PENDING",
+            headers=headers,
+        )
+        assert locked_res.status_code == 200
+        payload = locked_res.json()
+        assert payload["signals"] == []
+        assert payload["scan_in_progress"] is True

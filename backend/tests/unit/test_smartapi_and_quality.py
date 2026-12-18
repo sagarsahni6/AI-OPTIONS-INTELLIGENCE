@@ -250,3 +250,46 @@ async def test_angel_one_adapter_honors_shared_cooldown_set_during_wait(monkeypa
         assert any(d > 0.5 for d in slept)
     finally:
         await adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_angel_one_historical_rate_limit_caps_retries_and_daily_session_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zoneinfo import ZoneInfo
+
+    from app.market_data.ingestion.service import _expected_latest_daily_session_date
+
+    ist = ZoneInfo("Asia/Kolkata")
+    assert _expected_latest_daily_session_date(datetime(2026, 12, 18, 10, 0, tzinfo=ist)) == date(2026, 12, 17)
+    assert _expected_latest_daily_session_date(datetime(2026, 12, 18, 16, 0, tzinfo=ist)) == date(2026, 12, 18)
+    assert _expected_latest_daily_session_date(datetime(2026, 12, 20, 12, 0, tzinfo=ist)) == date(2026, 12, 18)
+
+    calls: list[str] = []
+
+    async def fake_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.brokers.angel_one.client.asyncio.sleep", fake_sleep)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(403, text="Access denied because of exceeding access rate")
+
+    cfg = Settings(environment="test", angel_api_key="test-key", angel_static_ip="127.0.0.1")
+    adapter = AngelOneAdapter(cfg, transport=httpx.MockTransport(handler))
+    adapter._jwt_token = "test-jwt"
+    try:
+        with pytest.raises(BrokerError) as exc_info:
+            await adapter.get_historical_candles(
+                "NSE",
+                "99926000",
+                "1D",
+                datetime(2026, 12, 1, tzinfo=UTC),
+                datetime(2026, 12, 18, tzinfo=UTC),
+            )
+        assert exc_info.value.code == "HTTP_403"
+        assert len(calls) == 2
+        assert adapter._hist_cooldown_until > 0.0
+    finally:
+        await adapter.aclose()

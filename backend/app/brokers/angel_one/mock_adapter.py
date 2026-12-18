@@ -300,6 +300,9 @@ class MockBrokerAdapter(BrokerAdapter):
             "NIFTY_PHARMA": Decimal("22410.00"),
             "NIFTY_METAL": Decimal("9180.00"),
             "NIFTY_FMCG": Decimal("57420.00"),
+            "INDIA_VIX": Decimal("14.25"),
+            "INDIAVIX": Decimal("14.25"),
+            "INDIA VIX": Decimal("14.25"),
         }
         return base.get(name.upper(), Decimal("1000.00"))
 

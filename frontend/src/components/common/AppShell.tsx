@@ -194,6 +194,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     const syncAuth = () => {
       if (!active) return;
       const token = getStoredAccessToken();
@@ -209,14 +210,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       } else {
         setAuthVerifying(true);
       }
-      apiRequest<UserProfile>("/auth/me")
+      apiRequest<UserProfile>("/auth/me", { signal: controller.signal })
         .then((u) => {
           if (!active) return;
           setCachedUserProfile(u);
           setUser(u);
         })
         .catch((err) => {
-          if (!active) return;
+          if (!active || (err instanceof ApiError && err.code === "ABORTED")) return;
           if (!getStoredAccessToken() || (err instanceof ApiError && err.status === 401)) {
             setUser(null);
           }
@@ -224,23 +225,44 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         .finally(() => {
           if (active) setAuthVerifying(false);
         });
-      apiRequest<InAppNotification[]>("/notifications?limit=20")
+      apiRequest<InAppNotification[]>("/notifications?limit=20", { signal: controller.signal })
         .then((rows) => {
           if (active) setNotifications(rows);
         })
         .catch(() => { });
     };
 
-    apiRequest<SystemHealth>("/system/health")
-      .then((res) => {
-        if (active) setHealth(res);
-      })
-      .catch(() => { });
+    let retryTimer: number | null = null;
+    const fetchHealth = () => {
+      apiRequest<SystemHealth>("/system/health", { signal: controller.signal })
+        .then((res) => {
+          if (!active) return;
+          setHealth(res);
+          if (retryTimer !== null) {
+            window.clearTimeout(retryTimer);
+            retryTimer = null;
+          }
+        })
+        .catch((err) => {
+          if (!active || (err instanceof ApiError && err.code === "ABORTED")) return;
+          if (retryTimer === null) {
+            retryTimer = window.setTimeout(() => {
+              retryTimer = null;
+              if (active) fetchHealth();
+            }, 3000);
+          }
+        });
+    };
 
+    fetchHealth();
+    const healthPoll = window.setInterval(fetchHealth, 30000);
     syncAuth();
     const unsub = subscribeAuthChanges(syncAuth);
     return () => {
       active = false;
+      controller.abort();
+      window.clearInterval(healthPoll);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
       unsub();
     };
   }, [pathname]);

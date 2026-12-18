@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.agents.definitions import CORE_LOCKED_AGENT_KEYS, ModelProfile
 from app.ai.learning import compute_learning_scoreboard
 from app.ai.models.router import upsert_model_profile_config
-from app.ai.nim.client import NvidiaNIMClient
+from app.ai.nim.client import NvidiaNIMClient, get_model_health_snapshot
 from app.ai.orchestration.pipeline import MultiAgentOrchestrator, _round_to_tick
 from app.ai.schemas.analysis import AgentOutputEnvelope
 from app.audit.service import record_audit_log
@@ -25,6 +25,9 @@ from app.core.exceptions import NotFoundError, SafetyViolationError
 from app.core.time_utils import to_utc, utc_now
 from app.database.session import get_db_session
 from app.execution.approval_service import ProposalApprovalService
+from app.intel.market_pulse import get_market_pulse
+from app.intel.service import get_intel_context
+from app.ml.trainer import get_ml_status_summary, train_and_validate_meta_models
 from app.models.ai import AIAgent, AIAgentOutput, AIAnalysis, AICostRecord, AIModelRegistry, AIModelRun, AIPromptVersion
 from app.models.market import OptionChainSnapshot
 from app.models.paper import PaperAccount, PaperPosition
@@ -35,6 +38,7 @@ from app.notifications.scanner import notify_from_analysis
 from app.paper_trading.auto_trader import maybe_auto_trade_for_user
 from app.risk.kill_switch import get_or_create_risk_profile
 from app.strategies.engine import StrategyEngine, evaluate_budget_fit
+from app.strategies.registry import sync_strategy_catalog
 from app.websocket.hub import ws_hub
 
 router = APIRouter(prefix="/ai", tags=["AI"])
@@ -54,6 +58,7 @@ class ScanRequest(BaseModel):
 
 class ModelConfigUpdateRequest(BaseModel):
     profile_name: ModelProfile
+    provider: str = Field(default="nvidia_nim", pattern=r"^(nvidia_nim|gemini|openai|anthropic|openrouter)$")
     model_id: str = Field(min_length=2, max_length=255)
     temperature: str = Field(default="0.10")
     max_tokens: int = Field(default=1200, ge=128, le=8192)
@@ -113,13 +118,6 @@ async def analyze_instrument(
         dedup_bucket=utc_now().strftime("%Y%m%d%H%M"),
     )
     if get_settings().trading_mode == TradingMode.PAPER:
-        strat_res = await StrategyEngine(broker).generate_candidates(
-            db,
-            underlying=payload.instrument,
-            timeframe=payload.timeframe,
-            capital_inr=profile.capital_inr,
-            risk_pct=eff_risk_pct,
-        )
         await maybe_auto_trade_for_user(
             db,
             broker=broker,
@@ -144,6 +142,13 @@ async def scan_instruments(
     profile = await get_or_create_risk_profile(db, current_user.id)
     eff_risk_pct = min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct)
     bucket = utc_now().strftime("%Y%m%d%H%M%S")
+    versions_by_code = await sync_strategy_catalog(db)
+    shared_intel = await get_intel_context(db)
+    try:
+        shared_pulse = await get_market_pulse(db, broker)
+    except Exception:
+        shared_pulse = {}
+
     strat_map: dict[str, dict[str, Any]] = {}
     cands_map: dict[str, list[dict[str, Any]]] = {}
     for inst in payload.instruments:
@@ -153,6 +158,9 @@ async def scan_instruments(
             timeframe=payload.timeframe,
             capital_inr=profile.capital_inr,
             risk_pct=eff_risk_pct,
+            versions_by_code=versions_by_code,
+            preloaded_pulse=shared_pulse,
+            preloaded_intel=shared_intel,
         )
         strat_map[inst.upper()] = strat_res
         cands_map[inst.upper()] = list(strat_res.get("candidates") or [])
@@ -164,9 +172,13 @@ async def scan_instruments(
             underlying=inst,
             timeframe=payload.timeframe,
             force=payload.force,
+            skip_when_no_candidate=False,
             capital_inr=profile.capital_inr,
             risk_pct=eff_risk_pct,
             precomputed_strategy_out=strat_map.get(inst.upper()),
+            preloaded_pulse=shared_pulse,
+            preloaded_intel=shared_intel,
+            versions_by_code=versions_by_code,
         )
         results.append(res)
         await notify_from_analysis(
@@ -332,7 +344,17 @@ async def _serialize_analysis_scan_item(
         "validation_verdict": val_verdict,
         "nim_configured": nim_configured,
         "consensus": consensus_summary,
-        "opportunity": opportunity_meta,
+        "opportunity": {
+            **opportunity_meta,
+            "ml_win_prob_pct": (structured.get("ml_prediction") or {}).get("win_prob_pct")
+            if isinstance(structured.get("ml_prediction"), dict)
+            else None,
+            "ml_quality_delta": (structured.get("ml_prediction") or {}).get("quality_delta")
+            if isinstance(structured.get("ml_prediction"), dict)
+            else None,
+        },
+        "ml_prediction": structured.get("ml_prediction"),
+        "trade_memory": structured.get("trade_memory"),
         "analysis": structured,
         "cached": True,
     }
@@ -869,6 +891,7 @@ async def update_model_profile(
         db,
         profile=payload.profile_name,
         model_id=payload.model_id,
+        provider=payload.provider,
         temperature=payload.temperature,
         max_tokens=payload.max_tokens,
         timeout_seconds=payload.timeout_seconds,
@@ -879,11 +902,12 @@ async def update_model_profile(
         resource_type="ai_model_config",
         actor_user_id=current_user.id,
         resource_id=str(cfg.id),
-        details={"profile_name": cfg.profile_name, "model_id": cfg.model_id},
+        details={"profile_name": cfg.profile_name, "provider": cfg.provider, "model_id": cfg.model_id},
     )
     await db.commit()
     return {
         "profile_name": cfg.profile_name,
+        "provider": cfg.provider,
         "model_id": cfg.model_id,
         "temperature": cfg.temperature,
         "max_tokens": cfg.max_tokens,
@@ -909,10 +933,46 @@ async def get_ai_health(
         "provider": "nvidia_nim",
         "base_url": settings.nvidia_base_url,
         "api_key_configured": client.is_configured(),
+        "providers": {
+            "nvidia_nim": client.is_configured(),
+            "gemini": bool((settings.gemini_api_key or "").strip()),
+            "openai": bool((settings.openai_api_key or "").strip()),
+            "anthropic": bool((settings.anthropic_api_key or "").strip()),
+            "openrouter": bool((settings.openrouter_api_key or "").strip()),
+        },
+        "two_tier_fast_mode": bool(settings.ai_two_tier_fast_mode),
         "circuit_breaker_open": client.is_any_breaker_open(),
         "open_model_breakers": client.open_breaker_models(),
+        "model_health": get_model_health_snapshot(),
+        "ml_status": get_ml_status_summary(),
         "status": "CONFIGURED" if client.is_configured() else "UNCONFIGURED_SAFE_WAIT",
     }
+
+
+@router.get("/ml/status")
+async def get_ml_meta_status(
+    _user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    """Inspect active calibrated LightGBM meta-model artifacts and walk-forward validation metrics."""
+    return get_ml_status_summary()
+
+
+@router.post("/ml/train")
+async def trigger_ml_meta_training(
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Train & walk-forward validate F&O + Equity Delivery LightGBM meta-models on historical candles."""
+    summary = await train_and_validate_meta_models(db)
+    await record_audit_log(
+        db,
+        action="ML_META_MODELS_TRAINED",
+        resource_type="ml_meta_models",
+        actor_user_id=current_user.id,
+        details=summary,
+    )
+    await db.commit()
+    return summary
 
 
 @router.post("/performance-review")

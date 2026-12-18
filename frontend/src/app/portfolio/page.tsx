@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Flame, RefreshCw } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
@@ -13,11 +13,13 @@ export default function PortfolioHeatmapPage() {
   const [data, setData] = useState<PortfolioHeatmapResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const lastFetchedRef = useRef<number>(0);
   const refresh = useCallback(async () => {
     if (!getStoredAccessToken()) {
       setNotice("Sign in on /login to inspect real-time portfolio Greeks, concentration, and stress scenarios.");
       return;
     }
+    lastFetchedRef.current = Date.now();
     setLoading(true);
     try {
       const res = await apiRequest<PortfolioHeatmapResponse>("/portfolio/heatmap");
@@ -34,7 +36,13 @@ export default function PortfolioHeatmapPage() {
     onMessage: useCallback(
       (msg: LiveStreamMessage) => {
         if (msg.channel === "positions:updates") {
-          void refresh();
+          const p = msg.payload || {};
+          const closed =
+            (Array.isArray(p.paper_closed) && p.paper_closed.length > 0) ||
+            (Array.isArray(p.live_closed) && p.live_closed.length > 0);
+          if (closed || Date.now() - lastFetchedRef.current >= 10000) {
+            void refresh();
+          }
         }
       },
       [refresh]

@@ -55,7 +55,29 @@ async def execute_with_smart_limit_chase(
 
     is_buy = order.side.upper() == "BUY"
     aggressive_px = ask if is_buy else bid
-    mid_px = _quantize_tick((bid + ask) / Decimal("2"))
+    total_bid_qty = sum(int(b.quantity) for b in (quote.bids or [])) if quote.bids else int(quote.bid_qty or 0)
+    total_ask_qty = sum(int(a.quantity) for a in (quote.asks or [])) if quote.asks else int(quote.ask_qty or 0)
+    depth_denom = total_bid_qty + total_ask_qty
+    depth_imbalance = ((total_bid_qty - total_ask_qty) / depth_denom) if depth_denom > 0 else 0.0
+
+    # Depth-aware initial anchor: step closer to touch when order-book pressure opposes passive fill
+    if is_buy:
+        if depth_imbalance >= 0.35:
+            start_frac = Decimal("0.70")
+        elif depth_imbalance <= -0.35:
+            start_frac = Decimal("0.20")
+        else:
+            start_frac = Decimal("0.50")
+        mid_px = _quantize_tick(bid + (spread * start_frac))
+    else:
+        if depth_imbalance <= -0.35:
+            start_frac = Decimal("0.30")
+        elif depth_imbalance >= 0.35:
+            start_frac = Decimal("0.80")
+        else:
+            start_frac = Decimal("0.50")
+        mid_px = _quantize_tick(bid + (spread * start_frac))
+
     max_slip_pts = (aggressive_px * (cfg.max_slippage_bps / Decimal("10000"))).quantize(Decimal("0.05"))
     cap_px = (
         aggressive_px + max_slip_pts if is_buy else max(Decimal("0.05"), aggressive_px - max_slip_pts)
@@ -93,6 +115,14 @@ async def execute_with_smart_limit_chase(
                 break
 
     saved_pts = max(Decimal("0.00"), aggressive_px - current_px if is_buy else current_px - aggressive_px)
+    return res, {
+        "smart_chase_used": True,
+        "attempts": attempts,
+        "depth_imbalance": round(depth_imbalance, 3),
+        "initial_price": str(mid_px),
+        "final_price": str(current_px),
+        "slippage_saved_inr": str((saved_pts * Decimal(order.quantity)).quantize(Decimal("0.01"))),
+    }
     saved_inr = (saved_pts * Decimal(order.quantity)).quantize(Decimal("0.01"))
     return res, {
         "smart_chase_used": True,

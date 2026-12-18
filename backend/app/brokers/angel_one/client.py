@@ -66,7 +66,7 @@ class AngelOneAdapter(BrokerAdapter):
         self._hist_lock = asyncio.Lock()
         self._quote_lock = asyncio.Lock()
 
-        self._hist_limiter = AsyncTokenBucketLimiter(rate_per_second=0.9, capacity=1)
+        self._hist_limiter = AsyncTokenBucketLimiter(rate_per_second=0.75, capacity=1)
         # SmartAPI /market/v1/quote/ enforces 1 req/sec; keep strictly below 1 req/s with capacity=1
         self._quote_limiter = AsyncTokenBucketLimiter(rate_per_second=0.9, capacity=1)
         self._read_limiter = AsyncTokenBucketLimiter(rate_per_second=2.0, capacity=2)
@@ -141,6 +141,12 @@ class AngelOneAdapter(BrokerAdapter):
         refreshed_auth = False
         is_hist_path = path.startswith("/rest/secure/angelbroking/historical/")
         for attempt in range(attempts):
+            while True:
+                active_cooldown = self._hist_cooldown_until if is_hist_path else self._cooldown_until
+                cooldown_rem = active_cooldown - time.monotonic()
+                if cooldown_rem <= 0:
+                    break
+                await asyncio.sleep(cooldown_rem)
             await limiter.acquire()
             if limiter is not self._order_limiter:
                 await self._global_read_limiter.acquire()
@@ -176,14 +182,18 @@ class AngelOneAdapter(BrokerAdapter):
                         refreshed_auth = True
                         await self.refresh_session()
                         continue
-                    if retry_safe and attempt < attempts - 1:
-                        wait_s = 1.2 * (2**attempt)
+                    is_rate_limit_403 = "exceeding access rate" in lower_body
+                    max_attempt_for_403 = 1 if (is_hist_path and is_rate_limit_403) else (attempts - 1)
+                    if retry_safe and attempt < max_attempt_for_403:
+                        wait_s = (1.5 if (is_hist_path and is_rate_limit_403) else 1.2) * (2**attempt)
                         if is_hist_path:
                             self._hist_cooldown_until = max(self._hist_cooldown_until, time.monotonic() + wait_s)
                         else:
                             self._cooldown_until = max(self._cooldown_until, time.monotonic() + wait_s)
                         await asyncio.sleep(wait_s)
                         continue
+                    if is_hist_path and is_rate_limit_403:
+                        self._hist_cooldown_until = max(self._hist_cooldown_until, time.monotonic() + 3.0)
                     raise BrokerError(f"SmartAPI HTTP {response.status_code}", code="HTTP_403")
                 if response.status_code in {429, 500, 502, 503, 504}:
                     if retry_safe and attempt < attempts - 1:

@@ -15,6 +15,7 @@ from app.core.config import UserRole
 from app.database.session import get_db_session
 from app.equity_delivery.agents import get_delivery_agents_status
 from app.equity_delivery.ensemble import DeliveryHorizon
+from app.equity_delivery.risk_manager import calculate_cnc_charges
 from app.equity_delivery.service import EquityDeliveryService
 from app.equity_delivery.universe import list_delivery_sectors
 from app.models.user import User
@@ -35,6 +36,7 @@ class ScanRequest(BaseModel):
 class ApproveSignalRequest(BaseModel):
     mode: Literal["PAPER", "LIVE"] = "PAPER"
     qty_override: int | None = Field(default=None, ge=1)
+    bypass_sector_cap: bool = False
 
 
 class AnalyzeSymbolRequest(BaseModel):
@@ -42,6 +44,29 @@ class AnalyzeSymbolRequest(BaseModel):
     capital_inr: float = Field(default=500_000.0, ge=10_000.0, le=100_000_000.0)
     use_nim_ai: bool = True
     refresh_sentiment: bool = False
+
+
+class DeliverySettingsRequest(BaseModel):
+    capital_inr: float = Field(default=500_000.0, ge=10_000.0, le=100_000_000.0)
+    max_sector_pct: float = Field(default=35.0, ge=10.0, le=100.0)
+    max_deployed_pct: float = Field(default=85.0, ge=20.0, le=100.0)
+    auto_trade_paper: bool = False
+
+
+class UpdatePositionRiskRequest(BaseModel):
+    stop_loss: float = Field(gt=0.0)
+    target_1: float = Field(gt=0.0)
+    target_2: float = Field(gt=0.0)
+
+
+class BacktestRequest(BaseModel):
+    horizon: DeliveryHorizon = DeliveryHorizon.SWING
+    lookback_days: int = Field(default=90, ge=40, le=200)
+    capital_inr: float = Field(default=500_000.0, ge=10_000.0, le=100_000_000.0)
+
+
+class RecheckHoldingRequest(BaseModel):
+    use_nim_ai: bool = True
 
 
 def _svc() -> EquityDeliveryService:
@@ -99,8 +124,9 @@ async def list_delivery_signals(
     sector: str | None = Query(default=None),
     min_score: float = Query(default=0.0, ge=0.0, le=100.0),
     status: str | None = Query(default=None),
+    auto_scan: bool = Query(default=True),
 ) -> dict:
-    """List persisted AI Equity Delivery signals for the current user."""
+    """List fresh PENDING (default) or filtered historical AI Equity Delivery signals."""
     svc = _svc()
     items = await svc.list_signals(
         db,
@@ -110,15 +136,28 @@ async def list_delivery_signals(
         min_score=min_score,
         status=status,
     )
-    if not items and not status:
+    target_horizon = horizon or DeliveryHorizon.SWING
+    scan_in_progress = svc.is_scan_locked(current_user.id, target_horizon)
+    if (
+        auto_scan
+        and not items
+        and not scan_in_progress
+        and (status is None or status.strip().upper() == "PENDING")
+        and svc.should_auto_scan(current_user.id, target_horizon)
+    ):
         items = await svc.scan_and_persist(
             db,
             user_id=current_user.id,
-            horizon=horizon or DeliveryHorizon.SWING,
+            horizon=target_horizon,
             sector_filter=sector,
-            min_score=max(60.0, min_score),
+            min_score=max(58.0, min_score),
+            use_nim_ai=False,
         )
-    return {"signals": items, "count": len(items)}
+    return {
+        "signals": items,
+        "count": len(items),
+        "scan_in_progress": svc.is_scan_locked(current_user.id, target_horizon),
+    }
 
 
 @router.post("/scan")
@@ -139,7 +178,8 @@ async def run_delivery_scan(
         capital_inr=payload.capital_inr,
         use_nim_ai=payload.use_nim_ai,
     )
-    return {"scanned": len(items), "signals": items}
+    auto_count = sum(1 for item in items if item.get("status") == "APPROVED")
+    return {"scanned": len(items), "auto_executed": auto_count, "signals": items}
 
 
 @router.post("/signals/{signal_id}/approve")
@@ -156,6 +196,7 @@ async def approve_delivery_signal(
         signal_id=signal_id,
         mode=payload.mode,
         qty_override=payload.qty_override,
+        bypass_sector_cap=payload.bypass_sector_cap,
     )
     return {"status": "APPROVED", "position": position}
 
@@ -202,3 +243,113 @@ async def exit_delivery_position(
     """1-click manual exit for an open Equity Delivery position."""
     pos = await _svc().exit_position(db, user_id=current_user.id, position_id=position_id)
     return {"status": "CLOSED", "position": pos}
+
+
+@router.patch("/positions/{position_id}/risk")
+async def update_delivery_position_risk(
+    position_id: uuid.UUID,
+    payload: UpdatePositionRiskRequest,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict:
+    """Update Stop-Loss, Target 1, or Target 2 on an open Equity Delivery holding."""
+    pos = await _svc().update_position_risk(
+        db,
+        user_id=current_user.id,
+        position_id=position_id,
+        stop_loss=payload.stop_loss,
+        target_1=payload.target_1,
+        target_2=payload.target_2,
+    )
+    return {"status": "UPDATED", "position": pos}
+
+
+@router.post("/positions/{position_id}/recheck")
+async def recheck_delivery_position(
+    position_id: uuid.UUID,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    payload: RecheckHoldingRequest | None = None,
+) -> dict:
+    """Ask the 7-Agent Committee to re-evaluate an open CNC holding (HOLD/TRAIL/BOOK_PARTIAL/EXIT)."""
+    req = payload or RecheckHoldingRequest()
+    return await _svc().recheck_position_with_agents(
+        db,
+        user_id=current_user.id,
+        position_id=position_id,
+        use_nim_ai=req.use_nim_ai,
+    )
+
+
+@router.get("/instruments")
+async def search_delivery_instruments(
+    _current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    q: str = Query(default=""),
+    limit: int = Query(default=15, ge=1, le=50),
+) -> dict:
+    """Autocomplete search across synced NSE EQ equities."""
+    items = await _svc().search_instruments(db, query=q, limit=limit)
+    return {"instruments": items, "count": len(items)}
+
+
+@router.get("/settings")
+async def get_delivery_settings(
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> dict:
+    """Get Equity Delivery portfolio risk caps & Paper Auto-Pilot setting."""
+    return await EquityDeliveryService.get_delivery_settings(current_user.id)
+
+
+@router.put("/settings")
+async def update_delivery_settings(
+    payload: DeliverySettingsRequest,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+) -> dict:
+    """Update Equity Delivery portfolio risk caps & Paper Auto-Pilot setting."""
+    return await EquityDeliveryService.update_delivery_settings(
+        current_user.id,
+        capital_inr=payload.capital_inr,
+        max_sector_pct=payload.max_sector_pct,
+        max_deployed_pct=payload.max_deployed_pct,
+        auto_trade_paper=payload.auto_trade_paper,
+    )
+
+
+@router.get("/charges-preview")
+async def get_cnc_charges_preview(
+    _current_user: Annotated[User, Depends(get_current_user)],
+    qty: int = Query(default=1, ge=1),
+    price: float = Query(default=100.0, gt=0.0),
+    side: Literal["BUY", "SELL"] = Query(default="BUY"),
+) -> dict:
+    """Calculate statutory NSE CNC Delivery charges & breakeven %."""
+    return calculate_cnc_charges(qty=qty, price=price, side=side)
+
+
+@router.get("/analytics")
+async def get_delivery_analytics(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict:
+    """Return historical Equity Delivery win-rate, sector exposure & live regime snapshot."""
+    return await _svc().get_analytics(db, user_id=current_user.id)
+
+
+@router.post("/backtest/{symbol}")
+async def run_delivery_backtest(
+    symbol: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    payload: BacktestRequest | None = None,
+) -> dict:
+    """Run a walk-forward historical signal backtest over trailing daily candles."""
+    _ = current_user
+    req = payload or BacktestRequest()
+    return await _svc().run_backtest(
+        db,
+        symbol=symbol,
+        horizon=req.horizon,
+        lookback_days=req.lookback_days,
+        capital_inr=req.capital_inr,
+    )
