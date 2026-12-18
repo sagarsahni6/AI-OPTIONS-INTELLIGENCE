@@ -1,12 +1,13 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { Activity, Bot, ChevronDown, ChevronUp, Play, RotateCcw, Save, ShieldCheck } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { NoticeBanner, PageHeader, pnlTone } from "@/components/common/TerminalUI";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
+import { isUserPositionsChannel, useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
 import { ApiError, apiRequest, getStoredAccessToken, subscribeAuthChanges } from "@/lib/api";
 import { formatInr } from "@/lib/format";
 import type { MarketSessionStatus } from "@/types/trading";
@@ -363,7 +364,12 @@ export default function PaperTradingPage() {
     }
   }, [syncAutoForm]);
 
-  const { connected: wsConnected } = useLiveStream(["positions:updates", "market:quotes"], {
+  const posChannel = useUserPositionsChannel();
+  const streamChannels = useMemo(
+    () => (posChannel ? [posChannel, "market:quotes"] : ["market:quotes"]),
+    [posChannel]
+  );
+  const { connected: wsConnected } = useLiveStream(streamChannels, {
     onMessage: useCallback(
       (msg: LiveStreamMessage) => {
         if (msg.channel === "market:quotes" && msg.event_type === "QUOTE_UPDATE") {
@@ -413,7 +419,7 @@ export default function PaperTradingPage() {
           return;
         }
 
-        if (msg.channel === "positions:updates") {
+        if (isUserPositionsChannel(msg.channel)) {
           const p = msg.payload;
           const mtmList = Array.isArray(p.paper_mtm)
             ? (p.paper_mtm as Array<{

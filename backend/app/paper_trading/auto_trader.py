@@ -38,7 +38,7 @@ from app.risk.portfolio_guard import (
 )
 from app.risk.sizing import calculate_kelly_and_vix_adjusted_lots
 from app.strategies.registry import STRATEGY_BY_CODE
-from app.websocket.hub import ws_hub
+from app.websocket.hub import publish_ws_event
 
 logger = get_logger(__name__)
 
@@ -986,8 +986,8 @@ async def manage_open_auto_positions(
             summary=f"Auto-managed {len(lifecycle_actions)} open position(s)",
         )
         await db.commit()
-        await ws_hub.broadcast(
-            "positions:updates",
+        await publish_ws_event(
+            f"user:{uid}:positions",
             "PAPER_AUTO_LIFECYCLE_EXIT",
             {"user_id": str(uid), "closed_count": len(lifecycle_actions)},
         )
@@ -2264,8 +2264,8 @@ async def _maybe_auto_trade_for_user_locked(
     await db.commit()
 
     if executed:
-        await ws_hub.broadcast(
-            "positions:updates",
+        await publish_ws_event(
+            f"user:{uid}:positions",
             "PAPER_AUTO_TRADED",
             {"user_id": str(uid), "executed_count": len(executed)},
         )

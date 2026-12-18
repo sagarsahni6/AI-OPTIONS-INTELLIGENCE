@@ -22,7 +22,6 @@ PUBLIC_CHANNELS = {
     "market:options",
     "ai:status",
     "system:health",
-    "positions:updates",
 }
 
 

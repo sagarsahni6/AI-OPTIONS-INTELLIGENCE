@@ -23,6 +23,7 @@ from app.brokers.angel_one.client import AngelOneAdapter
 from app.brokers.factory import get_broker_adapter, prime_broker_credentials_from_db, reset_broker_adapter
 from app.core.config import TradingMode, apply_runtime_overrides, get_settings
 from app.core.exceptions import AppError
+from app.core.locks import is_worker_monitor_active
 from app.core.logging import configure_logging, correlation_id_ctx, get_logger, user_id_ctx
 from app.core.market_session import get_nse_market_status
 from app.core.security import SlidingWindowRateLimiter
@@ -30,6 +31,7 @@ from app.database.redis_client import close_redis, get_redis, invalidate_redis
 from app.database.session import get_engine, get_session_factory
 from app.equity_delivery.service import EquityDeliveryService
 from app.execution.live_monitor import LivePositionMonitor
+from app.execution.reconciler import reconcile_startup_state
 from app.intel.service import sync_nse_fii_dii
 from app.market_data.ingestion.service import MarketDataService
 from app.market_data.ingestion.streamer import live_streamer
@@ -41,8 +43,8 @@ from app.monitoring.metrics import http_request_duration_seconds, http_requests_
 from app.notifications.scanner import run_trade_suggestion_scan
 from app.paper_trading.auto_trader import manage_open_auto_positions
 from app.paper_trading.engine import PaperTradingEngine
+from app.websocket.hub import publish_ws_event, ws_hub
 from app.websocket.hub import router as ws_router
-from app.websocket.hub import ws_hub
 
 logger = get_logger(__name__)
 _fallback_limiter = SlidingWindowRateLimiter(redis_client=None)
@@ -99,7 +101,7 @@ async def _inprocess_quotes_loop() -> None:
 
             loop_count += 1
             broker = get_broker_adapter()
-            if isinstance(broker, AngelOneAdapter):
+            if get_settings().inprocess_ws_streamer_enabled and isinstance(broker, AngelOneAdapter):
                 await live_streamer.ensure_running(broker)
 
             need_quotes = ws_hub.has_subscribers("market:quotes")
@@ -170,6 +172,10 @@ async def _inprocess_position_monitor_loop() -> None:
     breach_event = live_streamer.get_breach_event()
     while True:
         try:
+            settings = get_settings()
+            if not settings.inprocess_monitors_enabled or await is_worker_monitor_active():
+                await asyncio.sleep(10.0)
+                continue
             mkt_status = get_nse_market_status()
             if not mkt_status.monitors_active:
                 if not was_paused:
@@ -181,12 +187,8 @@ async def _inprocess_position_monitor_loop() -> None:
                 was_paused = False
                 logger.info("inprocess_monitor_resumed", state=mkt_status.state)
 
-            settings = get_settings()
             broker = get_broker_adapter()
             async with session_factory() as db:
-                paper_closed: list[dict[str, Any]] = []
-                live_closed: list[dict[str, Any]] = []
-                total_live_checked = 0
                 paper_eng = PaperTradingEngine(broker)
                 delivery_svc = EquityDeliveryService(broker)
                 live_mon = (
@@ -195,28 +197,33 @@ async def _inprocess_position_monitor_loop() -> None:
                     else None
                 )
                 user_ids = list((await db.scalars(select(User.id).where(User.is_active.is_(True)))).all())
-                has_positions = False
-                paper_mtm: list[dict[str, Any]] = []
-                delivery_mtm: list[dict[str, Any]] = []
                 active_triggers: dict[str, tuple[Any, Any]] = {}
+                per_user_events: list[tuple[uuid.UUID, dict[str, Any]]] = []
                 for uid in user_ids:
+                    u_paper_closed: list[dict[str, Any]] = []
+                    u_live_closed: list[dict[str, Any]] = []
+                    u_live_checked = 0
+                    u_has_positions = False
+                    u_paper_mtm: list[dict[str, Any]] = []
+                    u_delivery_mtm: list[dict[str, Any]] = []
+
                     p_res = await paper_eng.monitor_open_positions(db, user_id=uid)
-                    paper_closed.extend(p_res)
+                    u_paper_closed.extend(p_res)
                     auto_closed = await manage_open_auto_positions(
                         db, broker=broker, user_id=uid, trigger_source="MONITOR"
                     )
-                    paper_closed.extend(auto_closed)
+                    u_paper_closed.extend(auto_closed)
                     if live_mon is not None:
                         res = await live_mon.monitor_user_positions(db, user_id=uid)
-                        live_closed.extend(list(res.get("exited") or []))
-                        total_live_checked += int(res.get("checked_positions") or 0)
+                        u_live_closed.extend(list(res.get("exited") or []))
+                        u_live_checked += int(res.get("checked_positions") or 0)
                     del_mon = await delivery_svc.monitor_open_positions(db, user_id=uid)
                     if del_mon.get("closed"):
-                        live_closed.extend(del_mon["closed"])
+                        u_live_closed.extend(del_mon["closed"])
                     if del_mon.get("mtm_updates"):
-                        delivery_mtm.extend(del_mon["mtm_updates"])
+                        u_delivery_mtm.extend(del_mon["mtm_updates"])
                     if del_mon.get("checked"):
-                        has_positions = True
+                        u_has_positions = True
                     # Collect live PaperPosition MTM snapshots so UI updates instantly via WS
                     acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == uid))
                     if acc is not None:
@@ -229,7 +236,7 @@ async def _inprocess_position_monitor_loop() -> None:
                             )
                         ).all()
                         if open_paper_rows:
-                            has_positions = True
+                            u_has_positions = True
                             for op in open_paper_rows:
                                 if op.symbol_token and (op.stop_loss_price or op.target_price):
                                     is_buy = str(op.side).upper() == "BUY"
@@ -237,7 +244,7 @@ async def _inprocess_position_monitor_loop() -> None:
                                         op.stop_loss_price if is_buy else op.target_price,
                                         op.target_price if is_buy else op.stop_loss_price,
                                     )
-                                paper_mtm.append(
+                                u_paper_mtm.append(
                                     {
                                         "id": str(op.id),
                                         "trading_symbol": op.trading_symbol,
@@ -256,19 +263,27 @@ async def _inprocess_position_monitor_loop() -> None:
                     for dp in open_del_rows:
                         if dp.symbol_token:
                             active_triggers[dp.symbol_token] = (dp.trailing_sl, dp.target_2)
+
+                    if u_paper_closed or u_live_closed or u_has_positions or u_live_checked > 0:
+                        per_user_events.append(
+                            (
+                                uid,
+                                {
+                                    "paper_closed": u_paper_closed,
+                                    "live_closed": u_live_closed,
+                                    "paper_mtm": u_paper_mtm,
+                                    "delivery_mtm": u_delivery_mtm,
+                                    "mtm_refresh": True,
+                                },
+                            )
+                        )
                 live_streamer.set_position_triggers(active_triggers)
                 await db.commit()
-                if paper_closed or live_closed or has_positions or total_live_checked > 0:
-                    await ws_hub.broadcast(
-                        "positions:updates",
+                for uid, payload in per_user_events:
+                    await publish_ws_event(
+                        f"user:{uid}:positions",
                         "POSITIONS_MONITORED",
-                        {
-                            "paper_closed": paper_closed,
-                            "live_closed": live_closed,
-                            "paper_mtm": paper_mtm,
-                            "delivery_mtm": delivery_mtm,
-                            "mtm_refresh": True,
-                        },
+                        payload,
                     )
         except asyncio.CancelledError:
             raise
@@ -410,14 +425,26 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     bg_tasks: list[asyncio.Task[None]] = []
     if settings.environment != "test":
         active_broker = get_broker_adapter()
-        if isinstance(active_broker, AngelOneAdapter) and get_nse_market_status().streaming_active:
+        try:
+            async with get_session_factory()() as db:
+                await reconcile_startup_state(db, broker=active_broker)
+        except Exception as exc:
+            logger.warning("startup_reconciliation_failed", error=str(exc))
+
+        if (
+            settings.inprocess_ws_streamer_enabled
+            and isinstance(active_broker, AngelOneAdapter)
+            and get_nse_market_status().streaming_active
+        ):
             with contextlib.suppress(Exception):
                 await live_streamer.start(active_broker)
         if redis is not None:
             bg_tasks.append(asyncio.create_task(_relay_redis_ws_events()))
         bg_tasks.append(asyncio.create_task(_inprocess_quotes_loop()))
-        bg_tasks.append(asyncio.create_task(_inprocess_position_monitor_loop()))
-        bg_tasks.append(asyncio.create_task(_inprocess_opportunity_scanner_loop()))
+        if settings.inprocess_monitors_enabled:
+            bg_tasks.append(asyncio.create_task(_inprocess_position_monitor_loop()))
+        if settings.inprocess_scanner_enabled:
+            bg_tasks.append(asyncio.create_task(_inprocess_opportunity_scanner_loop()))
         bg_tasks.append(asyncio.create_task(_inprocess_history_recorder_loop()))
         bg_tasks.append(asyncio.create_task(_inprocess_fii_dii_sync_loop()))
     yield

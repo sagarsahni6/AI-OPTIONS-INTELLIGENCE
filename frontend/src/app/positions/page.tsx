@@ -1,11 +1,12 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { AppShell } from "@/components/common/AppShell";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { NoticeBanner, PageHeader, pnlTone } from "@/components/common/TerminalUI";
 import { useTerminal } from "@/components/common/TerminalProvider";
 import { useLiveStream } from "@/hooks/useLiveStream";
+import { useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
 
 interface PositionRow {
@@ -39,7 +40,9 @@ export default function PositionsPage() {
     void refresh();
   }, [refresh]);
 
-  const { connected: wsConnected } = useLiveStream(["positions:updates"], {
+  const posChannel = useUserPositionsChannel();
+  const streamChannels = useMemo(() => (posChannel ? [posChannel] : []), [posChannel]);
+  const { connected: wsConnected } = useLiveStream(streamChannels, {
     onMessage: handlePositionsStream,
   });
 

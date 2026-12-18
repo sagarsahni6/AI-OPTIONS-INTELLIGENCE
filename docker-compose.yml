@@ -38,6 +38,10 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      INPROCESS_MONITORS_ENABLED: "false"
+      INPROCESS_SCANNER_ENABLED: "false"
+      INPROCESS_WS_STREAMER_ENABLED: "false"
     depends_on:
       postgres:
         condition: service_healthy

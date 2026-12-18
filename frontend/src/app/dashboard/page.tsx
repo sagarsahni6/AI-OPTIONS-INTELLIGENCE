@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { ArrowRight } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
@@ -9,6 +9,7 @@ import { NoticeBanner, PageHeader, pnlTone } from "@/components/common/TerminalU
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
 import { formatBrokerName, formatInr, formatNumber } from "@/lib/format";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
+import { isUserPositionsChannel, useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
 import type { DataProvenance, ReadinessStatus, SystemHealth } from "@/types/trading";
 import type { PortfolioHeatmapResponse } from "@/types/v2";
 
@@ -125,13 +126,18 @@ export default function DashboardPage() {
       }
       return;
     }
-    if (msg.channel === "positions:updates" && getStoredAccessToken()) {
+    if (isUserPositionsChannel(msg.channel) && getStoredAccessToken()) {
       apiRequest<DashboardOverview>("/dashboard/overview").then(setOverview).catch(() => {});
       apiRequest<PortfolioHeatmapResponse>("/portfolio/heatmap").then(setHeatmap).catch(() => {});
     }
   }, []);
 
-  const { connected: wsConnected } = useLiveStream(["positions:updates", "market:quotes"], {
+  const posChannel = useUserPositionsChannel();
+  const streamChannels = useMemo(
+    () => (posChannel ? [posChannel, "market:quotes"] : ["market:quotes"]),
+    [posChannel]
+  );
+  const { connected: wsConnected } = useLiveStream(streamChannels, {
     onMessage: handleDashboardStream,
   });
 

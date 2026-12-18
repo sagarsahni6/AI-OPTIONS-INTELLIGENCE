@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.dependencies import get_current_user, require_roles
+from app.auth.dependencies import get_current_user, require_fresh_mfa, require_roles
 from app.brokers.base import MarginLegRequest
 from app.brokers.factory import get_broker_adapter
 from app.core.config import UserRole
@@ -27,7 +27,7 @@ router = APIRouter(prefix="/trading", tags=["Trading"])
 class ApprovedOrderSubmitRequest(BaseModel):
     proposal_id: uuid.UUID
     approval_id: uuid.UUID
-    idempotency_key: str = Field(min_length=8, max_length=128)
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 @router.get("/orders")
@@ -187,17 +187,16 @@ async def estimate_trading_margin(
 @router.post("/orders")
 async def submit_approved_live_order(
     payload: ApprovedOrderSubmitRequest,
-    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    current_user: Annotated[User, Depends(require_fresh_mfa(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    """Never allows generic unapproved order placement; binds strictly to approved proposal."""
+    """Never allows generic unapproved order placement; derives idempotency server-side from approval_id."""
     executor = LiveOrderExecutor(get_broker_adapter())
     return await executor.execute_approved_proposal(
         db,
         user_id=current_user.id,
         proposal_id=payload.proposal_id,
         approval_id=payload.approval_id,
-        idempotency_key=payload.idempotency_key,
     )
 
 

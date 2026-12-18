@@ -35,6 +35,7 @@ from app.schemas.auth import (
     BootstrapAdminRequest,
     LoginRequest,
     LogoutRequest,
+    MFASetupRequest,
     MFASetupResponse,
     MFAVerifyRequest,
     RefreshRequest,
@@ -198,6 +199,7 @@ async def login(
         mfa_verified = True
 
     now = utc_now()
+    mfa_verified_at = now if mfa_verified else None
     family_id = secrets.token_urlsafe(24)
     session_id = uuid.uuid4()
     jwt_mgr = JWTManager(settings)
@@ -206,6 +208,7 @@ async def login(
         role=user.role,
         session_id=str(session_id),
         mfa_verified=mfa_verified,
+        mfa_verified_at=mfa_verified_at,
     )
     refresh_token, refresh_jti = jwt_mgr.create_refresh_token(
         user_id=str(user.id),
@@ -221,6 +224,7 @@ async def login(
         family_id=family_id,
         current_jti=refresh_jti,
         mfa_verified=mfa_verified,
+        mfa_verified_at=mfa_verified_at,
         ip_address=_client_ip(request),
         user_agent=request.headers.get("user-agent", "")[:512],
         expires_at=now + timedelta(days=settings.refresh_token_expire_days),
@@ -280,6 +284,7 @@ async def refresh_tokens(
         role=user.role,
         session_id=str(session_row.id),
         mfa_verified=session_row.mfa_verified,
+        mfa_verified_at=session_row.mfa_verified_at,
     )
     new_refresh, new_jti = jwt_mgr.create_refresh_token(
         user_id=str(user.id),
@@ -375,13 +380,36 @@ async def get_me(
 
 @router.post("/mfa/setup", response_model=MFASetupResponse)
 async def setup_mfa(
+    request: Request,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
+    payload: MFASetupRequest | None = None,
 ) -> MFASetupResponse:
     settings = get_settings()
-    secret = TOTPManager.generate_secret()
     vault = CryptoVault(settings.encryption_master_key)
+    if current_user.mfa_enabled and current_user.mfa_secret_encrypted:
+        current_code = (
+            (payload.current_code if payload and payload.current_code else None)
+            or request.headers.get("X-MFA-Code")
+            or ""
+        ).strip()
+        if not current_code:
+            raise AuthenticationError("Current TOTP code required to rotate MFA secret", code="CURRENT_MFA_REQUIRED")
+        existing_data = vault.decrypt_dict(current_user.mfa_secret_encrypted, aad=str(current_user.id))
+        if not TOTPManager.verify(existing_data["secret"], current_code):
+            raise AuthenticationError("Invalid current MFA code", code="INVALID_MFA_CODE")
+
+    secret = TOTPManager.generate_secret()
     current_user.mfa_secret_encrypted = vault.encrypt_dict({"secret": secret}, aad=str(current_user.id))
+    await record_audit_log(
+        db,
+        action="AUTH_MFA_SETUP_INITIATED",
+        resource_type="user",
+        actor_user_id=current_user.id,
+        resource_id=str(current_user.id),
+        ip_address=_client_ip(request),
+        details={"rotated": bool(current_user.mfa_enabled)},
+    )
     await db.commit()
     uri = TOTPManager.provisioning_uri(secret, current_user.email, settings.mfa_issuer)
     return MFASetupResponse(secret=secret, provisioning_uri=uri)
@@ -393,7 +421,7 @@ async def verify_and_enable_mfa(
     request: Request,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
-) -> dict[str, bool]:
+) -> dict[str, object]:
     settings = get_settings()
     if not current_user.mfa_secret_encrypted:
         raise AuthenticationError("MFA not initialized; run setup first", code="MFA_NOT_INITIALIZED")
@@ -401,7 +429,20 @@ async def verify_and_enable_mfa(
     secret_data = vault.decrypt_dict(current_user.mfa_secret_encrypted, aad=str(current_user.id))
     if not TOTPManager.verify(secret_data["secret"], payload.code):
         raise AuthenticationError("Invalid MFA code", code="INVALID_MFA_CODE")
+    now = utc_now()
     current_user.mfa_enabled = True
+    user_session: UserSession | None = getattr(request.state, "user_session", None)
+    new_access: str | None = None
+    if user_session is not None:
+        user_session.mfa_verified = True
+        user_session.mfa_verified_at = now
+        new_access, _ = JWTManager(settings).create_access_token(
+            user_id=str(current_user.id),
+            role=current_user.role,
+            session_id=str(user_session.id),
+            mfa_verified=True,
+            mfa_verified_at=now,
+        )
     await record_audit_log(
         db,
         action="AUTH_MFA_ENABLED",
@@ -411,4 +452,53 @@ async def verify_and_enable_mfa(
         ip_address=_client_ip(request),
     )
     await db.commit()
-    return {"mfa_enabled": True}
+    resp: dict[str, object] = {"mfa_enabled": True, "mfa_verified_at": now.isoformat()}
+    if new_access:
+        resp["access_token"] = new_access
+    return resp
+
+
+@router.post("/mfa/step-up")
+async def step_up_mfa(
+    payload: MFAVerifyRequest,
+    request: Request,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, object]:
+    """Verify a fresh TOTP code and mint a step-up access token valid for <= 5 minutes."""
+    settings = get_settings()
+    if not current_user.mfa_enabled or not current_user.mfa_secret_encrypted:
+        raise AuthenticationError("MFA is not enabled on this account", code="MFA_NOT_INITIALIZED")
+    vault = CryptoVault(settings.encryption_master_key)
+    secret_data = vault.decrypt_dict(current_user.mfa_secret_encrypted, aad=str(current_user.id))
+    if not TOTPManager.verify(secret_data["secret"], payload.code):
+        raise AuthenticationError("Invalid MFA verification code", code="INVALID_MFA_CODE")
+
+    now = utc_now()
+    user_session: UserSession | None = getattr(request.state, "user_session", None)
+    if user_session is None:
+        raise AuthenticationError("Session missing for step-up", code="SESSION_REVOKED")
+    user_session.mfa_verified = True
+    user_session.mfa_verified_at = now
+    access_token, _ = JWTManager(settings).create_access_token(
+        user_id=str(current_user.id),
+        role=current_user.role,
+        session_id=str(user_session.id),
+        mfa_verified=True,
+        mfa_verified_at=now,
+    )
+    await record_audit_log(
+        db,
+        action="AUTH_MFA_STEP_UP",
+        resource_type="user_session",
+        actor_user_id=current_user.id,
+        resource_id=str(user_session.id),
+        ip_address=_client_ip(request),
+    )
+    await db.commit()
+    return {
+        "verified": True,
+        "access_token": access_token,
+        "mfa_verified_at": now.isoformat(),
+        "expires_in_seconds": settings.mfa_step_up_ttl_seconds,
+    }

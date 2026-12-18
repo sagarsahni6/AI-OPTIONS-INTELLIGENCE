@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   Activity,
@@ -17,6 +17,7 @@ import {
 import { AppShell } from "@/components/common/AppShell";
 import { EmptyState, NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
 import { useLiveStream } from "@/hooks/useLiveStream";
+import { useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
 
 interface AgentCard {
@@ -257,7 +258,12 @@ export default function AgentsPage() {
     void loadAll();
   }, [loadAll]);
 
-  const { connected: wsConnected } = useLiveStream(["ai:status", "positions:updates"], {
+  const posChannel = useUserPositionsChannel();
+  const streamChannels = useMemo(
+    () => (posChannel ? ["ai:status", posChannel] : ["ai:status"]),
+    [posChannel]
+  );
+  const { connected: wsConnected } = useLiveStream(streamChannels, {
     onMessage: (msg) => {
       if (
         msg.channel === "ai:status" ||

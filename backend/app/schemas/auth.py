@@ -37,6 +37,10 @@ class MFAVerifyRequest(BaseModel):
     code: str = Field(min_length=6, max_length=8)
 
 
+class MFASetupRequest(BaseModel):
+    current_code: str | None = Field(default=None, min_length=6, max_length=8)
+
+
 class MFASetupResponse(BaseModel):
     secret: str
     provisioning_uri: str

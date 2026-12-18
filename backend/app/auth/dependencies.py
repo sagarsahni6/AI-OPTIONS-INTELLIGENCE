@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import Depends, Request
@@ -12,7 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import UserRole, get_settings
 from app.core.exceptions import AuthenticationError, AuthorizationError
 from app.core.logging import user_id_ctx
-from app.core.security import JWTManager, RefreshTokenFamilyStore
+from app.core.security import CryptoVault, JWTManager, RefreshTokenFamilyStore, TOTPManager
+from app.core.time_utils import to_utc, utc_now
 from app.database.redis_client import get_redis
 from app.database.session import get_db_session
 from app.models.user import User, UserSession
@@ -63,6 +65,15 @@ async def get_current_user(
     if user_session is None or user_session.revoked_at is not None:
         raise AuthenticationError("Session has been revoked", code="SESSION_REVOKED")
 
+    jwt_mfa = bool(payload.get("mfa", False))
+    if user.mfa_enabled and (not jwt_mfa or not user_session.mfa_verified):
+        raise AuthenticationError("MFA verification required", code="MFA_REQUIRED")
+
+    request.state.jwt_mfa = jwt_mfa
+    request.state.jwt_mfa_at = payload.get("mfa_at")
+    request.state.user_session = user_session
+    request.state.jwt_claims = payload
+
     user_id_ctx.set(str(user.id))
     return user
 
@@ -78,3 +89,83 @@ def require_roles(*allowed_roles: UserRole) -> Callable[..., Awaitable[User]]:
         return current_user
 
     return _role_guard
+
+
+async def verify_fresh_mfa_step_up(
+    request: Request,
+    current_user: User,
+    db: AsyncSession,
+    *,
+    inline_code: str | None = None,
+) -> None:
+    """Enforce fresh TOTP verification (<=5 min) via JWT mfa claim + session timestamp or X-MFA-Code."""
+    settings = get_settings()
+    if not current_user.mfa_enabled or not current_user.mfa_secret_encrypted:
+        raise AuthorizationError(
+            "MFA must be enabled and verified before performing this action",
+            code="MFA_SETUP_REQUIRED",
+        )
+
+    user_session: UserSession | None = getattr(request.state, "user_session", None)
+    code = (inline_code or request.headers.get("X-MFA-Code") or "").strip()
+    now = utc_now()
+
+    if code:
+        vault = CryptoVault(settings.encryption_master_key)
+        secret_data = vault.decrypt_dict(current_user.mfa_secret_encrypted, aad=str(current_user.id))
+        if not TOTPManager.verify(secret_data["secret"], code):
+            raise AuthenticationError("Invalid MFA verification code", code="INVALID_MFA_CODE")
+        if user_session is not None:
+            user_session.mfa_verified = True
+            user_session.mfa_verified_at = now
+            await db.flush()
+        request.state.jwt_mfa = True
+        request.state.jwt_mfa_at = int(now.timestamp())
+        return
+
+    jwt_mfa = bool(getattr(request.state, "jwt_mfa", False))
+    jwt_mfa_at = getattr(request.state, "jwt_mfa_at", None)
+    if not jwt_mfa or user_session is None or not user_session.mfa_verified:
+        raise AuthorizationError(
+            "Fresh MFA step-up required (TOTP <= 5 min)",
+            code="MFA_STEP_UP_REQUIRED",
+        )
+
+    session_ts = to_utc(user_session.mfa_verified_at) if user_session.mfa_verified_at is not None else None
+    jwt_ts: datetime | None = None
+    if jwt_mfa_at is not None:
+        try:
+            jwt_ts = datetime.fromtimestamp(int(jwt_mfa_at), tz=UTC)
+        except (TypeError, ValueError):
+            jwt_ts = None
+
+    if session_ts is None or jwt_ts is None:
+        raise AuthorizationError(
+            "Fresh MFA step-up required (missing verification timestamp)",
+            code="MFA_STEP_UP_REQUIRED",
+        )
+
+    effective_ts = min(session_ts, jwt_ts)
+    age_seconds = (now - effective_ts).total_seconds()
+    if age_seconds > settings.mfa_step_up_ttl_seconds or age_seconds < -30:
+        raise AuthorizationError(
+            "MFA step-up expired (>5 min); provide fresh TOTP via /auth/mfa/step-up or X-MFA-Code",
+            code="MFA_STEP_UP_EXPIRED",
+        )
+
+
+def require_fresh_mfa(*allowed_roles: UserRole) -> Callable[..., Awaitable[User]]:
+    """Role guard + mandatory fresh (<=5 min) TOTP step-up verification."""
+    allowed_values = {role.value for role in allowed_roles} if allowed_roles else None
+
+    async def _mfa_guard(
+        request: Request,
+        current_user: Annotated[User, Depends(get_current_user)],
+        db: Annotated[AsyncSession, Depends(get_db_session)],
+    ) -> User:
+        if allowed_values is not None and current_user.role not in allowed_values:
+            raise AuthorizationError(f"Role '{current_user.role}' is not permitted for this operation")
+        await verify_fresh_mfa_step_up(request, current_user, db)
+        return current_user
+
+    return _mfa_guard

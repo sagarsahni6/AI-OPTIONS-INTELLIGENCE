@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+import uuid
 from decimal import Decimal
 from typing import Any
 
@@ -18,6 +19,7 @@ from app.brokers.angel_one.websocket import (
 from app.brokers.base import BrokerCandle
 from app.core.cache import shared_cache
 from app.core.config import get_settings
+from app.core.locks import release_lease, renew_lease, try_acquire_lease
 from app.core.logging import get_logger
 from app.core.time_utils import IST, to_utc, utc_now
 from app.database.session import get_session_factory
@@ -59,6 +61,8 @@ class AngelOneLiveStreamer:
         self._start_lock = asyncio.Lock()
         self._connected = False
         self._shutting_down = False
+        self._ws_lease_key: str | None = None
+        self._ws_lease_owner = f"inproc-ws-{uuid.uuid4().hex[:8]}"
 
     def get_breach_event(self) -> asyncio.Event:
         if self._breach_event is None:
@@ -85,8 +89,12 @@ class AngelOneLiveStreamer:
     async def ensure_running(self, broker: AngelOneAdapter) -> None:
         """Reconnect SmartWebSocketV2 if disconnected past restart cooldown."""
         if self._connected or self._shutting_down:
+            if self._connected and self._ws_lease_key:
+                await renew_lease(self._ws_lease_key, self._ws_lease_owner, ttl_seconds=60)
             return
         if self._thread is not None and self._thread.is_alive():
+            if self._ws_lease_key:
+                await renew_lease(self._ws_lease_key, self._ws_lease_owner, ttl_seconds=60)
             return
         if (time.monotonic() - self._last_start_attempt_mono) < 30.0:
             return
@@ -112,172 +120,191 @@ class AngelOneLiveStreamer:
             logger.info("angel_one_streamer_skipped_missing_creds")
             return
 
+        client_id = settings.angel_client_id.strip()
+        lease_key = f"ws:session_lock:{client_id}"
+        acquired = await try_acquire_lease(lease_key, self._ws_lease_owner, ttl_seconds=60)
+        if not acquired:
+            logger.info("angel_one_streamer_skipped_session_lock_held", client_id=client_id)
+            return
+        self._ws_lease_key = lease_key
+
         self._loop = asyncio.get_running_loop()
         self._shutting_down = False
         self._stop_event.clear()
 
-        async with get_session_factory()() as db:
-            mkt = MarketDataService(broker)
-            await mkt.ensure_instruments_synced(db)
-            priority_rows = (
-                await db.scalars(
-                    select(Instrument).where(
-                        Instrument.underlying_name.in_(["NIFTY", "BANKNIFTY", "FINNIFTY", "RELIANCE", "TCS"]),
-                        Instrument.instrument_type.in_(["INDEX", "EQ"]),
-                        Instrument.is_active.is_(True),
-                    )
-                )
-            ).all()
-            watchlist_rows = (
-                await db.scalars(
-                    select(Instrument)
-                    .where(
-                        Instrument.instrument_type.in_(["INDEX", "EQ"]),
-                        Instrument.is_eligible_fno.is_(True),
-                        Instrument.is_active.is_(True),
-                    )
-                    .order_by(Instrument.instrument_type.desc(), Instrument.underlying_name)
-                    .limit(25)
-                )
-            ).all()
-
-            from app.models.equity_delivery import DeliveryPosition, DeliverySignal
-            from app.models.paper import PaperPosition
-
-            paper_syms = list(
-                (await db.scalars(select(PaperPosition.trading_symbol).where(PaperPosition.status == "OPEN"))).all()
-            )
-            delivery_syms = list(
-                (
-                    await db.scalars(
-                        select(DeliveryPosition.trading_symbol).where(DeliveryPosition.status == "OPEN")
-                    )
-                ).all()
-            )
-            signal_syms = list(
-                (
-                    await db.scalars(
-                        select(DeliverySignal.trading_symbol).where(DeliverySignal.status == "PENDING").limit(20)
-                    )
-                ).all()
-            )
-            active_syms = {s.upper() for s in [*paper_syms, *delivery_syms, *signal_syms] if s}
-            active_rows = (
-                (
+        try:
+            async with get_session_factory()() as db:
+                mkt = MarketDataService(broker)
+                await mkt.ensure_instruments_synced(db)
+                priority_rows = (
                     await db.scalars(
                         select(Instrument).where(
-                            Instrument.trading_symbol.in_(active_syms),
+                            Instrument.underlying_name.in_(["NIFTY", "BANKNIFTY", "FINNIFTY", "RELIANCE", "TCS"]),
+                            Instrument.instrument_type.in_(["INDEX", "EQ"]),
                             Instrument.is_active.is_(True),
                         )
                     )
                 ).all()
-                if active_syms
-                else []
-            )
+                watchlist_rows = (
+                    await db.scalars(
+                        select(Instrument)
+                        .where(
+                            Instrument.instrument_type.in_(["INDEX", "EQ"]),
+                            Instrument.is_eligible_fno.is_(True),
+                            Instrument.is_active.is_(True),
+                        )
+                        .order_by(Instrument.instrument_type.desc(), Instrument.underlying_name)
+                        .limit(25)
+                    )
+                ).all()
 
-            seen_tok: set[str] = set()
-            merged_rows: list[Instrument] = []
-            for r in [*priority_rows, *watchlist_rows, *active_rows]:
-                if r.token not in seen_tok:
-                    seen_tok.add(r.token)
-                    merged_rows.append(r)
-            self._token_meta = {
-                r.token: {
-                    "exchange": r.exchange,
-                    "token": r.token,
-                    "trading_symbol": r.trading_symbol,
-                    "underlying_name": r.underlying_name,
-                    "instrument_type": r.instrument_type,
+                from app.models.equity_delivery import DeliveryPosition, DeliverySignal
+                from app.models.paper import PaperPosition
+
+                paper_syms = list(
+                    (await db.scalars(select(PaperPosition.trading_symbol).where(PaperPosition.status == "OPEN"))).all()
+                )
+                delivery_syms = list(
+                    (
+                        await db.scalars(
+                            select(DeliveryPosition.trading_symbol).where(DeliveryPosition.status == "OPEN")
+                        )
+                    ).all()
+                )
+                signal_syms = list(
+                    (
+                        await db.scalars(
+                            select(DeliverySignal.trading_symbol).where(DeliverySignal.status == "PENDING").limit(20)
+                        )
+                    ).all()
+                )
+                active_syms = {s.upper() for s in [*paper_syms, *delivery_syms, *signal_syms] if s}
+                active_rows = (
+                    (
+                        await db.scalars(
+                            select(Instrument).where(
+                                Instrument.trading_symbol.in_(active_syms),
+                                Instrument.is_active.is_(True),
+                            )
+                        )
+                    ).all()
+                    if active_syms
+                    else []
+                )
+
+                seen_tok: set[str] = set()
+                merged_rows: list[Instrument] = []
+                for r in [*priority_rows, *watchlist_rows, *active_rows]:
+                    if r.token not in seen_tok:
+                        seen_tok.add(r.token)
+                        merged_rows.append(r)
+                self._token_meta = {
+                    r.token: {
+                        "exchange": r.exchange,
+                        "token": r.token,
+                        "trading_symbol": r.trading_symbol,
+                        "underlying_name": r.underlying_name,
+                        "instrument_type": r.instrument_type,
+                    }
+                    for r in merged_rows
                 }
-                for r in merged_rows
-            }
 
-        if not self._token_meta:
-            logger.warning("angel_one_streamer_no_tokens")
-            return
+            if not self._token_meta:
+                logger.warning("angel_one_streamer_no_tokens")
+                await release_lease(lease_key, self._ws_lease_owner)
+                self._ws_lease_key = None
+                return
 
-        await broker._ensure_authenticated()
-        if not broker._jwt_token or not broker._feed_token:
-            logger.warning("angel_one_streamer_missing_session_tokens")
-            return
+            await broker._ensure_authenticated()
+            if not broker._jwt_token or not broker._feed_token:
+                logger.warning("angel_one_streamer_missing_session_tokens")
+                await release_lease(lease_key, self._ws_lease_owner)
+                self._ws_lease_key = None
+                return
 
-        grouped: dict[int, list[str]] = {}
-        for tok, meta in self._token_meta.items():
-            ex_type = _EXCHANGE_TO_SWS_TYPE.get(meta["exchange"].upper())
-            if ex_type is not None:
-                grouped.setdefault(ex_type, []).append(tok)
-        token_list: list[dict[str, Any]] = [
-            {"exchangeType": ex_t, "tokens": toks} for ex_t, toks in grouped.items() if toks
-        ]
-        if not token_list:
-            return
-
-        sws = SmartWebSocketV2(
-            broker._jwt_token,
-            settings.angel_api_key.strip(),
-            settings.angel_client_id.strip(),
-            broker._feed_token,
-            max_retry_attempt=3,
-            retry_strategy=0,
-            retry_delay=5,
-        )
-
-        def on_open(_wsapp: Any) -> None:
-            self._connected = True
-            current_grouped: dict[int, list[str]] = {}
-            all_tokens: list[str] = []
-            for tok, meta in list(self._token_meta.items()):
+            grouped: dict[int, list[str]] = {}
+            for tok, meta in self._token_meta.items():
                 ex_type = _EXCHANGE_TO_SWS_TYPE.get(meta["exchange"].upper())
                 if ex_type is not None:
-                    current_grouped.setdefault(ex_type, []).append(tok)
-                    all_tokens.append(tok)
-            logger.info("smartwebsocket_v2_connected", token_count=len(all_tokens))
-            for ex_t, toks in current_grouped.items():
-                for i in range(0, len(toks), 100):
-                    batch = toks[i : i + 100]
-                    sws.subscribe(
-                        f"aioi_init_{ex_t}_{i}",
-                        SmartWebSocketV2.SNAP_QUOTE,
-                        [{"exchangeType": ex_t, "tokens": batch}],
-                    )
-            self._subscribed_tokens.update(all_tokens)
-
-        def on_data(_wsapp: Any, raw_msg: dict[str, Any]) -> None:
-            if self._stop_event.is_set() or not isinstance(raw_msg, dict):
-                return
-            try:
-                tick = normalize_smartapi_tick(raw_msg)
-            except Exception:
-                return
-            if tick.ltp <= Decimal("0") or not self._dedup.accept(tick):
+                    grouped.setdefault(ex_type, []).append(tok)
+            token_list: list[dict[str, Any]] = [
+                {"exchangeType": ex_t, "tokens": toks} for ex_t, toks in grouped.items() if toks
+            ]
+            if not token_list:
+                await release_lease(lease_key, self._ws_lease_owner)
+                self._ws_lease_key = None
                 return
 
-            self._candles.ingest(tick)
-            now_mono = time.monotonic()
-            prev_mono = self._last_broadcast_mono.get(tick.token, 0.0)
-            should_broadcast = (now_mono - prev_mono) >= _BROADCAST_MIN_INTERVAL_S
-            if should_broadcast:
-                self._last_broadcast_mono[tick.token] = now_mono
+            sws = SmartWebSocketV2(
+                broker._jwt_token,
+                settings.angel_api_key.strip(),
+                client_id,
+                broker._feed_token,
+                max_retry_attempt=3,
+                retry_strategy=0,
+                retry_delay=5,
+            )
 
-            if self._loop and not self._loop.is_closed():
-                self._loop.call_soon_threadsafe(self._schedule_tick, tick, should_broadcast)
+            def on_open(_wsapp: Any) -> None:
+                self._connected = True
+                current_grouped: dict[int, list[str]] = {}
+                all_tokens: list[str] = []
+                for tok, meta in list(self._token_meta.items()):
+                    ex_type = _EXCHANGE_TO_SWS_TYPE.get(meta["exchange"].upper())
+                    if ex_type is not None:
+                        current_grouped.setdefault(ex_type, []).append(tok)
+                        all_tokens.append(tok)
+                logger.info("smartwebsocket_v2_connected", token_count=len(all_tokens))
+                for ex_t, toks in current_grouped.items():
+                    for i in range(0, len(toks), 100):
+                        batch = toks[i : i + 100]
+                        sws.subscribe(
+                            f"aioi_init_{ex_t}_{i}",
+                            SmartWebSocketV2.SNAP_QUOTE,
+                            [{"exchangeType": ex_t, "tokens": batch}],
+                        )
+                self._subscribed_tokens.update(all_tokens)
 
-        def on_error(_wsapp: Any, error: Any) -> None:
-            self._connected = False
-            logger.warning("smartwebsocket_v2_error", error=str(error))
+            def on_data(_wsapp: Any, raw_msg: dict[str, Any]) -> None:
+                if self._stop_event.is_set() or not isinstance(raw_msg, dict):
+                    return
+                try:
+                    tick = normalize_smartapi_tick(raw_msg)
+                except Exception:
+                    return
+                if tick.ltp <= Decimal("0") or not self._dedup.accept(tick):
+                    return
 
-        def on_close(_wsapp: Any) -> None:
-            self._connected = False
-            logger.info("smartwebsocket_v2_closed")
+                self._candles.ingest(tick)
+                now_mono = time.monotonic()
+                prev_mono = self._last_broadcast_mono.get(tick.token, 0.0)
+                should_broadcast = (now_mono - prev_mono) >= _BROADCAST_MIN_INTERVAL_S
+                if should_broadcast:
+                    self._last_broadcast_mono[tick.token] = now_mono
 
-        sws.on_open = on_open
-        sws.on_data = on_data
-        sws.on_error = on_error
-        sws.on_close = on_close
-        self._sws = sws
+                if self._loop and not self._loop.is_closed():
+                    self._loop.call_soon_threadsafe(self._schedule_tick, tick, should_broadcast)
 
-        self._thread = threading.Thread(target=self._run_sws, name="smartwebsocket-v2", daemon=True)
-        self._thread.start()
+            def on_error(_wsapp: Any, error: Any) -> None:
+                self._connected = False
+                logger.warning("smartwebsocket_v2_error", error=str(error))
+
+            def on_close(_wsapp: Any) -> None:
+                self._connected = False
+                logger.info("smartwebsocket_v2_closed")
+
+            sws.on_open = on_open
+            sws.on_data = on_data
+            sws.on_error = on_error
+            sws.on_close = on_close
+            self._sws = sws
+
+            self._thread = threading.Thread(target=self._run_sws, name="smartwebsocket-v2", daemon=True)
+            self._thread.start()
+        except Exception:
+            await release_lease(lease_key, self._ws_lease_owner)
+            self._ws_lease_key = None
+            raise
 
     def _schedule_tick(self, tick: Any, should_broadcast: bool) -> None:
         asyncio.create_task(self._process_tick(tick, should_broadcast))
@@ -455,6 +482,9 @@ class AngelOneLiveStreamer:
             except Exception as exc:
                 logger.debug("smartwebsocket_v2_close_ignored", error=str(exc))
             self._sws = None
+        if self._ws_lease_key:
+            await release_lease(self._ws_lease_key, self._ws_lease_owner)
+            self._ws_lease_key = None
 
 
 live_streamer = AngelOneLiveStreamer()

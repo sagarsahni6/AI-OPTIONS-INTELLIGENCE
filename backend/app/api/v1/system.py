@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
-from app.auth.dependencies import get_current_user, require_roles
+from app.auth.dependencies import get_current_user, require_roles, verify_fresh_mfa_step_up
 from app.brokers.factory import prime_broker_credentials_from_db, reset_broker_adapter
 from app.compliance.service import evaluate_live_compliance_gate
 from app.core.config import TradingMode, UserRole, apply_runtime_overrides, get_settings
@@ -251,6 +251,7 @@ async def get_sanitized_configuration(
 @router.post("/mode")
 async def switch_runtime_mode(
     payload: ModeSwitchRequest,
+    request: Request,
     current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
@@ -262,6 +263,7 @@ async def switch_runtime_mode(
         )
 
     if payload.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED or payload.live_execution_enabled:
+        await verify_fresh_mfa_step_up(request, current_user, db)
         if current_user.role != UserRole.ADMIN.value:
             raise SafetyViolationError(
                 "Only ADMIN role may enable LIVE_APPROVAL_REQUIRED execution",

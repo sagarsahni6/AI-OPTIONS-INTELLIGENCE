@@ -5,11 +5,11 @@ from __future__ import annotations
 import uuid
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.dependencies import get_current_user, require_roles
+from app.auth.dependencies import get_current_user, require_roles, verify_fresh_mfa_step_up
 from app.brokers.factory import get_broker_adapter
 from app.core.config import UserRole
 from app.database.session import get_db_session
@@ -186,10 +186,13 @@ async def run_delivery_scan(
 async def approve_delivery_signal(
     signal_id: uuid.UUID,
     payload: ApproveSignalRequest,
+    request: Request,
     current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict:
     """1-click approval to place a CNC/DELIVERY order (Paper or Live Angel One)."""
+    if payload.mode == "LIVE":
+        await verify_fresh_mfa_step_up(request, current_user, db)
     position = await _svc().approve_signal(
         db,
         user_id=current_user.id,

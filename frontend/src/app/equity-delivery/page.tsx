@@ -42,6 +42,7 @@ import type {
   InstrumentOption,
 } from "@/components/equity-delivery/types";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
+import { isUserPositionsChannel, useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
 import { ApiError, apiRequest, getStoredAccessToken, subscribeAuthChanges } from "@/lib/api";
 import { formatInr } from "@/lib/format";
 
@@ -244,7 +245,12 @@ export default function EquityDeliveryPage() {
     [horizon, sectorFilter, statusFilter, setActiveProvenance]
   );
 
-  const { connected: wsConnected } = useLiveStream(["market:quotes", "positions:updates"], {
+  const posChannel = useUserPositionsChannel();
+  const streamChannels = useMemo(
+    () => (posChannel ? ["market:quotes", posChannel] : ["market:quotes"]),
+    [posChannel]
+  );
+  const { connected: wsConnected } = useLiveStream(streamChannels, {
     onMessage: useCallback(
       (msg: LiveStreamMessage) => {
         if (msg.channel === "market:quotes" && msg.event_type === "QUOTE_UPDATE") {
@@ -286,7 +292,7 @@ export default function EquityDeliveryPage() {
           return;
         }
 
-        if (msg.channel === "positions:updates") {
+        if (isUserPositionsChannel(msg.channel)) {
           const p = msg.payload;
           const delMtm = Array.isArray(p.delivery_mtm)
             ? (p.delivery_mtm as Array<{

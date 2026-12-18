@@ -7,7 +7,7 @@ import json
 import os
 import secrets
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import jwt
@@ -90,14 +90,17 @@ class JWTManager:
         role: str,
         session_id: str,
         mfa_verified: bool = False,
+        mfa_verified_at: datetime | None = None,
     ) -> tuple[str, str]:
         now = utc_now()
         jti = secrets.token_urlsafe(16)
+        mfa_ts = int((mfa_verified_at or now).timestamp()) if mfa_verified else None
         payload = {
             "sub": user_id,
             "role": role,
             "sid": session_id,
             "mfa": mfa_verified,
+            "mfa_at": mfa_ts,
             "typ": "access",
             "jti": jti,
             "iat": int(now.timestamp()),

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import threading
+import uuid
 from decimal import Decimal
 from typing import Any
 
@@ -15,6 +16,7 @@ from app.brokers.angel_one.websocket import (
 )
 from app.brokers.factory import get_broker_adapter
 from app.core.config import get_settings
+from app.core.locks import release_lease, renew_lease, try_acquire_lease
 from app.core.logging import configure_logging, get_logger
 from app.core.market_session import get_nse_market_status
 from app.core.time_utils import utc_now
@@ -107,6 +109,9 @@ async def run_market_stream_loop(poll_interval_seconds: float = 2.0) -> None:
     tick_queue: asyncio.Queue[NormalizedTick] = asyncio.Queue(maxsize=4096)
     stop_event = threading.Event()
     ws_thread: threading.Thread | None = None
+    ws_lease_key = f"ws:session_lock:{settings.angel_client_id.strip()}"
+    ws_lease_owner = f"worker-ws-{uuid.uuid4().hex[:8]}"
+    holds_ws_lease = False
 
     async with session_factory() as db:
         synced = await svc.ensure_instruments_synced(db)
@@ -115,7 +120,11 @@ async def run_market_stream_loop(poll_interval_seconds: float = 2.0) -> None:
         logger.info("market_stream_instruments_ready", count=synced, adapter=broker.adapter_name)
 
     if broker.adapter_name == "angel_one" and token_pairs and get_nse_market_status().streaming_active:
-        ws_thread = await _start_smartapi_ws_feed(broker, token_pairs, loop, tick_queue, stop_event)
+        holds_ws_lease = await try_acquire_lease(ws_lease_key, ws_lease_owner, ttl_seconds=60)
+        if holds_ws_lease:
+            ws_thread = await _start_smartapi_ws_feed(broker, token_pairs, loop, tick_queue, stop_event)
+        else:
+            logger.info("worker_ws_skipped_session_lock_held", client_id=settings.angel_client_id.strip())
 
     async def _drain_live_ticks() -> None:
         while True:
@@ -164,11 +173,18 @@ async def run_market_stream_loop(poll_interval_seconds: float = 2.0) -> None:
                     if ws_thread is not None:
                         stop_event.set()
                         ws_thread = None
+                    if holds_ws_lease:
+                        await release_lease(ws_lease_key, ws_lease_owner)
+                        holds_ws_lease = False
                     await asyncio.sleep(max(poll_interval_seconds, 10.0))
                     continue
                 if broker.adapter_name == "angel_one" and token_pairs and ws_thread is None:
-                    stop_event.clear()
-                    ws_thread = await _start_smartapi_ws_feed(broker, token_pairs, loop, tick_queue, stop_event)
+                    holds_ws_lease = await try_acquire_lease(ws_lease_key, ws_lease_owner, ttl_seconds=60)
+                    if holds_ws_lease:
+                        stop_event.clear()
+                        ws_thread = await _start_smartapi_ws_feed(broker, token_pairs, loop, tick_queue, stop_event)
+                elif ws_thread is not None and holds_ws_lease:
+                    await renew_lease(ws_lease_key, ws_lease_owner, ttl_seconds=60)
 
                 async with session_factory() as db:
                     indices = await svc.get_indices_quotes(db)
@@ -216,6 +232,8 @@ async def run_market_stream_loop(poll_interval_seconds: float = 2.0) -> None:
             await asyncio.sleep(poll_interval_seconds)
     finally:
         stop_event.set()
+        if holds_ws_lease:
+            await release_lease(ws_lease_key, ws_lease_owner)
         drain_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await drain_task

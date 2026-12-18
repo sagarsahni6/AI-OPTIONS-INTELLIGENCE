@@ -1,11 +1,12 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Flame, RefreshCw } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { EmptyState, NoticeBanner, PageHeader, pnlTone } from "@/components/common/TerminalUI";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
+import { isUserPositionsChannel, useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
 import type { PortfolioHeatmapResponse } from "@/types/v2";
 
@@ -32,10 +33,12 @@ export default function PortfolioHeatmapPage() {
     }
   }, []);
 
-  useLiveStream(["positions:updates"], {
+  const posChannel = useUserPositionsChannel();
+  const streamChannels = useMemo(() => (posChannel ? [posChannel] : []), [posChannel]);
+  useLiveStream(streamChannels, {
     onMessage: useCallback(
       (msg: LiveStreamMessage) => {
-        if (msg.channel === "positions:updates") {
+        if (isUserPositionsChannel(msg.channel)) {
           const p = msg.payload || {};
           const closed =
             (Array.isArray(p.paper_closed) && p.paper_closed.length > 0) ||

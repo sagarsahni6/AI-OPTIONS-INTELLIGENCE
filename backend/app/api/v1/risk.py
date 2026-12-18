@@ -4,13 +4,13 @@ from datetime import date
 from decimal import Decimal
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
-from app.auth.dependencies import get_current_user, require_roles
+from app.auth.dependencies import get_current_user, require_fresh_mfa, require_roles, verify_fresh_mfa_step_up
 from app.brokers.factory import get_broker_adapter
 from app.core.config import UserRole, get_settings
 from app.core.exceptions import SafetyViolationError
@@ -141,6 +141,7 @@ async def get_risk_limits(
 @router.put("/limits")
 async def update_risk_limits(
     payload: UpdateRiskLimitsRequest,
+    request: Request,
     current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
@@ -153,6 +154,26 @@ async def update_risk_limits(
         raise SafetyViolationError("risk_per_trade_pct cannot exceed max_risk_per_trade_pct")
 
     profile = await get_or_create_risk_profile(db, current_user.id)
+    is_raise = any(
+        [
+            payload.capital_inr > profile.capital_inr,
+            payload.risk_per_trade_pct > profile.risk_per_trade_pct,
+            payload.max_risk_per_trade_pct > profile.max_risk_per_trade_pct,
+            payload.scalping_risk_pct is not None and payload.scalping_risk_pct > profile.scalping_risk_pct,
+            payload.intraday_risk_pct is not None and payload.intraday_risk_pct > profile.intraday_risk_pct,
+            payload.swing_risk_pct is not None and payload.swing_risk_pct > profile.swing_risk_pct,
+            payload.daily_loss_limit_pct > profile.daily_loss_limit_pct,
+            payload.weekly_loss_limit_pct > profile.weekly_loss_limit_pct,
+            payload.max_simultaneous_positions > profile.max_simultaneous_positions,
+            payload.consecutive_loss_pause_count > profile.consecutive_loss_pause_count,
+            payload.max_open_exposure_pct > profile.max_open_exposure_pct,
+            payload.max_bid_ask_spread_pct > profile.max_bid_ask_spread_pct,
+            not profile.allow_naked_short and payload.allow_naked_short,
+            not profile.allow_averaging_losers and payload.allow_averaging_losers,
+        ]
+    )
+    if is_raise:
+        await verify_fresh_mfa_step_up(request, current_user, db)
     old_capital = profile.capital_inr
     profile.capital_inr = payload.capital_inr
     profile.risk_per_trade_pct = payload.risk_per_trade_pct
@@ -299,7 +320,7 @@ async def activate_kill_switch_endpoint(
 @router.post("/kill-switch/deactivate")
 async def deactivate_kill_switch_endpoint(
     payload: KillSwitchActionRequest,
-    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    current_user: Annotated[User, Depends(require_fresh_mfa(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     return await deactivate_kill_switch(db, user_id=current_user.id, reason=payload.reason)

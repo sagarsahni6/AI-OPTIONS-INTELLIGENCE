@@ -5,11 +5,11 @@ from decimal import Decimal
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.dependencies import get_current_user, require_roles
+from app.auth.dependencies import get_current_user, require_fresh_mfa, require_roles
 from app.brokers.factory import get_broker_adapter
 from app.core.config import UserRole
 from app.core.exceptions import NotFoundError
@@ -22,6 +22,8 @@ router = APIRouter(prefix="/approvals", tags=["Approvals"])
 
 
 class CreateProposalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     trading_symbol: str = Field(min_length=2, max_length=128)
     strategy_code: str = Field(default="LONG_CALL_MOMENTUM")
     side: str = Field(default="BUY", pattern=r"^(BUY|SELL)$")
@@ -30,7 +32,6 @@ class CreateProposalRequest(BaseModel):
     target_price: Decimal | None = None
     ttl_seconds: int = Field(default=90, ge=15, le=300)
     legs: list[dict[str, Any]] | None = None
-    max_loss_per_lot_inr: Decimal | None = None
     trailing_sl_pct: Decimal | None = Field(default=None, gt=Decimal("0"), le=Decimal("50"))
 
 
@@ -106,7 +107,6 @@ async def create_proposal_endpoint(
         target_price=payload.target_price,
         ttl_seconds=payload.ttl_seconds,
         legs_override=payload.legs,
-        max_loss_per_lot_override=payload.max_loss_per_lot_inr,
         trailing_sl_pct=payload.trailing_sl_pct,
     )
     return _serialize_proposal(p)
@@ -140,7 +140,7 @@ async def get_proposal_detail(
 @router.post("/{proposal_id}/approve")
 async def approve_proposal(
     proposal_id: uuid.UUID,
-    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    current_user: Annotated[User, Depends(require_fresh_mfa(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     payload: DecisionRequest | None = None,
 ) -> dict[str, Any]:

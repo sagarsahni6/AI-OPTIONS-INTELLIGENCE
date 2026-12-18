@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 from app.brokers.factory import get_broker_adapter
 from app.core.config import get_settings
+from app.core.locks import mark_worker_monitor_active
 from app.core.market_session import get_nse_market_status
 from app.database.session import get_session_factory
 from app.execution.live_monitor import LivePositionMonitor
@@ -14,6 +15,7 @@ from workers.celery_app import celery_app
 
 
 async def _monitor_all_live_positions() -> dict[str, int]:
+    await mark_worker_monitor_active("celery-live-monitor", ttl_seconds=30)
     mkt = get_nse_market_status()
     if get_settings().environment != "test" and not mkt.monitors_active:
         return {"checked_positions": 0, "exited_orders": 0}
