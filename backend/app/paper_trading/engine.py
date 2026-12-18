@@ -8,6 +8,8 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import desc, func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
@@ -108,16 +110,25 @@ class PaperTradingEngine:
                 if profile.capital_inr > Decimal("0")
                 else settings.initial_capital_inr.quantize(Decimal("0.01"))
             )
-            acc = PaperAccount(
-                user_id=user_id,
-                initial_capital_inr=cap,
-                cash_balance_inr=cap,
-                reserved_margin_inr=Decimal("0.00"),
-                realized_pnl_inr=Decimal("0.00"),
-                total_charges_inr=Decimal("0.00"),
+            # INSERT ... ON CONFLICT DO NOTHING: a concurrent first call may win
+            # the unique-per-user race; neither side errors or rolls back, so
+            # already-loaded objects in the session stay valid.
+            insert_fn = pg_insert if db.bind is not None and db.bind.dialect.name == "postgresql" else sqlite_insert
+            await db.execute(
+                insert_fn(PaperAccount)
+                .values(
+                    user_id=user_id,
+                    initial_capital_inr=cap,
+                    cash_balance_inr=cap,
+                    reserved_margin_inr=Decimal("0.00"),
+                    realized_pnl_inr=Decimal("0.00"),
+                    total_charges_inr=Decimal("0.00"),
+                )
+                .on_conflict_do_nothing(index_elements=["user_id"])
             )
-            db.add(acc)
-            await db.flush()
+            acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == user_id))
+            if acc is None:  # pragma: no cover - row must exist after upsert
+                raise RuntimeError("PaperAccount upsert did not produce a row")
         return acc
 
     async def _update_daily_risk_after_close(

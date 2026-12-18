@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Any, cast
 
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
@@ -60,6 +61,9 @@ def _expected_latest_daily_session_date(now_ist: datetime) -> date:
     return now_ist.date()
 
 
+_instrument_sync_lock = asyncio.Lock()
+
+
 class MarketDataService:
     """Coordinates instrument master sync, quotes, candles, and option chain assembly."""
 
@@ -72,6 +76,14 @@ class MarketDataService:
         }
 
     async def ensure_instruments_synced(self, db: AsyncSession) -> int:
+        # Serialize first-run syncs: concurrent requests on a fresh database
+        # otherwise race to insert the same instruments (unique exchange+token)
+        # and the losers 500. The lock is process-wide; the IntegrityError
+        # guard in sync_instruments covers cross-process races.
+        async with _instrument_sync_lock:
+            return await self._ensure_instruments_synced_locked(db)
+
+    async def _ensure_instruments_synced_locked(self, db: AsyncSession) -> int:
         if getattr(self.broker, "adapter_name", "mock") == "angel_one":
             sample = await db.scalar(
                 select(Instrument.raw_spec)
@@ -243,7 +255,16 @@ class MarketDataService:
             "deactivated_count": deactivated_count,
             "lot_size_changes": lot_size_changes,
         }
-        await db.commit()
+        try:
+            await db.commit()
+        except IntegrityError:
+            # Another process synced first; its rows win. Roll back our copy
+            # and report the stored count instead of failing the request.
+            await db.rollback()
+            count = await db.scalar(
+                select(func.count()).select_from(Instrument).where(Instrument.is_active.is_(True))
+            )
+            return int(count or 0)
         return len(specs)
 
     async def get_instrument(self, db: AsyncSession, symbol_or_underlying: str) -> Instrument:

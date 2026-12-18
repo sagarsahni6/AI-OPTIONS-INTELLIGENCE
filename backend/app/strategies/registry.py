@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 from decimal import Decimal
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.strategy import StrategyTemplate, StrategyVersion
@@ -736,8 +738,26 @@ STRATEGY_CATALOG: tuple[StrategySpec, ...] = (
 STRATEGY_BY_CODE: dict[str, StrategySpec] = {s.strategy_code: s for s in STRATEGY_CATALOG}
 
 
+_catalog_sync_lock = asyncio.Lock()
+
+
 async def sync_strategy_catalog(db: AsyncSession) -> dict[str, StrategyVersion]:
-    """Ensure all versioned StrategyTemplate and StrategyVersion records exist in DB."""
+    """Ensure all versioned StrategyTemplate and StrategyVersion records exist in DB.
+
+    Serialized process-wide: concurrent first calls otherwise race the
+    check-then-insert seeding and the losers fail on the unique
+    strategy_code constraint. A cross-process loser retries once, by which
+    point the winner's rows exist and the sync is a no-op update pass.
+    """
+    async with _catalog_sync_lock:
+        try:
+            return await _sync_strategy_catalog_locked(db)
+        except IntegrityError:
+            await db.rollback()
+            return await _sync_strategy_catalog_locked(db)
+
+
+async def _sync_strategy_catalog_locked(db: AsyncSession) -> dict[str, StrategyVersion]:
     existing_templates = {t.strategy_code: t for t in (await db.scalars(select(StrategyTemplate))).all()}
     versions_by_code: dict[str, StrategyVersion] = {}
 

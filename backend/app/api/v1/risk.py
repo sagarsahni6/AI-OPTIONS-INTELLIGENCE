@@ -474,11 +474,12 @@ async def get_risk_cockpit(
 ) -> dict[str, Any]:
     """Single-screen Risk Cockpit: portfolio Greeks, crash stress, margin trajectory, ladders & MFA switches."""
     settings = get_settings()
-    profile = await get_or_create_risk_profile(db, current_user.id)
+    user_id = current_user.id
+    profile = await get_or_create_risk_profile(db, user_id)
     risk_state = await compute_live_risk_state(
         db,
         broker=get_broker_adapter(),
-        user_id=current_user.id,
+        user_id=user_id,
         execution_mode=settings.trading_mode.value,
         profile=profile,
     )
@@ -511,14 +512,14 @@ async def get_risk_cockpit(
         "week_drawdown_pct": float(dd_raw["weekly_pnl_pct"]),
         "peak_drawdown_pct": float(dd_raw["peak_drawdown_pct"]),
     }
-    scaling_ladders = await list_strategy_scaling_ladders(db, user_id=current_user.id)
+    scaling_ladders = await list_strategy_scaling_ladders(db, user_id=user_id)
     used_margin = risk_state.open_exposure_inr.quantize(Decimal("0.01"))
     eq_f = max(1.0, float(risk_state.broker_equity_inr))
     snap_rows = list(
         (
             await db.scalars(
                 select(DailyRiskSnapshot)
-                .where(DailyRiskSnapshot.user_id == current_user.id)
+                .where(DailyRiskSnapshot.user_id == user_id)
                 .order_by(desc(DailyRiskSnapshot.trading_date))
                 .limit(14)
             )
