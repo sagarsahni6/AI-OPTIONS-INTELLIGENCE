@@ -17,6 +17,7 @@ from app.api.v1 import (
     notifications,
     paper,
     portfolio,
+    reports,
     risk,
     signals,
     strategies,
@@ -39,6 +40,7 @@ api_v1_router.include_router(risk.router)
 api_v1_router.include_router(backtests.router)
 api_v1_router.include_router(paper.router)
 api_v1_router.include_router(portfolio.router)
+api_v1_router.include_router(reports.router)
 api_v1_router.include_router(journal.router)
 api_v1_router.include_router(notifications.router)
 api_v1_router.include_router(compliance.router)

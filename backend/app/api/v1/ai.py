@@ -491,6 +491,8 @@ async def list_agents(
                 "veto_saves": stats.get("veto_saves", 0),
                 "veto_precision_pct": stats.get("veto_precision_pct", 0.0),
                 "adaptive_weight_multiplier": stats.get("adaptive_weight_multiplier", 1.0),
+                "advisory_only": bool(stats.get("advisory_only", False)),
+                "status_tier": stats.get("status_tier", "CALIBRATING"),
                 "latest_status": latest.status if latest else "IDLE",
                 "latest_model_id": latest.model_id if latest else None,
                 "latest_latency_ms": latest.latency_ms if latest else None,
@@ -506,6 +508,25 @@ async def list_agents(
             }
         )
     return out
+
+
+@router.get("/agents/scorecards")
+async def get_agent_scorecards(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    lookback_days: int = Query(default=45, ge=7, le=180),
+) -> dict[str, Any]:
+    """Return per-agent empirical hit rates, veto precision, advisory-only status & prompt manifests."""
+    from app.ai.evals.prompt_eval import get_prompt_version_manifest
+
+    scoreboard = await compute_learning_scoreboard(db, lookback_days=lookback_days)
+    return {
+        "lookback_days": scoreboard["lookback_days"],
+        "sample_trades": scoreboard["sample_trades"],
+        "agents": scoreboard["agents"],
+        "advisory_only_agents": scoreboard.get("advisory_only_agents", []),
+        "prompt_manifest": get_prompt_version_manifest(),
+    }
 
 
 @router.patch("/agents/{agent_key}")

@@ -26,6 +26,13 @@ from app.risk.kill_switch import (
     deactivate_kill_switch,
     get_or_create_risk_profile,
 )
+from app.risk.profit_gates import (
+    apply_due_risk_limit_updates,
+    compute_drawdown_ladder_state,
+    detect_loosened_risk_limits,
+    next_nse_trading_date,
+)
+from app.risk.state import compute_live_risk_state
 
 router = APIRouter(prefix="/risk", tags=["Risk"])
 
@@ -73,6 +80,7 @@ async def get_risk_status(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     profile = await get_or_create_risk_profile(db, current_user.id)
+    await apply_due_risk_limit_updates(db, profile)
     settings = get_settings()
     mode_key = "LIVE" if settings.trading_mode.value.startswith("LIVE") else "PAPER"
     today_ist = utc_now().astimezone(IST).date()
@@ -90,6 +98,22 @@ async def get_risk_status(
         execution_mode=mode_key,
         paper_account_id=paper_acc.id if paper_acc else None,
     )
+    live_state = await compute_live_risk_state(
+        db,
+        broker=get_broker_adapter(),
+        user_id=current_user.id,
+        execution_mode=settings.trading_mode.value,
+        profile=profile,
+    )
+    dd_state = compute_drawdown_ladder_state(
+        current_equity_inr=live_state.broker_equity_inr,
+        peak_equity_inr=profile.peak_equity_inr,
+        peak_drawdown_halved=profile.peak_drawdown_halved,
+        daily_pnl_inr=live_state.today_realized_pnl_inr + live_state.today_unrealized_pnl_inr,
+        weekly_pnl_inr=live_state.weekly_realized_pnl_inr + live_state.today_unrealized_pnl_inr,
+    )
+    profile.peak_equity_inr = dd_state["peak_equity_inr"]
+    profile.peak_drawdown_halved = bool(dd_state["peak_drawdown_halved"])
 
     await db.commit()
     return {
@@ -109,6 +133,22 @@ async def get_risk_status(
         "allow_naked_short": profile.allow_naked_short,
         "allow_averaging_losers": profile.allow_averaging_losers,
         "execution_mode": mode_key,
+        "drawdown_ladder": {
+            "trading_halted": dd_state["trading_halted"],
+            "stop_day": dd_state["stop_day"],
+            "stop_week": dd_state["stop_week"],
+            "size_multiplier": str(dd_state["size_multiplier"]),
+            "peak_equity_inr": str(dd_state["peak_equity_inr"]),
+            "peak_drawdown_pct": str(dd_state["peak_drawdown_pct"]),
+            "peak_drawdown_halved": dd_state["peak_drawdown_halved"],
+            "daily_pnl_pct": str(dd_state["daily_pnl_pct"]),
+            "weekly_pnl_pct": str(dd_state["weekly_pnl_pct"]),
+            "reasons": dd_state["reasons"],
+        },
+        "pending_risk_limits": profile.pending_risk_limits,
+        "pending_limits_effective_date": (
+            profile.pending_limits_effective_date.isoformat() if profile.pending_limits_effective_date else None
+        ),
     }
 
 
@@ -118,6 +158,7 @@ async def get_risk_limits(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     profile = await get_or_create_risk_profile(db, current_user.id)
+    await apply_due_risk_limit_updates(db, profile)
     await db.commit()
     return {
         "capital_inr": str(profile.capital_inr.quantize(Decimal("0.01"))),
@@ -135,6 +176,12 @@ async def get_risk_limits(
         "allow_naked_short": profile.allow_naked_short,
         "allow_averaging_losers": profile.allow_averaging_losers,
         "kill_switch_active": profile.kill_switch_active,
+        "peak_equity_inr": str(profile.peak_equity_inr.quantize(Decimal("0.01"))),
+        "peak_drawdown_halved": profile.peak_drawdown_halved,
+        "pending_risk_limits": profile.pending_risk_limits,
+        "pending_limits_effective_date": (
+            profile.pending_limits_effective_date.isoformat() if profile.pending_limits_effective_date else None
+        ),
     }
 
 
@@ -154,6 +201,7 @@ async def update_risk_limits(
         raise SafetyViolationError("risk_per_trade_pct cannot exceed max_risk_per_trade_pct")
 
     profile = await get_or_create_risk_profile(db, current_user.id)
+    await apply_due_risk_limit_updates(db, profile)
     is_raise = any(
         [
             payload.capital_inr > profile.capital_inr,
@@ -174,24 +222,61 @@ async def update_risk_limits(
     )
     if is_raise:
         await verify_fresh_mfa_step_up(request, current_user, db)
+
+    loosened_fields = detect_loosened_risk_limits(
+        profile,
+        risk_per_trade_pct=payload.risk_per_trade_pct,
+        max_risk_per_trade_pct=payload.max_risk_per_trade_pct,
+        scalping_risk_pct=payload.scalping_risk_pct,
+        intraday_risk_pct=payload.intraday_risk_pct,
+        swing_risk_pct=payload.swing_risk_pct,
+        daily_loss_limit_pct=payload.daily_loss_limit_pct,
+        weekly_loss_limit_pct=payload.weekly_loss_limit_pct,
+        max_simultaneous_positions=payload.max_simultaneous_positions,
+        consecutive_loss_pause_count=payload.consecutive_loss_pause_count,
+        max_open_exposure_pct=payload.max_open_exposure_pct,
+        max_bid_ask_spread_pct=payload.max_bid_ask_spread_pct,
+        allow_naked_short=payload.allow_naked_short,
+        allow_averaging_losers=payload.allow_averaging_losers,
+    )
+    defer_loosening = get_settings().risk_loosening_next_session_only and bool(loosened_fields)
+
     old_capital = profile.capital_inr
     profile.capital_inr = payload.capital_inr
-    profile.risk_per_trade_pct = payload.risk_per_trade_pct
-    profile.max_risk_per_trade_pct = payload.max_risk_per_trade_pct
-    if payload.scalping_risk_pct is not None:
-        profile.scalping_risk_pct = min(payload.scalping_risk_pct, payload.max_risk_per_trade_pct)
-    if payload.intraday_risk_pct is not None:
-        profile.intraday_risk_pct = min(payload.intraday_risk_pct, payload.max_risk_per_trade_pct)
-    if payload.swing_risk_pct is not None:
-        profile.swing_risk_pct = min(payload.swing_risk_pct, payload.max_risk_per_trade_pct)
-    profile.daily_loss_limit_pct = payload.daily_loss_limit_pct
-    profile.weekly_loss_limit_pct = payload.weekly_loss_limit_pct
-    profile.max_simultaneous_positions = payload.max_simultaneous_positions
-    profile.consecutive_loss_pause_count = payload.consecutive_loss_pause_count
-    profile.max_open_exposure_pct = payload.max_open_exposure_pct
-    profile.max_bid_ask_spread_pct = payload.max_bid_ask_spread_pct
-    profile.allow_naked_short = payload.allow_naked_short
-    profile.allow_averaging_losers = payload.allow_averaging_losers
+    if "risk_per_trade_pct" not in loosened_fields or not defer_loosening:
+        profile.risk_per_trade_pct = payload.risk_per_trade_pct
+    if "max_risk_per_trade_pct" not in loosened_fields or not defer_loosening:
+        profile.max_risk_per_trade_pct = payload.max_risk_per_trade_pct
+    eff_max_risk = profile.max_risk_per_trade_pct
+    if payload.scalping_risk_pct is not None and ("scalping_risk_pct" not in loosened_fields or not defer_loosening):
+        profile.scalping_risk_pct = min(payload.scalping_risk_pct, eff_max_risk)
+    if payload.intraday_risk_pct is not None and ("intraday_risk_pct" not in loosened_fields or not defer_loosening):
+        profile.intraday_risk_pct = min(payload.intraday_risk_pct, eff_max_risk)
+    if payload.swing_risk_pct is not None and ("swing_risk_pct" not in loosened_fields or not defer_loosening):
+        profile.swing_risk_pct = min(payload.swing_risk_pct, eff_max_risk)
+    if "daily_loss_limit_pct" not in loosened_fields or not defer_loosening:
+        profile.daily_loss_limit_pct = payload.daily_loss_limit_pct
+    if "weekly_loss_limit_pct" not in loosened_fields or not defer_loosening:
+        profile.weekly_loss_limit_pct = payload.weekly_loss_limit_pct
+    if "max_simultaneous_positions" not in loosened_fields or not defer_loosening:
+        profile.max_simultaneous_positions = payload.max_simultaneous_positions
+    if "consecutive_loss_pause_count" not in loosened_fields or not defer_loosening:
+        profile.consecutive_loss_pause_count = payload.consecutive_loss_pause_count
+    if "max_open_exposure_pct" not in loosened_fields or not defer_loosening:
+        profile.max_open_exposure_pct = payload.max_open_exposure_pct
+    if "max_bid_ask_spread_pct" not in loosened_fields or not defer_loosening:
+        profile.max_bid_ask_spread_pct = payload.max_bid_ask_spread_pct
+    if "allow_naked_short" not in loosened_fields or not defer_loosening:
+        profile.allow_naked_short = payload.allow_naked_short
+    if "allow_averaging_losers" not in loosened_fields or not defer_loosening:
+        profile.allow_averaging_losers = payload.allow_averaging_losers
+
+    if defer_loosening:
+        eff_date = next_nse_trading_date(utc_now().astimezone(IST).date())
+        merged_pending = dict(profile.pending_risk_limits or {})
+        merged_pending.update(loosened_fields)
+        profile.pending_risk_limits = merged_pending
+        profile.pending_limits_effective_date = eff_date
 
     paper_acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == current_user.id))
     if paper_acc is not None and payload.capital_inr != old_capital:
@@ -204,23 +289,33 @@ async def update_risk_limits(
     db.add(
         RiskEvent(
             user_id=current_user.id,
-            event_type="RISK_LIMITS_UPDATED",
-            severity="INFO",
-            message="User updated risk profile limits with confirmation",
-            metadata_payload=payload.model_dump(mode="json"),
+            event_type="RISK_LIMIT_LOOSENING_DEFERRED" if defer_loosening else "RISK_LIMITS_UPDATED",
+            severity="WARNING" if defer_loosening else "INFO",
+            message=(
+                f"Risk-limit loosening deferred to next session ({profile.pending_limits_effective_date}); "
+                "tightenings applied immediately"
+                if defer_loosening
+                else "User updated risk profile limits with confirmation"
+            ),
+            metadata_payload={**payload.model_dump(mode="json"), "deferred_fields": loosened_fields},
             occurred_at=utc_now(),
         )
     )
     await record_audit_log(
         db,
-        action="RISK_LIMITS_UPDATED",
+        action="RISK_LIMIT_LOOSENING_DEFERRED" if defer_loosening else "RISK_LIMITS_UPDATED",
         resource_type="risk_profile",
         actor_user_id=current_user.id,
         resource_id=str(profile.id),
-        details=payload.model_dump(mode="json"),
+        details={**payload.model_dump(mode="json"), "deferred_fields": loosened_fields},
     )
     await db.commit()
-    return await get_risk_limits(current_user, db)
+    out = await get_risk_limits(current_user, db)
+    return {
+        **out,
+        "loosening_deferred": defer_loosening,
+        "deferred_fields": loosened_fields,
+    }
 
 
 @router.get("/events")

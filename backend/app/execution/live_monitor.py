@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import uuid
 from decimal import Decimal
 from typing import Any
@@ -18,6 +19,12 @@ from app.market_data.ingestion.service import MarketDataService
 from app.models.market import Instrument
 from app.models.trading import BrokerOrder, Position
 from app.notifications.service import NotificationService, NotificationType
+from app.risk.exit_discipline import (
+    compute_basket_net_credit_inr,
+    evaluate_0dte_flatten_due,
+    evaluate_monthly_roll_exit,
+    evaluate_premium_exit_discipline,
+)
 from app.websocket.hub import publish_ws_event
 
 logger = get_logger(__name__)
@@ -58,9 +65,19 @@ class LivePositionMonitor:
         now_ist = to_ist(now)
         exited: list[dict[str, Any]] = []
         mtm_updates: list[dict[str, Any]] = []
+        spot_by_u: dict[str, Decimal | None] = {}
+        live_baskets: dict[uuid.UUID, list[tuple[Position, Instrument | None]]] = {}
 
         for pos in positions:
             inst = await db.scalar(select(Instrument).where(Instrument.token == pos.symbol_token))
+            u_key = (pos.underlying_name or (inst.underlying_name if inst else "")).strip().upper()
+            if u_key and u_key not in spot_by_u:
+                spot_by_u[u_key] = None
+                with contextlib.suppress(Exception):
+                    s_inst = await self.market_svc.get_instrument(db, u_key)
+                    s_q = await self.broker.get_quote(s_inst.exchange, s_inst.token, s_inst.trading_symbol)
+                    if s_q.ltp > Decimal("0"):
+                        spot_by_u[u_key] = s_q.ltp
             exchange = pos.exchange or (inst.exchange if inst else "NFO")
             quote = None
             if inst is not None and getattr(self.broker, "adapter_name", "mock") == "angel_one":
@@ -264,6 +281,8 @@ class LivePositionMonitor:
                 )
             elif expiry_date is not None and expiry_date < now_ist.date():
                 reason = "LIVE_EXPIRY_SETTLEMENT"
+            elif evaluate_0dte_flatten_due(expiry_date, now_ist):
+                reason = "ZERO_DTE_1515_FLATTEN"
             elif (
                 expiry_date is not None
                 and expiry_date == now_ist.date()
@@ -276,6 +295,21 @@ class LivePositionMonitor:
                 and now_ist.time() >= NSE_INTRADAY_SQUAREOFF
             ):
                 reason = "LIVE_EOD_INTRADAY_SQUAREOFF"
+            else:
+                roll_live = evaluate_monthly_roll_exit(
+                    holding_mode=pos.holding_mode,
+                    expiry_date=expiry_date,
+                    opened_at_utc=pos.opened_at,
+                    now_ist=now_ist,
+                    net_pnl_inr=pos.unrealized_pnl_inr,
+                    net_credit_inr=(pos.average_entry_price * Decimal(pos.quantity)) if not is_buy else Decimal("0.00"),
+                )
+                if roll_live:
+                    reason = roll_live
+
+            if reason is None and pos.basket_id is not None:
+                live_baskets.setdefault(pos.basket_id, []).append((pos, inst))
+                continue
 
             if reason is not None:
                 try:
@@ -289,6 +323,53 @@ class LivePositionMonitor:
                     exited.append(res)
                 except ConflictError:
                     continue
+
+        for _bid, leg_pairs in live_baskets.items():
+            head_pos, head_inst = leg_pairs[0]
+            legs_meta = [
+                {
+                    "side": p_r.side,
+                    "option_type": i_r.option_type if i_r else "",
+                    "strike_price": i_r.strike_price if i_r else None,
+                    "expiry_date": i_r.expiry_date if i_r else None,
+                    "quantity": p_r.quantity,
+                    "entry_price": p_r.average_entry_price,
+                    "current_price": p_r.current_price,
+                }
+                for p_r, i_r in leg_pairs
+            ]
+            net_basket_pnl = sum((p_r.unrealized_pnl_inr for p_r, _ in leg_pairs), Decimal("0.00"))
+            b_credit = compute_basket_net_credit_inr(legs_meta)
+            u_k = (head_pos.underlying_name or (head_inst.underlying_name if head_inst else "")).strip().upper()
+            b_reason = evaluate_monthly_roll_exit(
+                holding_mode=head_pos.holding_mode,
+                expiry_date=head_inst.expiry_date if head_inst else None,
+                opened_at_utc=head_pos.opened_at,
+                now_ist=now_ist,
+                net_pnl_inr=net_basket_pnl,
+                net_credit_inr=b_credit,
+            ) or evaluate_premium_exit_discipline(
+                strategy_code=head_pos.strategy_code,
+                legs_meta=legs_meta,
+                spot_price=spot_by_u.get(u_k),
+                net_pnl_inr=net_basket_pnl,
+                now_ist=now_ist,
+            )
+            if b_reason is not None:
+                for p_r, _ in leg_pairs:
+                    if p_r.status != "OPEN":
+                        continue
+                    try:
+                        res = await submit_live_position_exit(
+                            db,
+                            broker=self.broker,
+                            pos=p_r,
+                            user_id=user_id,
+                            reason=b_reason,
+                        )
+                        exited.append(res)
+                    except ConflictError:
+                        continue
 
         await db.commit()
         if mtm_updates:

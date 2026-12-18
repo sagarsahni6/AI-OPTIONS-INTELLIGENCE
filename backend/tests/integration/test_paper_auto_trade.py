@@ -206,17 +206,18 @@ async def test_paper_auto_trade_strict_threshold_validation_and_risk_gate(
         assert res_risk_blocked["executed"] == []
         assert res_risk_blocked["skipped"][0]["status"] == "SKIPPED_RISK"
 
-        # 6. Raise RiskProfile via official PUT /risk/limits with confirmation -> >80% CANDIDATE executes
+        # 6. Raise RiskProfile via official PUT /risk/limits for test fixture setup -> >80% CANDIDATE executes
+        apply_runtime_overrides(risk_loosening_next_session_only=False)
         lim_res = await client.put(
             "/api/v1/risk/limits",
             headers=headers,
             json={
-                "capital_inr": "300000.00",
-                "risk_per_trade_pct": "2.50",
-                "max_risk_per_trade_pct": "3.50",
-                "scalping_risk_pct": "2.50",
-                "intraday_risk_pct": "2.50",
-                "swing_risk_pct": "2.50",
+                "capital_inr": "1000000.00",
+                "risk_per_trade_pct": "1.00",
+                "max_risk_per_trade_pct": "1.00",
+                "scalping_risk_pct": "1.00",
+                "intraday_risk_pct": "1.00",
+                "swing_risk_pct": "1.00",
                 "daily_loss_limit_pct": "5.00",
                 "weekly_loss_limit_pct": "10.00",
                 "max_simultaneous_positions": 2,
@@ -228,6 +229,7 @@ async def test_paper_auto_trade_strict_threshold_validation_and_risk_gate(
                 "confirmed": True,
             },
         )
+        apply_runtime_overrides(risk_loosening_next_session_only=True)
         assert lim_res.status_code == 200
         db_session.expire_all()
         user = await db_session.scalar(select(User).where(User.username == "auto_trader"))
@@ -460,16 +462,17 @@ async def test_advanced_auto_trade_gates_sizing_and_lifecycle_exits(
         {"Authorization": f"Bearer {login.json()['access_token']}"},
     )
 
+    apply_runtime_overrides(risk_loosening_next_session_only=False)
     await client.put(
         "/api/v1/risk/limits",
         headers=headers,
         json={
-            "capital_inr": "300000.00",
-            "risk_per_trade_pct": "2.50",
-            "max_risk_per_trade_pct": "3.50",
-            "scalping_risk_pct": "2.50",
-            "intraday_risk_pct": "2.50",
-            "swing_risk_pct": "2.50",
+            "capital_inr": "1000000.00",
+            "risk_per_trade_pct": "1.00",
+            "max_risk_per_trade_pct": "1.00",
+            "scalping_risk_pct": "1.00",
+            "intraday_risk_pct": "1.00",
+            "swing_risk_pct": "1.00",
             "daily_loss_limit_pct": "5.00",
             "weekly_loss_limit_pct": "10.00",
             "max_simultaneous_positions": 3,
@@ -481,6 +484,7 @@ async def test_advanced_auto_trade_gates_sizing_and_lifecycle_exits(
             "confirmed": True,
         },
     )
+    apply_runtime_overrides(risk_loosening_next_session_only=True)
     cfg_res = await client.put(
         "/api/v1/paper/auto-trade/config",
         headers=headers,
@@ -711,9 +715,9 @@ async def test_submit_basket_long_straddle_honors_basket_stop_loss_and_midday_sp
     broker = MockBrokerAdapter()
     paper_engine = PaperTradingEngine(broker)
     acc = await paper_engine.get_or_create_account(db_session, user.id)
-    acc.cash_balance_inr = Decimal("1000000.00")
+    acc.cash_balance_inr = Decimal("1500000.00")
     profile = await get_or_create_risk_profile(db_session, user.id)
-    profile.capital_inr = Decimal("1000000.00")
+    profile.capital_inr = Decimal("1500000.00")
     profile.risk_per_trade_pct = Decimal("1.00")
     profile.max_risk_per_trade_pct = Decimal("1.00")
     profile.max_simultaneous_positions = 4

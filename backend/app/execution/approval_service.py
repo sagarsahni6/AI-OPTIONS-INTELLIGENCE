@@ -26,6 +26,14 @@ from app.models.trading import TradeApproval, TradeProposal
 from app.notifications.service import NotificationService, NotificationType
 from app.risk.engine import DeterministicRiskEngine, RiskEvaluationInput
 from app.risk.kill_switch import count_open_baskets, get_or_create_risk_profile, list_open_symbols
+from app.risk.portfolio_guard import get_correlation_matrix_safe
+from app.risk.profit_gates import (
+    apply_due_risk_limit_updates,
+    classify_strategy_sleeve,
+    compute_strategy_expectancy_stats,
+    evaluate_short_vol_event_blackout,
+    is_short_vol_strategy,
+)
 from app.risk.state import compute_live_risk_state, compute_stress_loss_per_lot
 from app.strategies.promotion import assert_strategy_live_eligible
 from app.strategies.registry import sync_strategy_catalog
@@ -349,6 +357,7 @@ class ProposalApprovalService:
                     estimated_charges_inr=estimated_charges_per_lot,
                 )
 
+        await apply_due_risk_limit_updates(db, profile, today_ist=today_ist)
         mode_key = "LIVE" if settings.trading_mode.value.startswith("LIVE") else "PAPER"
         open_baskets_count = await count_open_baskets(db, user_id=user_id, execution_mode=mode_key)
         open_symbols = await list_open_symbols(db, user_id=user_id, execution_mode=mode_key)
@@ -373,6 +382,40 @@ class ProposalApprovalService:
             max_stale_ms=settings.market_data_stale_ms,
             max_spread_pct=profile.max_bid_ask_spread_pct,
         )
+        snap_in = dict(analysis_snapshot or {})
+        eff_short_vol = is_short_vol_strategy(
+            strategy_code=strategy_code,
+            side=side,
+            is_defined_risk=defined_risk,
+        )
+        eff_dte = max(0, (effective_expiry - today_ist).days)
+        eff_sleeve = classify_strategy_sleeve(
+            strategy_code=strategy_code,
+            trading_style=trading_style,
+            dte_days=eff_dte,
+            is_short_vol=eff_short_vol,
+        )
+        sv_blackout, _ = await evaluate_short_vol_event_blackout(
+            db,
+            underlying_name=inst.underlying_name,
+            is_short_vol=eff_short_vol,
+            is_explicit_event_structure=bool(snap_in.get("is_explicit_event_structure", False)),
+            blackout_days=settings.short_vol_event_blackout_days,
+        )
+        corr_matrix = await get_correlation_matrix_safe(db, self.broker)
+        measured_stats = await compute_strategy_expectancy_stats(db, strategy_code=strategy_code)
+        raw_snap_ev = snap_in.get("expected_value_inr")
+        resolved_ev_inr: Decimal | None = (
+            Decimal(str(raw_snap_ev))
+            if raw_snap_ev is not None
+            else (
+                measured_stats.net_expectancy_inr
+                if (measured_stats.sample_count >= 10 or measured_stats.backtest_expectancy_inr is not None)
+                else None
+            )
+        )
+        raw_ivp = snap_in.get("iv_percentile")
+        resolved_ivp = Decimal(str(raw_ivp)) if raw_ivp is not None else None
 
         risk_out = DeterministicRiskEngine().evaluate(
             profile,
@@ -422,6 +465,31 @@ class ProposalApprovalService:
                 data_quality_score=dq.overall_score,
                 data_quality_issues=dq.issues,
                 require_data_quality_score=True,
+                strategy_code=strategy_code,
+                strategy_sleeve=eff_sleeve,
+                is_short_vol=eff_short_vol,
+                short_vol_event_blackout=sv_blackout,
+                is_explicit_event_structure=bool(snap_in.get("is_explicit_event_structure", False)),
+                iv_percentile=resolved_ivp,
+                iv_history_status=str(snap_in.get("iv_history_status") or "") or None,
+                require_iv_regime_gate=(resolved_ivp is not None),
+                net_expectancy_per_lot_inr=resolved_ev_inr,
+                require_net_expectancy_gate=(resolved_ev_inr is not None),
+                open_risk_items=risk_state.open_risk_items,
+                portfolio_correlation_matrix=corr_matrix,
+                portfolio_net_delta=risk_state.net_delta,
+                portfolio_net_gamma=risk_state.net_gamma,
+                portfolio_net_vega=risk_state.net_vega,
+                portfolio_net_theta=risk_state.net_theta,
+                portfolio_spot_ref_price=risk_state.spot_ref_price,
+                require_portfolio_stress_gate=True,
+                measured_win_rate_pct=(
+                    float(measured_stats.win_rate * 100) if measured_stats.win_rate is not None else None
+                ),
+                measured_sample_count=measured_stats.sample_count,
+                enforce_drawdown_ladder=True,
+                enforce_0dte_cutoff=(eff_dte == 0 and bool(snap_in.get("enforce_0dte_cutoff", False))),
+                enforce_phase4_caps=bool(snap_in.get("enforce_phase4_caps", False)),
             ),
         )
         if not risk_out.passed:
@@ -528,7 +596,7 @@ class ProposalApprovalService:
             estimated_charges_inr=(estimated_charges_per_lot * Decimal(lots_count)).quantize(Decimal("0.01")),
             reward_to_risk=rr,
             legs_payload=resolved_legs,
-            analysis_snapshot=analysis_snapshot or {"strategy_code": strategy_code},
+            analysis_snapshot={"strategy_code": strategy_code, **(analysis_snapshot or {})},
             data_timestamp=quote.quote_ts_utc,
             expires_at=now + timedelta(seconds=ttl_seconds),
             binding_hash=binding_hash,

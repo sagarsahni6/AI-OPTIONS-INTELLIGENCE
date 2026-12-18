@@ -199,8 +199,8 @@ async def test_paper_short_slippage_basket_mtm_and_counting(db_session) -> None:
     profile = RiskProfile(
         user_id=user.id,
         capital_inr=Decimal("500000.00"),
-        risk_per_trade_pct=Decimal("2.00"),
-        max_risk_per_trade_pct=Decimal("3.00"),
+        risk_per_trade_pct=Decimal("1.00"),
+        max_risk_per_trade_pct=Decimal("1.50"),
         daily_loss_limit_pct=Decimal("5.00"),
         weekly_loss_limit_pct=Decimal("10.00"),
         max_simultaneous_positions=2,

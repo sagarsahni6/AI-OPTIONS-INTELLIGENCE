@@ -115,6 +115,28 @@ class Settings(BaseSettings):
     strategy_enforce_promotion_gate: bool = False
     enforce_closed_bars_for_signals: bool = True
 
+    # Phase 4: Profit machinery (net-expectancy gate, 3-sleeve budgets, IVP/event/Greeks/0DTE/drawdown gates)
+    min_expectancy_to_max_loss_ratio: Decimal = Field(default=Decimal("0.15"), ge=Decimal("0"), le=Decimal("2.00"))
+    portfolio_heat_limit_pct: Decimal = Field(default=Decimal("6.00"), gt=Decimal("0"), le=Decimal("25.00"))
+    premium_risk_per_trade_pct: Decimal = Field(default=Decimal("0.50"), gt=Decimal("0"), le=Decimal("5.00"))
+    debit_risk_per_trade_pct: Decimal = Field(default=Decimal("1.00"), gt=Decimal("0"), le=Decimal("5.00"))
+    zero_dte_risk_budget_pct: Decimal = Field(default=Decimal("0.50"), gt=Decimal("0"), le=Decimal("5.00"))
+    zero_dte_entry_cutoff_ist: str = "13:30"
+    zero_dte_flatten_ist: str = "15:15"
+    monthly_roll_dte_days: int = Field(default=21, ge=1, le=45)
+    ivp_short_vol_full_min: float = Field(default=60.0, ge=0.0, le=100.0)
+    ivp_short_vol_half_min: float = Field(default=30.0, ge=0.0, le=100.0)
+    short_vol_event_blackout_days: int = Field(default=2, ge=0, le=14)
+    portfolio_max_abs_delta: float = Field(default=500.0, gt=0.0)
+    portfolio_max_abs_gamma: float = Field(default=60.0, gt=0.0)
+    portfolio_max_abs_vega: float = Field(default=8000.0, gt=0.0)
+    portfolio_min_theta_per_day: float = Field(default=-6000.0)
+    portfolio_max_stress_loss_pct: Decimal = Field(default=Decimal("12.00"), gt=Decimal("0"), le=Decimal("50.00"))
+    risk_loosening_next_session_only: bool = True
+    agent_advisory_min_calls: int = Field(default=15, ge=5, le=200)
+    agent_advisory_min_hit_rate_pct: float = Field(default=50.0, ge=10.0, le=90.0)
+    weekly_cost_ratio_target_pct: float = Field(default=25.0, gt=0.0, le=100.0)
+
     # Angel One SmartAPI
     angel_api_key: str = ""
     angel_client_id: str = ""

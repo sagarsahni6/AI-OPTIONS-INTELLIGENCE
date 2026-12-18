@@ -1784,17 +1784,26 @@ class MultiAgentOrchestrator:
             )
         )
 
-        val_vetoed = set(val_env.vetoed_strategy_codes or [])
-        strat_vetoed = set(agent_outputs["strategy"].vetoed_strategy_codes) if "strategy" in agent_outputs else set()
-        risk_vetoed = set(agent_outputs["risk"].vetoed_strategy_codes) if "risk" in agent_outputs else set()
+        advisory_agents: set[str] = set(learn_ctx.get("advisory_only_agents") or [])
+        val_vetoed = set() if "independent_validation" in advisory_agents else set(val_env.vetoed_strategy_codes or [])
+        strat_vetoed = (
+            set(agent_outputs["strategy"].vetoed_strategy_codes)
+            if ("strategy" in agent_outputs and "strategy" not in advisory_agents)
+            else set()
+        )
+        risk_vetoed = (
+            set(agent_outputs["risk"].vetoed_strategy_codes)
+            if ("risk" in agent_outputs and "risk" not in advisory_agents)
+            else set()
+        )
         trap_vetoed = (
             set(agent_outputs["microstructure_trap"].vetoed_strategy_codes)
-            if "microstructure_trap" in agent_outputs
+            if ("microstructure_trap" in agent_outputs and "microstructure_trap" not in advisory_agents)
             else set()
         )
         port_vetoed = (
             set(agent_outputs["portfolio_exposure"].vetoed_strategy_codes)
-            if "portfolio_exposure" in agent_outputs
+            if ("portfolio_exposure" in agent_outputs and "portfolio_exposure" not in advisory_agents)
             else set()
         )
         val_rec = val_env.recommended_strategy_code

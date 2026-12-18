@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from decimal import Decimal
 from typing import Any
 
@@ -38,6 +39,8 @@ async def get_correlation_matrix_safe(
         return dict(mat) if isinstance(mat, dict) else {}
     except Exception as exc:
         logger.debug("correlation_matrix_fallback", error=str(exc))
+        with contextlib.suppress(Exception):
+            await db.rollback()
         return {}
 
 

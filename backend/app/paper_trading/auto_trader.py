@@ -19,7 +19,15 @@ from app.core.config import TradingMode, get_settings
 from app.core.exceptions import SafetyViolationError
 from app.core.logging import get_logger
 from app.core.market_session import get_nse_market_status
-from app.core.time_utils import IST, NSE_MARKET_CLOSE, format_ist_iso, to_ist, to_utc, utc_now
+from app.core.time_utils import (
+    IST,
+    NSE_0DTE_ENTRY_CUTOFF,
+    NSE_MARKET_CLOSE,
+    format_ist_iso,
+    to_ist,
+    to_utc,
+    utc_now,
+)
 from app.intel.market_pulse import get_market_pulse
 from app.intel.service import is_event_risk_active
 from app.models.ai import AIAgentOutput, AIAnalysis
@@ -30,13 +38,25 @@ from app.models.system import AuditLog
 from app.models.user import User, UserSetting
 from app.notifications.service import NotificationService, NotificationType
 from app.paper_trading.engine import PaperTradingEngine
+from app.risk.exit_discipline import evaluate_0dte_flatten_due, evaluate_monthly_roll_exit
 from app.risk.kill_switch import count_open_baskets, get_or_create_risk_profile
 from app.risk.portfolio_guard import (
     evaluate_portfolio_entry_guard,
     get_correlation_matrix_safe,
-    infer_position_direction,
+)
+from app.risk.profit_gates import (
+    apply_due_risk_limit_updates,
+    classify_strategy_sleeve,
+    compute_drawdown_ladder_state,
+    compute_portfolio_heat_summary,
+    compute_strategy_expectancy_stats,
+    evaluate_net_expectancy_hurdle,
+    evaluate_portfolio_stress_panel,
+    evaluate_short_vol_event_blackout,
+    is_short_vol_strategy,
 )
 from app.risk.sizing import calculate_kelly_and_vix_adjusted_lots
+from app.risk.state import compute_live_risk_state
 from app.strategies.registry import STRATEGY_BY_CODE
 from app.websocket.hub import publish_ws_event
 
@@ -769,7 +789,11 @@ async def manage_open_auto_positions(
         action_status = "LIFECYCLE_EXIT"
         detail_msg = ""
 
-        if config.get("auto_exit_on_time_stop") and h_mode != "SWING":
+        if evaluate_0dte_flatten_due(head.expiry_date, to_ist(now)):
+            exit_reason = "ZERO_DTE_1515_FLATTEN"
+            action_status = "ZERO_DTE_1515_FLATTEN"
+            detail_msg = "Mandatory 15:15 IST 0DTE flatten executed"
+        elif config.get("auto_exit_on_time_stop") and h_mode != "SWING":
             max_mins = holding_limits.get(strat)
             if max_mins is not None and max_mins <= 360 and age_minutes >= max_mins:
                 exit_reason = "TIME_STOP_EXPIRED"
@@ -778,6 +802,29 @@ async def manage_open_auto_positions(
                     f"{strat} exceeded max intraday holding window "
                     f"({int(age_minutes)}m >= {max_mins}m); freeing slot"
                 )
+
+        if exit_reason is None and h_mode == "SWING":
+            net_u_mtm = sum((leg.unrealized_pnl_inr for leg in legs), Decimal("0.00"))
+            roll_reason = evaluate_monthly_roll_exit(
+                holding_mode=h_mode,
+                expiry_date=head.expiry_date,
+                opened_at_utc=head.opened_at,
+                now_ist=to_ist(now),
+                net_pnl_inr=net_u_mtm,
+                net_credit_inr=sum(
+                    (
+                        leg.average_entry_price
+                        * Decimal(leg.quantity)
+                        * (Decimal("1") if leg.side == "SELL" else Decimal("-1"))
+                        for leg in legs
+                    ),
+                    Decimal("0.00"),
+                ),
+            )
+            if roll_reason is not None:
+                exit_reason = roll_reason
+                action_status = roll_reason
+                detail_msg = f"Monthly discipline triggered ({roll_reason})"
 
         if exit_reason is None and config.get("auto_exit_on_ai_reversal"):
             ai_ctx = ai_map.get(sym)
@@ -1094,7 +1141,7 @@ async def _execute_candidate_paper(
 
     if is_credit:
         if raw_max_profit is not None and raw_max_profit > Decimal("0"):
-            basket_tgt = (raw_max_profit * Decimal("0.55") * lots_dec).quantize(Decimal("0.01"))
+            basket_tgt = (raw_max_profit * Decimal("0.50") * lots_dec).quantize(Decimal("0.01"))
             sl_per_lot = max(Decimal("300.00"), raw_max_profit * Decimal("1.00"))
             if raw_max_loss is not None and raw_max_loss > Decimal("0"):
                 sl_per_lot = min(raw_max_loss * Decimal("0.75"), sl_per_lot)
@@ -1779,8 +1826,39 @@ async def _maybe_auto_trade_for_user_locked(
             await db.commit()
             return {"enabled": True, "executed": [], "skipped": skipped, "lifecycle_closed": lifecycle_closed}
 
+    await apply_due_risk_limit_updates(db, profile, today_ist=now_ist.date())
     paper_engine = PaperTradingEngine(broker)
     acc = await paper_engine.get_or_create_account(db, uid)
+    live_state = await compute_live_risk_state(
+        db,
+        broker=broker,
+        user_id=uid,
+        execution_mode="PAPER",
+        profile=profile,
+    )
+    dd_ladder = compute_drawdown_ladder_state(
+        current_equity_inr=live_state.broker_equity_inr,
+        peak_equity_inr=profile.peak_equity_inr,
+        peak_drawdown_halved=profile.peak_drawdown_halved,
+        daily_pnl_inr=live_state.today_realized_pnl_inr + live_state.today_unrealized_pnl_inr,
+        weekly_pnl_inr=live_state.weekly_realized_pnl_inr + live_state.today_unrealized_pnl_inr,
+    )
+    profile.peak_equity_inr = dd_ladder["peak_equity_inr"]
+    profile.peak_drawdown_halved = bool(dd_ladder["peak_drawdown_halved"])
+    if dd_ladder["trading_halted"]:
+        halt_msg = "; ".join(dd_ladder["reasons"])
+        action = _build_action_entry(
+            instrument="SYSTEM",
+            strategy_code="DRAWDOWN_LADDER",
+            source=trigger_source,
+            score_pct=0.0,
+            status="SKIPPED_DRAWDOWN_GUARD",
+            reason=f"Drawdown ladder halted entries: {halt_msg}",
+        )
+        skipped.append(action)
+        await _persist_auto_trade_state(db, uid, [action], summary=action["reason"])
+        await db.commit()
+        return {"enabled": True, "executed": [], "skipped": skipped, "lifecycle_closed": lifecycle_closed}
     open_positions = list(
         (
             await db.scalars(
@@ -2051,16 +2129,90 @@ async def _maybe_auto_trade_for_user_locked(
             processed_symbols.add(sym)
             continue
 
-        processed_symbols.add(sym)
-        est_open_delta = 0.0
-        neutral_tags = ("CONDOR", "BUTTERFLY", "STRANGLE", "IRON_FLY")
-        for op in open_positions:
-            if op.basket_id is not None and any(tag in (op.strategy_code or "").upper() for tag in neutral_tags):
-                continue
-            op_dir = infer_position_direction(str(op.side), trading_symbol=str(op.trading_symbol))
-            sign = 1.0 if op_dir == "BULLISH" else -1.0
-            est_open_delta += sign * float(op.quantity) * 0.45
+        cand_legs = list(cand.get("legs") or [])
+        cand_exp_raw = cand_legs[0].get("expiry_date") if cand_legs else None
+        cand_dte: int | None = None
+        if cand_exp_raw:
+            try:
+                from datetime import date as _date
 
+                cand_exp_dt = _date.fromisoformat(str(cand_exp_raw)[:10])
+                cand_dte = max(0, (cand_exp_dt - now_ist.date()).days)
+            except ValueError:
+                cand_dte = None
+
+        if cand_dte == 0 and now_ist.time() > NSE_0DTE_ENTRY_CUTOFF:
+            act = _build_action_entry(
+                instrument=sym,
+                strategy_code=strat_code,
+                source=source_name,
+                score_pct=score_pct,
+                status="SKIPPED_0DTE_CUTOFF",
+                reason="Blocked 0DTE entry after 13:30 IST cutoff",
+            )
+            skipped.append(act)
+            new_actions.append(act)
+            processed_symbols.add(sym)
+            continue
+
+        cand_short_vol = is_short_vol_strategy(strategy_code=strat_code)
+        cand_sleeve = classify_strategy_sleeve(
+            strategy_code=strat_code,
+            trading_style=str(cand.get("trading_style") or "INTRADAY"),
+            dte_days=cand_dte,
+            is_short_vol=cand_short_vol,
+        )
+        sv_blackout, sv_events = await evaluate_short_vol_event_blackout(
+            db,
+            as_of_utc=now,
+            underlying_name=sym,
+            is_short_vol=cand_short_vol,
+            is_explicit_event_structure=(strat_code == "LOW_IV_BB_SQUEEZE_STRADDLE"),
+        )
+        if sv_blackout:
+            ev_names = ", ".join(e["title"] for e in sv_events[:2])
+            act = _build_action_entry(
+                instrument=sym,
+                strategy_code=strat_code,
+                source=source_name,
+                score_pct=score_pct,
+                status="SKIPPED_EVENT_BLACKOUT",
+                reason=f"Short-vol blocked within 2 days of macro event: {ev_names}",
+            )
+            skipped.append(act)
+            new_actions.append(act)
+            processed_symbols.add(sym)
+            continue
+
+        per_lot_loss_dec = Decimal(str(cand.get("max_loss_per_lot_inr") or "0"))
+        if per_lot_loss_dec > Decimal("0") and cand.get("expected_value_inr") is not None:
+            m_stats = await compute_strategy_expectancy_stats(db, strategy_code=strat_code)
+            has_hist_ev = (
+                m_stats.net_expectancy_inr is not None
+                and (m_stats.sample_count >= 10 or m_stats.backtest_expectancy_inr is not None)
+            )
+            eff_ev = m_stats.net_expectancy_inr if has_hist_ev else Decimal(str(cand["expected_value_inr"]))
+            ev_ok, ev_hurdle, _, ev_detail = evaluate_net_expectancy_hurdle(
+                expected_value_inr=eff_ev,
+                max_loss_inr=per_lot_loss_dec,
+            )
+            if not ev_ok:
+                act = _build_action_entry(
+                    instrument=sym,
+                    strategy_code=strat_code,
+                    source=source_name,
+                    score_pct=score_pct,
+                    status="SKIPPED_LOW_EXPECTANCY",
+                    reason=f"Blocked below 15% max-loss EV hurdle ({ev_detail})",
+                )
+                skipped.append(act)
+                new_actions.append(act)
+                processed_symbols.add(sym)
+                continue
+
+        processed_symbols.add(sym)
+        cand_ng = cand.get("net_greeks") or {}
+        est_open_delta = live_state.net_delta
         guard_res = evaluate_portfolio_entry_guard(
             open_positions=open_positions,
             candidate_underlying=sym,
@@ -2068,7 +2220,7 @@ async def _maybe_auto_trade_for_user_locked(
             correlation_matrix=corr_matrix,
             max_correlated_positions=int(config.get("max_correlated_positions") or 1),
             current_portfolio_delta=est_open_delta,
-            candidate_net_delta=float((cand.get("net_greeks") or {}).get("net_delta") or 0.0),
+            candidate_net_delta=float(cand_ng.get("net_delta") or 0.0),
         )
         if not guard_res.get("allowed", True):
             act = _build_action_entry(
@@ -2098,7 +2250,9 @@ async def _maybe_auto_trade_for_user_locked(
             consecutive_losses=consecutive_losses,
             drawdown_used_pct=drawdown_used_pct,
         )
-        if config.get("enable_vix_kelly_sizing") and target_lots > 1:
+        if dd_ladder["size_multiplier"] < Decimal("1.00"):
+            target_lots = max(1, int(Decimal(target_lots) * dd_ladder["size_multiplier"]))
+        if config.get("enable_vix_kelly_sizing"):
             rr_val = float(cand["reward_to_risk"]) if cand.get("reward_to_risk") else None
             per_lot_l = Decimal(str(cand["max_loss_per_lot_inr"])) if cand.get("max_loss_per_lot_inr") else None
             st_stats = strategy_perf_by_code.get(strat_code) or {}
@@ -2111,10 +2265,67 @@ async def _maybe_auto_trade_for_user_locked(
                 sample_count=eff_samples,
                 vix_level=pulse_ctx.get("vix_level"),
                 vix_change_pct=pulse_ctx.get("vix_change_pct"),
-                capital_inr=profile.capital_inr,
+                capital_inr=live_state.broker_equity_inr,
                 per_lot_loss_inr=per_lot_l,
             )
             target_lots = int(dyn_sz["adjusted_lots"])
+            if target_lots <= 0:
+                act = _build_action_entry(
+                    instrument=sym,
+                    strategy_code=strat_code,
+                    source=source_name,
+                    score_pct=score_pct,
+                    status="SKIPPED_NON_POSITIVE_KELLY",
+                    reason="Fractional Kelly <= 0: no trade permitted",
+                )
+                skipped.append(act)
+                new_actions.append(act)
+                continue
+
+        proj_risk_inr = (per_lot_loss_dec * Decimal(target_lots)).quantize(Decimal("0.01"))
+        heat_chk = compute_portfolio_heat_summary(
+            live_state.open_risk_items,
+            broker_equity_inr=live_state.broker_equity_inr,
+            correlation_matrix=corr_matrix,
+            candidate_item={
+                "basket_id": None,
+                "underlying_name": sym,
+                "risk_inr": str(proj_risk_inr),
+                "sleeve": cand_sleeve,
+                "is_short_vol": cand_short_vol,
+                "is_zero_dte": bool(cand_dte == 0),
+            },
+        )
+        sleeve_ok = bool((heat_chk["sleeves"].get(cand_sleeve) or {}).get("within_budget", True))
+        stress_chk = evaluate_portfolio_stress_panel(
+            net_delta=live_state.net_delta + float(cand_ng.get("net_delta") or 0.0) * target_lots,
+            net_gamma=live_state.net_gamma + float(cand_ng.get("net_gamma") or 0.0) * target_lots,
+            net_vega=live_state.net_vega + float(cand_ng.get("net_vega") or 0.0) * target_lots,
+            net_theta_per_day=live_state.net_theta + float(cand_ng.get("net_theta") or 0.0) * target_lots,
+            spot_ref_price=live_state.spot_ref_price,
+            open_risk_at_sl_inr=float(live_state.open_remaining_max_loss_inr + proj_risk_inr),
+            broker_equity_inr=live_state.broker_equity_inr,
+        )
+        if (
+            not heat_chk["within_heat_limit"]
+            or not sleeve_ok
+            or (cand_dte == 0 and not heat_chk["within_zero_dte_budget"])
+            or not stress_chk["passed"]
+        ):
+            act = _build_action_entry(
+                instrument=sym,
+                strategy_code=strat_code,
+                source=source_name,
+                score_pct=score_pct,
+                status="SKIPPED_PORTFOLIO_HEAT_OR_STRESS",
+                reason=(
+                    f"Heat={heat_chk['projected_heat_pct']}%/{heat_chk['heat_limit_pct']}%, "
+                    f"sleeve={cand_sleeve}({sleeve_ok}), breaches={','.join(stress_chk['breaches']) or 'NONE'}"
+                ),
+            )
+            skipped.append(act)
+            new_actions.append(act)
+            continue
 
         try:
             exec_res = await _execute_candidate_paper(

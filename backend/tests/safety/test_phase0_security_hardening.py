@@ -81,10 +81,10 @@ async def _create_live_ready_user(
     profile = RiskProfile(
         user_id=user.id,
         capital_inr=capital,
-        risk_per_trade_pct=Decimal("2.00"),
-        max_risk_per_trade_pct=Decimal("5.00"),
-        intraday_risk_pct=Decimal("2.00"),
-        swing_risk_pct=Decimal("2.00"),
+        risk_per_trade_pct=Decimal("1.00"),
+        max_risk_per_trade_pct=Decimal("1.50"),
+        intraday_risk_pct=Decimal("1.00"),
+        swing_risk_pct=Decimal("1.00"),
         daily_loss_limit_pct=Decimal("10.00"),
         weekly_loss_limit_pct=Decimal("20.00"),
         max_simultaneous_positions=4,
@@ -784,15 +784,15 @@ async def test_c9_c12_equity_sizing_ratio_spread_stress_loss_and_qty_assert(clie
 
     broker._cash_inr = Decimal("50000000.00")
     profile.capital_inr = Decimal("500000.00")
-    profile.risk_per_trade_pct = Decimal("2.00")
-    profile.max_risk_per_trade_pct = Decimal("5.00")
-    profile.intraday_risk_pct = Decimal("2.00")
+    profile.risk_per_trade_pct = Decimal("1.00")
+    profile.max_risk_per_trade_pct = Decimal("1.50")
+    profile.intraday_risk_pct = Decimal("1.00")
     profile.daily_loss_limit_pct = Decimal("50.00")
     profile.weekly_loss_limit_pct = Decimal("50.00")
     profile.max_open_exposure_pct = Decimal("90.00")
     await db_session.commit()
 
-    # Check broker equity (250k) vs stale profile.capital_inr (5M) governs single-leg sizing in LIVE mode
+    # Check broker equity (450k) vs stale profile.capital_inr (5M) governs single-leg sizing in LIVE mode
     try:
         apply_runtime_overrides(
             trading_mode=TradingMode.LIVE_APPROVAL_REQUIRED,
@@ -800,7 +800,7 @@ async def test_c9_c12_equity_sizing_ratio_spread_stress_loss_and_qty_assert(clie
             broker_adapter="angel_one",
             angel_static_ip="203.0.113.10",
         )
-        small_broker = _ConfirmedMockBroker(initial_cash_inr=Decimal("250000.00"))
+        small_broker = _ConfirmedMockBroker(initial_cash_inr=Decimal("450000.00"))
         profile.capital_inr = Decimal("5000000.00")
         await db_session.commit()
         small_svc = ProposalApprovalService(small_broker)
@@ -810,8 +810,8 @@ async def test_c9_c12_equity_sizing_ratio_spread_stress_loss_and_qty_assert(clie
             trading_symbol=ce1.trading_symbol,
             side="BUY",
         )
-        # Max loss must stay within 2% of 250k (5k), NOT 2% of stale 5M (100k)!
-        assert single_prop.max_loss_inr <= Decimal("5000.00")
+        # Max loss must stay within 1.5% directional sleeve of 450k (6.75k), NOT 1% of stale 5M (50k)!
+        assert single_prop.max_loss_inr <= Decimal("6750.00")
 
         ratio_prop = await svc.create_proposal(
             db_session,

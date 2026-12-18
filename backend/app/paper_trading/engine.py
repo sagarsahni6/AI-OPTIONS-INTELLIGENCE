@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import math
 import uuid
 from collections.abc import Sequence
@@ -41,7 +42,20 @@ from app.models.risk import DailyRiskSnapshot, RiskProfile
 from app.monitoring.metrics import order_submissions_total
 from app.notifications.service import NotificationService, NotificationType
 from app.risk.engine import DeterministicRiskEngine, RiskEvaluationInput
+from app.risk.exit_discipline import (
+    compute_basket_net_credit_inr,
+    evaluate_0dte_flatten_due,
+    evaluate_monthly_roll_exit,
+    evaluate_premium_exit_discipline,
+)
 from app.risk.kill_switch import count_open_baskets, get_or_create_risk_profile, record_daily_realized_pnl
+from app.risk.portfolio_guard import get_correlation_matrix_safe
+from app.risk.profit_gates import (
+    apply_due_risk_limit_updates,
+    classify_strategy_sleeve,
+    compute_drawdown_ladder_state,
+    is_short_vol_strategy,
+)
 from app.risk.state import compute_live_risk_state, compute_stress_loss_per_lot
 from app.websocket.hub import publish_ws_event
 
@@ -226,6 +240,18 @@ class PaperTradingEngine:
             max_stale_ms=leg_stale_ms,
             max_spread_pct=profile.max_bid_ask_spread_pct,
         )
+        await apply_due_risk_limit_updates(db, profile, today_ist=today_ist)
+        dd_paper = compute_drawdown_ladder_state(
+            current_equity_inr=live_state.broker_equity_inr,
+            peak_equity_inr=profile.peak_equity_inr,
+            peak_drawdown_halved=profile.peak_drawdown_halved,
+            daily_pnl_inr=live_state.today_realized_pnl_inr + live_state.today_unrealized_pnl_inr,
+            weekly_pnl_inr=live_state.weekly_realized_pnl_inr + live_state.today_unrealized_pnl_inr,
+        )
+        profile.peak_equity_inr = dd_paper["peak_equity_inr"]
+        profile.peak_drawdown_halved = bool(dd_paper["peak_drawdown_halved"])
+        p_corr = await get_correlation_matrix_safe(db, self.broker)
+
         # Deterministic pre-trade risk check
         risk_out = DeterministicRiskEngine().evaluate(
             profile,
@@ -277,6 +303,19 @@ class PaperTradingEngine:
                 data_quality_score=dq_single.overall_score,
                 data_quality_issues=dq_single.issues,
                 require_data_quality_score=True,
+                strategy_code=strategy_code,
+                strategy_sleeve=classify_strategy_sleeve(strategy_code=strategy_code, trading_style=holding_mode),
+                is_short_vol=is_short_vol_strategy(
+                    strategy_code=strategy_code, side=side, is_defined_risk=(side.upper() == "BUY")
+                ),
+                open_risk_items=live_state.open_risk_items,
+                portfolio_correlation_matrix=p_corr,
+                portfolio_net_delta=live_state.net_delta,
+                portfolio_net_gamma=live_state.net_gamma,
+                portfolio_net_vega=live_state.net_vega,
+                portfolio_net_theta=live_state.net_theta,
+                portfolio_spot_ref_price=live_state.spot_ref_price,
+                enforce_drawdown_ladder=True,
             ),
             max_stale_ms=leg_stale_ms,
         )
@@ -730,6 +769,42 @@ class PaperTradingEngine:
         baskets_to_exit_reasons: dict[uuid.UUID, str] = {}
         basket_legs_map: dict[uuid.UUID, list[PaperPosition]] = {}
         live_ltps = await self._resolve_open_position_ltps(db, positions, sync_metadata=True)
+        tokens_open = [p.symbol_token for p in positions if p.symbol_token]
+        inst_by_tok: dict[str, Instrument] = {}
+        if tokens_open:
+            inst_by_tok = {
+                r.token: r
+                for r in (await db.scalars(select(Instrument).where(Instrument.token.in_(tokens_open)))).all()
+            }
+        spot_by_underlying: dict[str, Decimal | None] = {}
+        for p in positions:
+            u_key = (p.underlying_name or "").strip().upper()
+            if u_key and u_key not in spot_by_underlying:
+                spot_by_underlying[u_key] = None
+                with contextlib.suppress(Exception):
+                    s_inst = await self.market_svc.get_instrument(db, u_key)
+                    s_q = await self.broker.get_quote(s_inst.exchange, s_inst.token, s_inst.trading_symbol)
+                    if s_q.ltp > Decimal("0"):
+                        spot_by_underlying[u_key] = s_q.ltp
+
+        def _leg_meta(pos_row: PaperPosition) -> dict[str, Any]:
+            inst_r = inst_by_tok.get(pos_row.symbol_token)
+            opt_t = inst_r.option_type if inst_r else None
+            if not opt_t:
+                opt_t = (
+                    "CE"
+                    if pos_row.trading_symbol.endswith("CE")
+                    else ("PE" if pos_row.trading_symbol.endswith("PE") else "")
+                )
+            return {
+                "side": pos_row.side,
+                "option_type": opt_t,
+                "strike_price": inst_r.strike_price if inst_r else None,
+                "expiry_date": pos_row.expiry_date or (inst_r.expiry_date if inst_r else None),
+                "quantity": pos_row.quantity,
+                "entry_price": pos_row.average_entry_price,
+                "current_price": pos_row.current_price,
+            }
 
         for pos in positions:
             ltp = live_ltps.get(pos.id)
@@ -748,6 +823,8 @@ class PaperTradingEngine:
                 basket_legs_map.setdefault(pos.basket_id, []).append(pos)
                 if pos.expiry_date and pos.expiry_date < now_ist.date():
                     baskets_to_exit_reasons.setdefault(pos.basket_id, "BASKET_EXPIRY_SETTLEMENT")
+                elif evaluate_0dte_flatten_due(pos.expiry_date, now_ist):
+                    baskets_to_exit_reasons.setdefault(pos.basket_id, "ZERO_DTE_1515_FLATTEN")
                 elif pos.expiry_date == now_ist.date() and now_ist.time() >= NSE_EXPIRY_POSITION_FLATTEN:
                     baskets_to_exit_reasons.setdefault(pos.basket_id, "BASKET_EXPIRY_EOD")
                 elif pos.holding_mode.upper() != "SWING" and now_ist.time() >= NSE_INTRADAY_SQUAREOFF:
@@ -876,10 +953,23 @@ class PaperTradingEngine:
                 )
             elif pos.expiry_date and pos.expiry_date < now_ist.date():
                 reason = "EXPIRY_SETTLEMENT"
+            elif evaluate_0dte_flatten_due(pos.expiry_date, now_ist):
+                reason = "ZERO_DTE_1515_FLATTEN"
             elif pos.expiry_date == now_ist.date() and now_ist.time() >= NSE_EXPIRY_POSITION_FLATTEN:
                 reason = "EXPIRY_DAY_SQUAREOFF"
             elif pos.holding_mode.upper() != "SWING" and now_ist.time() >= NSE_INTRADAY_SQUAREOFF:
                 reason = "SESSION_EOD_SQUAREOFF"
+            else:
+                roll_hit = evaluate_monthly_roll_exit(
+                    holding_mode=pos.holding_mode,
+                    expiry_date=pos.expiry_date,
+                    opened_at_utc=pos.opened_at,
+                    now_ist=now_ist,
+                    net_pnl_inr=pos.unrealized_pnl_inr,
+                    net_credit_inr=(pos.average_entry_price * Decimal(pos.quantity)) if not is_buy else Decimal("0.00"),
+                )
+                if roll_hit:
+                    reason = roll_hit
 
             if reason:
                 try:
@@ -991,6 +1081,29 @@ class PaperTradingEngine:
                     message=f"Basket {str(b_id)[:8]} MTM ₹{net_mtm} reached ₹{b_tgt}",
                     dedup_key=f"btgt-{b_id}",
                 )
+            else:
+                b_legs_meta = [_leg_meta(leg) for leg in legs]
+                b_credit = compute_basket_net_credit_inr(b_legs_meta)
+                b_roll = evaluate_monthly_roll_exit(
+                    holding_mode=head_leg.holding_mode,
+                    expiry_date=head_leg.expiry_date,
+                    opened_at_utc=head_leg.opened_at,
+                    now_ist=now_ist,
+                    net_pnl_inr=net_mtm,
+                    net_credit_inr=b_credit,
+                )
+                b_spot = spot_by_underlying.get((head_leg.underlying_name or "").strip().upper())
+                b_prem_exit = evaluate_premium_exit_discipline(
+                    strategy_code=head_leg.strategy_code,
+                    legs_meta=b_legs_meta,
+                    spot_price=b_spot,
+                    net_pnl_inr=net_mtm,
+                    now_ist=now_ist,
+                )
+                if b_roll is not None:
+                    baskets_to_exit_reasons[b_id] = b_roll
+                elif b_prem_exit is not None:
+                    baskets_to_exit_reasons[b_id] = b_prem_exit
 
         for b_id, b_reason in baskets_to_exit_reasons.items():
             actions.append(await self.exit_basket(db, user_id=user_id, basket_id=b_id, exit_reason=b_reason))
@@ -1177,6 +1290,18 @@ class PaperTradingEngine:
                 data_quality_score=dq_basket.overall_score,
                 data_quality_issues=dq_basket.issues,
                 require_data_quality_score=True,
+                strategy_code=strategy_code,
+                strategy_sleeve=classify_strategy_sleeve(strategy_code=strategy_code, trading_style=holding_mode),
+                is_short_vol=is_short_vol_strategy(
+                    strategy_code=strategy_code, side=first_side, is_defined_risk=payoff.is_defined_risk
+                ),
+                open_risk_items=live_state.open_risk_items,
+                portfolio_net_delta=live_state.net_delta,
+                portfolio_net_gamma=live_state.net_gamma,
+                portfolio_net_vega=live_state.net_vega,
+                portfolio_net_theta=live_state.net_theta,
+                portfolio_spot_ref_price=live_state.spot_ref_price,
+                enforce_drawdown_ladder=True,
             ),
             max_stale_ms=basket_stale_ms,
         )

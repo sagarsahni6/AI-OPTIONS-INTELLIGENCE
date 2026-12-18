@@ -172,14 +172,27 @@ async def test_risk_api_limits_confirmation_and_kill_switch(client: AsyncClient)
     unconf = await client.put("/api/v1/risk/limits", headers=headers, json={**limits, "confirmed": False})
     assert unconf.status_code == 422
 
-    # Confirmed edit succeeds and writes audit log
+    # Confirmed tightening applies immediately and writes audit log
     conf = await client.put(
         "/api/v1/risk/limits",
         headers=headers,
-        json={**limits, "risk_per_trade_pct": "0.75", "confirmed": True},
+        json={**limits, "risk_per_trade_pct": "0.35", "confirmed": True},
     )
     assert conf.status_code == 200
-    assert conf.json()["risk_per_trade_pct"].startswith("0.75")
+    assert conf.json()["risk_per_trade_pct"].startswith("0.35")
+
+    # Confirmed risk-limit loosening is deferred until next session (active stays 0.35)
+    loosen = await client.put(
+        "/api/v1/risk/limits",
+        headers=headers,
+        json={**conf.json(), "risk_per_trade_pct": "0.75", "confirmed": True},
+    )
+    assert loosen.status_code == 200
+    loosen_body = loosen.json()
+    assert loosen_body["loosening_deferred"] is True
+    assert loosen_body["risk_per_trade_pct"].startswith("0.35")
+    assert loosen_body["pending_risk_limits"]["risk_per_trade_pct"] == "0.75"
+    assert loosen_body["pending_limits_effective_date"] is not None
 
     # Kill switch activation and deactivation
     ks_on = await client.post(

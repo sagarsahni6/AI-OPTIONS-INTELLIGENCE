@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.time_utils import utc_now
 from app.models.ai import AIAgentOutput, AIAnalysis
 from app.models.trading import TradeJournal
@@ -272,15 +273,28 @@ async def compute_learning_scoreboard(
             if pnl_val > 0.0:
                 bucket["hits"] += 1
 
+    settings = get_settings()
+    min_calls = max(5, int(settings.agent_advisory_min_calls))
+    min_hit_rate = float(settings.agent_advisory_min_hit_rate_pct)
     agent_rows: list[dict[str, Any]] = []
     adaptive_agent_weights: dict[str, float] = {}
+    advisory_only_agents: list[str] = []
     for agent_key, st in sorted(agent_stats.items()):
         calls = st["calls"]
         hit_rate = round((st["hits"] / calls) * 100.0, 1) if calls > 0 else 50.0
         veto_prec = round((st["veto_saves"] / st["vetoes"]) * 100.0, 1) if st["vetoes"] > 0 else None
+        below_hit_baseline = calls >= min_calls and hit_rate < min_hit_rate
+        below_veto_baseline = (
+            st["vetoes"] >= max(6, min_calls // 2) and veto_prec is not None and veto_prec < 45.0
+        )
+        advisory_only = bool(below_hit_baseline or below_veto_baseline)
+        status_tier = "ADVISORY_ONLY" if advisory_only else ("ACTIVE" if calls >= min_calls else "CALIBRATING")
         mult = 1.0
-        if calls >= 15:
-            mult = round(max(0.60, min(1.40, 1.0 + ((hit_rate - 50.0) / 100.0))), 2)
+        if advisory_only:
+            mult = 0.25
+            advisory_only_agents.append(agent_key)
+        elif calls >= min_calls:
+            mult = round(max(0.60, min(1.40, 1.0 + ((hit_rate - min_hit_rate) / 100.0))), 2)
         adaptive_agent_weights[agent_key] = mult
         agent_rows.append(
             {
@@ -292,6 +306,9 @@ async def compute_learning_scoreboard(
                 "veto_saves": st["veto_saves"],
                 "veto_precision_pct": veto_prec,
                 "adaptive_weight_multiplier": mult,
+                "advisory_only": advisory_only,
+                "status_tier": status_tier,
+                "baseline_hit_rate_pct": min_hit_rate,
             }
         )
 
@@ -303,6 +320,7 @@ async def compute_learning_scoreboard(
         "by_strategy_regime": pair_rows[:25],
         "quarantined_pairs": quarantined_pairs,
         "agents": agent_rows,
+        "advisory_only_agents": advisory_only_agents,
         "calibration_by_strategy": calibration_by_strategy,
         "adaptive_agent_weights": adaptive_agent_weights,
     }

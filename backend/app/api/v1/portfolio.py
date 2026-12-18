@@ -23,6 +23,14 @@ from app.models.user import User
 from app.paper_trading.engine import PaperTradingEngine
 from app.risk.kill_switch import get_or_create_risk_profile
 from app.risk.portfolio_guard import get_correlation_matrix_safe, lookup_correlation
+from app.risk.profit_gates import (
+    classify_strategy_sleeve,
+    compute_drawdown_ladder_state,
+    compute_portfolio_heat_summary,
+    evaluate_portfolio_stress_panel,
+    is_short_vol_strategy,
+)
+from app.risk.state import compute_live_risk_state
 
 router = APIRouter(prefix="/portfolio", tags=["Portfolio Risk & Greeks"])
 
@@ -263,6 +271,71 @@ async def get_portfolio_heatmap(
                     }
                 )
 
+    open_heat_items = [
+        {
+            "basket_id": str(pos.basket_id) if getattr(pos, "basket_id", None) else None,
+            "underlying_name": _underlying_name(pos, inst_by_token.get(pos.symbol_token)).upper(),
+            "risk_inr": str(
+                (
+                    abs(
+                        pos.average_entry_price
+                        - Decimal(getattr(pos, "stop_loss_price", None) or pos.average_entry_price)
+                    )
+                    * Decimal(pos.quantity)
+                ).quantize(Decimal("0.01"))
+                if getattr(pos, "stop_loss_price", None)
+                else abs(Decimal(getattr(pos, "basket_stop_loss_inr", None) or "0.00"))
+            ),
+            "explicit_basket_risk": (
+                str(abs(Decimal(pos.basket_stop_loss_inr)))
+                if getattr(pos, "basket_stop_loss_inr", None) is not None
+                else None
+            ),
+            "sleeve": classify_strategy_sleeve(
+                strategy_code=getattr(pos, "strategy_code", None),
+                trading_style=getattr(pos, "holding_mode", "INTRADAY"),
+                dte_days=max(0, ((getattr(pos, "expiry_date", None) or today_ist) - today_ist).days)
+                if getattr(pos, "expiry_date", None)
+                else None,
+            ),
+            "is_short_vol": is_short_vol_strategy(
+                strategy_code=getattr(pos, "strategy_code", None),
+                side=pos.side,
+                is_defined_risk=(getattr(pos, "basket_id", None) is not None or pos.side.upper() == "BUY"),
+            ),
+            "is_zero_dte": bool(getattr(pos, "expiry_date", None) == today_ist),
+        }
+        for pos in rows
+    ]
+    portfolio_heat = compute_portfolio_heat_summary(
+        open_heat_items,
+        broker_equity_inr=capital_inr,
+        correlation_matrix=corr_matrix,
+    )
+    stress_panel = evaluate_portfolio_stress_panel(
+        net_delta=float(net_delta),
+        net_gamma=float(net_gamma),
+        net_vega=float(net_vega),
+        net_theta_per_day=float(net_theta),
+        spot_ref_price=float(avg_spot_ref),
+        open_risk_at_sl_inr=float(total_risk_at_sl),
+        broker_equity_inr=capital_inr,
+    )
+    live_state = await compute_live_risk_state(
+        db,
+        broker=broker,
+        user_id=current_user.id,
+        execution_mode=settings.trading_mode.value,
+        profile=profile,
+    )
+    drawdown_ladder = compute_drawdown_ladder_state(
+        current_equity_inr=live_state.broker_equity_inr,
+        peak_equity_inr=profile.peak_equity_inr,
+        peak_drawdown_halved=profile.peak_drawdown_halved,
+        daily_pnl_inr=live_state.today_realized_pnl_inr + live_state.today_unrealized_pnl_inr,
+        weekly_pnl_inr=live_state.weekly_realized_pnl_inr + live_state.today_unrealized_pnl_inr,
+    )
+
     await db.commit()
     return {
         "execution_mode": mode,
@@ -286,6 +359,16 @@ async def get_portfolio_heatmap(
             "constituent_bias": pulse.get("constituent_bias"),
         },
         "correlation_warnings": correlation_warnings,
+        "portfolio_heat": portfolio_heat,
+        "stress_panel": stress_panel,
+        "drawdown_ladder": {
+            **drawdown_ladder,
+            "size_multiplier": str(drawdown_ladder["size_multiplier"]),
+            "peak_equity_inr": str(drawdown_ladder["peak_equity_inr"]),
+            "peak_drawdown_pct": str(drawdown_ladder["peak_drawdown_pct"]),
+            "daily_pnl_pct": str(drawdown_ladder["daily_pnl_pct"]),
+            "weekly_pnl_pct": str(drawdown_ladder["weekly_pnl_pct"]),
+        },
         "by_underlying": [
             {**{k: (str(v.quantize(Decimal("0.01"))) if isinstance(v, Decimal) else v) for k, v in item.items()}}
             for item in by_underlying.values()

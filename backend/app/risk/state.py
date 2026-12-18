@@ -15,10 +15,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.analytics.payoff import OptionLegSpec
 from app.brokers.base import BrokerAdapter
 from app.core.time_utils import IST, utc_now
+from app.greeks.bsm import compute_option_greeks
 from app.models.equity_delivery import DeliveryPosition
+from app.models.market import Instrument
 from app.models.paper import PaperAccount, PaperPosition
 from app.models.risk import DailyRiskSnapshot, RiskProfile
 from app.models.trading import Position
+from app.risk.profit_gates import classify_strategy_sleeve, is_short_vol_strategy
 
 
 @dataclass(slots=True)
@@ -34,6 +37,12 @@ class LiveRiskState:
     consecutive_losses: int
     daily_lockout: bool
     weekly_lockout: bool
+    open_risk_items: list[dict[str, object]]
+    net_delta: float
+    net_gamma: float
+    net_vega: float
+    net_theta: float
+    spot_ref_price: float
 
 
 def _position_remaining_max_loss(
@@ -205,6 +214,9 @@ async def compute_live_risk_state(
             fallback_exposure += (dp.avg_price * Decimal(dp.qty)).quantize(Decimal("0.01"))
 
         open_exposure = max(utilized_margin, fallback_exposure).quantize(Decimal("0.01"))
+        open_items, n_d, n_g, n_v, n_t, s_ref = await _aggregate_open_greeks_and_risk_items(
+            db, positions=open_live, delivery_positions=live_del, today_ist=today_ist, is_paper=False
+        )
         return LiveRiskState(
             broker_healthy=broker_healthy,
             broker_equity_inr=broker_equity,
@@ -217,6 +229,12 @@ async def compute_live_risk_state(
             consecutive_losses=consecutive_losses,
             daily_lockout=daily_lockout,
             weekly_lockout=weekly_lockout,
+            open_risk_items=open_items,
+            net_delta=n_d,
+            net_gamma=n_g,
+            net_vega=n_v,
+            net_theta=n_t,
+            spot_ref_price=s_ref,
         )
 
     # PAPER mode: compute from PaperAccount + open PaperPosition/DeliveryPosition
@@ -296,6 +314,9 @@ async def compute_live_risk_state(
         available_funds = broker_equity
         open_exposure = Decimal("0.00")
 
+    open_items, n_d, n_g, n_v, n_t, s_ref = await _aggregate_open_greeks_and_risk_items(
+        db, positions=paper_open, delivery_positions=paper_del, today_ist=today_ist, is_paper=True
+    )
     return LiveRiskState(
         broker_healthy=True,
         broker_equity_inr=broker_equity,
@@ -308,4 +329,116 @@ async def compute_live_risk_state(
         consecutive_losses=consecutive_losses,
         daily_lockout=daily_lockout,
         weekly_lockout=weekly_lockout,
+        open_risk_items=open_items,
+        net_delta=n_d,
+        net_gamma=n_g,
+        net_vega=n_v,
+        net_theta=n_t,
+        spot_ref_price=s_ref,
     )
+
+
+async def _aggregate_open_greeks_and_risk_items(
+    db: AsyncSession,
+    *,
+    positions: Sequence[PaperPosition | Position],
+    delivery_positions: Sequence[DeliveryPosition],
+    today_ist: object,
+    is_paper: bool,
+) -> tuple[list[dict[str, object]], float, float, float, float, float]:
+    """Compute portfolio net delta/gamma/vega/theta and Phase 4 risk/sleeve heat items cleanly."""
+    tokens = [p.symbol_token for p in positions if getattr(p, "symbol_token", None)]
+    inst_by_tok: dict[str, Instrument] = {}
+    if tokens:
+        inst_rows = (await db.scalars(select(Instrument).where(Instrument.token.in_(tokens)))).all()
+        inst_by_tok = {r.token: r for r in inst_rows}
+
+    net_delta = 0.0
+    net_gamma = 0.0
+    net_vega = 0.0
+    net_theta = 0.0
+    spot_ref = 24500.0
+    items: list[dict[str, object]] = []
+
+    for p in positions:
+        inst = inst_by_tok.get(p.symbol_token)
+        qty = int(p.quantity)
+        sign = 1.0 if p.side.upper() == "BUY" else -1.0
+        exp_dt = getattr(p, "expiry_date", None) or (inst.expiry_date if inst else None)
+        if inst is not None and inst.option_type in {"CE", "PE"} and inst.strike_price is not None and exp_dt:
+            est_spot = inst.strike_price
+            spot_ref = max(spot_ref, float(est_spot))
+            with contextlib.suppress(Exception):
+                g = compute_option_greeks(
+                    spot_price=est_spot,
+                    strike_price=inst.strike_price,
+                    expiry_date=exp_dt,
+                    option_type=inst.option_type,
+                    market_price=max(Decimal("0.05"), p.current_price),
+                )
+                net_delta += float(g.delta) * sign * qty
+                net_gamma += float(g.gamma) * sign * qty
+                net_vega += float(g.vega_per_1pct) * sign * qty
+                net_theta += float(g.theta_per_day) * sign * qty
+        else:
+            net_delta += sign * qty
+
+        u_name = (
+            getattr(p, "underlying_name", None)
+            or (inst.underlying_name if inst else None)
+            or p.trading_symbol[:6]
+        ).upper()
+        strat_code = (getattr(p, "strategy_code", None) or "UNKNOWN").upper()
+        h_mode = (getattr(p, "holding_mode", None) or "INTRADAY").upper()
+        dte_days = max(0, (exp_dt - today_ist).days) if exp_dt else None  # type: ignore[operator]
+        short_v = is_short_vol_strategy(
+            strategy_code=strat_code,
+            side=p.side,
+            is_defined_risk=(getattr(p, "basket_id", None) is not None or p.side.upper() == "BUY"),
+        )
+        sleeve = classify_strategy_sleeve(
+            strategy_code=strat_code,
+            trading_style=h_mode,
+            dte_days=dte_days,
+            is_short_vol=short_v,
+        )
+        leg_risk = _position_remaining_max_loss(
+            side=p.side,
+            quantity=qty,
+            current_price=p.current_price,
+            stop_loss_price=p.stop_loss_price,
+        )
+        b_sl = getattr(p, "basket_stop_loss_inr", None) if is_paper else None
+        items.append(
+            {
+                "basket_id": str(p.basket_id) if getattr(p, "basket_id", None) else None,
+                "underlying_name": u_name,
+                "risk_inr": str(leg_risk),
+                "explicit_basket_risk": str(abs(b_sl)) if b_sl is not None else None,
+                "sleeve": sleeve,
+                "is_short_vol": short_v,
+                "is_zero_dte": bool(exp_dt is not None and exp_dt == today_ist),
+            }
+        )
+
+    for dp in delivery_positions:
+        net_delta += float(dp.qty)
+        d_risk = _position_remaining_max_loss(
+            side="BUY",
+            quantity=dp.qty,
+            current_price=dp.current_price,
+            stop_loss_price=dp.trailing_sl,
+        )
+        items.append(
+            {
+                "basket_id": None,
+                "underlying_name": dp.symbol.upper(),
+                "risk_inr": str(d_risk),
+                "explicit_basket_risk": None,
+                "sleeve": "DIRECTIONAL",
+                "is_short_vol": False,
+                "is_zero_dte": False,
+            }
+        )
+
+    return items, round(net_delta, 2), round(net_gamma, 4), round(net_vega, 2), round(net_theta, 2), spot_ref

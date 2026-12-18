@@ -7,6 +7,8 @@ UTC = UTC
 IST = ZoneInfo("Asia/Kolkata")
 
 NSE_MARKET_OPEN = time(9, 15, 0)
+NSE_0DTE_ENTRY_CUTOFF = time(13, 30, 0)  # No new 0DTE entries after 13:30 IST (Phase 4 exit discipline)
+NSE_0DTE_FLATTEN = time(15, 15, 0)  # Flatten open 0DTE positions by 15:15 IST
 NSE_EXPIRY_POSITION_FLATTEN = time(15, 20, 0)  # Flatten expiring contracts by 15:20 before 15:30 cutoff
 NSE_EXPIRY_CONTRACT_CUTOFF = time(15, 30, 0)  # Expiring contracts cease trading at 15:30 IST
 NSE_INTRADAY_SQUAREOFF = time(15, 30, 0)  # EOD intraday flatten starts 15:30, completes by 15:35

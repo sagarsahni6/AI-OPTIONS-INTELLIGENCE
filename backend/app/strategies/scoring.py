@@ -66,6 +66,9 @@ class QuantEdgeContext:
     ml_model_active: bool = False
     ml_top_drivers: list[dict[str, Any]] = field(default_factory=list)
     ml_min_win_prob_pct: float = 42.0
+    max_loss_per_lot_inr: Decimal | None = None
+    min_expectancy_ratio: Decimal = Decimal("0.15")
+    phase4_blockers: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -554,9 +557,15 @@ def score_strategy_candidate(
                     if (float(quant_context.expected_value_inr) > 0.0 and slip_deduct > 0.0)
                     else "NEGATIVE_EXPECTED_VALUE"
                 )
-            elif quant_context.risk_budget_inr and float(quant_context.risk_budget_inr) > 0:
-                ev_ratio = ev_val / float(quant_context.risk_budget_inr)
-                ev_pts += min(4.0, max(0.0, ev_ratio * 10.0))
+            else:
+                if quant_context.max_loss_per_lot_inr is not None and quant_context.max_loss_per_lot_inr > Decimal("0"):
+                    hurdle_inr = float(quant_context.max_loss_per_lot_inr * quant_context.min_expectancy_ratio)
+                    if ev_val < hurdle_inr:
+                        ev_pts -= 4.0
+                        ev_vetoes.append("BELOW_EXPECTANCY_HURDLE_15PCT")
+                if quant_context.risk_budget_inr and float(quant_context.risk_budget_inr) > 0:
+                    ev_ratio = ev_val / float(quant_context.risk_budget_inr)
+                    ev_pts += min(4.0, max(0.0, ev_ratio * 10.0))
         if quant_context.quarantined:
             ev_vetoes.append(quant_context.quarantine_reason or "STRATEGY_REGIME_QUARANTINED")
 
@@ -586,6 +595,7 @@ def score_strategy_candidate(
                     *macro_vetoes,
                     *ev_vetoes,
                     *ml_vetoes,
+                    *quant_context.phase4_blockers,
                     *quant_context.entry_rule_failures,
                 ]
             )

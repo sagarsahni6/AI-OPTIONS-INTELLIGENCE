@@ -52,12 +52,12 @@ async def _create_user(db_session, uname: str = "pro_trader") -> User:
     db_session.add(
         RiskProfile(
             user_id=u.id,
-            capital_inr=Decimal("300000.00"),
-            risk_per_trade_pct=Decimal("2.00"),
-            max_risk_per_trade_pct=Decimal("5.00"),
-            scalping_risk_pct=Decimal("2.00"),
-            intraday_risk_pct=Decimal("2.00"),
-            swing_risk_pct=Decimal("2.00"),
+            capital_inr=Decimal("600000.00"),
+            risk_per_trade_pct=Decimal("1.00"),
+            max_risk_per_trade_pct=Decimal("1.50"),
+            scalping_risk_pct=Decimal("1.00"),
+            intraday_risk_pct=Decimal("1.00"),
+            swing_risk_pct=Decimal("1.00"),
             daily_loss_limit_pct=Decimal("6.00"),
             weekly_loss_limit_pct=Decimal("10.00"),
             max_simultaneous_positions=4,

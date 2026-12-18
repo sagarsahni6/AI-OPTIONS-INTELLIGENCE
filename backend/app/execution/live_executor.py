@@ -41,6 +41,14 @@ from app.monitoring.metrics import order_submissions_total
 from app.notifications.service import NotificationService, NotificationType
 from app.risk.engine import DeterministicRiskEngine, RiskEvaluationInput
 from app.risk.kill_switch import count_open_baskets, get_or_create_risk_profile, list_open_symbols
+from app.risk.portfolio_guard import get_correlation_matrix_safe
+from app.risk.profit_gates import (
+    apply_due_risk_limit_updates,
+    classify_strategy_sleeve,
+    compute_strategy_expectancy_stats,
+    evaluate_short_vol_event_blackout,
+    is_short_vol_strategy,
+)
 from app.risk.state import compute_live_risk_state, compute_stress_loss_per_lot
 
 logger = get_logger(__name__)
@@ -556,6 +564,46 @@ class LiveOrderExecutor:
                 estimated_charges_inr=estimated_charges_per_lot,
             )
 
+        await apply_due_risk_limit_updates(db, profile)
+        prop_snap = dict(proposal.analysis_snapshot or {})
+        prop_strat = str(prop_snap.get("strategy_code") or "") or None
+        prop_short_vol = is_short_vol_strategy(
+            strategy_code=prop_strat,
+            side=proposal.side,
+            is_defined_risk=defined_risk,
+        )
+        prop_sleeve = classify_strategy_sleeve(
+            strategy_code=prop_strat,
+            trading_style=proposal.holding_mode,
+            is_short_vol=prop_short_vol,
+        )
+        sv_blackout, _ = await evaluate_short_vol_event_blackout(
+            db,
+            underlying_name=inst.underlying_name,
+            is_short_vol=prop_short_vol,
+            is_explicit_event_structure=bool(prop_snap.get("is_explicit_event_structure", False)),
+            blackout_days=settings.short_vol_event_blackout_days,
+        )
+        corr_matrix = await get_correlation_matrix_safe(db, self.broker)
+        measured_stats = (
+            await compute_strategy_expectancy_stats(db, strategy_code=prop_strat) if prop_strat else None
+        )
+        raw_prop_ev = prop_snap.get("expected_value_inr")
+        resolved_prop_ev: Decimal | None = (
+            Decimal(str(raw_prop_ev))
+            if raw_prop_ev is not None
+            else (
+                measured_stats.net_expectancy_inr
+                if (
+                    measured_stats is not None
+                    and (measured_stats.sample_count >= 10 or measured_stats.backtest_expectancy_inr is not None)
+                )
+                else None
+            )
+        )
+        raw_ivp = prop_snap.get("iv_percentile")
+        resolved_ivp = Decimal(str(raw_ivp)) if raw_ivp is not None else None
+
         risk_out = DeterministicRiskEngine().evaluate(
             profile,
             RiskEvaluationInput(
@@ -566,6 +614,7 @@ class LiveOrderExecutor:
                 instrument_active=inst.is_active,
                 is_eligible_fno=inst.is_eligible_fno,
                 is_equity_cash=(inst.instrument_type == "EQ"),
+                trading_style=proposal.holding_mode,
                 expiry_date=proposal.expiry_date,
                 lot_size=inst.lot_size,
                 freeze_quantity=inst.freeze_quantity,
@@ -604,6 +653,27 @@ class LiveOrderExecutor:
                 data_quality_issues=dq.issues,
                 require_data_quality_score=True,
                 proposal_id=proposal.id,
+                strategy_code=prop_strat,
+                strategy_sleeve=prop_sleeve,
+                is_short_vol=prop_short_vol,
+                short_vol_event_blackout=sv_blackout,
+                is_explicit_event_structure=bool(prop_snap.get("is_explicit_event_structure", False)),
+                iv_percentile=resolved_ivp,
+                iv_history_status=str(prop_snap.get("iv_history_status") or "") or None,
+                require_iv_regime_gate=(resolved_ivp is not None),
+                net_expectancy_per_lot_inr=resolved_prop_ev,
+                require_net_expectancy_gate=(resolved_prop_ev is not None),
+                open_risk_items=risk_state.open_risk_items,
+                portfolio_correlation_matrix=corr_matrix,
+                portfolio_net_delta=risk_state.net_delta,
+                portfolio_net_gamma=risk_state.net_gamma,
+                portfolio_net_vega=risk_state.net_vega,
+                portfolio_net_theta=risk_state.net_theta,
+                portfolio_spot_ref_price=risk_state.spot_ref_price,
+                require_portfolio_stress_gate=True,
+                enforce_drawdown_ladder=True,
+                enforce_0dte_cutoff=bool(prop_snap.get("enforce_0dte_cutoff", False)),
+                enforce_phase4_caps=bool(prop_snap.get("enforce_phase4_caps", False)),
             ),
         )
         if not risk_out.passed:

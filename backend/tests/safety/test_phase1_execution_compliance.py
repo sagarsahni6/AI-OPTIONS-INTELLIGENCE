@@ -85,11 +85,11 @@ async def _make_user(db_session, *, username: str, capital: Decimal = Decimal("5
         RiskProfile(
             user_id=user.id,
             capital_inr=capital,
-            risk_per_trade_pct=Decimal("2.00"),
-            max_risk_per_trade_pct=Decimal("5.00"),
-            scalping_risk_pct=Decimal("2.00"),
-            intraday_risk_pct=Decimal("2.00"),
-            swing_risk_pct=Decimal("2.00"),
+            risk_per_trade_pct=Decimal("1.00"),
+            max_risk_per_trade_pct=Decimal("1.50"),
+            scalping_risk_pct=Decimal("1.00"),
+            intraday_risk_pct=Decimal("1.00"),
+            swing_risk_pct=Decimal("1.00"),
             daily_loss_limit_pct=Decimal("5.00"),
             weekly_loss_limit_pct=Decimal("10.00"),
             max_simultaneous_positions=6,
@@ -658,7 +658,11 @@ async def test_daily_angel_session_rollover_and_logout(client: AsyncClient) -> N
 
 async def test_scrip_master_sync_lot_alert_holiday_json_elm_and_stt(db_session, tmp_path: Path) -> None:
     """Verify Dec 2026 lots/expiries, scrip-master deactivation/alerts, holiday JSON, +2% ELM & 0.15% STT."""
-    user = await _make_user(db_session, username="p1_compliance_user")
+    user = await _make_user(
+        db_session,
+        username="p1_compliance_user",
+        capital=Decimal("600000.00"),
+    )
     broker = MockBrokerAdapter()
     mkt = MarketDataService(broker)
     await mkt.sync_instruments(db_session)
@@ -768,11 +772,11 @@ async def test_scrip_master_sync_lot_alert_holiday_json_elm_and_stt(db_session, 
     await db_session.commit()
 
     exp_broker = _MultiStepBroker(fill_on_step=1)
-    before_1520_utc = datetime.combine(nifty_row.expiry_date, time(15, 18, 0), tzinfo=IST).astimezone(UTC)
+    before_1515_utc = datetime.combine(nifty_row.expiry_date, time(15, 13, 0), tzinfo=IST).astimezone(UTC)
     early_res = await LivePositionMonitor(exp_broker).monitor_user_positions(
         db_session,
         user_id=user.id,
-        now_override_utc=before_1520_utc,
+        now_override_utc=before_1515_utc,
     )
     assert early_res["exited"] == []
 
@@ -782,7 +786,10 @@ async def test_scrip_master_sync_lot_alert_holiday_json_elm_and_stt(db_session, 
         user_id=user.id,
         now_override_utc=exp_1520_utc,
     )
-    assert any(x.get("reason") == "LIVE_EXPIRY_SQUAREOFF" for x in mon_res["exited"]), mon_res
+    assert any(
+        x.get("reason") in {"ZERO_DTE_1515_FLATTEN", "LIVE_EXPIRY_SQUAREOFF"}
+        for x in mon_res["exited"]
+    ), mon_res
 
     # 5. +2% expiry-day ELM on short index options (BUY or non-expiry = 0)
     short_leg = MarginLegRequest(

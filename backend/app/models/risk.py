@@ -9,7 +9,7 @@ from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Tex
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.time_utils import utc_now
-from app.database.base import Base, MetricNumeric, MoneyNumeric, TimestampMixin, UUIDPrimaryKeyMixin
+from app.database.base import Base, JSONBType, MetricNumeric, MoneyNumeric, TimestampMixin, UUIDPrimaryKeyMixin
 
 
 class RiskProfile(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -33,6 +33,10 @@ class RiskProfile(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     allow_averaging_losers: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     max_bid_ask_spread_pct: Mapped[Decimal] = mapped_column(MetricNumeric, nullable=False, default=Decimal("2.50"))
     kill_switch_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    peak_equity_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
+    peak_drawdown_halved: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    pending_risk_limits: Mapped[dict[str, Any] | None] = mapped_column(JSONBType, nullable=True)
+    pending_limits_effective_date: Mapped[date | None] = mapped_column(Date, nullable=True)
 
 
 class RiskCheck(Base, UUIDPrimaryKeyMixin, TimestampMixin):

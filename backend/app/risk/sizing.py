@@ -180,23 +180,24 @@ def calculate_kelly_and_vix_adjusted_lots(
         b = reward_to_risk
         full_kelly = (p * b - q) / b
         if full_kelly <= 0:
-            kelly_capped_lots = 1
+            kelly_capped_lots = 0
             quarter_kelly_pct = 0.0
-            notes.append("NEGATIVE_KELLY_FLOOR_1L")
+            notes.append("NON_POSITIVE_KELLY_NO_TRADE")
         else:
             q_kelly = max(0.0025, min(0.10, full_kelly * 0.25))
             quarter_kelly_pct = round(q_kelly * 100.0, 2)
             if capital_inr is not None and per_lot_loss_inr is not None and per_lot_loss_inr > Decimal("0"):
                 kelly_budget = float(capital_inr) * q_kelly
-                k_lots = max(1, math.floor(kelly_budget / float(per_lot_loss_inr)))
+                k_lots = math.floor(kelly_budget / float(per_lot_loss_inr))
                 kelly_capped_lots = min(safe_base, k_lots)
                 if kelly_capped_lots < safe_base:
                     notes.append(f"QUARTER_KELLY_CAP_{quarter_kelly_pct:.2f}%")
 
-    adjusted = max(1, min(safe_base, math.floor(kelly_capped_lots * vix_mult)))
+    adjusted = 0 if kelly_capped_lots <= 0 else max(1, min(safe_base, math.floor(kelly_capped_lots * vix_mult)))
     return {
         "adjusted_lots": adjusted,
         "vix_multiplier": vix_mult,
         "quarter_kelly_pct": quarter_kelly_pct,
+        "notes": notes,
         "reason": "; ".join(notes) if notes else "FULL_BASE_LOTS",
     }

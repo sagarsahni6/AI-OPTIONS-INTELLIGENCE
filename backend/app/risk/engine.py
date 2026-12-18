@@ -9,10 +9,23 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import DataProvenance, TradingMode, get_settings
-from app.core.time_utils import to_ist, utc_now
+from app.core.time_utils import NSE_0DTE_ENTRY_CUTOFF, to_ist, utc_now
 from app.models.risk import RiskCheck, RiskEvent, RiskProfile
 from app.monitoring.metrics import risk_checks_rejected_total
-from app.risk.sizing import calculate_long_option_size, calculate_multi_leg_size
+from app.risk.profit_gates import (
+    classify_strategy_sleeve,
+    compute_drawdown_ladder_state,
+    compute_portfolio_heat_summary,
+    evaluate_iv_regime_gate,
+    evaluate_net_expectancy_hurdle,
+    evaluate_portfolio_stress_panel,
+    is_short_vol_strategy,
+)
+from app.risk.sizing import (
+    calculate_kelly_and_vix_adjusted_lots,
+    calculate_long_option_size,
+    calculate_multi_leg_size,
+)
 
 
 @dataclass(slots=True)
@@ -64,6 +77,38 @@ class RiskEvaluationInput:
     require_data_quality_score: bool = False
     proposal_id: uuid.UUID | None = None
     now_utc: datetime | None = None
+    # Phase 4 Profit Machinery inputs (all opt-in/explicit-safe on bare legacy inputs)
+    strategy_code: str | None = None
+    strategy_category: str | None = None
+    strategy_sleeve: str | None = None
+    net_expectancy_per_lot_inr: Decimal | None = None
+    require_net_expectancy_gate: bool = False
+    is_short_vol: bool | None = None
+    is_explicit_event_structure: bool = False
+    short_vol_event_blackout: bool = False
+    iv_percentile: Decimal | None = None
+    iv_history_status: str | None = None
+    require_iv_regime_gate: bool = False
+    open_risk_items: list[dict[str, Any]] = field(default_factory=list)
+    portfolio_correlation_matrix: dict[str, dict[str, float]] = field(default_factory=dict)
+    portfolio_net_delta: float = 0.0
+    portfolio_net_gamma: float = 0.0
+    portfolio_net_vega: float = 0.0
+    portfolio_net_theta: float = 0.0
+    candidate_net_delta_per_lot: float = 0.0
+    candidate_net_gamma_per_lot: float = 0.0
+    candidate_net_vega_per_lot: float = 0.0
+    candidate_net_theta_per_lot: float = 0.0
+    portfolio_spot_ref_price: float = 24500.0
+    require_portfolio_stress_gate: bool = False
+    measured_win_rate_pct: float | None = None
+    measured_reward_to_risk: float | None = None
+    measured_sample_count: int = 0
+    vix_level: float | None = None
+    vix_change_pct: float | None = None
+    enforce_phase4_caps: bool = False
+    enforce_drawdown_ladder: bool = False
+    enforce_0dte_cutoff: bool = False
 
 
 @dataclass(slots=True)
@@ -199,6 +244,52 @@ class DeterministicRiskEngine:
         if style_pct is None or (style_pct == Decimal("0.50") and profile.risk_per_trade_pct != Decimal("0.50")):
             style_pct = profile.risk_per_trade_pct
         effective_risk_pct = min(style_pct, profile.max_risk_per_trade_pct)
+
+        # Phase 4 pre-sizing classifiers (IV-regime, short-vol/debit/0DTE caps, drawdown ladder)
+        eff_short_vol = (
+            req.is_short_vol
+            if req.is_short_vol is not None
+            else is_short_vol_strategy(
+                strategy_code=req.strategy_code,
+                category=req.strategy_category,
+                side=req.side,
+                is_defined_risk=req.is_defined_risk,
+            )
+        )
+        dte_days = max(0, (req.expiry_date - now_ist.date()).days)
+        is_0dte = (not req.is_equity_cash) and (dte_days == 0)
+        eff_sleeve = req.strategy_sleeve or classify_strategy_sleeve(
+            strategy_code=req.strategy_code,
+            category=req.strategy_category,
+            trading_style=req.trading_style,
+            dte_days=dte_days,
+            is_short_vol=eff_short_vol,
+        )
+        iv_gate = evaluate_iv_regime_gate(
+            is_short_vol=eff_short_vol,
+            iv_percentile=req.iv_percentile,
+            iv_history_status=req.iv_history_status,
+            require_valid_ivp_for_short_vol=req.require_iv_regime_gate,
+        )
+        dd_state = compute_drawdown_ladder_state(
+            current_equity_inr=effective_equity,
+            peak_equity_inr=getattr(profile, "peak_equity_inr", Decimal("0.00")) or Decimal("0.00"),
+            peak_drawdown_halved=bool(getattr(profile, "peak_drawdown_halved", False)),
+            daily_pnl_inr=req.today_realized_pnl_inr + req.today_unrealized_pnl_inr,
+            weekly_pnl_inr=req.weekly_realized_pnl_inr + req.today_unrealized_pnl_inr,
+        )
+        if req.enforce_phase4_caps:
+            sleeve_cap_pct = (
+                settings.premium_risk_per_trade_pct if eff_short_vol else settings.debit_risk_per_trade_pct
+            )
+            effective_risk_pct = min(effective_risk_pct, sleeve_cap_pct)
+            if is_0dte:
+                effective_risk_pct = min(effective_risk_pct, settings.zero_dte_risk_budget_pct)
+            if iv_gate["allowed"] and Decimal("0.00") < iv_gate["size_multiplier"] < Decimal("1.00"):
+                effective_risk_pct = (effective_risk_pct * iv_gate["size_multiplier"]).quantize(Decimal("0.01"))
+        if req.enforce_drawdown_ladder and dd_state["size_multiplier"] < Decimal("1.00"):
+            effective_risk_pct = (effective_risk_pct * dd_state["size_multiplier"]).quantize(Decimal("0.01"))
+
         if req.is_multi_leg:
             if req.is_defined_risk:
                 per_lot_loss = req.max_loss_per_lot_override_inr or Decimal("0.00")
@@ -246,13 +337,39 @@ class DeterministicRiskEngine:
         r06_ok = sizing.risk_per_lot_inr > Decimal("0")
         record("R06_MAX_LOSS_CALCULATED", r06_ok, f"per_lot_loss={sizing.risk_per_lot_inr}")
 
-        r07_ok = sizing.lots >= 1 and sizing.quantity >= req.lot_size
-        if req.freeze_quantity is not None and sizing.quantity > req.freeze_quantity:
+        kelly_notes: list[str] = []
+        eff_lots = sizing.lots
+        eff_qty = sizing.quantity
+        eff_max_loss = sizing.total_max_loss_inr
+        if (
+            eff_lots >= 1
+            and req.measured_sample_count >= 10
+            and req.measured_win_rate_pct is not None
+            and req.measured_reward_to_risk is not None
+        ):
+            k_res = calculate_kelly_and_vix_adjusted_lots(
+                base_lots=eff_lots,
+                win_rate_pct=req.measured_win_rate_pct,
+                reward_to_risk=req.measured_reward_to_risk,
+                sample_count=req.measured_sample_count,
+                vix_level=req.vix_level,
+                vix_change_pct=req.vix_change_pct,
+                capital_inr=effective_equity,
+                per_lot_loss_inr=sizing.risk_per_lot_inr,
+            )
+            eff_lots = int(k_res["adjusted_lots"])
+            eff_qty = eff_lots * req.lot_size
+            eff_max_loss = (sizing.risk_per_lot_inr * Decimal(eff_lots)).quantize(Decimal("0.01"))
+            kelly_notes = list(k_res.get("notes") or [])
+
+        r07_ok = eff_lots >= 1 and eff_qty >= req.lot_size
+        if req.freeze_quantity is not None and eff_qty > req.freeze_quantity:
             r07_ok = False
-        record("R07_POSITION_SIZE", r07_ok, f"lots={sizing.lots}, qty={sizing.quantity}, reason={sizing.reason}")
+        k_suffix = f", kelly={','.join(kelly_notes)}" if kelly_notes else ""
+        record("R07_POSITION_SIZE", r07_ok, f"lots={eff_lots}, qty={eff_qty}, reason={sizing.reason}{k_suffix}")
 
         # 8. Verify capital & 9. Verify margin
-        lots_dec = Decimal(max(1, sizing.lots))
+        lots_dec = Decimal(max(1, eff_lots))
         required_margin = (req.required_margin_per_lot_inr * lots_dec).quantize(Decimal("0.01"))
         r08_ok = (
             effective_equity > Decimal("0")
@@ -277,7 +394,7 @@ class DeterministicRiskEngine:
         )
         current_daily_pnl = req.today_realized_pnl_inr + req.today_unrealized_pnl_inr
         worst_daily_loss = (
-            max(Decimal("0.00"), -current_daily_pnl) + req.open_remaining_max_loss_inr + sizing.total_max_loss_inr
+            max(Decimal("0.00"), -current_daily_pnl) + req.open_remaining_max_loss_inr + eff_max_loss
         )
         r10_ok = not req.daily_lockout and effective_equity > Decimal("0") and worst_daily_loss <= daily_limit_inr
         record(
@@ -297,7 +414,7 @@ class DeterministicRiskEngine:
         worst_weekly_loss = (
             max(Decimal("0.00"), -(req.weekly_realized_pnl_inr + min(Decimal("0.00"), req.today_unrealized_pnl_inr)))
             + req.open_remaining_max_loss_inr
-            + sizing.total_max_loss_inr
+            + eff_max_loss
         )
         r11_ok = (
             not req.weekly_lockout
@@ -347,12 +464,111 @@ class DeterministicRiskEngine:
             f"kill_switch={profile.kill_switch_active}, broker_healthy={req.broker_healthy}, live_ok={live_allowed}",
         )
 
+        # 16. Net-Expectancy Hurdle (EV >= 0.15 * max_loss after full costs)
+        if req.require_net_expectancy_gate or req.net_expectancy_per_lot_inr is not None:
+            r16_ok, _hurdle, _ev_ratio, r16_detail = evaluate_net_expectancy_hurdle(
+                expected_value_inr=req.net_expectancy_per_lot_inr,
+                max_loss_inr=sizing.risk_per_lot_inr,
+                min_ratio=settings.min_expectancy_to_max_loss_ratio,
+            )
+            record("R16_NET_EXPECTANCY", r16_ok, r16_detail)
+
+        # 17. Three-sleeve allocation, IV-regime band & short-vol 2-day macro blackout
+        if (
+            req.require_iv_regime_gate
+            or req.iv_percentile is not None
+            or req.short_vol_event_blackout
+            or req.strategy_sleeve is not None
+            or req.enforce_phase4_caps
+            or bool(req.open_risk_items)
+        ):
+            heat_res = compute_portfolio_heat_summary(
+                list(req.open_risk_items),
+                broker_equity_inr=effective_equity,
+                correlation_matrix=req.portfolio_correlation_matrix,
+                candidate_item={
+                    "basket_id": None,
+                    "underlying_name": req.underlying_name.upper(),
+                    "risk_inr": str(eff_max_loss),
+                    "sleeve": eff_sleeve,
+                    "is_short_vol": eff_short_vol,
+                    "is_zero_dte": is_0dte,
+                },
+            )
+            sleeve_info = heat_res["sleeves"].get(eff_sleeve, {})
+            sleeve_ok = bool(sleeve_info.get("within_budget", True))
+            iv_ok = (not (req.require_iv_regime_gate or req.iv_percentile is not None)) or bool(iv_gate["allowed"])
+            sv_blackout_bad = eff_short_vol and req.short_vol_event_blackout and not req.is_explicit_event_structure
+            heat_ok = bool(heat_res["within_heat_limit"])
+            r17_ok = iv_ok and (not sv_blackout_bad) and sleeve_ok and heat_ok
+            record(
+                "R17_SLEEVE_IV_AND_HEAT",
+                r17_ok,
+                (
+                    f"sleeve={eff_sleeve}({sleeve_ok}), iv={iv_gate['regime_band']}({iv_ok}), "
+                    f"short_vol_blackout={sv_blackout_bad}, "
+                    f"heat={heat_res['projected_heat_pct']}%/{heat_res['heat_limit_pct']}%"
+                ),
+            )
+        else:
+            heat_res = None
+
+        # 18. Portfolio Greeks & Pre-trade Stress Panel (spot +-2/3/5%, vol +10pts, gap-through-stop)
+        if req.require_portfolio_stress_gate or (
+            abs(req.portfolio_net_delta)
+            + abs(req.portfolio_net_gamma)
+            + abs(req.portfolio_net_vega)
+            + abs(req.candidate_net_delta_per_lot)
+            > 0.0
+        ):
+            proj_delta = req.portfolio_net_delta + (req.candidate_net_delta_per_lot * float(max(1, eff_lots)))
+            proj_gamma = req.portfolio_net_gamma + (req.candidate_net_gamma_per_lot * float(max(1, eff_lots)))
+            proj_vega = req.portfolio_net_vega + (req.candidate_net_vega_per_lot * float(max(1, eff_lots)))
+            proj_theta = req.portfolio_net_theta + (req.candidate_net_theta_per_lot * float(max(1, eff_lots)))
+            stress_panel = evaluate_portfolio_stress_panel(
+                net_delta=proj_delta,
+                net_gamma=proj_gamma,
+                net_vega=proj_vega,
+                net_theta_per_day=proj_theta,
+                spot_ref_price=req.portfolio_spot_ref_price,
+                open_risk_at_sl_inr=float(req.open_remaining_max_loss_inr + eff_max_loss),
+                broker_equity_inr=effective_equity,
+            )
+            r18_ok = (not req.require_portfolio_stress_gate) or bool(stress_panel["passed"])
+            if not bool(stress_panel["passed"]) and req.require_portfolio_stress_gate:
+                r18_ok = False
+            record(
+                "R18_PORTFOLIO_GREEKS_AND_STRESS",
+                r18_ok,
+                (
+                    f"breaches={','.join(stress_panel['breaches']) or 'NONE'}, "
+                    f"worst_stress={stress_panel['worst_stress_loss_pct']}%/{stress_panel['max_stress_loss_pct']}%"
+                ),
+            )
+
+        # 19. Drawdown ladder halts & 0DTE 13:30 IST cutoff + 0.5% 0DTE budget
+        if req.enforce_drawdown_ladder or req.enforce_0dte_cutoff:
+            halt_dd = bool(dd_state["trading_halted"]) if req.enforce_drawdown_ladder else False
+            late_0dte = req.enforce_0dte_cutoff and is_0dte and now_ist.time() > NSE_0DTE_ENTRY_CUTOFF
+            zero_dte_ok = True
+            if is_0dte and req.enforce_0dte_cutoff and heat_res is not None:
+                zero_dte_ok = bool(heat_res["within_zero_dte_budget"])
+            r19_ok = (not halt_dd) and (not late_0dte) and zero_dte_ok
+            record(
+                "R19_DRAWDOWN_AND_0DTE_DISCIPLINE",
+                r19_ok,
+                (
+                    f"dd_halt={halt_dd} ({','.join(dd_state['reasons']) or 'OK'}), "
+                    f"late_0dte={late_0dte}, zero_dte_budget_ok={zero_dte_ok}"
+                ),
+            )
+
         passed = len(failed) == 0
         return RiskEvaluationOutput(
             passed=passed,
-            computed_lots=sizing.lots if passed else 0,
-            computed_quantity=sizing.quantity if passed else 0,
-            computed_max_loss_inr=sizing.total_max_loss_inr,
+            computed_lots=eff_lots if passed else 0,
+            computed_quantity=eff_qty if passed else 0,
+            computed_max_loss_inr=eff_max_loss,
             computed_margin_inr=required_margin,
             margin_is_estimated=req.margin_is_estimated,
             failed_rules=failed,

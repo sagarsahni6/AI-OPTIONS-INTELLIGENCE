@@ -58,6 +58,15 @@ jobs:
       - name: Chaos-day verification harness
         run: uv run python ../scripts/chaos_day_test.py
 
+      - name: Golden-set AI prompt & versioning eval
+        env:
+          ENVIRONMENT: test
+          TRADING_MODE: OFFLINE
+          LIVE_EXECUTION_ENABLED: "false"
+          EQUITY_DELIVERY_LIVE_ENABLED: "false"
+          BROKER_ADAPTER: mock
+        run: uv run pytest -q --tb=short tests/safety/test_ai_prompt_golden_eval.py
+
       - name: Full backend test suite
         env:
           ENVIRONMENT: test

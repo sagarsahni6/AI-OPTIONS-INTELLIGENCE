@@ -22,7 +22,7 @@ from app.brokers.base import BrokerAdapter, BrokerOrderRequest, MarginLegRequest
 from app.core.cache import shared_cache
 from app.core.config import get_settings
 from app.core.logging import get_logger
-from app.core.time_utils import IST, NSE_MARKET_CLOSE, UTC, utc_now
+from app.core.time_utils import IST, NSE_0DTE_ENTRY_CUTOFF, NSE_MARKET_CLOSE, UTC, utc_now
 from app.greeks.bsm import time_to_expiry_years
 from app.intel.market_pulse import get_market_pulse
 from app.intel.service import get_intel_context
@@ -34,6 +34,13 @@ from app.models.risk import RiskProfile
 from app.models.strategy import StrategyCandidate, StrategyEvaluation, StrategyVersion
 from app.models.trading import TradeJournal, TradeSignal
 from app.option_chain.analyzer import score_contract_liquidity
+from app.risk.profit_gates import (
+    classify_strategy_sleeve,
+    compute_strategy_expectancy_stats,
+    evaluate_iv_regime_gate,
+    evaluate_short_vol_event_blackout,
+    is_short_vol_strategy,
+)
 from app.risk.sizing import calculate_multi_leg_size
 from app.strategies.base import GeneratedStrategyCandidate, StrategyLegBlueprint, StrategySpec
 from app.strategies.gamma_blast import evaluate_gamma_blast
@@ -1567,8 +1574,17 @@ class StrategyEngine:
                     sl_cap_inr = max(Decimal("1.00"), (legs[0].entry_price - sl_px) * qty_0)
                 elif spec.category == "DEFINED_RISK_SELLING" and net_entry < Decimal("0"):
                     qty_0 = Decimal(legs[0].lot_size * max(1, legs[0].lots))
-                    tp_target_inr = max(Decimal("1.00"), abs(net_entry) * Decimal("0.55") * qty_0)
+                    tp_target_inr = max(Decimal("1.00"), abs(net_entry) * Decimal("0.50") * qty_0)
                     sl_cap_inr = max(Decimal("1.00"), abs(net_entry) * Decimal("1.00") * qty_0)
+                elif net_entry > Decimal("0"):
+                    qty_0 = Decimal(legs[0].lot_size * max(1, legs[0].lots))
+                    raw_tp = (tgt_px - net_entry) * qty_0
+                    raw_sl = (net_entry - sl_px) * qty_0
+                    tp_target_inr = max(
+                        Decimal("1.00"),
+                        min(max_profit_lot, raw_tp) if max_profit_lot is not None else raw_tp,
+                    )
+                    sl_cap_inr = max(Decimal("1.00"), min(max_loss_lot, raw_sl))
                 else:
                     tp_target_inr = max_profit_lot or (max_loss_lot * max(Decimal("0.50"), rr))
                     sl_cap_inr = max_loss_lot
@@ -1768,6 +1784,65 @@ class StrategyEngine:
             quant_ctx.risk_budget_inr = risk_budget_inr
             quant_ctx.breakeven_distance_pts = be_dist_pts
             quant_ctx.estimated_slippage_inr = est_slippage_inr
+            managed_risk_lot = max_loss_lot
+            if surface_stats is not None and len(legs) > 1 and sl_cap_inr > Decimal("0"):
+                managed_risk_lot = min(max_loss_lot, (sl_cap_inr + total_charges).quantize(Decimal("0.01")))
+            quant_ctx.max_loss_per_lot_inr = managed_risk_lot
+            quant_ctx.min_expectancy_ratio = settings_obj.min_expectancy_to_max_loss_ratio
+
+            is_sv = is_short_vol_strategy(
+                strategy_code=spec.strategy_code,
+                category=spec.category,
+                side=legs[0].side if len(legs) == 1 else None,
+                is_defined_risk=spec.is_defined_risk,
+            )
+            sleeve = classify_strategy_sleeve(
+                strategy_code=spec.strategy_code,
+                category=spec.category,
+                trading_style=spec.trading_style,
+                dte_days=strat_dte,
+                is_short_vol=is_sv,
+            )
+            iv_gate = evaluate_iv_regime_gate(
+                is_short_vol=is_sv,
+                iv_percentile=quant_ctx.iv_percentile,
+                iv_history_status=quant_ctx.iv_history_status,
+                require_valid_ivp_for_short_vol=False,
+                full_min=settings_obj.ivp_short_vol_full_min,
+                half_min=settings_obj.ivp_short_vol_half_min,
+            )
+            is_event_struct = spec.strategy_code in {"LOW_IV_BB_SQUEEZE_STRADDLE"}
+            sv_blackout, _sv_events = await evaluate_short_vol_event_blackout(
+                db,
+                as_of_utc=eff_now_ist.astimezone(UTC),
+                underlying_name=u_name,
+                is_short_vol=is_sv,
+                is_explicit_event_structure=is_event_struct,
+                blackout_days=settings_obj.short_vol_event_blackout_days,
+            )
+            phase4_blockers: list[str] = []
+            if not iv_gate["allowed"]:
+                phase4_blockers.append(str(iv_gate["regime_band"]))
+            if sv_blackout:
+                phase4_blockers.append("SHORT_VOL_EVENT_BLACKOUT_2D")
+            if strat_dte == 0 and spec.asset_class == "OPTIONS" and eff_now_ist.time() > NSE_0DTE_ENTRY_CUTOFF:
+                phase4_blockers.append("ZERO_DTE_AFTER_1330_CUTOFF")
+            measured_stats = await compute_strategy_expectancy_stats(
+                db,
+                strategy_code=spec.strategy_code,
+                default_slippage_inr=est_slippage_inr,
+            )
+            if (
+                measured_stats.net_expectancy_inr is not None
+                and (measured_stats.sample_count >= 10 or measured_stats.backtest_expectancy_inr is not None)
+            ):
+                ev_inr = measured_stats.net_expectancy_inr
+                scoring_ev_inr = (ev_inr + est_slippage_inr).quantize(Decimal("0.01"))
+                quant_ctx.expected_value_inr = scoring_ev_inr
+                ev_source = measured_stats.source
+            else:
+                ev_source = "MANAGED_EXIT_DISTRIBUTION"
+            quant_ctx.phase4_blockers = phase4_blockers
             quant_ctx.rolling_oi_conflict = rolling_conflict
             quant_ctx.hedge_upgrade_recommended = hedge_rec
             quant_ctx.hedge_upgrade_reason = ", ".join(hedge_reasons) if hedge_reasons else None
@@ -1829,9 +1904,17 @@ class StrategyEngine:
                 if (max_profit_lot is not None and margin_total > Decimal("0"))
                 else None
             )
+            sleeve_cap_pct = (
+                settings_obj.premium_risk_per_trade_pct if is_sv else settings_obj.debit_risk_per_trade_pct
+            )
+            p4_risk_pct = min(eff_risk_pct, sleeve_cap_pct)
+            if strat_dte == 0 and spec.asset_class == "OPTIONS":
+                p4_risk_pct = min(p4_risk_pct, settings_obj.zero_dte_risk_budget_pct)
+            if iv_gate["allowed"] and Decimal("0.00") < iv_gate["size_multiplier"] < Decimal("1.00"):
+                p4_risk_pct = max(Decimal("0.05"), (p4_risk_pct * iv_gate["size_multiplier"]).quantize(Decimal("0.01")))
             sizing_eval = calculate_multi_leg_size(
                 capital_inr=eff_capital,
-                risk_pct=eff_risk_pct,
+                risk_pct=p4_risk_pct,
                 max_loss_per_lot_inr=max_loss_lot,
                 lot_size=legs[0].lot_size,
             )
@@ -1841,6 +1924,11 @@ class StrategyEngine:
             if sizing_eval.lots >= 1 and not exposure_ok:
                 sizing_reason = f"MARGIN_{margin_total}_EXCEEDS_EXPOSURE_{max_exposure_inr}"
 
+            ev_ratio_dec = (
+                (ev_inr / max_loss_lot).quantize(Decimal("0.0001"))
+                if (ev_inr is not None and max_loss_lot > Decimal("0"))
+                else None
+            )
             candidate_obj = GeneratedStrategyCandidate(
                 strategy_code=spec.strategy_code,
                 strategy_name=spec.name,
@@ -1863,6 +1951,13 @@ class StrategyEngine:
                     "capital_feasible": capital_feasible,
                     "suggested_lots": sizing_eval.lots,
                     "sizing_reason": sizing_reason,
+                    "sleeve": sleeve,
+                    "is_short_vol": is_sv,
+                    "iv_regime_band": iv_gate["regime_band"],
+                    "iv_size_multiplier": str(iv_gate["size_multiplier"]),
+                    "expectancy_source": ev_source,
+                    "expectancy_to_max_loss_ratio": str(ev_ratio_dec) if ev_ratio_dec is not None else None,
+                    "effective_risk_pct": str(p4_risk_pct),
                     **({"gamma_blast": spec_gamma_blast} if spec_gamma_blast is not None else {}),
                 },
                 invalidation_rules=list(spec.invalidation_rules),
