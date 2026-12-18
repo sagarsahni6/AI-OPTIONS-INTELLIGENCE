@@ -4,6 +4,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+import pyotp
 from httpx import AsyncClient
 
 from app.core.time_utils import IST
@@ -141,7 +142,27 @@ async def test_risk_api_limits_confirmation_and_kill_switch(client: AsyncClient)
         "/api/v1/auth/login",
         json={"identifier": "risk_trader", "password": "StrongPassword#2026"},
     )
-    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    raw_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    mfa_setup = await client.post("/api/v1/auth/mfa/setup", headers=raw_headers, json={})
+    assert mfa_setup.status_code == 200
+    mfa_secret = mfa_setup.json()["secret"]
+    assert (
+        await client.post(
+            "/api/v1/auth/mfa/verify",
+            headers=raw_headers,
+            json={"code": pyotp.TOTP(mfa_secret).now()},
+        )
+    ).status_code == 200
+    mfa_login = await client.post(
+        "/api/v1/auth/login",
+        json={
+            "identifier": "risk_trader",
+            "password": "StrongPassword#2026",
+            "mfa_code": pyotp.TOTP(mfa_secret).now(),
+        },
+    )
+    assert mfa_login.status_code == 200
+    headers = {"Authorization": f"Bearer {mfa_login.json()['access_token']}"}
 
     limits_res = await client.get("/api/v1/risk/limits", headers=headers)
     assert limits_res.status_code == 200

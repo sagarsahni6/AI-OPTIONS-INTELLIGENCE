@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import timedelta
 from decimal import Decimal
 
+import pyotp
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -18,6 +19,25 @@ from app.models.user import User
 from app.paper_trading.auto_trader import manage_open_auto_positions, maybe_auto_trade_for_user
 from app.paper_trading.engine import PaperTradingEngine
 from app.strategies.registry import sync_strategy_catalog
+
+
+async def _enroll_and_login_mfa(
+    client: AsyncClient,
+    identifier: str,
+    password: str,
+    headers: dict[str, str],
+) -> dict[str, str]:
+    setup = await client.post("/api/v1/auth/mfa/setup", headers=headers, json={})
+    assert setup.status_code == 200
+    secret = setup.json()["secret"]
+    ver = await client.post("/api/v1/auth/mfa/verify", headers=headers, json={"code": pyotp.TOTP(secret).now()})
+    assert ver.status_code == 200
+    mfa_login = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": identifier, "password": password, "mfa_code": pyotp.TOTP(secret).now()},
+    )
+    assert mfa_login.status_code == 200
+    return {"Authorization": f"Bearer {mfa_login.json()['access_token']}"}
 
 
 async def test_paper_auto_trade_strict_threshold_validation_and_risk_gate(
@@ -37,7 +57,12 @@ async def test_paper_auto_trade_strict_threshold_validation_and_risk_gate(
         "/api/v1/auth/login",
         json={"identifier": "auto_trader", "password": "StrongPassword#2026"},
     )
-    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    headers = await _enroll_and_login_mfa(
+        client,
+        "auto_trader",
+        "StrongPassword#2026",
+        {"Authorization": f"Bearer {login.json()['access_token']}"},
+    )
 
     # 1. Default status and config persistence
     st_res = await client.get("/api/v1/paper/auto-trade/status", headers=headers)
@@ -428,7 +453,12 @@ async def test_advanced_auto_trade_gates_sizing_and_lifecycle_exits(
         "/api/v1/auth/login",
         json={"identifier": "adv_auto_trader", "password": "StrongPassword#2026"},
     )
-    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    headers = await _enroll_and_login_mfa(
+        client,
+        "adv_auto_trader",
+        "StrongPassword#2026",
+        {"Authorization": f"Bearer {login.json()['access_token']}"},
+    )
 
     await client.put(
         "/api/v1/risk/limits",

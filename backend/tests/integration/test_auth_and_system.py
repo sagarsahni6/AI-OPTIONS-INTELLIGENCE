@@ -150,11 +150,12 @@ async def test_bootstrap_login_refresh_mfa_and_rbac_flow(client: AsyncClient) ->
         },
     )
     assert mfa_login.status_code == 200
+    mfa_headers = {"Authorization": f"Bearer {mfa_login.json()['access_token']}"}
 
     # 6. Create VIEWER user and verify RBAC blocks VIEWER from /system/logs
     create_viewer = await client.post(
         "/api/v1/auth/users",
-        headers=headers_2,
+        headers=mfa_headers,
         json={
             "email": "viewer@aioptions.in",
             "username": "viewer1",
@@ -174,7 +175,7 @@ async def test_bootstrap_login_refresh_mfa_and_rbac_flow(client: AsyncClient) ->
     assert logs_forbidden.status_code == 403
 
     # Admin can inspect audit logs
-    logs_admin = await client.get("/api/v1/system/logs", headers=headers_2)
+    logs_admin = await client.get("/api/v1/system/logs", headers=mfa_headers)
     assert logs_admin.status_code == 200
     assert len(logs_admin.json()) >= 2
 

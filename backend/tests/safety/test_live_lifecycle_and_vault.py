@@ -4,6 +4,7 @@ import uuid
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 
+import pyotp
 from httpx import AsyncClient
 from sqlalchemy import select
 
@@ -299,7 +300,27 @@ async def test_vault_priming_and_system_mode_endpoint(client: AsyncClient, db_se
             "/api/v1/auth/login",
             json={"identifier": "mode_admin", "password": "StrongPassword#2026"},
         )
-        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        raw_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        mfa_setup = await client.post("/api/v1/auth/mfa/setup", headers=raw_headers, json={})
+        assert mfa_setup.status_code == 200
+        mfa_secret = mfa_setup.json()["secret"]
+        assert (
+            await client.post(
+                "/api/v1/auth/mfa/verify",
+                headers=raw_headers,
+                json={"code": pyotp.TOTP(mfa_secret).now()},
+            )
+        ).status_code == 200
+        mfa_login = await client.post(
+            "/api/v1/auth/login",
+            json={
+                "identifier": "mode_admin",
+                "password": "StrongPassword#2026",
+                "mfa_code": pyotp.TOTP(mfa_secret).now(),
+            },
+        )
+        assert mfa_login.status_code == 200
+        headers = {"Authorization": f"Bearer {mfa_login.json()['access_token']}"}
 
         # Store broker vault credentials via API -> immediately primes runtime settings
         cred_res = await client.put(
