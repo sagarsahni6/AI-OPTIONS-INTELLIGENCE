@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   CandlestickSeries,
   ColorType,
@@ -14,6 +14,7 @@ import {
   type Time,
 } from "lightweight-charts";
 import { useTerminal } from "@/components/common/TerminalProvider";
+import { formatInr, formatNumber } from "@/lib/format";
 
 export interface CandlePoint {
   candle_ts_utc: string;
@@ -36,8 +37,76 @@ export interface ChartPriceLine {
   lineStyle?: number;
 }
 
-const toUnix = (iso: string): Time =>
-  Math.floor(new Date(iso).getTime() / 1000) as unknown as Time;
+interface CleanCandle {
+  timeSec: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+const toUnixSec = (iso: string): number => Math.floor(new Date(iso).getTime() / 1000);
+
+/**
+ * Clean raw candles for lightweight-charts (L2): drop rows with non-finite
+ * OHLC or unparseable timestamps, normalise high/low around open/close,
+ * dedupe identical timestamps keeping the LAST row, sort ascending.
+ * lightweight-charts throws on duplicate or out-of-order times.
+ */
+function cleanCandles(candles: CandlePoint[]): { clean: CleanCandle[]; dropped: number } {
+  const byTime = new Map<number, CleanCandle>();
+  let dropped = 0;
+  for (const c of candles) {
+    const timeSec = toUnixSec(c.candle_ts_utc);
+    const open = Number(c.open_price);
+    const high = Number(c.high_price);
+    const low = Number(c.low_price);
+    const close = Number(c.close_price);
+    const volume = Number(c.volume);
+    if (
+      !Number.isFinite(timeSec) ||
+      timeSec <= 0 ||
+      ![open, high, low, close].every(Number.isFinite)
+    ) {
+      dropped++;
+      continue;
+    }
+    byTime.set(timeSec, {
+      timeSec,
+      open,
+      high: Math.max(open, high, low, close),
+      low: Math.min(open, high, low, close),
+      close,
+      volume: Number.isFinite(volume) && volume > 0 ? volume : 0,
+    });
+  }
+  return { clean: [...byTime.values()].sort((a, b) => a.timeSec - b.timeSec), dropped };
+}
+
+function cleanOverlay(points: OverlayLinePoint[]): Array<{ time: Time; value: number }> {
+  const byTime = new Map<number, number>();
+  for (const p of points) {
+    const timeSec = toUnixSec(p.time);
+    if (!Number.isFinite(timeSec) || timeSec <= 0 || !Number.isFinite(p.value)) continue;
+    byTime.set(timeSec, p.value);
+  }
+  return [...byTime.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([timeSec, value]) => ({ time: timeSec as unknown as Time, value }));
+}
+
+function fmtIst(unixSec: number, withDate: boolean): string {
+  const d = new Date(unixSec * 1000);
+  if (Number.isNaN(d.getTime())) return "—";
+  return new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    hour12: false,
+    ...(withDate ? { day: "2-digit", month: "short" } : {}),
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(d);
+}
 
 export function CandlestickChart({
   candles,
@@ -64,25 +133,20 @@ export function CandlestickChart({
   const priceLineRefs = useRef<IPriceLine[]>([]);
   const baseKeyRef = useRef<string>("");
   const lastCountRef = useRef<number>(0);
-  const lastOverlayKeyRef = useRef<string>("");
+  const [chartEpoch, setChartEpoch] = useState(0);
+  const [showTable, setShowTable] = useState(false);
+  const tableId = useId();
   const { theme } = useTerminal();
+
+  const { clean, dropped } = useMemo(() => cleanCandles(candles), [candles]);
+  const cleanEma9 = useMemo(() => cleanOverlay(ema9), [ema9]);
+  const cleanEma20 = useMemo(() => cleanOverlay(ema20), [ema20]);
+  const cleanVwap = useMemo(() => cleanOverlay(vwap), [vwap]);
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
     const isDark = theme === "dark";
-
-    const fmtIstTime = (unixSec: number, withDate: boolean) => {
-      const d = new Date(unixSec * 1000);
-      if (Number.isNaN(d.getTime())) return "";
-      return new Intl.DateTimeFormat("en-IN", {
-        timeZone: "Asia/Kolkata",
-        hour12: false,
-        ...(withDate ? { day: "2-digit", month: "short" } : {}),
-        hour: "2-digit",
-        minute: "2-digit",
-      }).format(d);
-    };
 
     const chart = createChart(container, {
       layout: {
@@ -91,7 +155,7 @@ export function CandlestickChart({
       },
       localization: {
         timeFormatter: (time: Time) =>
-          typeof time === "number" ? `${fmtIstTime(time, true)} IST` : String(time),
+          typeof time === "number" ? `${fmtIst(time, true)} IST` : String(time),
       },
       grid: {
         vertLines: { color: isDark ? "#1e293b" : "#eef2f7" },
@@ -119,7 +183,7 @@ export function CandlestickChart({
             tickMarkType === TickMarkType.DayOfMonth ||
             tickMarkType === TickMarkType.Month ||
             tickMarkType === TickMarkType.Year;
-          return fmtIstTime(time, showDate);
+          return fmtIst(time, showDate);
         },
       },
       rightPriceScale: {
@@ -156,7 +220,7 @@ export function CandlestickChart({
     vwapSeriesRef.current = vwapSeries;
     baseKeyRef.current = "";
     lastCountRef.current = 0;
-    lastOverlayKeyRef.current = "";
+    setChartEpoch((n) => n + 1);
 
     const resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -186,14 +250,9 @@ export function CandlestickChart({
     const volumeSeries = volumeSeriesRef.current;
     if (!chart || !candleSeries || !volumeSeries) return;
 
-    const sorted = [...candles].sort(
-      (a, b) => new Date(a.candle_ts_utc).getTime() - new Date(b.candle_ts_utc).getTime()
-    );
-    const firstTs = sorted[0]?.candle_ts_utc ?? "";
-    const secondTs = sorted[1]?.candle_ts_utc ?? "";
-    const nextBaseKey = `${firstTs}|${secondTs}`;
+    const nextBaseKey = `${clean[0]?.timeSec ?? ""}|${clean[1]?.timeSec ?? ""}`;
 
-    if (sorted.length === 0) {
+    if (clean.length === 0) {
       candleSeries.setData([]);
       volumeSeries.setData([]);
       baseKeyRef.current = "";
@@ -204,63 +263,54 @@ export function CandlestickChart({
     const canIncrementalUpdate =
       baseKeyRef.current === nextBaseKey &&
       lastCountRef.current > 0 &&
-      (sorted.length === lastCountRef.current || sorted.length === lastCountRef.current + 1);
+      (clean.length === lastCountRef.current || clean.length === lastCountRef.current + 1);
 
     if (canIncrementalUpdate) {
-      const latest = sorted[sorted.length - 1];
-      const latestTime = toUnix(latest.candle_ts_utc);
+      const latest = clean[clean.length - 1];
       candleSeries.update({
-        time: latestTime,
-        open: Number(latest.open_price),
-        high: Number(latest.high_price),
-        low: Number(latest.low_price),
-        close: Number(latest.close_price),
+        time: latest.timeSec as unknown as Time,
+        open: latest.open,
+        high: latest.high,
+        low: latest.low,
+        close: latest.close,
       });
       volumeSeries.update({
-        time: latestTime,
+        time: latest.timeSec as unknown as Time,
         value: latest.volume,
-        color:
-          Number(latest.close_price) >= Number(latest.open_price)
-            ? "rgba(5, 150, 105, 0.22)"
-            : "rgba(225, 29, 72, 0.22)",
+        color: latest.close >= latest.open ? "rgba(5, 150, 105, 0.22)" : "rgba(225, 29, 72, 0.22)",
       });
-      lastCountRef.current = sorted.length;
+      lastCountRef.current = clean.length;
     } else {
       candleSeries.setData(
-        sorted.map((c) => ({
-          time: toUnix(c.candle_ts_utc),
-          open: Number(c.open_price),
-          high: Number(c.high_price),
-          low: Number(c.low_price),
-          close: Number(c.close_price),
+        clean.map((c) => ({
+          time: c.timeSec as unknown as Time,
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close,
         }))
       );
       volumeSeries.setData(
-        sorted.map((c) => ({
-          time: toUnix(c.candle_ts_utc),
+        clean.map((c) => ({
+          time: c.timeSec as unknown as Time,
           value: c.volume,
-          color:
-            Number(c.close_price) >= Number(c.open_price)
-              ? "rgba(5, 150, 105, 0.22)"
-              : "rgba(225, 29, 72, 0.22)",
+          color: c.close >= c.open ? "rgba(5, 150, 105, 0.22)" : "rgba(225, 29, 72, 0.22)",
         }))
       );
       baseKeyRef.current = nextBaseKey;
-      lastCountRef.current = sorted.length;
+      lastCountRef.current = clean.length;
       chart.timeScale().fitContent();
     }
-  }, [candles]);
+  }, [clean, chartEpoch]);
 
   useEffect(() => {
-    const overlayKey = `${ema9.length}:${ema9[ema9.length - 1]?.time ?? ""}:${ema9[ema9.length - 1]?.value ?? ""}|${ema20.length}:${vwap.length}`;
-    if (overlayKey === lastOverlayKeyRef.current) return;
-    lastOverlayKeyRef.current = overlayKey;
+    ema9SeriesRef.current?.setData(cleanEma9);
+    ema20SeriesRef.current?.setData(cleanEma20);
+    vwapSeriesRef.current?.setData(cleanVwap);
+  }, [cleanEma9, cleanEma20, cleanVwap, chartEpoch]);
 
-    ema9SeriesRef.current?.setData(ema9.map((p) => ({ time: toUnix(p.time), value: p.value })));
-    ema20SeriesRef.current?.setData(ema20.map((p) => ({ time: toUnix(p.time), value: p.value })));
-    vwapSeriesRef.current?.setData(vwap.map((p) => ({ time: toUnix(p.time), value: p.value })));
-  }, [ema9, ema20, vwap]);
-
+  // Price lines depend only on the priceLines prop (and chart recreation),
+  // never on candle ticks (L2).
   useEffect(() => {
     const series = candleSeriesRef.current;
     if (!series) return;
@@ -268,7 +318,7 @@ export function CandlestickChart({
       try {
         series.removePriceLine(existing);
       } catch {
-        // Ignore stale line refs if chart recreated
+        // Chart was recreated; stale refs are expected here.
       }
     }
     priceLineRefs.current = [];
@@ -284,14 +334,132 @@ export function CandlestickChart({
       });
       priceLineRefs.current.push(line);
     }
-  }, [priceLines, candles]);
+  }, [priceLines, chartEpoch]);
+
+  const last = clean[clean.length - 1];
+  const first = clean[0];
+  const periodHigh = clean.length > 0 ? Math.max(...clean.map((c) => c.high)) : null;
+  const periodLow = clean.length > 0 ? Math.min(...clean.map((c) => c.low)) : null;
+  const summary =
+    clean.length === 0
+      ? "Candlestick chart. No candle data loaded."
+      : `Candlestick chart with ${clean.length} candles from ${fmtIst(first.timeSec, true)} to ${fmtIst(last.timeSec, true)} IST. ` +
+        `Last close ${formatInr(last.close)} (${last.close >= last.open ? "up" : "down"} versus its open). ` +
+        `Period high ${formatInr(periodHigh)}, period low ${formatInr(periodLow)}. ` +
+        `Overlays: EMA 9, EMA 20, VWAP, volume.` +
+        (priceLines.length > 0
+          ? ` Price lines: ${priceLines.map((p) => `${p.title} at ${formatInr(p.price)}`).join(", ")}.`
+          : "");
+
+  const legend: Array<{ label: string; color: string; value: string | null }> = [
+    { label: "EMA 9", color: "#0284c7", value: cleanEma9.length ? formatInr(cleanEma9[cleanEma9.length - 1].value) : null },
+    { label: "EMA 20", color: "#d97706", value: cleanEma20.length ? formatInr(cleanEma20[cleanEma20.length - 1].value) : null },
+    { label: "VWAP", color: "#7c3aed", value: cleanVwap.length ? formatInr(cleanVwap[cleanVwap.length - 1].value) : null },
+    { label: "Volume", color: "#94a3b8", value: last ? formatNumber(last.volume, 0) : null },
+  ];
+
+  const tableRows = clean.slice(-30).reverse();
 
   return (
-    <div className="relative w-full rounded-lg border border-terminal-border bg-terminal-panel overflow-hidden">
-      <div ref={containerRef} className="w-full" style={{ minHeight: height }} />
-      {candles.length === 0 && (
-        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-terminal-panel/95 text-xs font-mono text-terminal-muted">
-          No candle data loaded for the selected symbol and timeframe.
+    <div className="w-full rounded-lg border border-terminal-border bg-terminal-panel overflow-hidden">
+      <div className="flex flex-wrap items-center gap-1.5 px-3 py-2 border-b border-terminal-border">
+        <span className="text-[11px] font-mono font-semibold text-terminal-muted mr-1">LEGEND</span>
+        {legend.map((item) => (
+          <span
+            key={item.label}
+            className="inline-flex items-center gap-1.5 rounded border border-terminal-border bg-terminal-bg px-2 py-0.5 text-[11px] font-mono text-terminal-secondary tabular-nums"
+          >
+            <span
+              aria-hidden="true"
+              className="inline-block w-2.5 h-2.5 rounded-sm"
+              style={{ backgroundColor: item.color }}
+            />
+            {item.label}
+            {item.value !== null && <span className="text-terminal-text font-semibold">{item.value}</span>}
+          </span>
+        ))}
+        {priceLines
+          .filter((p) => Number.isFinite(p.price) && p.price > 0)
+          .map((p) => (
+            <span
+              key={`${p.title}-${p.price}`}
+              className="inline-flex items-center gap-1.5 rounded border border-terminal-border bg-terminal-bg px-2 py-0.5 text-[11px] font-mono text-terminal-secondary tabular-nums"
+            >
+              <span
+                aria-hidden="true"
+                className="inline-block w-3 border-t-2 border-dashed"
+                style={{ borderColor: p.color }}
+              />
+              {p.title} {formatInr(p.price)}
+            </span>
+          ))}
+        <button
+          type="button"
+          aria-expanded={showTable}
+          aria-controls={tableId}
+          onClick={() => setShowTable((v) => !v)}
+          className="ml-auto inline-flex items-center min-h-[40px] px-3 rounded-md border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface text-xs font-semibold text-terminal-secondary"
+        >
+          {showTable ? "Hide data table" : "Show data table"}
+        </button>
+      </div>
+
+      <div className="relative w-full">
+        <div
+          ref={containerRef}
+          role="img"
+          aria-label={summary}
+          className="w-full"
+          style={{ minHeight: height }}
+        />
+        {clean.length === 0 && (
+          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-terminal-panel/95 text-xs font-mono text-terminal-muted px-4 text-center">
+            {candles.length === 0
+              ? "No candle data loaded for the selected symbol and timeframe."
+              : `Candle data unavailable — ${dropped} invalid row(s) were filtered out.`}
+          </div>
+        )}
+      </div>
+
+      {dropped > 0 && clean.length > 0 && (
+        <div className="px-3 py-1.5 text-[11px] font-mono text-warn bg-warn-bg border-t border-warn-border">
+          {dropped} invalid candle row(s) filtered (non-finite or duplicate timestamps).
+        </div>
+      )}
+
+      {showTable && (
+        <div id={tableId} className="border-t border-terminal-border overflow-x-auto max-h-72 overflow-y-auto">
+          <table className="w-full text-left text-xs font-mono tabular-nums">
+            <caption className="px-3 py-2 text-left text-[11px] text-terminal-muted">
+              Most recent {tableRows.length} candles (IST), newest first. Full series: {clean.length} candles.
+            </caption>
+            <thead className="terminal-table-head">
+              <tr>
+                <th scope="col" className="px-3 py-2">Time (IST)</th>
+                <th scope="col" className="px-3 py-2">Open</th>
+                <th scope="col" className="px-3 py-2">High</th>
+                <th scope="col" className="px-3 py-2">Low</th>
+                <th scope="col" className="px-3 py-2">Close</th>
+                <th scope="col" className="px-3 py-2">Volume</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-terminal-border">
+              {tableRows.map((c) => (
+                <tr key={c.timeSec}>
+                  <th scope="row" className="px-3 py-1.5 font-medium text-terminal-secondary">
+                    {fmtIst(c.timeSec, true)}
+                  </th>
+                  <td className="px-3 py-1.5">{formatInr(c.open)}</td>
+                  <td className="px-3 py-1.5">{formatInr(c.high)}</td>
+                  <td className="px-3 py-1.5">{formatInr(c.low)}</td>
+                  <td className={`px-3 py-1.5 font-semibold ${c.close >= c.open ? "text-profit" : "text-loss"}`}>
+                    {formatInr(c.close)} {c.close >= c.open ? "▲" : "▼"}
+                  </td>
+                  <td className="px-3 py-1.5">{formatNumber(c.volume, 0)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       )}
     </div>

@@ -20,6 +20,37 @@ const config: Config = {
           secondary: "rgb(var(--terminal-secondary) / <alpha-value>)",
           muted: "rgb(var(--terminal-muted) / <alpha-value>)",
         },
+        // Semantic tones (H29): text-profit, bg-loss-bg, border-warn-border, …
+        profit: {
+          DEFAULT: "rgb(var(--profit) / <alpha-value>)",
+          bg: "rgb(var(--profit-bg) / <alpha-value>)",
+          border: "rgb(var(--profit-border) / <alpha-value>)",
+        },
+        loss: {
+          DEFAULT: "rgb(var(--loss) / <alpha-value>)",
+          bg: "rgb(var(--loss-bg) / <alpha-value>)",
+          border: "rgb(var(--loss-border) / <alpha-value>)",
+        },
+        warn: {
+          DEFAULT: "rgb(var(--warn) / <alpha-value>)",
+          bg: "rgb(var(--warn-bg) / <alpha-value>)",
+          border: "rgb(var(--warn-border) / <alpha-value>)",
+        },
+        live: {
+          DEFAULT: "rgb(var(--live) / <alpha-value>)",
+          bg: "rgb(var(--live-bg) / <alpha-value>)",
+          border: "rgb(var(--live-border) / <alpha-value>)",
+        },
+        paper: {
+          DEFAULT: "rgb(var(--paper) / <alpha-value>)",
+          bg: "rgb(var(--paper-bg) / <alpha-value>)",
+          border: "rgb(var(--paper-border) / <alpha-value>)",
+        },
+        info: {
+          DEFAULT: "rgb(var(--info) / <alpha-value>)",
+          bg: "rgb(var(--info-bg) / <alpha-value>)",
+          border: "rgb(var(--info-border) / <alpha-value>)",
+        },
       },
       boxShadow: {
         panel: "0 1px 2px 0 rgb(15 23 42 / 0.04)",

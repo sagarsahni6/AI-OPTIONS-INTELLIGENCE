@@ -1,4 +1,5 @@
-import { Zap } from "lucide-react";
+import Link from "next/link";
+import { AlertTriangle, Zap } from "lucide-react";
 import type { GammaBlastSignal } from "@/types/v2";
 
 const ACCEL_LABELS: Record<string, string> = {
@@ -38,13 +39,14 @@ export function GammaBlastBadge({
   return (
     <span
       title={signal.trigger_reason}
-      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono font-semibold uppercase tracking-wide ${radarStyle(
+      aria-label={`Gamma Blast ${signal.status.toLowerCase()}: high-risk expiry strategy. ${signal.trigger_reason}`}
+      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] font-mono font-semibold uppercase tracking-wide ${radarStyle(
         signal.status,
       )}`}
     >
       <Zap className="w-3 h-3 shrink-0" aria-hidden="true" />
       <span>{label}</span>
-      {!compact && <span className="opacity-75">· {signal.score}/100</span>}
+      {!compact && <span>· {signal.score}/100</span>}
     </span>
   );
 }
@@ -62,10 +64,25 @@ export function GammaBlastRadarPanel({ signal }: { signal?: GammaBlastSignal | n
 
   return (
     <div
-      className={`terminal-card px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums ${
-        signal.status === "ACTIVE" ? "border-violet-300 bg-violet-50/40" : ""
+      className={`terminal-card px-3.5 py-2.5 space-y-2 text-xs tabular-nums ${
+        signal.status === "ACTIVE" ? "border-violet-300 bg-violet-50/40 dark:border-violet-700/70 dark:bg-violet-950/40" : ""
       }`}
     >
+      {/* Plain-English risk warning first — the Greek shorthand below is
+          supporting detail, not the decision surface (M25). */}
+      <div className="flex flex-wrap items-center gap-2 text-warn">
+        <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+        <span className="font-semibold">
+          High-risk expiry strategy — fast gamma moves near expiry can wipe the premium quickly.
+        </span>
+        <span className="text-terminal-secondary">
+          Defined-risk structure ({structLabel}); confirm max loss in the order ticket before staging.
+        </span>
+        <Link href="/risk" className="font-semibold text-sky-700 dark:text-sky-400 hover:underline">
+          View risk limits
+        </Link>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 font-mono">
       <div className="flex flex-wrap items-center gap-2.5">
         <GammaBlastBadge signal={signal} />
         <span className="text-terminal-secondary font-semibold">
@@ -102,6 +119,7 @@ export function GammaBlastRadarPanel({ signal }: { signal?: GammaBlastSignal | n
         )}
         <span>Peak Γ: {signal.peak_atm_gamma.toFixed(5)}</span>
         <span className="text-terminal-secondary font-medium">{structLabel}</span>
+      </div>
       </div>
     </div>
   );

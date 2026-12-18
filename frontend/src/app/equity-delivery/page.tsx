@@ -27,7 +27,19 @@ import {
 import { AppShell } from "@/components/common/AppShell";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { useTerminal } from "@/components/common/TerminalProvider";
-import { EmptyState, NoticeBanner, PageHeader, pnlTone } from "@/components/common/TerminalUI";
+import { ConfirmAction } from "@/components/common/ConfirmAction";
+import {
+  Button,
+  EmptyState,
+  NoticeBanner,
+  PageHeader,
+  PanelError,
+  SkeletonRows,
+  StaleChip,
+  StatusPill,
+  pnlTone,
+} from "@/components/common/TerminalUI";
+import { useKillSwitch } from "@/components/common/TerminalProvider";
 import { PriceLadderBar } from "@/components/equity-delivery/PriceLadderBar";
 import { SignalChartDrawer } from "@/components/equity-delivery/SignalChartDrawer";
 import type {
@@ -43,7 +55,7 @@ import type {
 } from "@/components/equity-delivery/types";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { isUserPositionsChannel, useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
-import { ApiError, apiRequest, getStoredAccessToken, subscribeAuthChanges } from "@/lib/api";
+import { ApiError, apiRequest, getStoredAccessToken, setStoredTokens, subscribeAuthChanges } from "@/lib/api";
 import { formatInr } from "@/lib/format";
 
 type VerdictFilter = "ALL" | "STRONG_BUY" | "ACCUMULATE" | "WATCH";
@@ -64,6 +76,14 @@ function formatSignalTimeIst(iso?: string | null): string | null {
   })} IST`;
 }
 
+const FACTOR_NAMES: Record<string, string> = {
+  T: "Technical",
+  "D%": "Delivery %",
+  S: "Sector regime",
+  F: "Fundamentals",
+  N: "News sentiment",
+};
+
 function FactorPill({ label, value }: { label: string; value: number }) {
   const tone =
     value >= 75
@@ -71,12 +91,36 @@ function FactorPill({ label, value }: { label: string; value: number }) {
       : value >= 55
         ? "bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30"
         : "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30";
+  const fullName = FACTOR_NAMES[label] ?? label;
   return (
-    <span className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-mono ${tone}`}>
-      <span>{label}</span>
+    <span
+      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-mono ${tone}`}
+      title={`${fullName}: ${Math.round(value)} / 100`}
+      aria-label={`${fullName} factor score ${Math.round(value)} out of 100`}
+    >
+      <span>{fullName}</span>
       <strong>{Math.round(value)}</strong>
     </span>
   );
+}
+
+function SignedPnl({ value }: { value: number }) {
+  const arrow = value > 0 ? "▲" : value < 0 ? "▼" : "●";
+  return (
+    <span className={`font-semibold tabular-nums ${pnlTone(value)}`}>
+      <span aria-hidden="true">{arrow} </span>
+      {formatInr(value, 2, { signed: true })}
+    </span>
+  );
+}
+
+interface CapExposure {
+  currentSectorPct: number;
+  projectedSectorPct: number;
+  capPct: number;
+  currentDeployedPct: number;
+  projectedDeployedPct: number;
+  deployedCapPct: number;
 }
 
 export default function EquityDeliveryPage() {
@@ -117,16 +161,38 @@ export default function EquityDeliveryPage() {
     target2?: number;
   } | null>(null);
 
-  const [qtyOverrides, setQtyOverrides] = useState<Record<string, number>>({});
-  const [sectorBypassSignalId, setSectorBypassSignalId] = useState<string | null>(null);
+  const [qtyText, setQtyText] = useState<Record<string, string>>({});
+  const [capOverride, setCapOverride] = useState<{ sig: DeliverySignal; exposure: CapExposure } | null>(null);
+  const [approveConfirm, setApproveConfirm] = useState<DeliverySignal | null>(null);
+  const [rejectConfirm, setRejectConfirm] = useState<DeliverySignal | null>(null);
+  const [exitConfirm, setExitConfirm] = useState<DeliveryPosition | null>(null);
+  const [tighterSlConfirm, setTighterSlConfirm] = useState<{ pos: DeliveryPosition; newSl: number } | null>(null);
+  const [riskConfirm, setRiskConfirm] = useState<{
+    pos: DeliveryPosition;
+    payload: { stop_loss: number; target_1: number; target_2: number };
+    oldRiskInr: number;
+    newRiskInr: number;
+  } | null>(null);
+  const [riskFormText, setRiskFormText] = useState<{ stop_loss: string; target_1: string; target_2: string }>({
+    stop_loss: "",
+    target_1: "",
+    target_2: "",
+  });
+  const [liveModeConfirm, setLiveModeConfirm] = useState(false);
+  const [liveTotp, setLiveTotp] = useState("");
+  const [liveMfaBusy, setLiveMfaBusy] = useState(false);
+  const [liveMfaError, setLiveMfaError] = useState<string | null>(null);
+  const [mfaExpiresAtMs, setMfaExpiresAtMs] = useState<number | null>(null);
+  const [mfaActive, setMfaActive] = useState(false);
+  const [settingsDraft, setSettingsDraft] = useState<{ capital: string; sectorPct: number; autoPilot: boolean } | null>(null);
+  const [autoPilotConfirm, setAutoPilotConfirm] = useState(false);
+  const [lastSyncedMs, setLastSyncedMs] = useState<number | null>(null);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [partialLoadWarning, setPartialLoadWarning] = useState<string | null>(null);
+  const killSwitch = useKillSwitch();
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
   const [editingRiskId, setEditingRiskId] = useState<string | null>(null);
-  const [riskForm, setRiskForm] = useState<{ stop_loss: number; target_1: number; target_2: number }>({
-    stop_loss: 0,
-    target_1: 0,
-    target_2: 0,
-  });
   const [recheckingId, setRecheckingId] = useState<string | null>(null);
   const [recheckResults, setRecheckResults] = useState<Record<string, HoldingRecheckResult>>({});
 
@@ -144,6 +210,21 @@ export default function EquityDeliveryPage() {
   useEffect(() => {
     scanningRef.current = scanning;
   }, [scanning]);
+
+  useEffect(() => {
+    if (mfaExpiresAtMs === null) {
+      setMfaActive(false);
+      return;
+    }
+    const remain = mfaExpiresAtMs - Date.now();
+    if (remain <= 0) {
+      setMfaActive(false);
+      return;
+    }
+    setMfaActive(true);
+    const t = window.setTimeout(() => setMfaActive(false), remain);
+    return () => window.clearTimeout(t);
+  }, [mfaExpiresAtMs]);
 
   const loadData = useCallback(
     async (showSpinner = true) => {
@@ -181,30 +262,53 @@ export default function EquityDeliveryPage() {
             }),
             apiRequest<{ agents: DeliveryAgentCard[] }>("/equity-delivery/agents", {
               signal: controller.signal,
-            }).catch(() => ({ agents: [] })),
+            }).then(
+              (v) => ({ ok: true as const, v }),
+              () => ({ ok: false as const, v: { agents: [] as DeliveryAgentCard[] } })
+            ),
             apiRequest<DeliverySettings>("/equity-delivery/settings", {
               signal: controller.signal,
-            }).catch(() => null),
+            }).then(
+              (v) => ({ ok: true as const, v }),
+              () => ({ ok: false as const, v: null })
+            ),
             apiRequest<DeliveryAnalytics>("/equity-delivery/analytics", {
               signal: controller.signal,
-            }).catch(() => null),
+            }).then(
+              (v) => ({ ok: true as const, v }),
+              () => ({ ok: false as const, v: null })
+            ),
           ]);
           if (controller.signal.aborted) return;
           const loadedSignals = sigRes.signals || [];
           setSignals(loadedSignals);
           setPositions(posRes.positions || []);
           setSectors(secRes.sectors || []);
-          setDeliveryAgents(agRes.agents || []);
-          if (setRes) {
-            setSettings(setRes);
-            setCapitalInr(setRes.capital_inr);
+          setDeliveryAgents(agRes.v.agents || []);
+          if (setRes.ok && setRes.v) {
+            setSettings(setRes.v);
+            setCapitalInr(setRes.v.capital_inr);
+            setSettingsLoaded(true);
+          } else {
+            setSettingsLoaded(false);
           }
-          if (anRes) {
-            setAnalytics(anRes);
+          if (anRes.ok && anRes.v) {
+            setAnalytics(anRes.v);
           }
-          if (loadedSignals[0]?.data_provenance) {
-            setActiveProvenance(loadedSignals[0].data_provenance);
+          const partialFailures = [
+            !agRes.ok ? "agent committee" : null,
+            !setRes.ok ? "delivery settings" : null,
+            !anRes.ok ? "analytics" : null,
+          ].filter(Boolean);
+          if (partialFailures.length > 0) {
+            setPartialLoadWarning(
+              `Some panels failed to load (${partialFailures.join(", ")}). Signals and holdings below are current; settings Save stays disabled until settings load.`
+            );
+          } else {
+            setPartialLoadWarning(null);
           }
+          // Page provenance is derived from the whole loaded set below —
+          // never from the first signal alone (C14).
         } else {
           const [sigRes, posRes, anRes] = await Promise.all([
             apiRequest<{ signals: DeliverySignal[] }>(`/equity-delivery/signals?${qs.toString()}`, {
@@ -215,16 +319,20 @@ export default function EquityDeliveryPage() {
             }),
             apiRequest<DeliveryAnalytics>("/equity-delivery/analytics", {
               signal: controller.signal,
-            }).catch(() => null),
+            }).then(
+              (v) => ({ ok: true as const, v }),
+              () => ({ ok: false as const, v: null })
+            ),
           ]);
           if (controller.signal.aborted) return;
           const loadedSignals = sigRes.signals || [];
           setSignals(loadedSignals);
           setPositions(posRes.positions || []);
-          if (anRes) {
-            setAnalytics(anRes);
+          if (anRes.ok && anRes.v) {
+            setAnalytics(anRes.v);
           }
         }
+        setLastSyncedMs(Date.now());
         setLastSyncedIst(
           new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false })
         );
@@ -242,7 +350,7 @@ export default function EquityDeliveryPage() {
         if (showSpinner && !controller.signal.aborted) setLoading(false);
       }
     },
-    [horizon, sectorFilter, statusFilter, setActiveProvenance]
+    [horizon, sectorFilter, statusFilter]
   );
 
   const posChannel = useUserPositionsChannel();
@@ -362,12 +470,18 @@ export default function EquityDeliveryPage() {
         setSuggestions(res.instruments || []);
       } catch {
         setSuggestions([]);
+        setNotice({
+          message: "Symbol suggestions unavailable — type the full symbol and press Ask 7 Agents.",
+          tone: "warning",
+        });
       }
     }, 200);
     return () => window.clearTimeout(timer);
   }, [analyzeSymbol]);
 
   const handleSaveSettings = async (patch: Partial<DeliverySettings>) => {
+    const prevSettings = settings;
+    const prevCapital = capitalInr;
     const next: DeliverySettings = { ...settings, ...patch };
     setSettings(next);
     setCapitalInr(next.capital_inr);
@@ -383,8 +497,12 @@ export default function EquityDeliveryPage() {
         tone: "success",
       });
     } catch (err) {
+      // Revert the optimistic update: displayed settings must match the server.
+      setSettings(prevSettings);
+      setCapitalInr(prevCapital);
+      setSettingsDraft(null);
       setNotice({
-        message: err instanceof ApiError ? err.message : "Failed to save delivery settings",
+        message: `${err instanceof ApiError ? err.message : "Failed to save delivery settings"} — settings unchanged.`,
         tone: "error",
       });
     } finally {
@@ -480,34 +598,68 @@ export default function EquityDeliveryPage() {
     }
   };
 
+  const parseQty = useCallback(
+    (sig: DeliverySignal): { qty: number | null; error: string | null } => {
+      const raw = qtyText[sig.id];
+      if (raw === undefined) return { qty: sig.suggested_qty, error: null };
+      if (raw.trim() === "") return { qty: null, error: "Quantity is required." };
+      const n = Number(raw);
+      if (!Number.isFinite(n) || !Number.isInteger(n)) return { qty: null, error: "Quantity must be a whole number." };
+      if (n < 1) return { qty: null, error: "Quantity must be at least 1." };
+      const perShareRisk = Math.max(0, sig.entry_price - sig.stop_loss);
+      const riskInr = perShareRisk * n;
+      const budget = sig.max_risk_amount;
+      if (perShareRisk > 0 && budget > 0 && riskInr > budget + perShareRisk) {
+        const maxQty = Math.max(1, Math.floor(budget / perShareRisk));
+        return {
+          qty: null,
+          error: `Qty breaches the per-trade risk budget ${formatInr(budget, 0)} for this signal — max ${maxQty} shares at this stop-loss.`,
+        };
+      }
+      return { qty: n, error: null };
+    },
+    [qtyText]
+  );
+
   const handleApprove = async (sig: DeliverySignal, bypassSectorCap = false) => {
+    const { qty, error: qtyError } = parseQty(sig);
+    if (qty === null) {
+      setNotice({ message: qtyError ?? "Invalid quantity.", tone: "error" });
+      return;
+    }
     setBusyId(sig.id);
     setNotice(null);
     try {
-      const override = qtyOverrides[sig.id];
       const res = await apiRequest<{ status: string; position: DeliveryPosition }>(
         `/equity-delivery/signals/${sig.id}/approve`,
         {
           method: "POST",
           body: JSON.stringify({
             mode,
-            qty_override: override && override >= 1 ? override : null,
+            qty_override: qty !== sig.suggested_qty ? qty : null,
             bypass_sector_cap: bypassSectorCap,
           }),
         }
       );
-      setSectorBypassSignalId(null);
+      setApproveConfirm(null);
+      setCapOverride(null);
       setNotice({
-        message: `${res.position.mode} CNC BUY placed for ${res.position.qty} ${res.position.trading_symbol} @ ${formatInr(res.position.avg_price)}`,
+        message: `${res.position.mode} CNC BUY placed for ${res.position.qty} ${res.position.trading_symbol} @ ${formatInr(res.position.avg_price)}${res.position.mode === "LIVE" ? " — real-money delivery order." : " — simulated paper order."}`,
         tone: "success",
       });
       await loadData();
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : "Failed to approve CNC order";
-      if (msg.toLowerCase().includes("sector cap exceeded")) {
-        setSectorBypassSignalId(sig.id);
+      const lower = msg.toLowerCase();
+      if (lower.includes("sector cap exceeded") || lower.includes("deployment cap exceeded")) {
+        // Explicit override dialog with computed exposure — never a silent
+        // relabelled second click on the same button (C6).
+        setApproveConfirm(null);
+        setCapOverride({ sig, exposure: computeCapExposure(sig, qty, sig.live_ltp ?? sig.entry_price) });
+        setNotice({ message: `Order NOT placed: ${msg}`, tone: "error" });
+      } else {
+        setNotice({ message: `Order NOT placed: ${msg}`, tone: "error" });
       }
-      setNotice({ message: msg, tone: "error" });
     } finally {
       setBusyId(null);
     }
@@ -517,6 +669,8 @@ export default function EquityDeliveryPage() {
     setBusyId(signalId);
     try {
       await apiRequest(`/equity-delivery/signals/${signalId}/reject`, { method: "POST" });
+      setRejectConfirm(null);
+      setNotice({ message: "Signal rejected. No order was placed.", tone: "success" });
       await loadData();
     } catch (err) {
       setNotice({
@@ -550,15 +704,23 @@ export default function EquityDeliveryPage() {
     }
   };
 
-  const handleExit = async (positionId: string) => {
-    setBusyId(positionId);
+  const handleExit = async (pos: DeliveryPosition) => {
+    if (busyId) return;
+    setBusyId(pos.id);
     try {
-      await apiRequest(`/equity-delivery/positions/${positionId}/exit`, { method: "POST" });
-      setNotice({ message: "Equity Delivery position exited.", tone: "info" });
+      await apiRequest(`/equity-delivery/positions/${pos.id}/exit`, { method: "POST" });
+      setExitConfirm(null);
+      setNotice({
+        message:
+          pos.mode === "LIVE"
+            ? `LIVE CNC exit submitted for ${pos.qty} ${pos.symbol}. Verify the sell fill with your broker.`
+            : `Paper position exited for ${pos.symbol}. No real order was placed.`,
+        tone: "success",
+      });
       await loadData();
     } catch (err) {
       setNotice({
-        message: err instanceof ApiError ? err.message : "Failed to exit position",
+        message: `Exit NOT submitted for ${pos.symbol}: ${err instanceof ApiError ? err.message : "Failed to exit position"} The position may still be open.`,
         tone: "error",
       });
     } finally {
@@ -566,30 +728,67 @@ export default function EquityDeliveryPage() {
     }
   };
 
-  const handleSaveRisk = async (pos: DeliveryPosition, customSl?: number) => {
+  const validateRiskForm = (pos: DeliveryPosition): { payload: { stop_loss: number; target_1: number; target_2: number } | null; errors: string[]; warnings: string[] } => {
+    const errors: string[] = [];
+    const warnings: string[] = [];
+    const sl = Number(riskFormText.stop_loss);
+    const t1 = Number(riskFormText.target_1);
+    const t2 = Number(riskFormText.target_2);
+    if (riskFormText.stop_loss.trim() === "" || !Number.isFinite(sl) || sl <= 0) errors.push("Stop-loss must be a number greater than ₹0.");
+    if (riskFormText.target_1.trim() === "" || !Number.isFinite(t1) || t1 <= 0) errors.push("Target 1 must be a number greater than ₹0.");
+    if (riskFormText.target_2.trim() === "" || !Number.isFinite(t2) || t2 <= 0) errors.push("Target 2 must be a number greater than ₹0.");
+    if (errors.length > 0) return { payload: null, errors, warnings };
+    if (!(sl < t1 && t1 < t2)) errors.push(`Levels must be ordered SL < T1 < T2 (entered SL ${formatInr(sl)}, T1 ${formatInr(t1)}, T2 ${formatInr(t2)}).`);
+    if (sl >= pos.current_price) errors.push(`Stop-loss ${formatInr(sl)} is at/above LTP ${formatInr(pos.current_price)} — saving it would exit the position immediately.`);
+    if (t1 <= pos.current_price) warnings.push(`Target 1 ${formatInr(t1)} is at/below LTP ${formatInr(pos.current_price)} — it would trigger immediately.`);
+    if (t2 <= pos.current_price) warnings.push(`Target 2 ${formatInr(t2)} is at/below LTP ${formatInr(pos.current_price)} — it would trigger immediately.`);
+    if (sl > pos.avg_price) warnings.push(`Stop-loss ${formatInr(sl)} is above your average price ${formatInr(pos.avg_price)} — this locks in profit if hit.`);
+    const distPct = ((pos.current_price - sl) / pos.current_price) * 100;
+    if (distPct < 1) warnings.push(`Stop-loss is only ${distPct.toFixed(2)}% below LTP — normal noise may trigger it.`);
+    return { payload: errors.length === 0 ? { stop_loss: sl, target_1: t1, target_2: t2 } : null, errors, warnings };
+  };
+
+  const saveRiskPayload = async (pos: DeliveryPosition, payload: { stop_loss: number; target_1: number; target_2: number }) => {
+    if (busyId) return;
     setBusyId(pos.id);
-    const payload = customSl
-      ? { stop_loss: customSl, target_1: pos.target_1, target_2: pos.target_2 }
-      : riskForm;
     try {
       await apiRequest(`/equity-delivery/positions/${pos.id}/risk`, {
         method: "PATCH",
         body: JSON.stringify(payload),
       });
       setEditingRiskId(null);
+      setRiskConfirm(null);
+      setTighterSlConfirm(null);
       setNotice({
-        message: `Updated ${pos.symbol} risk levels: SL ₹${payload.stop_loss.toFixed(2)} • T1 ₹${payload.target_1.toFixed(2)} • T2 ₹${payload.target_2.toFixed(2)}.`,
+        message: `Updated ${pos.symbol} risk levels: SL ${formatInr(payload.stop_loss)} • T1 ${formatInr(payload.target_1)} • T2 ${formatInr(payload.target_2)}.`,
         tone: "success",
       });
       await loadData(false);
     } catch (err) {
       setNotice({
-        message: err instanceof ApiError ? err.message : "Failed to update SL/Targets",
+        message: err instanceof ApiError ? err.message : "Failed to update SL/Targets — levels unchanged",
         tone: "error",
       });
     } finally {
       setBusyId(null);
     }
+  };
+
+  const handleSaveRisk = async (pos: DeliveryPosition) => {
+    const { payload, errors } = validateRiskForm(pos);
+    if (!payload) {
+      setNotice({ message: `Risk levels NOT saved: ${errors[0] ?? "Invalid levels."}`, tone: "error" });
+      return;
+    }
+    const oldRiskInr = Math.max(0, pos.avg_price - pos.trailing_sl) * pos.qty;
+    const newRiskInr = Math.max(0, pos.avg_price - payload.stop_loss) * pos.qty;
+    const adverse = payload.stop_loss < pos.trailing_sl;
+    if (adverse) {
+      // Widening the stop increases max loss — confirm with the ₹ delta (H14).
+      setRiskConfirm({ pos, payload, oldRiskInr, newRiskInr });
+      return;
+    }
+    await saveRiskPayload(pos, payload);
   };
 
   const handleRecheckHolding = async (pos: DeliveryPosition) => {
@@ -609,6 +808,119 @@ export default function EquityDeliveryPage() {
       setRecheckingId(null);
     }
   };
+
+  const provenanceLabel = useMemo(() => {
+    const uniq = Array.from(new Set(signals.map((x) => x.data_provenance).filter(Boolean)));
+    if (uniq.length === 0) return null;
+    if (uniq.length === 1) return uniq[0];
+    return "MIXED";
+  }, [signals]);
+
+  useEffect(() => {
+    if (provenanceLabel && provenanceLabel !== "MIXED") {
+      setActiveProvenance(provenanceLabel);
+    }
+  }, [provenanceLabel, setActiveProvenance]);
+
+  // Settings draft mirrors saved settings until the user edits (explicit Save, L4).
+  useEffect(() => {
+    setSettingsDraft((prev) => {
+      const next = {
+        capital: String(settings.capital_inr),
+        sectorPct: settings.max_sector_pct,
+        autoPilot: settings.auto_trade_paper,
+      };
+      if (
+        prev &&
+        (prev.capital !== String(settings.capital_inr) ||
+          prev.sectorPct !== settings.max_sector_pct ||
+          prev.autoPilot !== settings.auto_trade_paper)
+      ) {
+        // Keep the user's in-progress draft; only initialise when absent.
+        return prev;
+      }
+      return next;
+    });
+  }, [settings]);
+
+  const settingsDirty = settingsDraft
+    ? settingsDraft.capital !== String(settings.capital_inr) ||
+      settingsDraft.sectorPct !== settings.max_sector_pct ||
+      settingsDraft.autoPilot !== settings.auto_trade_paper
+    : false;
+  const capitalDraftNum = settingsDraft ? Number(settingsDraft.capital) : NaN;
+  const capitalDraftError =
+    settingsDraft && settingsDraft.capital.trim() !== "" && (!Number.isFinite(capitalDraftNum) || capitalDraftNum < 10000)
+      ? "Capital must be at least ₹10,000."
+      : settingsDraft && settingsDraft.capital.trim() === ""
+        ? "Capital is required."
+        : null;
+
+  async function saveSettingsDraft() {
+    if (!settingsDraft || capitalDraftError || savingSettings) return;
+    await handleSaveSettings({
+      capital_inr: Math.round(capitalDraftNum),
+      max_sector_pct: settingsDraft.sectorPct,
+      auto_trade_paper: settingsDraft.autoPilot,
+    });
+    setSettingsDraft(null);
+  }
+
+  function computeCapExposure(sig: DeliverySignal, qty: number, price: number): CapExposure {
+    const cap = Math.max(10000, capitalInr);
+    const open = positions.filter((x) => x.status === "OPEN");
+    const sectorTotal = open
+      .filter((x) => x.sector.trim().toLowerCase() === sig.sector.trim().toLowerCase())
+      .reduce((acc, x) => acc + x.avg_price * Math.max(x.qty, x.initial_qty), 0);
+    const deployedTotal = open.reduce((acc, x) => acc + x.avg_price * Math.max(x.qty, x.initial_qty), 0);
+    const proposed = qty * price;
+    return {
+      currentSectorPct: Math.round((sectorTotal / cap) * 1000) / 10,
+      projectedSectorPct: Math.round(((sectorTotal + proposed) / cap) * 1000) / 10,
+      capPct: settings.max_sector_pct,
+      currentDeployedPct: Math.round((deployedTotal / cap) * 1000) / 10,
+      projectedDeployedPct: Math.round(((deployedTotal + proposed) / cap) * 1000) / 10,
+      deployedCapPct: settings.max_deployed_pct,
+    };
+  }
+
+  async function confirmLiveMode() {
+    if (liveMfaBusy) return;
+    if (!mfaActive && !/^\d{6}$/.test(liveTotp.trim())) {
+      setLiveMfaError("Enter the 6-digit TOTP to step up MFA before enabling LIVE CNC mode.");
+      return;
+    }
+    setLiveMfaBusy(true);
+    setLiveMfaError(null);
+    try {
+      if (!mfaActive) {
+        const res = await apiRequest<{ access_token?: string; mfa_verified_at?: string; expires_in_seconds?: number }>(
+          "/auth/mfa/step-up",
+          { method: "POST", body: JSON.stringify({ code: liveTotp.trim() }) }
+        );
+        if (res.access_token && typeof window !== "undefined") {
+          const refTok = window.localStorage.getItem("aioi_refresh_token") || "";
+          setStoredTokens(res.access_token, refTok, false);
+        }
+        const ttlSec = res.expires_in_seconds && res.expires_in_seconds > 0 ? res.expires_in_seconds : 300;
+        const verifiedMs = res.mfa_verified_at ? new Date(res.mfa_verified_at).getTime() : NaN;
+        setMfaExpiresAtMs((Number.isFinite(verifiedMs) ? verifiedMs : Date.now()) + ttlSec * 1000);
+        setLiveTotp("");
+      }
+      setMode("LIVE");
+      setLiveModeConfirm(false);
+      setNotice({
+        message: "LIVE CNC mode enabled with fresh MFA. Approvals now place real-money delivery orders.",
+        tone: "warning",
+      });
+    } catch (err) {
+      setLiveMfaError(
+        `${err instanceof Error ? err.message : "MFA step-up failed"} LIVE mode was NOT enabled.`
+      );
+    } finally {
+      setLiveMfaBusy(false);
+    }
+  }
 
   const metrics = useMemo(() => {
     const openPos = positions.filter((p) => p.status === "OPEN");
@@ -671,8 +983,15 @@ export default function EquityDeliveryPage() {
           title="AI Equity Delivery (CNC) Pro"
           subtitle="MTF (1W+1D) • NSE Bhavcopy Delivery% • Live Fundamentals & News/Social • 7-Agent Committee • ATR Trailing SL"
           badge={
-            <div className="flex items-center gap-2">
-              <ProvenanceBadge label={signals[0]?.data_provenance || "PAPER"} />
+            <div className="flex flex-wrap items-center gap-2">
+              {provenanceLabel === "MIXED" ? (
+                <StatusPill tone="warn">PROVENANCE MIXED</StatusPill>
+              ) : provenanceLabel ? (
+                <ProvenanceBadge label={provenanceLabel} />
+              ) : (
+                <StatusPill tone="warn">PROVENANCE UNKNOWN</StatusPill>
+              )}
+              <StaleChip updatedAt={lastSyncedMs} staleAfterMs={30000} warnAfterMs={15000} />
               <span className="inline-flex items-center gap-1.5 text-[11px] font-mono text-terminal-muted">
                 <span
                   className={`w-1.5 h-1.5 rounded-full ${wsConnected ? "bg-emerald-500 animate-pulse" : "bg-amber-500"}`}
@@ -698,7 +1017,7 @@ export default function EquityDeliveryPage() {
                       setHorizon(h.id);
                       setSectorFilter("");
                     }}
-                    className={`px-3 py-1 text-xs font-semibold rounded-md transition ${
+                    className={`min-h-[40px] px-3 py-1 text-xs font-semibold rounded-md transition ${
                       horizon === h.id ? h.activeCls : "text-terminal-muted hover:text-terminal-text"
                     }`}
                   >
@@ -711,7 +1030,17 @@ export default function EquityDeliveryPage() {
                 {(["PAPER", "LIVE"] as ExecutionMode[]).map((m) => (
                   <button
                     key={m}
-                    onClick={() => setMode(m)}
+                    type="button"
+                    aria-pressed={mode === m}
+                    onClick={() => {
+                      if (m === "LIVE" && mode !== "LIVE") {
+                        setLiveMfaError(null);
+                        setLiveModeConfirm(true);
+                      } else if (m === "PAPER" && mode !== "PAPER") {
+                        setMode("PAPER");
+                        setNotice({ message: "Paper mode restored. Approvals are simulated again.", tone: "success" });
+                      }
+                    }}
                     className={`px-3 py-1 text-xs font-semibold rounded-md transition ${
                       mode === m
                         ? m === "LIVE"
@@ -738,6 +1067,26 @@ export default function EquityDeliveryPage() {
         />
 
         {notice && <NoticeBanner message={notice.message} tone={notice.tone} />}
+        {partialLoadWarning && (
+          <NoticeBanner tone="warning" message={partialLoadWarning} action={{ label: "Retry load", onClick: () => void loadData(true) }} />
+        )}
+
+        {mode === "LIVE" && (
+          <div
+            role="alert"
+            className="rounded-lg border border-live-border bg-live-bg px-4 py-3 text-sm font-bold text-live"
+          >
+            LIVE CNC MODE — approvals place real-money delivery orders with your broker.
+            {mfaActive ? " MFA step-up is active." : " MFA step-up has expired — live approvals will be rejected until you re-verify."}
+          </div>
+        )}
+        {killSwitch.active && (
+          <NoticeBanner
+            tone="error"
+            message="Kill switch is ACTIVE — live CNC approvals are blocked by the risk engine. Paper approvals remain available."
+            action={{ label: "Open Risk Center", href: "/risk" }}
+          />
+        )}
 
         {horizon === "BREAKOUT_RADAR" && (
           <NoticeBanner
@@ -781,10 +1130,13 @@ export default function EquityDeliveryPage() {
             <div className="flex items-center gap-1.5 text-[11px]">
               <span className="text-terminal-muted">Max Sector %:</span>
               <select
-                value={settings.max_sector_pct}
-                disabled={savingSettings}
-                onChange={(e) => void handleSaveSettings({ max_sector_pct: Number(e.target.value) })}
-                className="rounded border border-terminal-border bg-terminal-bg px-1.5 py-0.5 text-[11px] font-mono text-terminal-text"
+                aria-label="Max sector percent"
+                value={settingsDraft?.sectorPct ?? settings.max_sector_pct}
+                disabled={savingSettings || !settingsDraft}
+                onChange={(e) =>
+                  setSettingsDraft((d) => (d ? { ...d, sectorPct: Number(e.target.value) } : d))
+                }
+                className="rounded border border-terminal-border bg-terminal-bg px-1.5 py-0.5 text-[11px] font-mono text-terminal-text min-h-[40px]"
               >
                 {[25, 35, 50, 75, 100].map((v) => (
                   <option key={v} value={v}>
@@ -792,25 +1144,47 @@ export default function EquityDeliveryPage() {
                   </option>
                 ))}
               </select>
+              <span className="text-terminal-muted">saved: {settings.max_sector_pct}%</span>
             </div>
 
-            <label
-              className="inline-flex items-center gap-1.5 rounded border border-terminal-border bg-terminal-surface px-2 py-1 text-[11px] cursor-pointer"
-              title="Paper Mode ONLY: automatically executes up to 2 STRONG_BUY setups (>=80% agreement, zero vetoes) per scan."
-            >
+            <label className="inline-flex min-h-[40px] items-center gap-1.5 rounded border border-terminal-border bg-terminal-surface px-2 py-1 text-[11px] cursor-pointer">
               <input
                 type="checkbox"
-                checked={settings.auto_trade_paper}
-                disabled={savingSettings}
-                onChange={(e) => void handleSaveSettings({ auto_trade_paper: e.target.checked })}
+                checked={settingsDraft?.autoPilot ?? settings.auto_trade_paper}
+                disabled={savingSettings || !settingsDraft}
+                onChange={(e) => {
+                  if (e.target.checked && !settings.auto_trade_paper) {
+                    // Enabling Auto-Pilot needs an explicit rules confirmation (L4).
+                    setAutoPilotConfirm(true);
+                  } else {
+                    setSettingsDraft((d) => (d ? { ...d, autoPilot: e.target.checked } : d));
+                  }
+                }}
                 className="accent-sky-600"
               />
-              <Zap className={`w-3 h-3 ${settings.auto_trade_paper ? "text-amber-500" : "text-terminal-muted"}`} />
+              <Zap className={`w-3 h-3 ${(settingsDraft?.autoPilot ?? settings.auto_trade_paper) ? "text-amber-500" : "text-terminal-muted"}`} />
               <span className="font-semibold text-terminal-text">Paper Auto-Pilot</span>
+              <span className="text-terminal-muted">
+                (paper only: auto-buys up to 2 STRONG_BUY setups with ≥80% committee agreement and zero vetoes per scan)
+              </span>
               {mode === "LIVE" && (
-                <span className="text-[9px] font-mono text-rose-500">(Live stays manual)</span>
+                <span className="text-[10px] font-mono text-live font-semibold">(Live stays manual)</span>
               )}
             </label>
+            <Button
+              variant="primary"
+              busy={savingSettings}
+              busyLabel="Saving…"
+              disabled={!settingsDirty || Boolean(capitalDraftError) || !settingsLoaded}
+              onClick={() => void saveSettingsDraft()}
+            >
+              Save settings
+            </Button>
+            {settingsDirty && (
+              <span className="text-[11px] font-semibold text-warn" role="status">
+                Unsaved changes — nothing is applied until you save.
+              </span>
+            )}
           </div>
         </section>
 
@@ -873,20 +1247,26 @@ export default function EquityDeliveryPage() {
             />
 
             <div className="flex items-center gap-1.5 text-xs">
-              <span className="text-terminal-muted">Capital ₹:</span>
+              <label htmlFor="delivery-capital" className="text-terminal-muted">Capital ₹:</label>
               <input
+                id="delivery-capital"
                 type="number"
                 min={10000}
                 step={50000}
-                value={capitalInr}
-                onChange={(e) => setCapitalInr(Number(e.target.value) || 500000)}
-                onBlur={() => {
-                  if (capitalInr !== settings.capital_inr) {
-                    void handleSaveSettings({ capital_inr: capitalInr });
-                  }
-                }}
-                className="w-28 rounded-md border border-terminal-border bg-terminal-bg px-2 py-1.5 text-xs font-mono text-terminal-text"
+                aria-invalid={capitalDraftError ? true : undefined}
+                aria-describedby={capitalDraftError ? "delivery-capital-error" : undefined}
+                value={settingsDraft?.capital ?? String(capitalInr)}
+                onChange={(e) =>
+                  setSettingsDraft((d) => (d ? { ...d, capital: e.target.value } : d))
+                }
+                className="w-28 rounded-md border border-terminal-border bg-terminal-bg px-2 py-1.5 text-xs font-mono text-terminal-text min-h-[40px]"
               />
+              <span className="text-terminal-muted">saved: {formatInr(settings.capital_inr, 0)}</span>
+              {capitalDraftError && (
+                <span id="delivery-capital-error" role="alert" className="font-semibold text-loss">
+                  {capitalDraftError}
+                </span>
+              )}
             </div>
 
             <form onSubmit={handleAnalyzeSymbol} className="relative flex items-center gap-1.5">
@@ -1120,7 +1500,15 @@ export default function EquityDeliveryPage() {
             </div>
           </div>
 
-          {filteredSignals.length === 0 ? (
+          {loading && signals.length === 0 ? (
+            <div className="p-4">
+              <SkeletonRows rows={4} />
+            </div>
+          ) : filteredSignals.length === 0 && notice?.tone === "error" ? (
+            <div className="p-4">
+              <PanelError message={notice.message} onRetry={() => void loadData(true)} />
+            </div>
+          ) : filteredSignals.length === 0 ? (
             <div className="p-4">
               <EmptyState
                 icon={TrendingUp}
@@ -1130,26 +1518,40 @@ export default function EquityDeliveryPage() {
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
+              <p className="px-4 pt-2 text-[11px] text-terminal-muted">
+                Factor scores (0–100): Technical · Delivery % · Sector regime · Fundamentals · News sentiment.
+                Risk line under Qty shows max loss at the stop-loss and reward:risk to T1/T2 at the entered quantity.
+              </p>
+              <table className="w-full min-w-[980px] text-left text-xs">
+                <caption className="sr-only">
+                  AI equity delivery signals with factor scores, live price, stop-loss ladder, quantity risk and approval actions
+                </caption>
                 <thead className="bg-terminal-surface/60 text-[11px] uppercase text-terminal-muted border-b border-terminal-border">
                   <tr>
-                    <th className="py-2.5 px-4">Stock / Sector</th>
-                    <th className="py-2.5 px-3">AI Score</th>
-                    <th className="py-2.5 px-3">5-Factor &amp; MTF</th>
-                    <th className="py-2.5 px-3">Live / Entry</th>
-                    <th className="py-2.5 px-3">SL – T1 – T2 Ladder</th>
-                    <th className="py-2.5 px-3">Qty &amp; Est. Fees</th>
-                    <th className="py-2.5 px-4 text-right">Action</th>
+                    <th scope="col" className="sticky left-0 z-10 bg-terminal-surface py-2.5 px-4">Stock / Sector</th>
+                    <th scope="col" className="py-2.5 px-3">AI Score</th>
+                    <th scope="col" className="py-2.5 px-3">5-Factor &amp; MTF</th>
+                    <th scope="col" className="py-2.5 px-3">Live / Entry</th>
+                    <th scope="col" className="py-2.5 px-3">SL – T1 – T2 Ladder</th>
+                    <th scope="col" className="py-2.5 px-3">Qty, Risk &amp; Est. Fees</th>
+                    <th scope="col" className="py-2.5 px-4 text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-terminal-border">
                   {filteredSignals.map((sig) => {
                     const isExpanded = expandedId === sig.id;
-                    const qtyVal = qtyOverrides[sig.id] ?? sig.suggested_qty;
+                    const qtyParsed = parseQty(sig);
+                    const qtyVal = qtyParsed.qty ?? sig.suggested_qty;
                     const ltpNow = sig.live_ltp ?? sig.entry_price;
                     const estCharges = sig.est_charges_buy?.total_charges ?? 0;
                     const scaledCharges =
                       sig.suggested_qty > 0 ? (estCharges * qtyVal) / sig.suggested_qty : estCharges;
+                    const perShareRisk = Math.max(0, sig.entry_price - sig.stop_loss);
+                    const riskInr = perShareRisk * qtyVal;
+                    const riskPctCapital = capitalInr > 0 ? (riskInr / capitalInr) * 100 : 0;
+                    const rrT1 = perShareRisk > 0 ? (sig.target_1 - sig.entry_price) / perShareRisk : null;
+                    const rrT2 = perShareRisk > 0 ? (sig.target_2 - sig.entry_price) / perShareRisk : null;
+                    const liveBlocked = mode === "LIVE" && (killSwitch.active || !mfaActive);
                     const socialPosts = sig.ai_thesis?.social_metrics?.social_posts || [];
                     return (
                       <React.Fragment key={sig.id}>
@@ -1157,8 +1559,10 @@ export default function EquityDeliveryPage() {
                           <td className="py-3 px-4">
                             <button
                               type="button"
+                              aria-expanded={isExpanded}
+                              aria-label={`${isExpanded ? "Collapse" : "Expand"} AI rationale for ${sig.symbol}`}
                               onClick={() => setExpandedId(isExpanded ? null : sig.id)}
-                              className="text-left group"
+                              className="text-left group min-h-[40px]"
                             >
                               <div className="font-semibold text-terminal-text group-hover:text-indigo-500 flex items-center gap-1.5">
                                 <span>{sig.symbol}</span>
@@ -1291,32 +1695,50 @@ export default function EquityDeliveryPage() {
                           </td>
                           <td className="py-3 px-3">
                             {sig.status === "PENDING" ? (
-                              <div className="space-y-0.5">
+                              <div className="space-y-1">
+                                <label className="sr-only" htmlFor={`qty-${sig.id}`}>
+                                  Quantity for {sig.symbol}
+                                </label>
                                 <input
+                                  id={`qty-${sig.id}`}
                                   type="number"
                                   min={1}
-                                  value={qtyVal}
+                                  step={1}
+                                  value={qtyText[sig.id] ?? String(sig.suggested_qty)}
+                                  aria-invalid={qtyParsed.error ? true : undefined}
+                                  aria-describedby={qtyParsed.error ? `qty-${sig.id}-error` : undefined}
                                   onChange={(e) =>
-                                    setQtyOverrides((prev) => ({
-                                      ...prev,
-                                      [sig.id]: Math.max(1, Number(e.target.value) || 1),
-                                    }))
+                                    setQtyText((prev) => ({ ...prev, [sig.id]: e.target.value }))
                                   }
-                                  className="w-16 rounded border border-terminal-border bg-terminal-bg px-1.5 py-1 font-mono text-xs text-terminal-text"
+                                  className="w-20 rounded border border-terminal-border bg-terminal-bg px-1.5 py-1 font-mono text-xs text-terminal-text min-h-[40px]"
                                 />
-                                {scaledCharges > 0 && (
-                                  <div className="text-[9px] font-mono text-terminal-muted">
-                                    Fees ~₹{Math.round(scaledCharges)}
+                                {qtyParsed.error ? (
+                                  <div id={`qty-${sig.id}-error`} role="alert" className="text-[10px] font-semibold text-loss max-w-[180px]">
+                                    {qtyParsed.error}
+                                  </div>
+                                ) : (
+                                  <div className="text-[10px] font-mono text-terminal-secondary max-w-[200px]">
+                                    Risk{" "}
+                                    <span className="font-semibold text-loss">{formatInr(riskInr, 0)}</span>{" "}
+                                    ({riskPctCapital.toFixed(2)}% of capital) · R:R T1{" "}
+                                    {rrT1 !== null ? rrT1.toFixed(2) : "—"} / T2{" "}
+                                    {rrT2 !== null ? rrT2.toFixed(2) : "—"}
                                   </div>
                                 )}
+                                <div className="text-[10px] font-mono text-terminal-muted">
+                                  Deploys {formatInr(qtyVal * sig.entry_price, 0)}
+                                  {scaledCharges > 0 ? ` · Fees ~${formatInr(scaledCharges, 0)}` : ""}
+                                </div>
                               </div>
                             ) : (
                               <span className="font-mono">{sig.suggested_qty}</span>
                             )}
                           </td>
-                          <td className="py-3 px-4 text-right whitespace-nowrap space-x-1">
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <div className="flex flex-wrap justify-end gap-1.5">
                             <button
                               type="button"
+                              aria-label={`Open candlestick chart and 90-day backtest for ${sig.symbol}`}
                               onClick={() =>
                                 setChartTarget({
                                   symbol: sig.symbol,
@@ -1326,38 +1748,43 @@ export default function EquityDeliveryPage() {
                                   target2: sig.target_2,
                                 })
                               }
-                              title="Open Candlestick Chart & 90D Backtest"
-                              className="inline-flex items-center gap-1 rounded border border-terminal-border bg-terminal-surface hover:bg-terminal-border/40 px-2 py-1 text-[11px] text-sky-600 dark:text-sky-400"
+                              className="inline-flex min-h-[40px] items-center gap-1 rounded border border-terminal-border bg-terminal-surface hover:bg-terminal-border/40 px-2 text-[11px] text-info"
                             >
-                              <LineChart className="w-3 h-3" />
+                              <LineChart className="w-3 h-3" aria-hidden="true" />
                               <span>Chart</span>
                             </button>
                             {sig.status === "PENDING" ? (
                               <>
-                                <button
-                                  onClick={() => void handleApprove(sig, sectorBypassSignalId === sig.id)}
-                                  disabled={busyId === sig.id}
-                                  className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50 ${
-                                    sectorBypassSignalId === sig.id
-                                      ? "bg-amber-600 hover:bg-amber-500"
-                                      : "bg-emerald-600 hover:bg-emerald-500"
-                                  }`}
+                                <Button
+                                  variant={mode === "LIVE" ? "live" : "primary"}
+                                  busy={busyId === sig.id}
+                                  busyLabel="Placing…"
+                                  disabled={busyId !== null || qtyParsed.error !== null || liveBlocked}
+                                  onClick={() => setApproveConfirm(sig)}
                                 >
-                                  <CheckCircle2 className="w-3 h-3" />
-                                  <span>
-                                    {sectorBypassSignalId === sig.id ? "Override Cap & Buy" : `Approve (${mode})`}
-                                  </span>
-                                </button>
+                                  <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                                  <span>Approve ({mode})</span>
+                                </Button>
                                 <button
-                                  onClick={() => void handleReject(sig.id)}
-                                  disabled={busyId === sig.id}
-                                  className="inline-flex items-center gap-1 rounded border border-terminal-border bg-terminal-surface hover:bg-terminal-border/40 px-2 py-1 text-[11px] text-terminal-muted"
+                                  type="button"
+                                  aria-label={`Reject signal for ${sig.symbol}`}
+                                  onClick={() => setRejectConfirm(sig)}
+                                  disabled={busyId !== null}
+                                  className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded border border-terminal-border bg-terminal-surface hover:bg-terminal-border/40 px-2 text-[11px] text-terminal-muted disabled:opacity-50"
                                 >
-                                  <XCircle className="w-3 h-3" />
+                                  <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
                                 </button>
                               </>
                             ) : (
                               <span className="text-[11px] font-semibold text-terminal-muted">{sig.status}</span>
+                            )}
+                            </div>
+                            {liveBlocked && sig.status === "PENDING" && (
+                              <p className="mt-1 text-[10px] font-semibold text-loss whitespace-normal max-w-[220px] ml-auto">
+                                {killSwitch.active
+                                  ? "Kill switch active — live approvals blocked."
+                                  : "MFA step-up expired — switch to PAPER and back to LIVE to re-verify."}
+                              </p>
                             )}
                           </td>
                         </tr>
@@ -1624,17 +2051,20 @@ export default function EquityDeliveryPage() {
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
+              <table className="w-full min-w-[980px] text-left text-xs">
+                <caption className="sr-only">
+                  Equity delivery holdings with trailing stop-loss ladder, P&L, status and management actions
+                </caption>
                 <thead className="bg-terminal-surface/60 text-[11px] uppercase text-terminal-muted border-b border-terminal-border">
                   <tr>
-                    <th className="py-2.5 px-4">Symbol</th>
-                    <th className="py-2.5 px-3">Mode / Order</th>
-                    <th className="py-2.5 px-3">Qty</th>
-                    <th className="py-2.5 px-3">Avg / LTP</th>
-                    <th className="py-2.5 px-3">SL – T1 – T2 Ladder</th>
-                    <th className="py-2.5 px-3">Unrealized / Realized</th>
-                    <th className="py-2.5 px-3">Status</th>
-                    <th className="py-2.5 px-4 text-right">Manage &amp; AI Re-Check</th>
+                    <th scope="col" className="sticky left-0 z-10 bg-terminal-surface py-2.5 px-4">Symbol</th>
+                    <th scope="col" className="py-2.5 px-3">Mode / Order</th>
+                    <th scope="col" className="py-2.5 px-3">Qty</th>
+                    <th scope="col" className="py-2.5 px-3">Avg / LTP</th>
+                    <th scope="col" className="py-2.5 px-3">SL – T1 – T2 Ladder</th>
+                    <th scope="col" className="py-2.5 px-3">Unrealized / Realized</th>
+                    <th scope="col" className="py-2.5 px-3">Status</th>
+                    <th scope="col" className="py-2.5 px-4 text-right">Manage &amp; AI Re-Check</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-terminal-border">
@@ -1643,7 +2073,7 @@ export default function EquityDeliveryPage() {
                     const recheck = recheckResults[pos.id];
                     return (
                       <React.Fragment key={pos.id}>
-                        <tr className="hover:bg-terminal-surface/40">
+                        <tr className={`hover:bg-terminal-surface/40 ${pos.mode === "LIVE" ? "border-l-4 border-l-live-border bg-live-bg/30" : ""}`}>
                           <td className="py-3 px-4">
                             <div className="font-semibold text-terminal-text">{pos.symbol}</div>
                             <div className="text-[11px] text-terminal-muted">
@@ -1689,10 +2119,10 @@ export default function EquityDeliveryPage() {
                             </div>
                           </td>
                           <td className="py-3 px-3 font-mono">
-                            <div className={pnlTone(pos.unrealized_pnl)}>{formatInr(pos.unrealized_pnl)}</div>
+                            <SignedPnl value={pos.unrealized_pnl} />
                             {pos.realized_pnl !== 0 && (
-                              <div className={`text-[10px] ${pnlTone(pos.realized_pnl)}`}>
-                                Realized {formatInr(pos.realized_pnl)}
+                              <div className="text-[10px]">
+                                Realized <SignedPnl value={pos.realized_pnl} />
                               </div>
                             )}
                           </td>
@@ -1710,6 +2140,7 @@ export default function EquityDeliveryPage() {
                               <>
                                 <button
                                   type="button"
+                                  aria-label={`Open chart for ${pos.symbol}`}
                                   onClick={() =>
                                     setChartTarget({
                                       symbol: pos.symbol,
@@ -1719,45 +2150,50 @@ export default function EquityDeliveryPage() {
                                       target2: pos.target_2,
                                     })
                                   }
-                                  className="rounded border border-terminal-border bg-terminal-surface px-2 py-1 text-[11px] text-sky-600 dark:text-sky-400"
+                                  className="inline-flex min-h-[40px] items-center rounded border border-terminal-border bg-terminal-surface px-2 text-[11px] text-info"
                                 >
                                   Chart
                                 </button>
                                 <button
                                   type="button"
+                                  aria-expanded={isEditing}
+                                  aria-label={`${isEditing ? "Close" : "Open"} stop-loss editor for ${pos.symbol}`}
                                   onClick={() => {
                                     if (isEditing) {
                                       setEditingRiskId(null);
                                     } else {
                                       setEditingRiskId(pos.id);
-                                      setRiskForm({
-                                        stop_loss: pos.trailing_sl,
-                                        target_1: pos.target_1,
-                                        target_2: pos.target_2,
+                                      setRiskFormText({
+                                        stop_loss: String(pos.trailing_sl),
+                                        target_1: String(pos.target_1),
+                                        target_2: String(pos.target_2),
                                       });
                                     }
                                   }}
-                                  className="inline-flex items-center gap-1 rounded border border-terminal-border bg-terminal-surface px-2 py-1 text-[11px] text-terminal-text"
+                                  className="inline-flex min-h-[40px] items-center gap-1 rounded border border-terminal-border bg-terminal-surface px-2 text-[11px] text-terminal-text"
                                 >
                                   <Pencil className="w-3 h-3" />
                                   <span>Edit SL</span>
                                 </button>
-                                <button
-                                  type="button"
+                                <Button
+                                  variant="primary"
+                                  busy={recheckingId === pos.id}
+                                  busyLabel="Checking..."
+                                  disabled={recheckingId !== null}
                                   onClick={() => void handleRecheckHolding(pos)}
-                                  disabled={recheckingId === pos.id}
-                                  className="inline-flex items-center gap-1 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-2 py-1 text-[11px] font-semibold text-white"
                                 >
                                   <Bot className="w-3 h-3" />
-                                  <span>{recheckingId === pos.id ? "Checking..." : "AI Re-Check"}</span>
-                                </button>
-                                <button
-                                  onClick={() => void handleExit(pos.id)}
-                                  disabled={busyId === pos.id}
-                                  className="rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-50 px-2.5 py-1 text-[11px] font-semibold text-white"
+                                  <span>AI Re-Check</span>
+                                </Button>
+                                <Button
+                                  variant={pos.mode === "LIVE" ? "live" : "danger"}
+                                  busy={busyId === pos.id}
+                                  busyLabel="Exiting…"
+                                  disabled={busyId !== null}
+                                  onClick={() => setExitConfirm(pos)}
                                 >
                                   Exit
-                                </button>
+                                </Button>
                               </>
                             )}
                           </td>
@@ -1765,62 +2201,101 @@ export default function EquityDeliveryPage() {
                         {isEditing && pos.status === "OPEN" && (
                           <tr className="bg-terminal-surface/40">
                             <td colSpan={8} className="px-4 py-2.5">
-                              <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
-                                <span className="font-sans font-semibold text-terminal-text">
-                                  Edit {pos.symbol} Risk Levels:
-                                </span>
-                                <label className="flex items-center gap-1">
-                                  <span className="text-terminal-muted">SL ₹</span>
-                                  <input
-                                    type="number"
-                                    step="0.05"
-                                    value={riskForm.stop_loss}
-                                    onChange={(e) =>
-                                      setRiskForm((f) => ({ ...f, stop_loss: Number(e.target.value) || 0 }))
-                                    }
-                                    className="w-24 rounded border border-terminal-border bg-terminal-bg px-2 py-1 text-terminal-text"
-                                  />
-                                </label>
-                                <label className="flex items-center gap-1">
-                                  <span className="text-terminal-muted">T1 ₹</span>
-                                  <input
-                                    type="number"
-                                    step="0.05"
-                                    value={riskForm.target_1}
-                                    onChange={(e) =>
-                                      setRiskForm((f) => ({ ...f, target_1: Number(e.target.value) || 0 }))
-                                    }
-                                    className="w-24 rounded border border-terminal-border bg-terminal-bg px-2 py-1 text-terminal-text"
-                                  />
-                                </label>
-                                <label className="flex items-center gap-1">
-                                  <span className="text-terminal-muted">T2 ₹</span>
-                                  <input
-                                    type="number"
-                                    step="0.05"
-                                    value={riskForm.target_2}
-                                    onChange={(e) =>
-                                      setRiskForm((f) => ({ ...f, target_2: Number(e.target.value) || 0 }))
-                                    }
-                                    className="w-24 rounded border border-terminal-border bg-terminal-bg px-2 py-1 text-terminal-text"
-                                  />
-                                </label>
-                                <button
-                                  type="button"
-                                  disabled={busyId === pos.id}
-                                  onClick={() => void handleSaveRisk(pos)}
-                                  className="rounded bg-emerald-600 hover:bg-emerald-500 px-3 py-1 font-sans text-xs font-semibold text-white"
-                                >
-                                  Save Levels
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setEditingRiskId(null)}
-                                  className="rounded border border-terminal-border px-2.5 py-1 font-sans text-xs text-terminal-muted"
-                                >
-                                  Cancel
-                                </button>
-                              </div>
+                              {(() => {
+                                const { payload, errors, warnings } = validateRiskForm(pos);
+                                const oldRiskInr = Math.max(0, pos.avg_price - pos.trailing_sl) * pos.qty;
+                                const newRiskInr = payload
+                                  ? Math.max(0, pos.avg_price - payload.stop_loss) * pos.qty
+                                  : null;
+                                const slNum = Number(riskFormText.stop_loss);
+                                const slDistPct =
+                                  Number.isFinite(slNum) && pos.current_price > 0
+                                    ? ((pos.current_price - slNum) / pos.current_price) * 100
+                                    : null;
+                                return (
+                                  <div className="space-y-2 text-xs font-mono">
+                                    <div className="flex flex-wrap items-end gap-3">
+                                      <span className="font-sans font-semibold text-terminal-text">
+                                        Edit {pos.symbol} Risk Levels (LTP {formatInr(pos.current_price)} · Avg{" "}
+                                        {formatInr(pos.avg_price)}):
+                                      </span>
+                                      {(
+                                        [
+                                          ["stop_loss", "SL ₹"],
+                                          ["target_1", "T1 ₹"],
+                                          ["target_2", "T2 ₹"],
+                                        ] as const
+                                      ).map(([key, label]) => (
+                                        <label key={key} className="flex items-center gap-1">
+                                          <span className="text-terminal-muted">{label}</span>
+                                          <input
+                                            type="number"
+                                            step="0.05"
+                                            min={0}
+                                            aria-label={`${label} for ${pos.symbol}`}
+                                            value={riskFormText[key]}
+                                            onChange={(e) =>
+                                              setRiskFormText((f) => ({ ...f, [key]: e.target.value }))
+                                            }
+                                            className="w-24 rounded border border-terminal-border bg-terminal-bg px-2 py-1 text-terminal-text min-h-[40px] tabular-nums"
+                                          />
+                                        </label>
+                                      ))}
+                                      <Button
+                                        variant="primary"
+                                        busy={busyId === pos.id}
+                                        busyLabel="Saving…"
+                                        disabled={busyId !== null || payload === null}
+                                        onClick={() => void handleSaveRisk(pos)}
+                                      >
+                                        Save Levels
+                                      </Button>
+                                      <Button
+                                        variant="outline"
+                                        disabled={busyId !== null}
+                                        onClick={() => setEditingRiskId(null)}
+                                      >
+                                        Cancel
+                                      </Button>
+                                    </div>
+                                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-terminal-secondary">
+                                      <span>
+                                        Current risk @ SL:{" "}
+                                        <strong className="text-loss">{formatInr(oldRiskInr, 0)}</strong>
+                                      </span>
+                                      <span>
+                                        New risk @ SL:{" "}
+                                        {newRiskInr !== null ? (
+                                          <strong className={newRiskInr > oldRiskInr ? "text-loss" : "text-profit"}>
+                                            {formatInr(newRiskInr, 0)} ({formatInr(newRiskInr - oldRiskInr, 0, { signed: true })})
+                                          </strong>
+                                        ) : (
+                                          <span className="text-warn font-semibold">Unavailable until levels are valid</span>
+                                        )}
+                                      </span>
+                                      <span>
+                                        SL distance from LTP:{" "}
+                                        {slDistPct !== null ? `${slDistPct.toFixed(2)}%` : "—"}
+                                      </span>
+                                      {payload && payload.stop_loss < pos.trailing_sl && (
+                                        <span className="font-semibold text-warn">
+                                          This widens the stop — saving asks for confirmation.
+                                        </span>
+                                      )}
+                                    </div>
+                                    {errors.map((err) => (
+                                      <p key={err} role="alert" className="text-[11px] font-semibold text-loss font-sans">
+                                        {err}
+                                      </p>
+                                    ))}
+                                    {warnings.map((w) => (
+                                      <p key={w} className="text-[11px] font-semibold text-warn font-sans">
+                                        {w}
+                                      </p>
+                                    ))}
+                                  </div>
+                                );
+                              })()}
                             </td>
                           </tr>
                         )}
@@ -1849,22 +2324,28 @@ export default function EquityDeliveryPage() {
                                 </div>
                                 <div className="flex items-center gap-2">
                                   {recheck.suggested_trailing_sl > pos.trailing_sl && (
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleSaveRisk(pos, recheck.suggested_trailing_sl)}
-                                      className="rounded bg-amber-600 hover:bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-white"
+                                    <Button
+                                      variant="outline"
+                                      busy={busyId === pos.id}
+                                      busyLabel="Applying…"
+                                      disabled={busyId !== null}
+                                      onClick={() =>
+                                        setTighterSlConfirm({ pos, newSl: recheck.suggested_trailing_sl })
+                                      }
                                     >
-                                      Apply Tighter SL ₹{recheck.suggested_trailing_sl}
-                                    </button>
+                                      Apply Tighter SL {formatInr(recheck.suggested_trailing_sl)}
+                                    </Button>
                                   )}
                                   {recheck.recommendation === "EXIT_NOW" && (
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleExit(pos.id)}
-                                      className="rounded bg-rose-600 hover:bg-rose-500 px-2.5 py-1 text-[11px] font-semibold text-white"
+                                    <Button
+                                      variant={pos.mode === "LIVE" ? "live" : "danger"}
+                                      busy={busyId === pos.id}
+                                      busyLabel="Exiting…"
+                                      disabled={busyId !== null}
+                                      onClick={() => setExitConfirm(pos)}
                                     >
                                       Exit Now
-                                    </button>
+                                    </Button>
                                   )}
                                 </div>
                               </div>
@@ -1880,6 +2361,395 @@ export default function EquityDeliveryPage() {
             </div>
           )}
         </section>
+
+        {/* LIVE mode switch: confirm + fresh MFA step-up (C5) */}
+        <ConfirmAction
+          open={liveModeConfirm}
+          tone="live"
+          title="Enable LIVE CNC mode?"
+          confirmLabel="Enable LIVE mode"
+          cancelLabel="Stay in Paper mode"
+          busy={liveMfaBusy}
+          requireCheckboxLabel="I understand approvals in LIVE mode place real-money CNC delivery orders with my broker."
+          onCancel={() => {
+            setLiveModeConfirm(false);
+            setLiveTotp("");
+            setLiveMfaError(null);
+          }}
+          onConfirm={() => void confirmLiveMode()}
+          body={
+            <div className="space-y-3">
+              <div className="rounded-md border border-live-border bg-live-bg px-3 py-2 font-semibold text-live">
+                LIVE — after this switch, “Approve (LIVE)” buys real shares for delivery. A
+                persistent red banner stays on this page while LIVE is on.
+              </div>
+              <p>
+                Capital base for sizing: {formatInr(capitalInr, 0)} · Sector cap{" "}
+                {settings.max_sector_pct}% · Deployed cap {settings.max_deployed_pct}%.
+                {killSwitch.active && " The kill switch is currently ACTIVE — live approvals will be blocked until it is deactivated."}
+              </p>
+              {mfaActive ? (
+                <p className="font-semibold text-profit">MFA step-up is already active — no code needed.</p>
+              ) : (
+                <div className="space-y-1.5">
+                  <label htmlFor="equity-live-totp" className="block font-medium text-terminal-text">
+                    6-digit TOTP (fresh MFA step-up)
+                  </label>
+                  <input
+                    id="equity-live-totp"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    pattern="[0-9]*"
+                    maxLength={6}
+                    value={liveTotp}
+                    disabled={liveMfaBusy}
+                    onChange={(e) => setLiveTotp(e.target.value.replace(/[^\d]/g, "").slice(0, 6))}
+                    placeholder="123456"
+                    className="terminal-input w-full font-mono min-h-[44px]"
+                  />
+                </div>
+              )}
+              {liveMfaError && (
+                <p role="alert" className="font-semibold text-loss">{liveMfaError}</p>
+              )}
+            </div>
+          }
+        />
+
+        {/* Approve summary confirm (C5) */}
+        <ConfirmAction
+          open={approveConfirm !== null}
+          tone={mode === "LIVE" ? "live" : "default"}
+          title={mode === "LIVE" ? "Place LIVE CNC buy?" : "Place paper CNC buy?"}
+          confirmLabel={mode === "LIVE" ? "Place LIVE CNC buy" : "Place paper buy"}
+          cancelLabel="Cancel — place no order"
+          busy={approveConfirm !== null && busyId === approveConfirm.id}
+          requireCheckboxLabel={
+            mode === "LIVE"
+              ? "I understand this places a real-money CNC delivery buy for the quantity and levels above."
+              : undefined
+          }
+          onCancel={() => setApproveConfirm(null)}
+          onConfirm={() => {
+            if (approveConfirm) void handleApprove(approveConfirm, false);
+          }}
+          body={
+            approveConfirm ? (
+              (() => {
+                const { qty } = parseQty(approveConfirm);
+                const q = qty ?? approveConfirm.suggested_qty;
+                const price = approveConfirm.live_ltp ?? approveConfirm.entry_price;
+                const perShareRisk = Math.max(0, approveConfirm.entry_price - approveConfirm.stop_loss);
+                const maxLoss = perShareRisk * q;
+                const charges =
+                  approveConfirm.suggested_qty > 0
+                    ? ((approveConfirm.est_charges_buy?.total_charges ?? 0) * q) / approveConfirm.suggested_qty
+                    : 0;
+                const exposure = computeCapExposure(approveConfirm, q, price);
+                return (
+                  <div className="space-y-3">
+                    {mode === "LIVE" && (
+                      <div className="rounded-md border border-live-border bg-live-bg px-3 py-2 font-semibold text-live">
+                        LIVE — real-money delivery buy. Sector-cap override is not available in
+                        LIVE mode; if a cap blocks this order you must reduce quantity.
+                      </div>
+                    )}
+                    <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono tabular-nums">
+                      <dt className="text-terminal-muted">Symbol</dt>
+                      <dd className="font-semibold text-terminal-text text-right">{approveConfirm.symbol} ({approveConfirm.sector})</dd>
+                      <dt className="text-terminal-muted">Quantity × price</dt>
+                      <dd className="font-semibold text-terminal-text text-right">
+                        {q} × {formatInr(price)} = {formatInr(q * price, 0)}
+                      </dd>
+                      <dt className="text-terminal-muted">Entry / LTP</dt>
+                      <dd className="text-right">
+                        {formatInr(approveConfirm.entry_price)} / {approveConfirm.live_ltp ? formatInr(approveConfirm.live_ltp) : "Unavailable"}
+                      </dd>
+                      <dt className="text-terminal-muted">Stop-loss</dt>
+                      <dd className="text-right text-loss">{formatInr(approveConfirm.stop_loss)}</dd>
+                      <dt className="text-terminal-muted">Targets T1 / T2</dt>
+                      <dd className="text-right text-profit">
+                        {formatInr(approveConfirm.target_1)} / {formatInr(approveConfirm.target_2)}
+                      </dd>
+                      <dt className="text-terminal-muted">Max loss @ SL</dt>
+                      <dd className="font-semibold text-loss text-right">
+                        {formatInr(maxLoss, 0)} ({capitalInr > 0 ? ((maxLoss / capitalInr) * 100).toFixed(2) : "—"}% of capital)
+                      </dd>
+                      <dt className="text-terminal-muted">R:R T1 / T2</dt>
+                      <dd className="text-right">
+                        {perShareRisk > 0 ? ((approveConfirm.target_1 - approveConfirm.entry_price) / perShareRisk).toFixed(2) : "—"} /{" "}
+                        {perShareRisk > 0 ? ((approveConfirm.target_2 - approveConfirm.entry_price) / perShareRisk).toFixed(2) : "—"}
+                      </dd>
+                      <dt className="text-terminal-muted">Est. charges</dt>
+                      <dd className="text-right">{charges > 0 ? formatInr(charges, 0) : "Unavailable"}</dd>
+                      <dt className="text-terminal-muted">Sector after trade</dt>
+                      <dd className="text-right">
+                        {exposure.projectedSectorPct}% (cap {exposure.capPct}%)
+                      </dd>
+                      <dt className="text-terminal-muted">Deployed after trade</dt>
+                      <dd className="text-right">
+                        {exposure.projectedDeployedPct}% (cap {exposure.deployedCapPct}%)
+                      </dd>
+                      <dt className="text-terminal-muted">Mode</dt>
+                      <dd className={`text-right font-bold ${mode === "LIVE" ? "text-live" : "text-paper"}`}>{mode}</dd>
+                    </dl>
+                    <p>Max loss is (entry − SL) × qty at the stop price; gaps can exceed it. Charges are estimated from the signal&apos;s fee model.</p>
+                  </div>
+                );
+              })()
+            ) : null
+          }
+        />
+
+        {/* Sector/deployed cap override (C6) */}
+        <ConfirmAction
+          open={capOverride !== null}
+          tone="danger"
+          title="Risk cap exceeded — override?"
+          confirmLabel={mode === "LIVE" ? "Close — reduce quantity" : "Override cap & buy (paper)"}
+          cancelLabel="Cancel — place no order"
+          busy={capOverride !== null && busyId === capOverride.sig.id}
+          requireCheckboxLabel={
+            mode === "LIVE"
+              ? undefined
+              : "I understand this overrides the concentration cap for this paper trade and increases sector concentration beyond the configured limit."
+          }
+          onCancel={() => setCapOverride(null)}
+          onConfirm={() => {
+            if (!capOverride) return;
+            if (mode === "LIVE") {
+              setCapOverride(null);
+              setNotice({
+                message: "LIVE orders cannot override risk caps. Reduce the quantity (or raise Max Sector % in settings and save) and approve again. No order was placed.",
+                tone: "warning",
+              });
+              return;
+            }
+            void handleApprove(capOverride.sig, true);
+          }}
+          body={
+            capOverride ? (
+              <div className="space-y-3">
+                <p>
+                  The risk engine blocked this buy. Nothing was placed. Review the concentration
+                  impact before deciding:
+                </p>
+                <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono tabular-nums">
+                  <dt className="text-terminal-muted">Symbol / Sector</dt>
+                  <dd className="font-semibold text-terminal-text text-right">
+                    {capOverride.sig.symbol} · {capOverride.sig.sector}
+                  </dd>
+                  <dt className="text-terminal-muted">Current sector exposure</dt>
+                  <dd className="text-right">{capOverride.exposure.currentSectorPct}%</dd>
+                  <dt className="text-terminal-muted">Sector cap</dt>
+                  <dd className="text-right">{capOverride.exposure.capPct}%</dd>
+                  <dt className="text-terminal-muted">Post-trade sector exposure</dt>
+                  <dd className="font-semibold text-loss text-right">{capOverride.exposure.projectedSectorPct}%</dd>
+                  <dt className="text-terminal-muted">Current deployed</dt>
+                  <dd className="text-right">{capOverride.exposure.currentDeployedPct}%</dd>
+                  <dt className="text-terminal-muted">Post-trade deployed</dt>
+                  <dd className="text-right">
+                    {capOverride.exposure.projectedDeployedPct}% (cap {capOverride.exposure.deployedCapPct}%)
+                  </dd>
+                  <dt className="text-terminal-muted">Mode</dt>
+                  <dd className="text-right font-bold">{mode}</dd>
+                </dl>
+                {mode === "LIVE" ? (
+                  <p className="font-semibold text-loss">
+                    Cap overrides are disabled for LIVE orders by the backend. Reduce quantity or
+                    raise the cap in settings (with Save) — this dialog cannot bypass it.
+                  </p>
+                ) : (
+                  <p>Overriding applies only to this paper trade and is audit-logged by the backend.</p>
+                )}
+              </div>
+            ) : null
+          }
+        />
+
+        {/* Reject confirm */}
+        <ConfirmAction
+          open={rejectConfirm !== null}
+          tone="danger"
+          title="Reject this signal?"
+          confirmLabel="Reject signal"
+          cancelLabel="Keep signal"
+          busy={rejectConfirm !== null && busyId === rejectConfirm.id}
+          onCancel={() => setRejectConfirm(null)}
+          onConfirm={() => {
+            if (rejectConfirm) void handleReject(rejectConfirm.id);
+          }}
+          body={
+            rejectConfirm ? (
+              <div className="space-y-2">
+                <p>Rejecting removes this setup from the actionable list. No order is placed.</p>
+                <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono tabular-nums">
+                  <dt className="text-terminal-muted">Symbol</dt>
+                  <dd className="font-semibold text-terminal-text text-right">{rejectConfirm.symbol}</dd>
+                  <dt className="text-terminal-muted">AI score</dt>
+                  <dd className="text-right">{rejectConfirm.ai_score.toFixed(1)} · {rejectConfirm.ai_thesis?.ai_verdict || rejectConfirm.conviction}</dd>
+                  <dt className="text-terminal-muted">Entry / SL</dt>
+                  <dd className="text-right">{formatInr(rejectConfirm.entry_price)} / {formatInr(rejectConfirm.stop_loss)}</dd>
+                </dl>
+              </div>
+            ) : null
+          }
+        />
+
+        {/* Exit confirm (H17) */}
+        <ConfirmAction
+          open={exitConfirm !== null}
+          tone={exitConfirm?.mode === "LIVE" ? "live" : "danger"}
+          title={exitConfirm?.mode === "LIVE" ? "Exit LIVE CNC holding?" : "Exit paper holding?"}
+          confirmLabel={exitConfirm?.mode === "LIVE" ? "Place LIVE sell order" : "Exit paper holding"}
+          cancelLabel="Keep holding"
+          busy={exitConfirm !== null && busyId === exitConfirm.id}
+          requireCheckboxLabel={
+            exitConfirm?.mode === "LIVE"
+              ? "I understand this places a live CNC sell order for the full quantity above."
+              : undefined
+          }
+          onCancel={() => setExitConfirm(null)}
+          onConfirm={() => {
+            if (exitConfirm) void handleExit(exitConfirm);
+          }}
+          body={
+            exitConfirm ? (
+              <div className="space-y-3">
+                {exitConfirm.mode === "LIVE" && (
+                  <div className="rounded-md border border-live-border bg-live-bg px-3 py-2 font-semibold text-live">
+                    LIVE — this sells real shares held in your demat account.
+                  </div>
+                )}
+                <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono tabular-nums">
+                  <dt className="text-terminal-muted">Symbol</dt>
+                  <dd className="font-semibold text-terminal-text text-right">{exitConfirm.symbol}</dd>
+                  <dt className="text-terminal-muted">Quantity</dt>
+                  <dd className="font-semibold text-terminal-text text-right">{exitConfirm.qty}</dd>
+                  <dt className="text-terminal-muted">Avg price</dt>
+                  <dd className="text-right">{formatInr(exitConfirm.avg_price)}</dd>
+                  <dt className="text-terminal-muted">LTP</dt>
+                  <dd className="text-right">{formatInr(exitConfirm.current_price)}</dd>
+                  <dt className="text-terminal-muted">Unrealized P&amp;L</dt>
+                  <dd className="text-right"><SignedPnl value={exitConfirm.unrealized_pnl} /></dd>
+                  <dt className="text-terminal-muted">Trailing SL</dt>
+                  <dd className="text-right">{formatInr(exitConfirm.trailing_sl)}</dd>
+                  <dt className="text-terminal-muted">Mode</dt>
+                  <dd className="text-right font-bold">{exitConfirm.mode} {exitConfirm.product_type}</dd>
+                </dl>
+                <p>The exit executes at the market price when accepted; final P&amp;L can differ from the estimate.</p>
+              </div>
+            ) : null
+          }
+        />
+
+        {/* Adverse SL widening confirm (H14) */}
+        <ConfirmAction
+          open={riskConfirm !== null}
+          tone="danger"
+          title="Widen stop-loss and increase risk?"
+          confirmLabel="Save wider stop-loss"
+          cancelLabel="Keep current levels"
+          busy={riskConfirm !== null && busyId === riskConfirm.pos.id}
+          requireCheckboxLabel="I understand this increases the maximum loss on this holding."
+          onCancel={() => setRiskConfirm(null)}
+          onConfirm={() => {
+            if (riskConfirm) void saveRiskPayload(riskConfirm.pos, riskConfirm.payload);
+          }}
+          body={
+            riskConfirm ? (
+              <div className="space-y-3">
+                <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono tabular-nums">
+                  <dt className="text-terminal-muted">Symbol</dt>
+                  <dd className="font-semibold text-terminal-text text-right">{riskConfirm.pos.symbol}</dd>
+                  <dt className="text-terminal-muted">Stop-loss</dt>
+                  <dd className="text-right">{formatInr(riskConfirm.pos.trailing_sl)} → {formatInr(riskConfirm.payload.stop_loss)}</dd>
+                  <dt className="text-terminal-muted">Targets T1 / T2</dt>
+                  <dd className="text-right">{formatInr(riskConfirm.payload.target_1)} / {formatInr(riskConfirm.payload.target_2)}</dd>
+                  <dt className="text-terminal-muted">Risk @ SL</dt>
+                  <dd className="text-right">
+                    {formatInr(riskConfirm.oldRiskInr, 0)} →{" "}
+                    <span className="font-semibold text-loss">{formatInr(riskConfirm.newRiskInr, 0)}</span>{" "}
+                    ({formatInr(riskConfirm.newRiskInr - riskConfirm.oldRiskInr, 0, { signed: true })})
+                  </dd>
+                  <dt className="text-terminal-muted">LTP</dt>
+                  <dd className="text-right">{formatInr(riskConfirm.pos.current_price)}</dd>
+                </dl>
+                <p>Widening the stop gives the trade more room but increases the loss if the stop is hit.</p>
+              </div>
+            ) : null
+          }
+        />
+
+        {/* Tighter SL confirm (H17) */}
+        <ConfirmAction
+          open={tighterSlConfirm !== null}
+          tone="default"
+          title="Apply tighter trailing stop-loss?"
+          confirmLabel="Apply tighter SL"
+          cancelLabel="Keep current SL"
+          busy={tighterSlConfirm !== null && busyId === tighterSlConfirm.pos.id}
+          onCancel={() => setTighterSlConfirm(null)}
+          onConfirm={() => {
+            if (tighterSlConfirm) {
+              void saveRiskPayload(tighterSlConfirm.pos, {
+                stop_loss: tighterSlConfirm.newSl,
+                target_1: tighterSlConfirm.pos.target_1,
+                target_2: tighterSlConfirm.pos.target_2,
+              });
+            }
+          }}
+          body={
+            tighterSlConfirm ? (
+              <div className="space-y-3">
+                <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono tabular-nums">
+                  <dt className="text-terminal-muted">Symbol</dt>
+                  <dd className="font-semibold text-terminal-text text-right">{tighterSlConfirm.pos.symbol}</dd>
+                  <dt className="text-terminal-muted">Trailing SL</dt>
+                  <dd className="text-right">{formatInr(tighterSlConfirm.pos.trailing_sl)} → {formatInr(tighterSlConfirm.newSl)}</dd>
+                  <dt className="text-terminal-muted">LTP</dt>
+                  <dd className="text-right">{formatInr(tighterSlConfirm.pos.current_price)}</dd>
+                  <dt className="text-terminal-muted">Risk @ SL</dt>
+                  <dd className="text-right">
+                    {formatInr(Math.max(0, tighterSlConfirm.pos.avg_price - tighterSlConfirm.pos.trailing_sl) * tighterSlConfirm.pos.qty, 0)} →{" "}
+                    {formatInr(Math.max(0, tighterSlConfirm.pos.avg_price - tighterSlConfirm.newSl) * tighterSlConfirm.pos.qty, 0)}
+                  </dd>
+                </dl>
+                <p>A tighter stop protects profit but exits sooner on normal pullbacks.</p>
+              </div>
+            ) : null
+          }
+        />
+
+        {/* Auto-Pilot enable confirm (L4) */}
+        <ConfirmAction
+          open={autoPilotConfirm}
+          tone="default"
+          title="Enable Paper Auto-Pilot?"
+          confirmLabel="Enable Auto-Pilot"
+          cancelLabel="Keep Auto-Pilot off"
+          busy={savingSettings}
+          requireCheckboxLabel="I understand Auto-Pilot will place simulated paper buys automatically under these rules."
+          onCancel={() => setAutoPilotConfirm(false)}
+          onConfirm={() => {
+            setAutoPilotConfirm(false);
+            setSettingsDraft((d) => (d ? { ...d, autoPilot: true } : d));
+            void handleSaveSettings({ auto_trade_paper: true });
+          }}
+          body={
+            <div className="space-y-2">
+              <p>Paper Auto-Pilot rules (paper mode only — LIVE always stays manual):</p>
+              <ul className="list-disc pl-5 space-y-1">
+                <li>Automatically executes up to 2 STRONG_BUY setups per scan.</li>
+                <li>Requires at least 80% committee agreement and zero vetoes.</li>
+                <li>Uses the same ATR stop-loss, 50% T1 booking and trailing-SL protection as manual paper buys.</li>
+                <li>Every auto-execution is reported in the scan result and appears in holdings below.</li>
+              </ul>
+              <p>Enabling saves this setting immediately. You can switch it off any time and press Save settings.</p>
+            </div>
+          }
+        />
       </div>
     </AppShell>
   );

@@ -1,6 +1,8 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { LogIn } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
 import {
   CandlestickChart,
@@ -8,11 +10,13 @@ import {
   type OverlayLinePoint,
 } from "@/components/charts/CandlestickChart";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
-import { NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
+import { EmptyState, PageHeader } from "@/components/common/TerminalUI";
+import { Button, PanelError, SectionHeader, SkeletonRows, StaleChip, StatusPill } from "@/components/common/ui";
 import { useTerminal } from "@/components/common/TerminalProvider";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { ApiError, apiRequest, getStoredAccessToken } from "@/lib/api";
-import { formatNumber } from "@/lib/format";
+import { formatIstTime, formatNumber } from "@/lib/format";
+import { usePolling } from "@/lib/polling";
 import type { DataProvenance } from "@/types/trading";
 import type {
   MtfConfluenceResponse,
@@ -78,6 +82,12 @@ const TF_STEP_MS: Record<string, number> = {
   "60m": 3_600_000,
 };
 
+function biasTone(bias: string | undefined): "profit" | "loss" | "neutral" {
+  if (bias === "BULLISH") return "profit";
+  if (bias === "BEARISH") return "loss";
+  return "neutral";
+}
+
 export default function MarketPage() {
   const { activeProvenance } = useTerminal();
   const [symbol, setSymbol] = useState("NIFTY");
@@ -91,12 +101,23 @@ export default function MarketPage() {
   const [sectorData, setSectorData] = useState<SectorRotationResponse | null>(null);
   const [liveLtp, setLiveLtp] = useState<string | null>(null);
   const [lastTickTsUtc, setLastTickTsUtc] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [authenticated, setAuthenticated] = useState<boolean | null>(null);
+  const [switching, setSwitching] = useState(false);
+  const [chartLoadedFor, setChartLoadedFor] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [indicesError, setIndicesError] = useState<string | null>(null);
+  const [sectorError, setSectorError] = useState<string | null>(null);
+  const [mtfError, setMtfError] = useState<string | null>(null);
+  const [indicesAt, setIndicesAt] = useState<number | null>(null);
+  const [chartAt, setChartAt] = useState<number | null>(null);
+  const [regimeAt, setRegimeAt] = useState<number | null>(null);
+  const [mtfAt, setMtfAt] = useState<number | null>(null);
+  const [sectorAt, setSectorAt] = useState<number | null>(null);
   const symbolRef = useRef(symbol);
   const timeframeRef = useRef(timeframe);
   symbolRef.current = symbol;
   timeframeRef.current = timeframe;
+  const requestSeqRef = useRef(0);
 
   const handleStreamMessage = useCallback((msg: LiveStreamMessage) => {
     if (msg.channel !== "market:quotes") return;
@@ -117,6 +138,7 @@ export default function MarketPage() {
             : item
         )
       );
+      setIndicesAt(Date.now());
     }
 
     if (p.underlying_name === symbolRef.current && p.ltp != null) {
@@ -168,420 +190,528 @@ export default function MarketPage() {
     onMessage: handleStreamMessage,
   });
 
-useEffect(() => {
-  if (!getStoredAccessToken()) {
-    setError("Sign in on /login to stream market quotes, candles, and indicators.");
-    return;
-  }
-  apiRequest<IndexQuote[]>("/market/indices")
-    .then((rows) => {
+  const loadIndices = useCallback(async () => {
+    if (!getStoredAccessToken()) {
+      setAuthenticated(false);
+      return;
+    }
+    setAuthenticated(true);
+    try {
+      const rows = await apiRequest<IndexQuote[]>("/market/indices");
       setIndices(rows);
-      setError(null);
-    })
-    .catch((e) => setError(e instanceof Error ? e.message : "Failed to load indices"));
-  apiRequest<SectorRotationResponse>("/analytics/sectors")
-    .then(setSectorData)
-    .catch(() => { });
-}, []);
+      setIndicesAt(Date.now());
+      setIndicesError(null);
+    } catch (e) {
+      setIndicesError(e instanceof Error ? e.message : "Failed to load indices");
+    }
+  }, []);
 
-useEffect(() => {
-  if (!getStoredAccessToken()) return;
-  let cancelled = false;
-  let inFlight = false;
-  const controller = new AbortController();
-  setLoading(true);
-  setCandles([]);
-  setIndicators(null);
-  setRegime(null);
-  setMtf(null);
-  setOrderFlow(null);
-  setLiveLtp(null);
-  setLastTickTsUtc(null);
+  const loadSectors = useCallback(async () => {
+    if (!getStoredAccessToken()) return;
+    try {
+      const res = await apiRequest<SectorRotationResponse>("/analytics/sectors");
+      setSectorData(res);
+      setSectorAt(Date.now());
+      setSectorError(null);
+    } catch (e) {
+      setSectorError(e instanceof Error ? e.message : "Failed to load sector rotation");
+    }
+  }, []);
 
-  const fetchMarketBundle = (isBackground: boolean) => {
-    if (isBackground && inFlight) return;
-    inFlight = true;
-    Promise.all([
-      apiRequest<CandleResponse>(`/market/candles?symbol=${symbol}&timeframe=${timeframe}&limit=100`, {
-        signal: controller.signal,
-      }),
-      apiRequest<IndicatorData>(
-        `/analytics/indicators?symbol=${symbol}&timeframe=${timeframe}&limit=100`,
-        { signal: controller.signal }
-      ),
-      apiRequest<RegimeData>(`/analytics/market-regime?symbol=${symbol}&timeframe=${timeframe}`, {
-        signal: controller.signal,
-      }),
-      apiRequest<MtfConfluenceResponse>(`/analytics/mtf-confluence?symbol=${symbol}`, {
-        signal: controller.signal,
-      }).catch(() => null),
-      apiRequest<{ ltp?: string; quote_ts_utc?: string; order_flow?: OrderFlowData }>(
-        `/market/quotes?symbol=${symbol}`,
-        { signal: controller.signal }
-      ).catch(() => null),
-    ])
-      .then(([cRes, iRes, rRes, mtfRes, qRes]) => {
-        if (cancelled) return;
+  // M33: on symbol/timeframe switch keep previous data visible (dimmed)
+  // under a loading overlay instead of clearing the chart.
+  const fetchMarketBundle = useCallback(
+    async (isSwitch: boolean) => {
+      if (!getStoredAccessToken()) {
+        setAuthenticated(false);
+        return;
+      }
+      setAuthenticated(true);
+      const seq = ++requestSeqRef.current;
+      const forSymbol = symbolRef.current;
+      const forTf = timeframeRef.current;
+      if (isSwitch) setSwitching(true);
+      const isCurrent = () => requestSeqRef.current === seq;
+      try {
+        const [cRes, iRes, rRes] = await Promise.all([
+          apiRequest<CandleResponse>(`/market/candles?symbol=${forSymbol}&timeframe=${forTf}&limit=100`),
+          apiRequest<IndicatorData>(`/analytics/indicators?symbol=${forSymbol}&timeframe=${forTf}&limit=100`),
+          apiRequest<RegimeData>(`/analytics/market-regime?symbol=${forSymbol}&timeframe=${forTf}`),
+        ]);
+        if (!isCurrent()) return;
         setCandles(cRes.candles);
         setIndicators(iRes);
         setRegime(rRes);
+        setChartAt(Date.now());
+        setRegimeAt(Date.now());
+        setChartLoadedFor(`${forSymbol} ${forTf}`);
+        setError(null);
+      } catch (e) {
+        if (!isCurrent()) return;
+        if (!(e instanceof ApiError && e.code === "ABORTED")) {
+          setError(e instanceof Error ? e.message : "Failed to load market analytics");
+        }
+      } finally {
+        if (isCurrent()) setSwitching(false);
+      }
+
+      try {
+        const mtfRes = await apiRequest<MtfConfluenceResponse>(`/analytics/mtf-confluence?symbol=${forSymbol}`);
+        if (!isCurrent()) return;
         setMtf(mtfRes);
+        setMtfAt(Date.now());
+        setMtfError(null);
+      } catch (e) {
+        if (!isCurrent()) return;
+        setMtfError(e instanceof Error ? e.message : "MTF confluence unavailable");
+      }
+
+      try {
+        const qRes = await apiRequest<{ ltp?: string; quote_ts_utc?: string; order_flow?: OrderFlowData }>(
+          `/market/quotes?symbol=${forSymbol}`
+        );
+        if (!isCurrent()) return;
         if (qRes?.order_flow) setOrderFlow(qRes.order_flow);
         if (qRes?.ltp) setLiveLtp(String(qRes.ltp));
         if (qRes?.quote_ts_utc) setLastTickTsUtc(String(qRes.quote_ts_utc));
-        setError(null);
-      })
-      .catch((e) => {
-        if (!cancelled && !isBackground && !(e instanceof ApiError && e.code === "ABORTED")) {
-          setError(e instanceof Error ? e.message : "Failed to load market analytics");
-        }
-      })
-      .finally(() => {
-        inFlight = false;
-        if (!cancelled && !isBackground) setLoading(false);
-      });
-  };
+      } catch (e) {
+        if (!isCurrent()) return;
+        setMtfError((prev) => prev ?? (e instanceof Error ? `Quote snapshot unavailable: ${e.message}` : "Quote snapshot unavailable"));
+      }
+    },
+    []
+  );
 
-  fetchMarketBundle(false);
-  const timer = window.setInterval(() => fetchMarketBundle(true), 20000);
-  return () => {
-    cancelled = true;
-    controller.abort();
-    window.clearInterval(timer);
-  };
-}, [symbol, timeframe]);
+  useEffect(() => {
+    setAuthenticated(Boolean(getStoredAccessToken()));
+    void loadIndices();
+    void loadSectors();
+  }, [loadIndices, loadSectors]);
 
-const latestClose = liveLtp ?? (candles.length > 0 ? candles[candles.length - 1].close_price : "--");
-const feedProvenance: DataProvenance = indices[0]?.provenance ?? activeProvenance;
-const tickClockIst = lastTickTsUtc
-  ? new Intl.DateTimeFormat("en-IN", {
-      timeZone: "Asia/Kolkata",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hour12: false,
-    }).format(new Date(lastTickTsUtc))
-  : null;
+  useEffect(() => {
+    // Symbol/timeframe changed: fetch with previous data kept on screen.
+    void fetchMarketBundle(true);
+  }, [symbol, timeframe, fetchMarketBundle]);
 
-return (
-  <AppShell>
-    <div className="space-y-4">
-      <PageHeader
-        title="Live Market & Charts"
-        subtitle="Candlesticks, EMA 9/20/50, VWAP, RSI, MACD, ATR, Support/Resistance & Regime"
-        badge={
-          <>
-            <ProvenanceBadge label={feedProvenance} />
-            <span
-              className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded border ${wsConnected
-                  ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                  : "border-slate-200 bg-slate-100 text-slate-700"
-                }`}
+  // H40: visibility-paused polling; REST backs off while WS is healthy.
+  usePolling(
+    () => fetchMarketBundle(false),
+    wsConnected ? 60000 : 20000,
+    { enabled: authenticated === true, runImmediately: false }
+  );
+  usePolling(loadIndices, wsConnected ? 60000 : 20000, {
+    enabled: authenticated === true,
+    runImmediately: false,
+  });
+  usePolling(loadSectors, 60000, { enabled: authenticated === true, runImmediately: false });
+
+  const latestClose = liveLtp ?? (candles.length > 0 ? candles[candles.length - 1].close_price : null);
+  const feedProvenance: DataProvenance = indices[0]?.provenance ?? activeProvenance;
+  const tickMs = lastTickTsUtc ? Date.parse(lastTickTsUtc) : null;
+  const chartStale = error !== null && candles.length > 0;
+  const showingPrevious = switching && chartLoadedFor !== null && chartLoadedFor !== `${symbol} ${timeframe}`;
+
+  return (
+    <AppShell>
+      <div className="space-y-4">
+        <PageHeader
+          title="Live Market & Charts"
+          subtitle="Candlesticks, EMA 9/20/50, VWAP, RSI, MACD, ATR, Support/Resistance & Regime"
+          badge={
+            <>
+              <ProvenanceBadge label={feedProvenance} />
+              <StatusPill tone={wsConnected ? "profit" : "neutral"}>
+                {wsConnected ? "WS LIVE" : "REST"}
+              </StatusPill>
+              {regime ? (
+                <StatusPill tone={biasTone(regime.bias)}>
+                  Regime: {regime.regime.replaceAll("_", " ")} ({regime.bias})
+                </StatusPill>
+              ) : (
+                <StatusPill tone="warn">Regime: unknown</StatusPill>
+              )}
+              <StaleChip updatedAt={regimeAt} />
+            </>
+          }
+          actions={
+            <div
+              role="radiogroup"
+              aria-label="Select symbol"
+              className="flex flex-wrap items-center gap-1.5"
             >
-              {wsConnected ? "WS LIVE" : "REST"}
-            </span>
-            {regime && (
-              <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded border border-sky-200 bg-sky-50 text-sky-800">
-                REGIME: {regime.regime.replaceAll("_", " ")} ({regime.bias})
-              </span>
-            )}
-          </>
-        }
-        actions={
-          <div className="flex flex-wrap items-center gap-1.5">
-            {SYMBOLS.map((s) => (
-              <button
-                key={s}
-                type="button"
-                onClick={() => setSymbol(s)}
-                className={`px-2.5 py-1 rounded-md text-xs font-mono font-medium border transition-colors ${symbol === s
-                    ? "bg-sky-700 border-sky-700 text-white shadow-panel"
-                    : "bg-terminal-panel border-terminal-border-strong text-terminal-secondary hover:bg-terminal-surface hover:text-terminal-text"
-                  }`}
-              >
-                {s}
-              </button>
-            ))}
-          </div>
-        }
-      />
-
-      {indices.length > 0 && (
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          {indices.map((idx) => {
-            const isPositive = Number(idx.change) >= 0;
-            const isSelected = symbol === idx.underlying_name;
-            return (
-              <button
-                key={idx.underlying_name}
-                type="button"
-                onClick={() => setSymbol(idx.underlying_name)}
-                aria-pressed={isSelected}
-                className={`text-left rounded-lg border p-3.5 transition-all shadow-panel ${isSelected
-                    ? "border-sky-600 bg-sky-50/40 ring-1 ring-sky-600/20"
-                    : "border-terminal-border bg-terminal-panel hover:border-sky-300"
-                  }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-mono font-semibold text-terminal-text">
-                    {idx.underlying_name}
-                  </span>
-                  <ProvenanceBadge label={idx.provenance} />
-                </div>
-                <div className="mt-1.5 flex items-baseline justify-between font-mono tabular-nums">
-                  <span className="text-lg font-semibold text-terminal-text">
-                    {formatNumber(idx.ltp, 2)}
-                  </span>
-                  <span
-                    className={`text-xs font-semibold ${isPositive ? "text-emerald-700" : "text-rose-700"
-                      }`}
-                  >
-                    {isPositive ? "+" : ""}
-                    {formatNumber(idx.change, 2)} ({formatNumber(idx.change_pct, 2)}%)
-                  </span>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {error && <NoticeBanner message={error} tone="warning" />}
-
-      <div className="terminal-card p-3.5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
-            <span className="text-terminal-text font-bold">{symbol}</span>
-            {loading && (
-              <span className="px-2 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200">
-                Loading...
-              </span>
-            )}
-            <span className="text-sky-800 font-semibold tabular-nums">
-              LTP: {latestClose}
-              {tickClockIst ? ` (${tickClockIst} IST)` : ""}
-            </span>
-            <span className="text-sky-700">EMA9: {indicators?.ema_9 ?? "-"}</span>
-            <span className="text-amber-700">EMA20: {indicators?.ema_20 ?? "-"}</span>
-            <span className="text-violet-700">VWAP: {indicators?.vwap ?? "-"}</span>
-          </div>
-          <div className="flex items-center gap-1 bg-terminal-surface p-0.5 rounded-md border border-terminal-border">
-            {TIMEFRAMES.map((tf) => (
-              <button
-                key={tf}
-                type="button"
-                onClick={() => setTimeframe(tf)}
-                className={`px-2 py-1 rounded text-[11px] font-mono font-medium transition-colors ${timeframe === tf
-                    ? "bg-sky-700 text-white shadow-panel"
-                    : "text-terminal-muted hover:text-terminal-text"
-                  }`}
-              >
-                {tf}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <CandlestickChart
-          candles={candles}
-          ema9={indicators?.series?.ema9 || []}
-          ema20={indicators?.series?.ema20 || []}
-          vwap={indicators?.series?.vwap || []}
-          height={400}
+              {SYMBOLS.map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  role="radio"
+                  aria-checked={symbol === s}
+                  onClick={() => setSymbol(s)}
+                  className={`min-h-[40px] px-3 py-2 rounded-md text-xs font-mono font-medium border transition-colors ${symbol === s
+                      ? "bg-sky-700 border-sky-700 text-white shadow-panel"
+                      : "bg-terminal-panel border-terminal-border-strong text-terminal-secondary hover:bg-terminal-surface hover:text-terminal-text"
+                    }`}
+                >
+                  {s}
+                </button>
+              ))}
+            </div>
+          }
         />
 
-        {indicators && (
-          <div className="space-y-2 pt-2.5 border-t border-terminal-border text-xs font-mono tabular-nums">
-            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
-              <div>
-                <span className="text-terminal-muted">RSI(14): </span>
-                <span className="text-terminal-text font-semibold">{indicators.rsi_14 ?? "-"}</span>
-              </div>
-              <div>
-                <span className="text-terminal-muted">MACD: </span>
-                <span className="text-terminal-text font-semibold">{indicators.macd ?? "-"}</span>
-              </div>
-              <div>
-                <span className="text-terminal-muted">ATR(14): </span>
-                <span className="text-terminal-text font-semibold">{indicators.atr_14 ?? "-"}</span>
-              </div>
-              <div>
-                <span className="text-terminal-muted">ADX(14): </span>
-                <span className="text-terminal-text font-semibold">{indicators.adx_14 ?? "-"}</span>
-              </div>
-              <div>
-                <span className="text-terminal-muted">S: </span>
-                <span className="text-emerald-700 font-semibold">
-                  {indicators.support_levels.slice(-2).join(", ") || "-"}
-                </span>
-              </div>
-              <div>
-                <span className="text-terminal-muted">R: </span>
-                <span className="text-rose-700 font-semibold">
-                  {indicators.resistance_levels.slice(-2).join(", ") || "-"}
-                </span>
-              </div>
-            </div>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-terminal-border/70 text-[11px]">
-              <div>
-                <span className="text-terminal-muted">Supertrend: </span>
-                <span
-                  className={`font-semibold ${indicators.supertrend_direction === "BULLISH"
-                      ? "text-emerald-700"
-                      : indicators.supertrend_direction === "BEARISH"
-                        ? "text-rose-700"
-                        : "text-terminal-text"
-                    }`}
-                >
-                  {indicators.supertrend ?? "-"} ({indicators.supertrend_direction ?? "-"})
-                </span>
-              </div>
-              <div>
-                <span className="text-terminal-muted">VWAP ±1σ: </span>
-                <span className="text-violet-700 font-semibold">
-                  {indicators.vwap_lower_1sd ?? "-"} – {indicators.vwap_upper_1sd ?? "-"}
-                </span>
-              </div>
-              <div>
-                <span className="text-terminal-muted">ORB(15m): </span>
-                <span className="text-sky-800 font-semibold">
-                  {indicators.orb?.status ?? "-"}
-                  {indicators.orb?.orb_high ? ` (${indicators.orb.orb_low}–${indicators.orb.orb_high})` : ""}
-                </span>
-              </div>
-              <div>
-                <span className="text-terminal-muted">CPR (BC/PP/TC): </span>
-                <span className="text-terminal-secondary font-semibold">
-                  {indicators.cpr?.pp
-                    ? `${indicators.cpr.bc}/${indicators.cpr.pp}/${indicators.cpr.tc}`
-                    : "-"}
-                </span>
-              </div>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-terminal-border/70 text-[11px]">
-              <div>
-                <span className="text-terminal-muted">Volume Profile (VAL/POC/VAH): </span>
-                <span className="text-sky-800 font-semibold">
-                  {indicators.volume_profile?.poc
-                    ? `${indicators.volume_profile.val} / ${indicators.volume_profile.poc} / ${indicators.volume_profile.vah} (${indicators.volume_profile.price_position ?? ""})`
-                    : "-"}
-                </span>
-              </div>
-              <div>
-                <span className="text-terminal-muted">5-Lvl Order Flow: </span>
-                <span
-                  className={`font-semibold ${orderFlow?.pressure?.includes("BUY")
-                      ? "text-emerald-700"
-                      : orderFlow?.pressure?.includes("SELL")
-                        ? "text-rose-700"
-                        : "text-terminal-text"
-                    }`}
-                >
-                  {orderFlow?.pressure ?? "-"}
-                  {orderFlow?.imbalance_ratio != null
-                    ? ` (${Math.round(orderFlow.imbalance_ratio * 100)}% imb · B:${orderFlow.bid_qty_total ?? 0}/A:${orderFlow.ask_qty_total ?? 0})`
-                    : ""}
-                </span>
-              </div>
-              <div>
-                <span className="text-terminal-muted">MTF Confluence: </span>
-                <span
-                  className={`font-semibold ${mtf?.bias === "BULLISH"
-                      ? "text-emerald-700"
-                      : mtf?.bias === "BEARISH"
-                        ? "text-rose-700"
-                        : "text-terminal-text"
-                    }`}
-                >
-                  {mtf ? `${mtf.bias} (${mtf.alignment_score}/100)` : "-"}
-                </span>
-              </div>
-            </div>
+        {authenticated === false && (
+          <div className="terminal-card p-4 flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-terminal-secondary max-w-xl">
+              Sign in to stream market quotes, candles, and indicators. No placeholder market data
+              is shown while signed out.
+            </p>
+            <Link
+              href="/login?next=/market"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-sky-700 hover:bg-sky-800 px-4 py-2 text-xs font-semibold text-white transition-colors"
+            >
+              <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+              Sign in to view market
+            </Link>
           </div>
         )}
-      </div>
 
-      {(mtf || sectorData) && (
+        <section aria-label="Index quotes" className="space-y-2">
+          <SectionHeader title="Indices" actions={<StaleChip updatedAt={indicesAt} />} />
+          {indicesError && indices.length === 0 && authenticated ? (
+            <PanelError message={`Indices unavailable: ${indicesError}`} onRetry={() => void loadIndices()} />
+          ) : indices.length === 0 && authenticated ? (
+            <SkeletonRows rows={2} />
+          ) : (
+            <>
+              {indicesError && (
+                <div className="flex flex-wrap items-center gap-2 text-xs text-amber-800">
+                  <span>Refresh failed ({indicesError}) — showing last indices from {formatIstTime(indicesAt)}.</span>
+                  <Button variant="outline" onClick={() => void loadIndices()}>
+                    Retry
+                  </Button>
+                </div>
+              )}
+              <div className={`grid grid-cols-1 sm:grid-cols-3 gap-3 ${indicesError ? "opacity-60" : ""}`}>
+                {indices.map((idx) => {
+                  const isPositive = Number(idx.change) >= 0;
+                  const isSelected = symbol === idx.underlying_name;
+                  return (
+                    <button
+                      key={idx.underlying_name}
+                      type="button"
+                      onClick={() => setSymbol(idx.underlying_name)}
+                      aria-pressed={isSelected}
+                      className={`min-h-[40px] text-left rounded-lg border p-3.5 transition-all shadow-panel ${isSelected
+                          ? "border-sky-600 bg-sky-50/40 ring-1 ring-sky-600/20"
+                          : "border-terminal-border bg-terminal-panel hover:border-sky-300"
+                        }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-mono font-semibold text-terminal-text">
+                          {idx.underlying_name}
+                        </span>
+                        <span className="flex items-center gap-1.5">
+                          <ProvenanceBadge label={idx.provenance} />
+                          <StaleChip updatedAt={indicesAt} />
+                        </span>
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-baseline justify-between gap-2 font-mono tabular-nums">
+                        <span className="text-lg font-semibold text-terminal-text break-words">
+                          {formatNumber(idx.ltp, 2)}
+                        </span>
+                        <span className={`text-xs font-semibold ${isPositive ? "text-emerald-700" : "text-rose-700"}`}>
+                          {isPositive ? "▲ +" : "▼ "}
+                          {formatNumber(idx.change, 2)} ({formatNumber(idx.change_pct, 2)}%)
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </section>
+
+        <section aria-label="Chart and indicators" className="terminal-card p-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
+              <span className="text-terminal-text font-bold">{symbol}</span>
+              <StaleChip updatedAt={chartAt} />
+              {switching && (
+                <StatusPill tone="info">
+                  Loading {symbol} {timeframe}…
+                </StatusPill>
+              )}
+              <span className="text-terminal-text font-semibold tabular-nums">
+                LTP: {latestClose !== null ? formatNumber(latestClose, 2) : "Unavailable"}
+                {tickMs ? ` (${formatIstTime(tickMs)})` : ""}
+              </span>
+              <span className="text-terminal-secondary">EMA9: {indicators?.ema_9 ?? "—"}</span>
+              <span className="text-terminal-secondary">EMA20: {indicators?.ema_20 ?? "—"}</span>
+              <span className="text-terminal-secondary">VWAP: {indicators?.vwap ?? "—"}</span>
+            </div>
+            {/* M39: scrollable timeframe chip rail; M35: radiogroup semantics */}
+            <div
+              role="radiogroup"
+              aria-label="Select timeframe"
+              className="flex max-w-full items-center gap-1 overflow-x-auto bg-terminal-surface p-1 rounded-md border border-terminal-border"
+            >
+              {TIMEFRAMES.map((tf) => (
+                <button
+                  key={tf}
+                  type="button"
+                  role="radio"
+                  aria-checked={timeframe === tf}
+                  onClick={() => setTimeframe(tf)}
+                  className={`min-h-[40px] shrink-0 px-3 py-2 rounded text-xs font-mono font-medium transition-colors ${timeframe === tf
+                      ? "bg-sky-700 text-white shadow-panel"
+                      : "text-terminal-muted hover:text-terminal-text"
+                    }`}
+                >
+                  {tf}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {error && candles.length === 0 && authenticated ? (
+            <PanelError message={`Market analytics unavailable: ${error}`} onRetry={() => void fetchMarketBundle(true)} />
+          ) : (
+            <>
+              {chartStale && (
+                <div className="flex flex-wrap items-center gap-2 text-xs text-amber-800">
+                  <span>
+                    Refresh failed ({error}) — chart shows last data from {formatIstTime(chartAt)}.
+                  </span>
+                  <Button variant="outline" onClick={() => void fetchMarketBundle(true)}>
+                    Retry
+                  </Button>
+                </div>
+              )}
+              {showingPrevious && (
+                <p className="text-xs text-sky-800" role="status">
+                  Showing previous {chartLoadedFor} data while {symbol} {timeframe} loads — chart
+                  height is preserved.
+                </p>
+              )}
+              <div className={`relative min-h-[400px] ${switching || chartStale ? "opacity-60" : ""}`}>
+                {candles.length === 0 && authenticated ? (
+                  <SkeletonRows rows={6} />
+                ) : (
+                  <CandlestickChart
+                    candles={candles}
+                    ema9={indicators?.series?.ema9 || []}
+                    ema20={indicators?.series?.ema20 || []}
+                    vwap={indicators?.series?.vwap || []}
+                    height={400}
+                  />
+                )}
+                {switching && candles.length > 0 && (
+                  <div className="absolute inset-0 flex items-start justify-end p-2" aria-hidden="true">
+                    <span className="rounded bg-sky-700 px-2 py-1 text-[11px] font-semibold text-white">
+                      Updating…
+                    </span>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          {indicators && (
+            <div className="space-y-2 pt-2.5 border-t border-terminal-border text-xs font-mono tabular-nums">
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+                <div>
+                  <span className="text-terminal-muted">RSI(14): </span>
+                  <span className="text-terminal-text font-semibold">{indicators.rsi_14 ?? "—"}</span>
+                </div>
+                <div>
+                  <span className="text-terminal-muted">MACD: </span>
+                  <span className="text-terminal-text font-semibold">{indicators.macd ?? "—"}</span>
+                </div>
+                <div>
+                  <span className="text-terminal-muted">ATR(14): </span>
+                  <span className="text-terminal-text font-semibold">{indicators.atr_14 ?? "—"}</span>
+                </div>
+                <div>
+                  <span className="text-terminal-muted">ADX(14): </span>
+                  <span className="text-terminal-text font-semibold">{indicators.adx_14 ?? "—"}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <StatusPill tone="profit">Support</StatusPill>
+                  <span className="font-semibold text-terminal-text">
+                    {indicators.support_levels.slice(-2).join(", ") || "—"}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <StatusPill tone="loss">Resistance</StatusPill>
+                  <span className="font-semibold text-terminal-text">
+                    {indicators.resistance_levels.slice(-2).join(", ") || "—"}
+                  </span>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-terminal-border/70 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-terminal-muted">Supertrend:</span>
+                  <StatusPill tone={biasTone(indicators.supertrend_direction)}>
+                    {indicators.supertrend ?? "—"} ({indicators.supertrend_direction ?? "unknown"})
+                  </StatusPill>
+                </div>
+                <div>
+                  <span className="text-terminal-muted">VWAP ±1σ: </span>
+                  <span className="text-terminal-text font-semibold">
+                    {indicators.vwap_lower_1sd ?? "—"} – {indicators.vwap_upper_1sd ?? "—"}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-terminal-muted">ORB(15m):</span>
+                  <StatusPill tone="info">{indicators.orb?.status ?? "unknown"}</StatusPill>
+                  {indicators.orb?.orb_high && (
+                    <span className="text-terminal-secondary">
+                      ({indicators.orb.orb_low}–{indicators.orb.orb_high})
+                    </span>
+                  )}
+                </div>
+                <div>
+                  <span className="text-terminal-muted">CPR (BC/PP/TC): </span>
+                  <span className="text-terminal-secondary font-semibold">
+                    {indicators.cpr?.pp
+                      ? `${indicators.cpr.bc}/${indicators.cpr.pp}/${indicators.cpr.tc}`
+                      : "—"}
+                  </span>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-terminal-border/70 text-[11px]">
+                <div>
+                  <span className="text-terminal-muted">Volume Profile (VAL/POC/VAH): </span>
+                  <span className="text-terminal-text font-semibold">
+                    {indicators.volume_profile?.poc
+                      ? `${indicators.volume_profile.val} / ${indicators.volume_profile.poc} / ${indicators.volume_profile.vah} (${indicators.volume_profile.price_position ?? ""})`
+                      : "—"}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-terminal-muted">5-Lvl Order Flow:</span>
+                  <StatusPill
+                    tone={
+                      orderFlow?.pressure?.includes("BUY")
+                        ? "profit"
+                        : orderFlow?.pressure?.includes("SELL")
+                          ? "loss"
+                          : "neutral"
+                    }
+                  >
+                    {orderFlow?.pressure ?? "unknown"}
+                  </StatusPill>
+                  {orderFlow?.imbalance_ratio != null && (
+                    <span className="text-terminal-secondary">
+                      ({Math.round(orderFlow.imbalance_ratio * 100)}% imb · B:{orderFlow.bid_qty_total ?? 0}/A:
+                      {orderFlow.ask_qty_total ?? 0})
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-terminal-muted">MTF Confluence:</span>
+                  {mtf ? (
+                    <StatusPill tone={biasTone(mtf.bias)}>
+                      {mtf.bias} ({mtf.alignment_score}/100)
+                    </StatusPill>
+                  ) : (
+                    <StatusPill tone="warn">Unavailable</StatusPill>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {mtf && (
-            <div className="terminal-card p-4 space-y-2.5 text-xs font-mono">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-terminal-muted">
-                  Multi-Timeframe Alignment ({symbol})
-                </span>
-                <span className="px-2 py-0.5 rounded border border-sky-200 bg-sky-50 text-sky-800 font-semibold">
-                  {mtf.bias} · {mtf.alignment_score}
-                </span>
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                {Object.entries(mtf.timeframes).map(([tfKey, info]) => (
-                  <div
-                    key={tfKey}
-                    className="rounded-md border border-terminal-border bg-terminal-bg p-2.5 space-y-1"
-                  >
-                    <div className="flex items-center justify-between font-bold text-terminal-text">
-                      <span>{tfKey}</span>
-                      <span
-                        className={
-                          info.bias === "BULLISH"
-                            ? "text-emerald-700"
-                            : info.bias === "BEARISH"
-                              ? "text-rose-700"
-                              : "text-terminal-muted"
-                        }
-                      >
-                        {info.bias}
-                      </span>
+          <section aria-label="Multi-timeframe alignment" className="terminal-card p-4 space-y-2.5 text-xs font-mono">
+            <SectionHeader
+              title={`Multi-timeframe alignment (${symbol})`}
+              actions={<StaleChip updatedAt={mtfAt} />}
+            />
+            {mtfError && !mtf ? (
+              <PanelError message={`MTF confluence unavailable: ${mtfError}`} onRetry={() => void fetchMarketBundle(false)} />
+            ) : mtf ? (
+              <div className={mtfError ? "opacity-60 space-y-2.5" : "space-y-2.5"}>
+                {mtfError && <p className="text-amber-800">Refresh failed ({mtfError}) — showing last MTF data.</p>}
+                <div className="flex justify-end">
+                  <StatusPill tone={biasTone(mtf.bias)}>
+                    {mtf.bias} · {mtf.alignment_score}/100
+                  </StatusPill>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {Object.entries(mtf.timeframes).map(([tfKey, info]) => (
+                    <div
+                      key={tfKey}
+                      className="rounded-md border border-terminal-border bg-terminal-bg p-2.5 space-y-1"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1 font-bold text-terminal-text">
+                        <span>{tfKey}</span>
+                        <StatusPill tone={biasTone(info.bias)}>{info.bias}</StatusPill>
+                      </div>
+                      <div className="text-[11px] text-terminal-muted">
+                        RSI {info.rsi_14 ?? "—"} · ST {info.supertrend ?? "—"}
+                      </div>
                     </div>
-                    <div className="text-[10px] text-terminal-muted">
-                      RSI {info.rsi_14 ?? "-"} · ST {info.supertrend ?? "-"}
-                    </div>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
-            </div>
-          )}
+            ) : authenticated ? (
+              <SkeletonRows rows={2} />
+            ) : (
+              <p className="text-terminal-muted">Sign in to load MTF alignment.</p>
+            )}
+          </section>
 
-          {sectorData && sectorData.sectors.length > 0 && (
-            <div className="terminal-card p-4 space-y-2.5 text-xs font-mono">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-terminal-muted">
-                  NSE Sector Rotation vs {sectorData.benchmark}
-                </span>
-                <span className="text-[10px] text-terminal-muted">
-                  Relative Strength &amp; Quadrant
-                </span>
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                {sectorData.sectors.map((sec) => (
-                  <div
-                    key={sec.symbol}
-                    className="rounded-md border border-terminal-border bg-terminal-bg p-2.5 space-y-1"
-                  >
-                    <div className="flex items-center justify-between font-semibold text-terminal-text">
-                      <span className="truncate">{sec.symbol.replace("NIFTY ", "")}</span>
-                      <span
-                        className={`text-[10px] px-1.5 py-0.2 rounded border ${sec.quadrant === "LEADING"
-                            ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                            : sec.quadrant === "LAGGING"
-                              ? "border-rose-200 bg-rose-50 text-rose-800"
-                              : "border-amber-200 bg-amber-50 text-amber-800"
-                          }`}
-                      >
-                        {sec.quadrant}
-                      </span>
+          <section aria-label="Sector rotation" className="terminal-card p-4 space-y-2.5 text-xs font-mono">
+            <SectionHeader
+              title={sectorData ? `NSE sector rotation vs ${sectorData.benchmark}` : "NSE sector rotation"}
+              actions={<StaleChip updatedAt={sectorAt} />}
+            />
+            {sectorError && !sectorData ? (
+              <PanelError message={`Sector rotation unavailable: ${sectorError}`} onRetry={() => void loadSectors()} />
+            ) : sectorData && sectorData.sectors.length > 0 ? (
+              <div className={sectorError ? "opacity-60 space-y-2.5" : "space-y-2.5"}>
+                {sectorError && <p className="text-amber-800">Refresh failed ({sectorError}) — showing last sector data.</p>}
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {sectorData.sectors.map((sec) => (
+                    <div
+                      key={sec.symbol}
+                      className="rounded-md border border-terminal-border bg-terminal-bg p-2.5 space-y-1"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1 font-semibold text-terminal-text">
+                        <span className="break-words">{sec.symbol.replace("NIFTY ", "")}</span>
+                        <StatusPill
+                          tone={
+                            sec.quadrant === "LEADING"
+                              ? "profit"
+                              : sec.quadrant === "LAGGING"
+                                ? "loss"
+                                : "warn"
+                          }
+                        >
+                          {sec.quadrant}
+                        </StatusPill>
+                      </div>
+                      <div className="text-[11px] text-terminal-secondary tabular-nums">
+                        Chg {sec.change_pct}% · RS {sec.relative_strength_vs_nifty}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-terminal-secondary tabular-nums">
-                      Chg {sec.change_pct}% · RS {sec.relative_strength_vs_nifty}
-                    </div>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
-            </div>
-          )}
+            ) : authenticated ? (
+              sectorData ? (
+                <EmptyState title="No sector data" description="The sector rotation feed returned no sectors." />
+              ) : (
+                <SkeletonRows rows={2} />
+              )
+            ) : (
+              <p className="text-terminal-muted">Sign in to load sector rotation.</p>
+            )}
+          </section>
         </div>
-      )}
-    </div>
-  </AppShell>
-);
+      </div>
+    </AppShell>
+  );
 }

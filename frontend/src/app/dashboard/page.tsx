@@ -1,13 +1,23 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowRight } from "lucide-react";
+import { ArrowRight, LogIn } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
-import { NoticeBanner, PageHeader, pnlTone } from "@/components/common/TerminalUI";
+import { EmptyState, NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
+import {
+  Button,
+  PanelError,
+  SectionHeader,
+  SkeletonRows,
+  StaleChip,
+  StatCard,
+  StatusPill,
+} from "@/components/common/ui";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
-import { formatBrokerName, formatInr, formatNumber } from "@/lib/format";
+import { formatBrokerName, formatInr, formatIstTime, formatNumber } from "@/lib/format";
+import { usePolling } from "@/lib/polling";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { isUserPositionsChannel, useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
 import type { DataProvenance, ReadinessStatus, SystemHealth } from "@/types/trading";
@@ -56,81 +66,209 @@ interface DashboardOverview {
   timestamp_ist: string;
 }
 
-interface StatCard {
-  label: string;
-  value: string;
-  sublabel: string;
-  provenance: DataProvenance;
-  accent?: string;
+/** Per-panel fetch state: last good data is kept (dimmed) when a refresh fails. */
+interface PanelState<T> {
+  data: T | null;
+  error: string | null;
+  updatedAt: number | null;
+  loading: boolean;
 }
 
-const QUICK_LINKS = [
-  { href: "/market", label: "Live Market" },
-  { href: "/option-chain", label: "Option Chain" },
-  { href: "/ai-scanner", label: "AI Scanner" },
-  { href: "/approvals", label: "Approvals" },
-  { href: "/paper-trading", label: "Paper Trading" },
-  { href: "/portfolio", label: "Portfolio Heat" },
-  { href: "/risk", label: "Risk Center" },
-];
+function initialPanel<T>(): PanelState<T> {
+  return { data: null, error: null, updatedAt: null, loading: true };
+}
 
-export default function DashboardPage() {
-  const [health, setHealth] = useState<SystemHealth | null>(null);
-  const [readiness, setReadiness] = useState<ReadinessStatus | null>(null);
-  const [overview, setOverview] = useState<DashboardOverview | null>(null);
-  const [limits, setLimits] = useState<RiskLimitsSummary | null>(null);
-  const [heatmap, setHeatmap] = useState<PortfolioHeatmapResponse | null>(null);
-  const [indices, setIndices] = useState<IndexQuoteItem[]>([]);
-  const [authenticated, setAuthenticated] = useState(true);
-
-  const handleDashboardStream = useCallback((msg: LiveStreamMessage) => {
-    if (msg.channel === "market:quotes" && msg.event_type === "INDEX_QUOTE") {
-      const p = msg.payload;
-      if (typeof p.underlying_name !== "string") return;
-      setIndices((prev) =>
-        prev.map((item) =>
-          item.underlying_name === p.underlying_name
-            ? {
-                ...item,
-                ltp: String(p.ltp ?? item.ltp),
-                change: String(p.change ?? item.change),
-                change_pct: String(p.change_pct ?? item.change_pct),
-                quote_ts_utc: p.quote_ts_utc ? String(p.quote_ts_utc) : item.quote_ts_utc,
-                provenance: (p.provenance as DataProvenance) || item.provenance,
-              }
-            : item
-        )
-      );
-      if (p.quote_ts_utc) {
-        const tsIst = new Intl.DateTimeFormat("sv-SE", {
-          timeZone: "Asia/Kolkata",
-          year: "numeric",
-          month: "2-digit",
-          day: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-          hour12: false,
-        })
-          .format(new Date(String(p.quote_ts_utc)))
-          .replace(" ", "T");
-        setOverview((prev) =>
-          prev
-            ? {
-                ...prev,
-                data_freshness: p.is_fresh === false ? "STALE" : "FRESH",
-                latest_quote_ts_ist: `${tsIst}+05:30`,
-              }
-            : prev
-        );
-      }
+function usePanel<T>(fetcher: () => Promise<T>, enabled: boolean) {
+  const [panel, setPanel] = useState<PanelState<T>>(initialPanel);
+  const fetcherRef = useRef(fetcher);
+  fetcherRef.current = fetcher;
+  const refresh = useCallback(async () => {
+    if (!enabled) {
+      setPanel((p) => ({ ...p, loading: false }));
       return;
     }
-    if (isUserPositionsChannel(msg.channel) && getStoredAccessToken()) {
-      apiRequest<DashboardOverview>("/dashboard/overview").then(setOverview).catch(() => {});
-      apiRequest<PortfolioHeatmapResponse>("/portfolio/heatmap").then(setHeatmap).catch(() => {});
+    try {
+      const data = await fetcherRef.current();
+      setPanel({ data, error: null, updatedAt: Date.now(), loading: false });
+    } catch (e) {
+      setPanel((p) => ({
+        ...p,
+        error: e instanceof Error ? e.message : "Request failed",
+        loading: false,
+      }));
     }
+  }, [enabled]);
+  return { panel, refresh, setPanel };
+}
+
+function finiteNumber(value: string | number | null | undefined): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Guardrail proximity meter: amber at 60%, rose at 85% (M13). */
+function ProximityMeter({
+  label,
+  usedPct,
+  detail,
+}: {
+  label: string;
+  usedPct: number | null;
+  detail: string;
+}) {
+  const pct = usedPct === null ? null : Math.min(100, Math.max(0, usedPct));
+  const barClass =
+    pct === null
+      ? "bg-slate-300"
+      : pct >= 85
+        ? "bg-rose-600"
+        : pct >= 60
+          ? "bg-amber-500"
+          : "bg-emerald-600";
+  return (
+    <div className="space-y-1">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <span className="text-terminal-muted font-medium">{label}</span>
+        <span className="font-mono tabular-nums text-terminal-text">
+          {pct === null ? "Unavailable" : `${formatNumber(pct, 1)}% used`}
+        </span>
+      </div>
+      <div
+        role="progressbar"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pct === null ? undefined : Math.round(pct)}
+        aria-valuetext={pct === null ? "Unavailable" : `${formatNumber(pct, 1)}% used. ${detail}`}
+        className="h-2.5 w-full rounded-full bg-terminal-surface overflow-hidden"
+      >
+        <div
+          className={`h-full rounded-full ${barClass}`}
+          style={{ width: `${pct === null ? 0 : Math.max(2, pct)}%` }}
+        />
+      </div>
+      <div className="text-[11px] text-terminal-muted">
+        {detail}
+        {pct !== null && pct >= 85
+          ? " — near limit: new risk may be blocked."
+          : pct !== null && pct >= 60
+            ? " — approaching limit."
+            : ""}
+      </div>
+    </div>
+  );
+}
+
+export default function DashboardPage() {
+  const [authenticated, setAuthenticated] = useState<boolean | null>(null);
+  const authed = authenticated === true;
+
+  const health = usePanel<SystemHealth>(() => apiRequest<SystemHealth>("/system/health"), true);
+  const readiness = usePanel<ReadinessStatus>(
+    () => apiRequest<ReadinessStatus>("/system/readiness"),
+    true
+  );
+  const overviewPanel = usePanel<DashboardOverview>(
+    () => apiRequest<DashboardOverview>("/dashboard/overview"),
+    authed
+  );
+  const limitsPanel = usePanel<RiskLimitsSummary>(
+    () => apiRequest<RiskLimitsSummary>("/risk/limits"),
+    authed
+  );
+  const heatmapPanel = usePanel<PortfolioHeatmapResponse>(
+    () => apiRequest<PortfolioHeatmapResponse>("/portfolio/heatmap"),
+    authed
+  );
+  const indicesPanel = usePanel<IndexQuoteItem[]>(
+    async () => {
+      const res = await apiRequest<{ indices?: IndexQuoteItem[] }>("/dashboard/market-status");
+      return Array.isArray(res.indices) ? res.indices : [];
+    },
+    authed
+  );
+
+  const refreshAll = useCallback(async () => {
+    await Promise.allSettled([
+      health.refresh(),
+      readiness.refresh(),
+      overviewPanel.refresh(),
+      limitsPanel.refresh(),
+      heatmapPanel.refresh(),
+      indicesPanel.refresh(),
+    ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authed]);
+
+  useEffect(() => {
+    setAuthenticated(Boolean(getStoredAccessToken()));
   }, []);
+
+  usePolling(refreshAll, 15000, { enabled: authenticated !== null, runImmediately: true });
+
+  const overview = overviewPanel.panel.data;
+  const limits = limitsPanel.panel.data;
+  const heatmap = heatmapPanel.panel.data;
+  const indices = indicesPanel.panel.data ?? [];
+
+  const handleDashboardStream = useCallback(
+    (msg: LiveStreamMessage) => {
+      if (msg.channel === "market:quotes" && msg.event_type === "INDEX_QUOTE") {
+        const p = msg.payload;
+        if (typeof p.underlying_name !== "string") return;
+        indicesPanel.setPanel((prev) => ({
+          ...prev,
+          updatedAt: Date.now(),
+          data: (prev.data ?? []).map((item) =>
+            item.underlying_name === p.underlying_name
+              ? {
+                  ...item,
+                  ltp: String(p.ltp ?? item.ltp),
+                  change: String(p.change ?? item.change),
+                  change_pct: String(p.change_pct ?? item.change_pct),
+                  quote_ts_utc: p.quote_ts_utc ? String(p.quote_ts_utc) : item.quote_ts_utc,
+                  provenance: (p.provenance as DataProvenance) || item.provenance,
+                }
+              : item
+          ),
+        }));
+        if (p.quote_ts_utc) {
+          const tsIst = new Intl.DateTimeFormat("sv-SE", {
+            timeZone: "Asia/Kolkata",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+            hour12: false,
+          })
+            .format(new Date(String(p.quote_ts_utc)))
+            .replace(" ", "T");
+          overviewPanel.setPanel((prev) =>
+            prev.data
+              ? {
+                  ...prev,
+                  data: {
+                    ...prev.data,
+                    data_freshness: p.is_fresh === false ? "STALE" : "FRESH",
+                    latest_quote_ts_ist: `${tsIst}+05:30`,
+                  },
+                }
+              : prev
+          );
+        }
+        return;
+      }
+      if (isUserPositionsChannel(msg.channel) && getStoredAccessToken()) {
+        void overviewPanel.refresh();
+        void heatmapPanel.refresh();
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
 
   const posChannel = useUserPositionsChannel();
   const streamChannels = useMemo(
@@ -141,95 +279,186 @@ export default function DashboardPage() {
     onMessage: handleDashboardStream,
   });
 
-  useEffect(() => {
-    apiRequest<SystemHealth>("/system/health").then(setHealth).catch(() => {});
-    apiRequest<ReadinessStatus>("/system/readiness").then(setReadiness).catch(() => {});
-    const hasToken = Boolean(getStoredAccessToken());
-    setAuthenticated(hasToken);
-    if (!hasToken) return;
+  // ---- Derived values: never fabricate money/health defaults (C13) ----
+  const baseCap = finiteNumber(overview?.total_capital_inr ?? limits?.capital_inr);
+  const weeklyPct = finiteNumber(limits?.weekly_loss_limit_pct);
+  const dailyPct = finiteNumber(limits?.daily_loss_limit_pct);
+  const defaultRiskPct = finiteNumber(limits?.risk_per_trade_pct);
+  const defaultRiskInr =
+    baseCap !== null && defaultRiskPct !== null ? (baseCap * defaultRiskPct) / 100 : null;
+  const maxRiskInr = baseCap !== null ? (baseCap * 1.0) / 100 : null;
+  const weeklyCapInr = baseCap !== null && weeklyPct !== null ? (baseCap * weeklyPct) / 100 : null;
+  const dailyCapInr = baseCap !== null && dailyPct !== null ? (baseCap * dailyPct) / 100 : null;
+  const dailyRemaining = finiteNumber(overview?.daily_loss_remaining_inr);
+  const dailyUsedPct =
+    dailyCapInr !== null && dailyCapInr > 0 && dailyRemaining !== null
+      ? ((dailyCapInr - dailyRemaining) / dailyCapInr) * 100
+      : null;
+  const positionsUsedPct =
+    overview && limits && limits.max_simultaneous_positions > 0
+      ? (overview.open_positions_count / limits.max_simultaneous_positions) * 100
+      : null;
+  const marginUsedPct = finiteNumber(heatmap?.exposure_utilization_pct);
+  const brokerLabel = overview?.broker_status ?? readiness.panel.data?.broker_adapter;
 
-    const refreshDashboard = () => {
-      apiRequest<DashboardOverview>("/dashboard/overview").then(setOverview).catch(() => {});
-      apiRequest<RiskLimitsSummary>("/risk/limits").then(setLimits).catch(() => {});
-      apiRequest<PortfolioHeatmapResponse>("/portfolio/heatmap").then(setHeatmap).catch(() => {});
-      apiRequest<{ indices?: IndexQuoteItem[] }>("/dashboard/market-status")
-        .then((res) => {
-          if (Array.isArray(res.indices)) setIndices(res.indices);
-        })
-        .catch(() => {});
-    };
-    refreshDashboard();
-    const timer = window.setInterval(refreshDashboard, 15000);
-    return () => window.clearInterval(timer);
-  }, []);
+  const overviewAsOf = overviewPanel.panel.updatedAt;
+  const overviewSource = overview
+    ? `Source: account overview · as of ${formatIstTime(overviewAsOf)}`
+    : "Source: unavailable";
 
-  const prov: DataProvenance = overview?.provenance || "PAPER";
-  const baseCap = Number(overview?.total_capital_inr ?? limits?.capital_inr ?? 50000);
-  const weeklyPct = Number(limits?.weekly_loss_limit_pct ?? 4);
-  const defaultRiskPct = Number(limits?.risk_per_trade_pct ?? 0.5);
-  const defaultRiskInr = (baseCap * defaultRiskPct) / 100;
-  const maxRiskInr = (baseCap * 1.0) / 100;
-  const weeklyCapInr = Math.round((baseCap * weeklyPct) / 100).toLocaleString("en-IN");
-  const cards: StatCard[] = [
+  interface DashCard {
+    label: string;
+    value: string;
+    sublabel: string;
+    source: string;
+    tone: "profit" | "loss" | "warn" | "neutral";
+    unavailable: boolean;
+  }
+
+  const pnlCardTone = (v: string | undefined): DashCard["tone"] => {
+    const n = finiteNumber(v);
+    if (n === null) return "warn";
+    return n > 0 ? "profit" : n < 0 ? "loss" : "neutral";
+  };
+
+  const cards: DashCard[] = [
     {
       label: "Total Capital",
-      value: formatInr(overview?.total_capital_inr ?? 50000),
-      sublabel: limits?.risk_per_trade_pct
-        ? `Style Risk: S ${limits.scalping_risk_pct ?? limits.risk_per_trade_pct}% · I ${limits.intraday_risk_pct ?? limits.risk_per_trade_pct}% · SW ${limits.swing_risk_pct ?? limits.risk_per_trade_pct}%`
-        : "Configured base capital",
-      provenance: prov,
+      value: baseCap !== null ? formatInr(baseCap) : "—",
+      sublabel:
+        baseCap === null
+          ? "Unavailable — waiting for account data"
+          : limits?.risk_per_trade_pct
+            ? `Style Risk: S ${limits.scalping_risk_pct ?? limits.risk_per_trade_pct}% · I ${limits.intraday_risk_pct ?? limits.risk_per_trade_pct}% · SW ${limits.swing_risk_pct ?? limits.risk_per_trade_pct}%`
+            : "Configured base capital",
+      source: overview
+        ? overviewSource
+        : limits
+          ? `Source: risk limits config · as of ${formatIstTime(limitsPanel.panel.updatedAt)}`
+          : "Source: unavailable",
+      tone: baseCap === null ? "warn" : "neutral",
+      unavailable: baseCap === null,
     },
     {
       label: "Available Funds",
-      value: formatInr(overview?.available_funds_inr ?? 50000),
-      sublabel: heatmap
-        ? `Margin used: ${formatNumber(heatmap.exposure_utilization_pct, 1)}% (${formatInr(heatmap.reserved_margin_inr)})`
-        : "Unencumbered margin",
-      provenance: prov,
+      value: overview ? formatInr(overview.available_funds_inr) : "—",
+      sublabel: !overview
+        ? "Unavailable — waiting for account data"
+        : heatmap
+          ? `Margin used: ${formatNumber(heatmap.exposure_utilization_pct, 1)}% (${formatInr(heatmap.reserved_margin_inr)})`
+          : "Unencumbered margin (margin detail unavailable)",
+      source: overviewSource,
+      tone: overview ? "neutral" : "warn",
+      unavailable: !overview,
     },
     {
       label: "Today's Realized P&L",
-      value: formatInr(overview?.today_realized_pnl_inr ?? 0, 2, { signed: true }),
-      sublabel: "Closed trades today",
-      provenance: prov,
-      accent: pnlTone(overview?.today_realized_pnl_inr ?? 0),
+      value: overview ? formatInr(overview.today_realized_pnl_inr, 2, { signed: true }) : "—",
+      sublabel: overview ? "Closed trades today" : "Unavailable — waiting for account data",
+      source: overviewSource,
+      tone: pnlCardTone(overview?.today_realized_pnl_inr),
+      unavailable: !overview,
     },
     {
       label: "Unrealized P&L",
-      value: formatInr(overview?.unrealized_pnl_inr ?? 0, 2, { signed: true }),
-      sublabel: heatmap
-        ? `Net Δ ${heatmap.net_greeks.delta} · θ/day ${formatInr(heatmap.net_greeks.theta_per_day)}`
-        : "Mark-to-market open legs",
-      provenance: prov,
-      accent: pnlTone(overview?.unrealized_pnl_inr ?? 0),
+      value: overview ? formatInr(overview.unrealized_pnl_inr, 2, { signed: true }) : "—",
+      sublabel: !overview
+        ? "Unavailable — waiting for account data"
+        : heatmap
+          ? `Net Δ ${heatmap.net_greeks.delta} · θ/day ${formatInr(heatmap.net_greeks.theta_per_day, 2, { signed: true })}`
+          : "Mark-to-market open legs (Greeks unavailable)",
+      source: overviewSource,
+      tone: pnlCardTone(overview?.unrealized_pnl_inr),
+      unavailable: !overview,
     },
     {
       label: "Weekly P&L / Max DD",
-      value: `${formatInr(overview?.weekly_pnl_inr ?? 0, 2, { signed: true })} / ${formatNumber(overview?.max_drawdown_pct ?? 0, 2)}%`,
-      sublabel: `Weekly limit: ${formatNumber(limits?.weekly_loss_limit_pct ?? 4, 2)}% (₹${weeklyCapInr})`,
-      provenance: prov,
-      accent: pnlTone(overview?.weekly_pnl_inr ?? 0),
+      value: overview
+        ? `${formatInr(overview.weekly_pnl_inr, 2, { signed: true })} / ${formatNumber(overview.max_drawdown_pct, 2)}%`
+        : "—",
+      sublabel:
+        weeklyPct !== null && weeklyCapInr !== null
+          ? `Weekly limit: ${formatNumber(weeklyPct, 2)}% (${formatInr(weeklyCapInr, 0)})`
+          : "Weekly limit unavailable",
+      source: overviewSource,
+      tone: pnlCardTone(overview?.weekly_pnl_inr),
+      unavailable: !overview,
     },
     {
       label: "Daily Loss Remaining",
-      value: formatInr(overview?.daily_loss_remaining_inr ?? 1000),
-      sublabel: `${formatNumber(limits?.daily_loss_limit_pct ?? 2, 2)}% daily cap`,
-      provenance: prov,
-      accent: "text-emerald-700 dark:text-emerald-400",
+      value: overview ? formatInr(overview.daily_loss_remaining_inr) : "—",
+      sublabel:
+        dailyPct !== null
+          ? `${formatNumber(dailyPct, 2)}% daily cap${dailyCapInr !== null ? ` (${formatInr(dailyCapInr, 0)})` : ""}`
+          : "Daily cap unavailable",
+      source: overviewSource,
+      tone:
+        dailyUsedPct !== null && dailyUsedPct >= 85
+          ? "loss"
+          : dailyUsedPct !== null && dailyUsedPct >= 60
+            ? "warn"
+            : overview
+              ? "profit"
+              : "warn",
+      unavailable: !overview,
     },
     {
       label: "Open Positions / Approvals",
-      value: `${overview?.open_positions_count ?? 0} / ${overview?.pending_approvals_count ?? 0}`,
-      sublabel: `Max simultaneous baskets: ${limits?.max_simultaneous_positions ?? 2}`,
-      provenance: prov,
+      value: overview ? `${overview.open_positions_count} / ${overview.pending_approvals_count}` : "—",
+      sublabel:
+        limits?.max_simultaneous_positions !== undefined
+          ? `Max simultaneous baskets: ${limits.max_simultaneous_positions}`
+          : "Unavailable — waiting for account data",
+      source: overviewSource,
+      tone: overview ? "neutral" : "warn",
+      unavailable: !overview,
     },
     {
       label: "Market Regime",
-      value: overview?.market_regime ? overview.market_regime.replaceAll("_", " ") : "WAIT",
-      sublabel: `Broker: ${formatBrokerName(overview?.broker_status ?? readiness?.broker_adapter, "MOCK")}`,
-      provenance: "DELAYED",
+      value: overview?.market_regime ? overview.market_regime.replaceAll("_", " ") : "—",
+      sublabel: brokerLabel
+        ? `Broker: ${formatBrokerName(brokerLabel)}`
+        : "Broker: Unavailable",
+      // C14: regime provenance comes from the overview payload itself, never
+      // from trading mode; absent payload = UNKNOWN (amber).
+      source: overview
+        ? `Source: overview regime engine (${overview.provenance}) · as of ${formatIstTime(overviewAsOf)}`
+        : "Provenance: UNKNOWN",
+      tone: overview?.market_regime ? "neutral" : "warn",
+      unavailable: !overview?.market_regime,
     },
   ];
+
+  const quickLinks: Array<{ href: string; label: string; count?: string }> = [
+    { href: "/market", label: "Live Market" },
+    { href: "/option-chain", label: "Option Chain" },
+    { href: "/ai-scanner", label: "AI Scanner" },
+    {
+      href: "/approvals",
+      label: "Approvals",
+      count: overview ? `${overview.pending_approvals_count} pending` : undefined,
+    },
+    { href: "/paper-trading", label: "Paper Trading" },
+    {
+      href: "/portfolio",
+      label: "Portfolio Heat",
+      count: overview ? `${overview.open_positions_count} open` : undefined,
+    },
+    {
+      href: "/risk",
+      label: "Risk Center",
+      count: overview
+        ? overview.kill_switch_active
+          ? "kill switch ON"
+          : "guardrails on"
+        : undefined,
+    },
+  ];
+
+  const healthData = health.panel.data;
+  const readinessData = readiness.panel.data;
+  const overviewStale = overviewPanel.panel.error !== null && overview !== null;
+  const cardsLoading = overviewPanel.panel.loading && !overview && authed;
 
   return (
     <AppShell>
@@ -239,224 +468,434 @@ export default function DashboardPage() {
           subtitle="Capital safety, portfolio exposure, market regime, and execution readiness"
           actions={
             <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-              <span className="px-2.5 py-1 rounded-md border border-terminal-border bg-terminal-panel text-terminal-secondary shadow-panel">
-                BROKER: {formatBrokerName(readiness?.broker_adapter, "MOCK")}
-              </span>
-              <span className="px-2.5 py-1 rounded-md border border-terminal-border bg-terminal-panel text-terminal-secondary shadow-panel">
-                DB: {readiness?.database?.toUpperCase() || "..."}
-              </span>
-              <span className="px-2.5 py-1 rounded-md border border-sky-200 bg-sky-50 text-sky-800 font-medium">
-                MODE: {health?.trading_mode || "PAPER"}
-              </span>
+              {brokerLabel ? (
+                <span className="px-2.5 py-1 rounded-md border border-terminal-border bg-terminal-panel text-terminal-secondary shadow-panel">
+                  BROKER: {formatBrokerName(brokerLabel)}
+                </span>
+              ) : (
+                <StatusPill tone="warn">BROKER: UNKNOWN</StatusPill>
+              )}
+              {readinessData?.database ? (
+                <span className="px-2.5 py-1 rounded-md border border-terminal-border bg-terminal-panel text-terminal-secondary shadow-panel">
+                  DB: {readinessData.database.toUpperCase()}
+                </span>
+              ) : (
+                <StatusPill tone="warn">DB: UNKNOWN</StatusPill>
+              )}
+              {healthData?.trading_mode ? (
+                <StatusPill tone={healthData.live_execution_enabled ? "live" : "paper"}>
+                  MODE: {healthData.trading_mode}
+                  {healthData.live_execution_enabled ? " · LIVE EXEC ON" : ""}
+                </StatusPill>
+              ) : (
+                <StatusPill tone="warn">MODE: UNKNOWN</StatusPill>
+              )}
             </div>
           }
         />
 
-        {!authenticated && (
-          <NoticeBanner
-            tone="info"
-            message="Showing default paper-mode safety profile. Sign in to load live account balances, positions, and AI service status."
-            showSignIn
-          />
-        )}
-
-        {indices.length > 0 && (
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            {indices.map((idx) => {
-              const isPos = Number(idx.change) >= 0;
-              return (
-                <Link
-                  key={idx.underlying_name}
-                  href="/market"
-                  className="terminal-card p-3 hover:border-sky-300 transition-colors"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-mono font-semibold text-terminal-text">
-                      {idx.underlying_name}
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <ProvenanceBadge label={idx.provenance} />
-                      <span
-                        className={`text-[9px] font-mono font-semibold px-1.5 py-0.5 rounded border ${
-                          wsConnected
-                            ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                            : "border-slate-200 bg-slate-100 text-slate-700"
-                        }`}
-                      >
-                        {wsConnected ? "WS" : "REST"}
-                      </span>
-                    </div>
-                  </div>
-                  <div className="mt-1 flex items-baseline justify-between font-mono tabular-nums">
-                    <span className="text-base font-semibold text-terminal-text">
-                      {formatNumber(idx.ltp, 2)}
-                    </span>
-                    <span className={`text-xs font-semibold ${isPos ? "text-emerald-700" : "text-rose-700"}`}>
-                      {isPos ? "+" : ""}
-                      {formatNumber(idx.change, 2)} ({formatNumber(idx.change_pct, 2)}%)
-                    </span>
-                  </div>
-                </Link>
-              );
-            })}
+        {authenticated === false && (
+          <div className="terminal-card p-4 flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-terminal-secondary max-w-xl">
+              You are signed out, so account balances, positions and AI service status are{" "}
+              <strong>Unavailable</strong> — no default figures are shown. Sign in to load your
+              account data.
+            </p>
+            <Link
+              href="/login?next=/dashboard"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-sky-700 hover:bg-sky-800 px-4 py-2 text-xs font-semibold text-white transition-colors"
+            >
+              <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+              Sign in to view dashboard
+            </Link>
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          {cards.map((card) => (
-            <div key={card.label} className="terminal-card p-3.5 space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-terminal-muted">
-                  {card.label}
-                </span>
-                <ProvenanceBadge label={card.provenance} />
-              </div>
+        {/* Indices panel */}
+        <section aria-label="Index quotes" className="space-y-2">
+          <SectionHeader
+            title="Indices"
+            actions={
+              <span className="flex items-center gap-2">
+                <StatusPill tone={wsConnected ? "profit" : "neutral"}>
+                  {wsConnected ? "WS connected" : "REST polling"}
+                </StatusPill>
+                <StaleChip updatedAt={indicesPanel.panel.updatedAt} />
+              </span>
+            }
+          />
+          {indicesPanel.panel.loading && indices.length === 0 && authed ? (
+            <SkeletonRows rows={3} />
+          ) : indicesPanel.panel.error && indices.length === 0 ? (
+            <PanelError
+              message={`Index quotes unavailable: ${indicesPanel.panel.error}`}
+              onRetry={() => void indicesPanel.refresh()}
+            />
+          ) : indices.length === 0 ? (
+            <EmptyState
+              title="No index quotes yet"
+              description={
+                authed
+                  ? "The market-status feed returned no indices. Retry, or open Live Market."
+                  : "Sign in to load index quotes."
+              }
+              action={
+                authed ? (
+                  <Button variant="outline" onClick={() => void indicesPanel.refresh()}>
+                    Retry
+                  </Button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <>
+              {indicesPanel.panel.error && (
+                <div className="flex flex-wrap items-center gap-2 text-xs text-amber-800">
+                  <span>
+                    Refresh failed — showing last data from{" "}
+                    {formatIstTime(indicesPanel.panel.updatedAt)}.
+                  </span>
+                  <Button variant="outline" onClick={() => void indicesPanel.refresh()}>
+                    Retry
+                  </Button>
+                </div>
+              )}
               <div
-                className={`text-lg xl:text-xl font-mono font-semibold tabular-nums truncate ${card.accent || "text-terminal-text"}`}
-                title={card.value}
+                className={`grid grid-cols-1 sm:grid-cols-3 gap-3 ${indicesPanel.panel.error ? "opacity-60" : ""}`}
               >
-                {card.value}
+                {indices.map((idx) => {
+                  const isPos = Number(idx.change) >= 0;
+                  const tickMs = idx.quote_ts_utc ? Date.parse(idx.quote_ts_utc) : null;
+                  return (
+                    <Link
+                      key={idx.underlying_name}
+                      href="/market"
+                      className="terminal-card p-3 hover:border-sky-300 transition-colors min-h-[40px]"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-mono font-semibold text-terminal-text">
+                          {idx.underlying_name}
+                        </span>
+                        <span className="flex items-center gap-1.5">
+                          <ProvenanceBadge label={idx.provenance} />
+                          <StaleChip updatedAt={tickMs} />
+                        </span>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-baseline justify-between gap-2 font-mono tabular-nums">
+                        <span className="text-base font-semibold text-terminal-text break-words">
+                          {formatNumber(idx.ltp, 2)}
+                        </span>
+                        <span
+                          className={`text-xs font-semibold ${isPos ? "text-emerald-700" : "text-rose-700"}`}
+                        >
+                          {isPos ? "▲ +" : "▼ "}
+                          {formatNumber(idx.change, 2)} ({formatNumber(idx.change_pct, 2)}%)
+                        </span>
+                      </div>
+                      <div className="mt-1 text-[11px] text-terminal-muted">
+                        Source: {idx.provenance} quote
+                        {tickMs ? ` · as of ${formatIstTime(tickMs)}` : " · timestamp unavailable"}
+                      </div>
+                    </Link>
+                  );
+                })}
               </div>
-              <div className="text-[11px] text-terminal-muted">{card.sublabel}</div>
-            </div>
-          ))}
-        </div>
+            </>
+          )}
+        </section>
 
-        <div className="flex flex-wrap items-center gap-2">
+        {/* Account cards */}
+        <section aria-label="Account summary" className="space-y-2">
+          <SectionHeader
+            title="Account"
+            actions={<StaleChip updatedAt={overviewAsOf} />}
+          />
+          {cardsLoading ? (
+            <SkeletonRows rows={4} />
+          ) : overviewPanel.panel.error && !overview && authed ? (
+            <PanelError
+              message={`Account overview unavailable: ${overviewPanel.panel.error}`}
+              onRetry={() => void overviewPanel.refresh()}
+            />
+          ) : (
+            <>
+              {overviewStale && (
+                <div className="flex flex-wrap items-center gap-2 text-xs text-amber-800">
+                  <span>
+                    Last updated {formatIstTime(overviewAsOf)} — refresh failed (
+                    {overviewPanel.panel.error}). Values below may be stale; do not trade on them
+                    without verifying.
+                  </span>
+                  <Button variant="outline" onClick={() => void overviewPanel.refresh()}>
+                    Retry
+                  </Button>
+                </div>
+              )}
+              <div
+                className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 ${overviewStale ? "opacity-60" : ""}`}
+              >
+                {cards.map((card) => (
+                  <StatCard
+                    key={card.label}
+                    label={card.label}
+                    value={card.value}
+                    tone={card.unavailable ? "warn" : card.tone}
+                    sub={
+                      <span className="block space-y-1">
+                        <span className="block break-words">{card.sublabel}</span>
+                        <span className="block break-words">{card.source}</span>
+                        {card.unavailable && <StatusPill tone="warn">Unavailable</StatusPill>}
+                      </span>
+                    }
+                  />
+                ))}
+              </div>
+            </>
+          )}
+        </section>
+
+        {/* Stateful quick links (M1) */}
+        <nav aria-label="Quick workflows" className="flex flex-wrap items-center gap-2">
           <span className="text-[11px] font-mono uppercase tracking-wider text-terminal-muted mr-1">
             Quick Workflows:
           </span>
-          {QUICK_LINKS.map((item) => (
+          {quickLinks.map((item) => (
             <Link
               key={item.href}
               href={item.href}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-terminal-border bg-terminal-panel hover:bg-terminal-surface hover:border-sky-300 text-xs font-medium text-terminal-secondary hover:text-sky-800 transition-colors shadow-panel"
+              className="inline-flex min-h-[40px] items-center gap-1.5 px-3 py-2 rounded-md border border-terminal-border bg-terminal-panel hover:bg-terminal-surface hover:border-sky-300 text-xs font-medium text-terminal-secondary hover:text-sky-800 transition-colors shadow-panel"
             >
               <span>{item.label}</span>
+              {item.count && (
+                <span className="rounded-full bg-sky-100 text-sky-800 px-1.5 py-0.5 text-[10px] font-semibold">
+                  {item.count}
+                </span>
+              )}
               <ArrowRight className="w-3 h-3 text-terminal-muted" aria-hidden="true" />
             </Link>
           ))}
-        </div>
+        </nav>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
           <div className="lg:col-span-2 terminal-card p-4 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted">
                 Safety &amp; Regulatory Guardrails
               </h2>
-              <Link
-                href="/risk"
-                className={`text-[11px] font-mono font-semibold px-2 py-0.5 rounded border transition-colors ${
-                  overview?.kill_switch_active
-                    ? "bg-rose-50 border-rose-200 text-rose-700 hover:bg-rose-100"
-                    : "bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100"
-                }`}
-              >
-                {overview?.kill_switch_active ? "KILL SWITCH ACTIVE" : "GUARDRAILS ACTIVE"}
-              </Link>
+              <span className="flex items-center gap-2">
+                <StaleChip updatedAt={overviewAsOf} />
+                <Link
+                  href="/risk"
+                  className={`inline-flex min-h-[40px] items-center text-[11px] font-mono font-semibold px-3 py-2 rounded border transition-colors ${
+                    overview?.kill_switch_active
+                      ? "bg-rose-50 border-rose-200 text-rose-700 hover:bg-rose-100"
+                      : overview
+                        ? "bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100"
+                        : "bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100"
+                  }`}
+                >
+                  {overview
+                    ? overview.kill_switch_active
+                      ? "KILL SWITCH ACTIVE"
+                      : "GUARDRAILS ACTIVE"
+                    : "GUARDRAIL STATE UNKNOWN"}
+                </Link>
+              </span>
             </div>
             <div className="grid sm:grid-cols-2 gap-2.5 text-xs">
               <div className="rounded-md border border-terminal-border bg-terminal-bg p-3">
                 <div className="text-terminal-muted font-medium">Live Order Execution</div>
                 <div
                   className={`font-mono font-semibold mt-1 ${
-                    health?.live_execution_enabled ? "text-amber-700" : "text-emerald-700"
+                    healthData
+                      ? healthData.live_execution_enabled
+                        ? "text-rose-700"
+                        : "text-emerald-700"
+                      : "text-amber-700"
                   }`}
                 >
-                  {health?.live_execution_enabled
-                    ? "ENABLED (APPROVAL REQUIRED)"
-                    : "DISABLED BY DEFAULT"}
+                  {healthData
+                    ? healthData.live_execution_enabled
+                      ? "ENABLED (APPROVAL REQUIRED)"
+                      : "DISABLED BY DEFAULT"
+                    : "UNKNOWN — health check unavailable"}
                 </div>
               </div>
               <div className="rounded-md border border-terminal-border bg-terminal-bg p-3">
                 <div className="text-terminal-muted font-medium">
                   Naked Short Options / Averaging
                 </div>
-                <div className="font-mono font-semibold text-emerald-700 mt-1">DISABLED</div>
+                <div className="font-mono font-semibold text-emerald-700 mt-1">
+                  DISABLED (platform policy)
+                </div>
               </div>
               <div className="rounded-md border border-terminal-border bg-terminal-bg p-3">
                 <div className="text-terminal-muted font-medium">Risk Per Trade Default / Max</div>
-                <div className="font-mono font-semibold text-terminal-text mt-1 tabular-nums">
-                  {formatNumber(defaultRiskPct, 2)}% ({formatInr(defaultRiskInr, 0)}) / 1.00% (
-                  {formatInr(maxRiskInr, 0)})
+                <div className="font-mono font-semibold text-terminal-text mt-1 tabular-nums break-words">
+                  {defaultRiskPct !== null && defaultRiskInr !== null && maxRiskInr !== null ? (
+                    <>
+                      {formatNumber(defaultRiskPct, 2)}% ({formatInr(defaultRiskInr, 0)}) / 1.00% (
+                      {formatInr(maxRiskInr, 0)})
+                    </>
+                  ) : (
+                    <span className="text-amber-700">Unavailable — risk limits not loaded</span>
+                  )}
                 </div>
               </div>
               <div className="rounded-md border border-terminal-border bg-terminal-bg p-3">
                 <div className="text-terminal-muted font-medium">Consecutive Loss Pause</div>
                 <div className="font-mono font-semibold text-terminal-text mt-1">
-                  2 consecutive losses
+                  2 consecutive losses (platform policy)
                 </div>
               </div>
             </div>
+            {/* Guardrail proximity meters (M13) */}
+            <div className="grid sm:grid-cols-3 gap-4 pt-1">
+              <ProximityMeter
+                label="Daily loss budget"
+                usedPct={dailyUsedPct}
+                detail={
+                  dailyCapInr !== null && dailyRemaining !== null
+                    ? `${formatInr(dailyCapInr - dailyRemaining, 0)} of ${formatInr(dailyCapInr, 0)} daily cap used`
+                    : "Daily cap or remaining loss unavailable"
+                }
+              />
+              <ProximityMeter
+                label="Open positions"
+                usedPct={positionsUsedPct}
+                detail={
+                  overview && limits
+                    ? `${overview.open_positions_count} of ${limits.max_simultaneous_positions} baskets open`
+                    : "Position limit unavailable"
+                }
+              />
+              <ProximityMeter
+                label="Margin utilization"
+                usedPct={marginUsedPct}
+                detail={
+                  heatmap
+                    ? `${formatInr(heatmap.reserved_margin_inr, 0)} reserved of ${formatInr(heatmap.capital_inr, 0)}`
+                    : "Margin detail unavailable"
+                }
+              />
+            </div>
+            {limitsPanel.panel.error && (
+              <PanelError
+                message={`Risk limits unavailable: ${limitsPanel.panel.error}`}
+                onRetry={() => void limitsPanel.refresh()}
+              />
+            )}
           </div>
 
-          <div className="terminal-card p-4 space-y-2.5">
+          {/* Freshness split: market data vs system (M42) */}
+          <div className="terminal-card p-4 space-y-3">
             <h2 className="text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted">
-              Data Freshness &amp; Services
+              Freshness &amp; Services
             </h2>
-            <div className="space-y-1.5 text-xs font-mono">
-              <div className="flex justify-between py-1.5 border-b border-terminal-border">
-                <span className="text-terminal-muted">FastAPI Core</span>
-                <span
-                  className={`font-semibold ${
-                    health?.status === "ok" || !health ? "text-emerald-700" : "text-amber-700"
-                  }`}
-                >
-                  {health?.status?.toUpperCase() || "ONLINE"}
-                </span>
+            <div className="space-y-1">
+              <h3 className="text-[11px] font-semibold text-terminal-secondary">Market data</h3>
+              <div className="space-y-1.5 text-xs font-mono">
+                <div className="flex flex-wrap justify-between gap-2 py-1.5 border-b border-terminal-border">
+                  <span className="text-terminal-muted">Quote freshness</span>
+                  {overview?.data_freshness ? (
+                    <StatusPill
+                      tone={
+                        overview.data_freshness === "STALE"
+                          ? "loss"
+                          : overview.data_freshness === "FRESH"
+                            ? "profit"
+                            : "warn"
+                      }
+                    >
+                      {overview.data_freshness}
+                    </StatusPill>
+                  ) : (
+                    <StatusPill tone="warn">Unknown</StatusPill>
+                  )}
+                </div>
+                <div className="flex flex-wrap justify-between gap-2 py-1.5 border-b border-terminal-border">
+                  <span className="text-terminal-muted">Latest quote</span>
+                  <span className="text-terminal-secondary tabular-nums break-words">
+                    {overview?.latest_quote_ts_ist
+                      ? `${overview.latest_quote_ts_ist.slice(11, 19)} IST`
+                      : "Unavailable"}
+                  </span>
+                </div>
+                <div className="flex flex-wrap justify-between gap-2 py-1.5 border-b border-terminal-border">
+                  <span className="text-terminal-muted">Indices feed</span>
+                  <StaleChip updatedAt={indicesPanel.panel.updatedAt} />
+                </div>
               </div>
-              <div className="flex justify-between py-1.5 border-b border-terminal-border">
-                <span className="text-terminal-muted">Primary Database</span>
-                <span
-                  className={`font-semibold ${
-                    readiness?.database === "ok"
-                      ? "text-emerald-700"
-                      : readiness?.database === "error"
-                        ? "text-rose-700"
-                        : "text-amber-700"
-                  }`}
-                >
-                  {readiness?.database?.toUpperCase() || "..."}
-                </span>
+            </div>
+            <div className="space-y-1">
+              <h3 className="text-[11px] font-semibold text-terminal-secondary">System</h3>
+              <div className="space-y-1.5 text-xs font-mono">
+                <div className="flex flex-wrap justify-between gap-2 py-1.5 border-b border-terminal-border">
+                  <span className="text-terminal-muted">FastAPI Core</span>
+                  {healthData?.status ? (
+                    <StatusPill tone={healthData.status === "ok" ? "profit" : "warn"}>
+                      {healthData.status.toUpperCase()}
+                    </StatusPill>
+                  ) : (
+                    <StatusPill tone="warn">Unknown</StatusPill>
+                  )}
+                </div>
+                <div className="flex flex-wrap justify-between gap-2 py-1.5 border-b border-terminal-border">
+                  <span className="text-terminal-muted">Primary Database</span>
+                  {readinessData?.database ? (
+                    <StatusPill
+                      tone={
+                        readinessData.database === "ok"
+                          ? "profit"
+                          : readinessData.database === "error"
+                            ? "loss"
+                            : "warn"
+                      }
+                    >
+                      {readinessData.database.toUpperCase()}
+                    </StatusPill>
+                  ) : (
+                    <StatusPill tone="warn">Unknown</StatusPill>
+                  )}
+                </div>
+                <div className="flex flex-wrap justify-between gap-2 py-1.5 border-b border-terminal-border">
+                  <span className="text-terminal-muted">NVIDIA NIM Service</span>
+                  {overview?.ai_service_status ? (
+                    <StatusPill
+                      tone={overview.ai_service_status === "CONFIGURED" ? "profit" : "warn"}
+                    >
+                      {overview.ai_service_status}
+                    </StatusPill>
+                  ) : (
+                    <StatusPill tone="warn">{authed ? "Unknown" : "Sign in"}</StatusPill>
+                  )}
+                </div>
+                <div className="flex flex-wrap justify-between gap-2 py-1.5">
+                  <span className="text-terminal-muted">Overview as of</span>
+                  <span className="text-terminal-secondary tabular-nums">
+                    {overview ? formatIstTime(overviewAsOf) : "—"}
+                  </span>
+                </div>
               </div>
-              <div className="flex justify-between py-1.5 border-b border-terminal-border">
-                <span className="text-terminal-muted">NVIDIA NIM Service</span>
-                <span
-                  className={`font-semibold ${
-                    overview?.ai_service_status === "CONFIGURED"
-                      ? "text-emerald-700"
-                      : !authenticated && !overview
-                        ? "text-terminal-secondary"
-                        : "text-amber-700"
-                  }`}
-                >
-                  {overview?.ai_service_status ?? (authenticated ? "UNCONFIGURED" : "SIGN IN")}
-                </span>
-              </div>
-              <div className="flex justify-between py-1.5 border-b border-terminal-border">
-                <span className="text-terminal-muted">Data Freshness</span>
-                <span
-                  className={`font-semibold ${
-                    overview?.data_freshness === "STALE"
-                      ? "text-rose-700"
-                      : !overview || overview.data_freshness === "FRESH" || overview.data_freshness === "READY"
-                        ? "text-emerald-700"
-                        : "text-amber-700"
-                  }`}
-                >
-                  {overview?.data_freshness ?? "READY"}
-                </span>
-              </div>
-              <div className="flex justify-between py-1.5">
-                <span className="text-terminal-muted">IST Timestamp</span>
-                <span className="text-terminal-secondary truncate max-w-[160px] tabular-nums">
-                  {(overview?.latest_quote_ts_ist || overview?.timestamp_ist || health?.timestamp_ist)?.slice(11, 19) ||
-                    "--:--:--"}
-                </span>
-              </div>
+              {(health.panel.error || readiness.panel.error) && (
+                <PanelError
+                  message={`System status check failed: ${health.panel.error ?? readiness.panel.error}`}
+                  onRetry={() => {
+                    void health.refresh();
+                    void readiness.refresh();
+                  }}
+                />
+              )}
             </div>
           </div>
         </div>
+
+        {heatmapPanel.panel.error && heatmap && (
+          <NoticeBanner
+            tone="warning"
+            message={`Portfolio heatmap refresh failed (${heatmapPanel.panel.error}) — margin figures above are from ${formatIstTime(heatmapPanel.panel.updatedAt)}.`}
+          />
+        )}
       </div>
     </AppShell>
   );

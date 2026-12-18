@@ -1,5 +1,68 @@
 import type { DataProvenance } from "@/types/trading";
 
+/**
+ * How an AI component's output affects trading decisions (H24). The label is
+ * rendered as text next to every agent/model so influence is never implied
+ * by colour or position alone.
+ */
+export type AgentInfluence = "LIVE_INFLUENCING" | "SHADOW" | "ADVISORY" | "OFF";
+
+export const AGENT_INFLUENCE_LABELS: Record<AgentInfluence, string> = {
+  LIVE_INFLUENCING: "Live-influencing",
+  SHADOW: "Shadow — recorded, does not affect decisions",
+  ADVISORY: "Advisory — reduced weight",
+  OFF: "Off — no influence",
+};
+
+/** Quorum/agreement diagnostics as emitted by the AI pipeline gate. */
+export interface GateDiagnosticsMeta {
+  quorum_ok?: boolean;
+  quorum_pct?: number;
+  non_degraded_count?: number;
+  primary_count?: number;
+  min_quorum?: number;
+  missing_mandatory?: string[];
+  consensus_strong?: boolean;
+  min_agreement_required?: number;
+  agreement_pct?: number;
+  weighted_score?: number;
+  disagreements?: string[];
+  hard_blockers?: string[];
+  block_reasons?: string[];
+  degraded_agents?: string[];
+}
+
+/** LightGBM meta-model prediction provenance (M24). All fields optional:
+ * render "Unavailable" for anything the payload does not carry. */
+export interface MlPredictionMeta {
+  win_prob_pct?: number;
+  raw_prob?: number;
+  model_active?: boolean;
+  model_version?: string;
+  oos_roc_auc?: number | null;
+  brier_score?: number | null;
+  quality_delta?: number;
+  shadow_mode?: boolean;
+  shadow_win_prob_pct?: number | null;
+  promotion_blockers?: string[];
+  training_window?: string | null;
+  trained_at?: string | null;
+  sample_count?: number | null;
+  top_drivers?: Array<{ feature?: string; impact_logit?: number; direction?: string }>;
+}
+
+/** RAG trade-memory analog provenance (M24). */
+export interface TradeMemoryMeta {
+  corpus?: string;
+  external_tips_excluded?: boolean;
+  analog_count?: number;
+  analog_win_rate_pct?: number | null;
+  analog_avg_pnl_inr?: number | null;
+  cited_trade_ids?: string[];
+  lessons_summary?: string;
+  analogs?: Array<Record<string, unknown>>;
+}
+
 export interface MtfTimeframeItem {
   bias: string;
   score: number;

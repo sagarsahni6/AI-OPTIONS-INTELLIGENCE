@@ -1,8 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getStoredAccessToken, refreshAccessToken } from "@/lib/api";
-import { getWsBase } from "@/lib/ws";
+import { sendStreamJson, subscribeChannels, type StreamStatus } from "@/lib/ws";
 
 export interface LiveStreamMessage {
   channel: string;
@@ -16,137 +15,64 @@ export interface UseLiveStreamOptions {
   onMessage?: (msg: LiveStreamMessage) => void;
 }
 
-function getWsUrl(token: string): string {
-  return `${getWsBase()}?token=${encodeURIComponent(token)}`;
-}
+export type { StreamStatus };
 
+/**
+ * Subscribe to live-stream channels via the single shared WebSocket in
+ * `@/lib/ws` (H41). This hook never opens its own socket.
+ *
+ * - Channels are sorted + deduped, so list order never resubscribes (M41).
+ * - When `onMessage` is supplied, messages are delivered to the callback
+ *   only — `lastMessage` state is not updated, so consumers don't re-render
+ *   on every tick. Without a callback, `lastMessage` carries the latest
+ *   frame (legacy behaviour for state-driven consumers).
+ * - `status` surfaces degraded/offline states so pages can show a
+ *   "stream degraded — showing last data" notice instead of silent staleness.
+ */
 export function useLiveStream(channels: string[], options?: UseLiveStreamOptions) {
   const [connected, setConnected] = useState(false);
+  const [status, setStatus] = useState<StreamStatus>("offline");
   const [lastMessage, setLastMessage] = useState<LiveStreamMessage | null>(null);
-  const channelsKey = channels.join(",");
-  const retryRef = useRef<number>(1000);
-  const wsRef = useRef<WebSocket | null>(null);
+  const channelsKey = Array.from(new Set(channels.map((c) => c.trim()).filter(Boolean)))
+    .sort()
+    .join(",");
   const onMessageRef = useRef(options?.onMessage);
   onMessageRef.current = options?.onMessage;
+  const hasCallback = Boolean(options?.onMessage);
 
-  const sendJson = useCallback((payload: unknown): boolean => {
-    const sock = wsRef.current;
-    if (sock && sock.readyState === WebSocket.OPEN) {
-      sock.send(JSON.stringify(payload));
-      return true;
-    }
-    return false;
-  }, []);
+  const sendJson = useCallback((payload: unknown): boolean => sendStreamJson(payload), []);
 
   useEffect(() => {
-    if (!channelsKey) return;
-
-    let cancelled = false;
-    let ws: WebSocket | null = null;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let pingTimer: ReturnType<typeof setInterval> | null = null;
-
-    const connect = () => {
-      if (cancelled) return;
-      const currentToken = getStoredAccessToken();
-      if (!currentToken) {
-        setConnected(false);
-        return;
-      }
-
-      let opened = false;
-      try {
-        ws = new WebSocket(getWsUrl(currentToken));
-        wsRef.current = ws;
-      } catch {
-        return;
-      }
-
-      ws.onopen = () => {
-        opened = true;
-        retryRef.current = 1000;
-        setConnected(true);
-        ws?.send(
-          JSON.stringify({
-            action: "subscribe",
-            channels: channelsKey.split(",").filter(Boolean),
-          })
-        );
-        pingTimer = setInterval(() => {
-          if (ws?.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ action: "ping" }));
-          }
-        }, 20000);
-      };
-
-      ws.onmessage = (evt) => {
-        try {
-          const parsed = JSON.parse(String(evt.data)) as LiveStreamMessage;
-          if (parsed.channel) {
-            onMessageRef.current?.(parsed);
-            setLastMessage(parsed);
-          }
-        } catch {
-          // ignore malformed heartbeat/non-JSON frame
-        }
-      };
-
-      ws.onclose = () => {
-        if (pingTimer) {
-          clearInterval(pingTimer);
-          pingTimer = null;
-        }
-        if (wsRef.current === ws) {
-          wsRef.current = null;
-        }
-        setConnected(false);
-        if (cancelled) return;
-        const scheduleNext = async () => {
-          try {
-            if (!opened) {
-              // Handshake rejected (e.g. expired access JWT -> 403): rotate once via shared mutex before retrying
-              const refreshed = await refreshAccessToken();
-              if (!refreshed || cancelled) return;
-            }
-            if (cancelled || !getStoredAccessToken()) return;
-            const delay = retryRef.current;
-            retryRef.current = Math.min(15000, delay * 2);
-            timer = setTimeout(connect, delay);
-          } catch {
-            if (cancelled) return;
-            const delay = retryRef.current;
-            retryRef.current = Math.min(15000, delay * 2);
-            timer = setTimeout(connect, delay);
-          }
+    if (!channelsKey) {
+      setConnected(false);
+      setStatus("offline");
+      return;
+    }
+    const channelList = channelsKey.split(",").filter(Boolean);
+    const unsubscribe = subscribeChannels(
+      channelList,
+      (envelope) => {
+        if (!envelope.channel) return;
+        const msg: LiveStreamMessage = {
+          channel: envelope.channel,
+          event_type: envelope.event_type,
+          seq: envelope.seq ?? 0,
+          ts_utc: envelope.ts_utc ?? "",
+          payload: envelope.payload ?? {},
         };
-        void scheduleNext();
-      };
-
-      ws.onerror = () => {
-        ws?.close();
-      };
-    };
-
-    timer = setTimeout(connect, 60);
-
-    return () => {
-      cancelled = true;
-      if (pingTimer) clearInterval(pingTimer);
-      if (timer) clearTimeout(timer);
-      if (wsRef.current === ws) {
-        wsRef.current = null;
+        if (onMessageRef.current) {
+          onMessageRef.current(msg);
+        } else {
+          setLastMessage(msg);
+        }
+      },
+      (next) => {
+        setStatus(next);
+        setConnected(next === "connected");
       }
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.close();
-      } else if (ws && ws.readyState === WebSocket.CONNECTING) {
-        // Detach handlers and close only once opened to avoid noisy browser console warnings
-        ws.onopen = () => ws?.close();
-        ws.onmessage = null;
-        ws.onerror = null;
-        ws.onclose = null;
-      }
-    };
-  }, [channelsKey]);
+    );
+    return unsubscribe;
+  }, [channelsKey, hasCallback]);
 
-  return { connected, lastMessage, sendJson };
+  return { connected, status, lastMessage, sendJson };
 }

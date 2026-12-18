@@ -1,24 +1,28 @@
+"use client";
+
 import React from "react";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { AlertCircle, CheckCircle2, Info, LogIn } from "lucide-react";
 
 export type NoticeTone = "info" | "warning" | "error" | "success";
 
+/**
+ * Explicit notice action (H19). Callers declare the action; the banner no
+ * longer infers links by string-matching the message text.
+ */
+export type NoticeAction =
+  | { label: string; href: string }
+  | { label: string; onClick: () => void };
+
 const NOTICE_STYLES: Record<NoticeTone, string> = {
-  info: "border-sky-200 bg-sky-50 text-sky-900 dark:border-sky-700/70 dark:bg-sky-950/55 dark:text-sky-100",
-  warning: "border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/55 dark:text-amber-100",
-  error: "border-rose-200 bg-rose-50 text-rose-900 dark:border-rose-700/70 dark:bg-rose-950/55 dark:text-rose-100",
-  success: "border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-700/70 dark:bg-emerald-950/55 dark:text-emerald-100",
+  info: "border-info-border bg-info-bg text-info",
+  warning: "border-warn-border bg-warn-bg text-warn",
+  error: "border-loss-border bg-loss-bg text-loss",
+  success: "border-profit-border bg-profit-bg text-profit",
 };
 
-const NOTICE_ICON_TONE: Record<NoticeTone, string> = {
-  info: "text-sky-700 dark:text-sky-300",
-  warning: "text-amber-700 dark:text-amber-300",
-  error: "text-rose-700 dark:text-rose-300",
-  success: "text-emerald-700 dark:text-emerald-300",
-};
-
-/** Consistent light-mode page header with title, provenance badge slot, and actions. */
+/** Consistent page header with title, provenance badge slot, and actions. */
 export function PageHeader({
   title,
   subtitle,
@@ -44,47 +48,75 @@ export function PageHeader({
   );
 }
 
-/** Semantic status/auth notice banner with optional direct Sign In or Risk Center link. */
+/**
+ * Status/auth notice banner. The tone is structured (pass the outcome's
+ * real tone — failures are "error", never "info"), and any link/button is
+ * declared explicitly via `action`. `showSignIn` is kept for backward
+ * compatibility and renders a Sign In link that preserves the current
+ * destination (`/login?next=…`). Technical error detail belongs in
+ * `details`, shown behind a disclosure (M31).
+ */
 export function NoticeBanner({
   message,
   tone = "warning",
   showSignIn = false,
+  action,
+  details,
 }: {
   message: string;
   tone?: NoticeTone;
   showSignIn?: boolean;
+  action?: NoticeAction;
+  details?: string;
 }) {
+  const pathname = usePathname();
   const Icon = tone === "success" ? CheckCircle2 : tone === "info" ? Info : AlertCircle;
-  const needsAuthLink = showSignIn || message.includes("/login");
-  const needsRiskLink =
-    message.includes("/risk") ||
-    message.includes("R07_POSITION_SIZE") ||
-    message.includes("R11_OPEN_EXPOSURE");
+  const signInHref =
+    pathname && pathname !== "/login" ? `/login?next=${encodeURIComponent(pathname)}` : "/login";
 
   return (
     <div
       role={tone === "error" ? "alert" : "status"}
       className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-xs ${NOTICE_STYLES[tone]}`}
     >
-      <div className="flex items-center gap-2 min-w-0">
-        <Icon className={`w-4 h-4 shrink-0 ${NOTICE_ICON_TONE[tone]}`} aria-hidden="true" />
-        <span className="font-medium">{message}</span>
+      <div className="flex items-start gap-2 min-w-0">
+        <Icon className="w-4 h-4 shrink-0 mt-px" aria-hidden="true" />
+        <div className="min-w-0">
+          <span className="font-medium">{message}</span>
+          {details && (
+            <details className="mt-1">
+              <summary className="cursor-pointer text-[11px] font-semibold underline underline-offset-2">
+                Details
+              </summary>
+              <p className="mt-1 text-[11px] font-mono break-words opacity-90">{details}</p>
+            </details>
+          )}
+        </div>
       </div>
       <div className="flex items-center gap-2 shrink-0">
-        {needsRiskLink && (
+        {action &&
+          ("href" in action ? (
+            <Link
+              href={action.href}
+              className="inline-flex items-center gap-1 rounded-md bg-sky-700 hover:bg-sky-800 px-2.5 min-h-[40px] text-[11px] font-semibold text-white transition-colors"
+            >
+              <span>{action.label}</span>
+            </Link>
+          ) : (
+            <button
+              type="button"
+              onClick={action.onClick}
+              className="inline-flex items-center gap-1 rounded-md bg-sky-700 hover:bg-sky-800 px-2.5 min-h-[40px] text-[11px] font-semibold text-white transition-colors"
+            >
+              <span>{action.label}</span>
+            </button>
+          ))}
+        {showSignIn && (
           <Link
-            href="/risk"
-            className="inline-flex items-center gap-1 rounded-md bg-amber-700 hover:bg-amber-800 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors"
+            href={signInHref}
+            className="inline-flex items-center gap-1 rounded-md bg-sky-700 hover:bg-sky-800 px-2.5 min-h-[40px] text-[11px] font-semibold text-white transition-colors"
           >
-            <span>Open Risk Center</span>
-          </Link>
-        )}
-        {needsAuthLink && (
-          <Link
-            href="/login"
-            className="inline-flex items-center gap-1 rounded-md bg-sky-700 hover:bg-sky-800 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors"
-          >
-            <LogIn className="w-3 h-3" aria-hidden="true" />
+            <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Sign In</span>
           </Link>
         )}
@@ -119,9 +151,23 @@ export function EmptyState({
   );
 }
 
-/** Returns high-contrast emerald/rose/neutral text color for INR or numeric P&L values. */
+/** Returns semantic profit/loss/neutral text color for INR or numeric P&L values. */
 export function pnlTone(value: string | number | null | undefined): string {
   const num = Number(value);
   if (!Number.isFinite(num) || num === 0) return "text-terminal-text";
-  return num > 0 ? "text-emerald-700 dark:text-emerald-400" : "text-rose-700 dark:text-rose-400";
+  return num > 0 ? "text-profit" : "text-loss";
 }
+
+// Re-export the shared primitives so pages can import everything terminal-UI
+// from one module; the canonical definitions live in ./ui.
+export {
+  Button,
+  StatusPill,
+  StatCard,
+  StaleChip,
+  SkeletonRows,
+  PanelError,
+  PayoffRiskStrip,
+  SectionHeader,
+} from "@/components/common/ui";
+export type { ButtonVariant, PillTone, StatTone, PayoffShock } from "@/components/common/ui";

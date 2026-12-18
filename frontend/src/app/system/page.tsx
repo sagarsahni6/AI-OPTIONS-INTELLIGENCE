@@ -1,49 +1,134 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useState } from "react";
+import Link from "next/link";
 import { AppShell } from "@/components/common/AppShell";
-import { NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
+import { ConfirmAction } from "@/components/common/ConfirmAction";
+import { EmptyState, NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
+import { Button, PanelError, SkeletonRows, StaleChip, StatusPill, type PillTone } from "@/components/common/ui";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
+import { usePolling } from "@/lib/polling";
 import type { AuditLogEntry, IntegrationHealthItem, MarketSessionStatus, ReadinessStatus } from "@/types/trading";
+
+function formatIstDateTime(iso: string | null | undefined): string {
+  if (!iso) return "Unavailable";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "Unavailable";
+  return (
+    new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(d) + " IST"
+  );
+}
+
+function integrationTone(status: string): PillTone {
+  const s = status.toUpperCase();
+  if (s === "HEALTHY" || s === "OK" || s === "CONNECTED") return "profit";
+  if (s === "DEGRADED" || s === "PARTIAL") return "warn";
+  if (s === "DOWN" || s === "ERROR" || s === "FAILED") return "loss";
+  return "neutral";
+}
+
+const HOLIDAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function validateHolidays(raw: string): { holidays: string[]; error: string | null } {
+  const parts = raw
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  for (const p of parts) {
+    if (!HOLIDAY_RE.test(p)) {
+      return { holidays: [], error: `"${p}" is not a valid date. Use YYYY-MM-DD, comma-separated.` };
+    }
+    const d = new Date(`${p}T00:00:00Z`);
+    if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== p) {
+      return { holidays: [], error: `"${p}" is not a real calendar date.` };
+    }
+  }
+  return { holidays: [...new Set(parts)].sort(), error: null };
+}
 
 export default function SystemPage() {
   const [readiness, setReadiness] = useState<ReadinessStatus | null>(null);
+  const [readinessError, setReadinessError] = useState<string | null>(null);
   const [marketStatus, setMarketStatus] = useState<MarketSessionStatus | null>(null);
+  const [marketError, setMarketError] = useState<string | null>(null);
   const [holidayInput, setHolidayInput] = useState("");
+  const [holidayError, setHolidayError] = useState<string | null>(null);
   const [marketBusy, setMarketBusy] = useState(false);
-  const [marketNotice, setMarketNotice] = useState<string | null>(null);
-  const [integrations, setIntegrations] = useState<IntegrationHealthItem[]>([]);
-  const [logs, setLogs] = useState<AuditLogEntry[]>([]);
-  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [marketNotice, setMarketNotice] = useState<{ tone: "success" | "error"; text: string } | null>(null);
+  const [confirmOverride, setConfirmOverride] = useState<boolean | null>(null);
+  const [integrations, setIntegrations] = useState<IntegrationHealthItem[] | null>(null);
+  const [integrationsError, setIntegrationsError] = useState<string | null>(null);
+  const [logs, setLogs] = useState<AuditLogEntry[] | null>(null);
+  const [logsError, setLogsError] = useState<string | null>(null);
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
+  const [signedIn, setSignedIn] = useState<boolean | null>(null);
 
-  useEffect(() => {
-    apiRequest<ReadinessStatus>("/system/readiness").then(setReadiness).catch(() => { });
-    apiRequest<MarketSessionStatus>("/system/market-status")
-      .then((ms) => {
-        setMarketStatus(ms);
-        setHolidayInput((ms.custom_holidays || []).join(", "));
-      })
-      .catch(() => { });
-    if (!getStoredAccessToken()) {
-      setAuthNotice("Sign in as TRADER or ADMIN to inspect integration status and audit logs.");
+  const loadAll = useCallback(async () => {
+    const hasToken = Boolean(getStoredAccessToken());
+    setSignedIn(hasToken);
+
+    try {
+      const r = await apiRequest<ReadinessStatus>("/system/readiness");
+      setReadiness(r);
+      setReadinessError(null);
+    } catch (err) {
+      setReadinessError(err instanceof Error ? err.message : "Readiness probe failed");
+    }
+
+    try {
+      const ms = await apiRequest<MarketSessionStatus>("/system/market-status");
+      setMarketStatus(ms);
+      setMarketError(null);
+      setHolidayInput((prev) => (prev === "" ? (ms.custom_holidays || []).join(", ") : prev));
+    } catch (err) {
+      setMarketError(err instanceof Error ? err.message : "Market status request failed");
+    }
+
+    if (!hasToken) {
+      setIntegrations(null);
+      setLogs(null);
       return;
     }
-    apiRequest<IntegrationHealthItem[]>("/system/integrations")
-      .then(setIntegrations)
-      .catch(() => { });
-    apiRequest<AuditLogEntry[]>("/system/logs?limit=25")
-      .then(setLogs)
-      .catch((err) => setAuthNotice(err instanceof Error ? err.message : "Logs restricted"));
+
+    try {
+      const items = await apiRequest<IntegrationHealthItem[]>("/system/integrations");
+      setIntegrations(items);
+      setIntegrationsError(null);
+    } catch (err) {
+      setIntegrationsError(err instanceof Error ? err.message : "Integration status request failed");
+    }
+
+    try {
+      const rows = await apiRequest<AuditLogEntry[]>("/system/logs?limit=25");
+      setLogs(rows);
+      setLogsError(null);
+    } catch (err) {
+      setLogsError(err instanceof Error ? err.message : "Audit log request failed");
+    }
+
+    setUpdatedAt(Date.now());
   }, []);
 
+  usePolling(loadAll, 15000);
+
   async function saveMarketControls(overrideVal?: boolean) {
+    const { holidays, error } = validateHolidays(holidayInput);
+    if (error) {
+      setHolidayError(error);
+      return;
+    }
+    setHolidayError(null);
     setMarketBusy(true);
     setMarketNotice(null);
     try {
-      const holidays = holidayInput
-        .split(/[\s,]+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0);
       const updated = await apiRequest<MarketSessionStatus>("/system/market-controls", {
         method: "PUT",
         body: JSON.stringify({
@@ -54,17 +139,24 @@ export default function SystemPage() {
       });
       setMarketStatus(updated);
       setHolidayInput((updated.custom_holidays || []).join(", "));
-      setMarketNotice(
-        updated.after_hours_override
+      setMarketNotice({
+        tone: "success",
+        text: updated.after_hours_override
           ? "After-Hours Testing Override enabled for simulated PAPER testing."
-          : "Strict NSE Market-Closed Stop-All enforcement saved."
-      );
+          : "Strict NSE Market-Closed Stop-All enforcement saved.",
+      });
     } catch (err) {
-      setMarketNotice(err instanceof Error ? err.message : "Failed to update market controls");
+      setMarketNotice({
+        tone: "error",
+        text: err instanceof Error ? err.message : "Failed to update market controls",
+      });
     } finally {
       setMarketBusy(false);
+      setConfirmOverride(null);
     }
   }
+
+  const liveEnabled = Boolean(readiness?.live_execution_enabled);
 
   return (
     <AppShell>
@@ -72,34 +164,113 @@ export default function SystemPage() {
         <PageHeader
           title="System Monitoring & Audit Trail"
           subtitle="Readiness probes, broker/AI integration health, and immutable audit logs"
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              <StaleChip updatedAt={updatedAt} staleAfterMs={30000} warnAfterMs={16000} />
+              <Button variant="outline" onClick={() => void loadAll()}>
+                Refresh
+              </Button>
+            </div>
+          }
         />
 
+        {signedIn === false && (
+          <NoticeBanner
+            message="Sign in as TRADER or ADMIN to inspect integration status and audit logs. Readiness and market-session status below are public probes."
+            tone="warning"
+            showSignIn
+          />
+        )}
+
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <div className="terminal-card p-4 text-xs font-mono space-y-1">
+          <div className="terminal-card p-4 text-xs font-mono space-y-1.5" aria-live="polite">
             <div className="text-[11px] text-terminal-muted">READINESS</div>
-            <div
-              className={`text-base font-semibold ${readiness?.ready ? "text-emerald-700" : "text-amber-700"
-                }`}
-            >
-              {readiness?.ready ? "READY" : "CHECKING"}
-            </div>
-            <div className="text-terminal-muted">
-              DB: {readiness?.database || "-"} | Redis: {readiness?.redis || "-"}
-            </div>
+            {readinessError && !readiness ? (
+              <>
+                <div className="text-base font-semibold text-loss">PROBE FAILED</div>
+                <div className="text-terminal-muted">{readinessError}</div>
+                <Button variant="outline" onClick={() => void loadAll()}>
+                  Retry probe
+                </Button>
+              </>
+            ) : !readiness ? (
+              <>
+                <div className="text-base font-semibold text-terminal-muted">Loading readiness…</div>
+                <SkeletonRows rows={2} />
+              </>
+            ) : (
+              <>
+                <div className={`text-base font-semibold ${readiness.ready ? "text-profit" : "text-warn"}`}>
+                  {readiness.ready ? "READY" : "NOT READY"}
+                </div>
+                <div className="text-terminal-muted">
+                  DB: {readiness.database || "Unavailable"} | Redis: {readiness.redis || "Unavailable"}
+                </div>
+                <div className="text-terminal-muted">
+                  Broker adapter: {readiness.broker_adapter || "Unavailable"} · Mode: {readiness.trading_mode}
+                </div>
+                <div>
+                  <StatusPill tone={readiness.live_execution_enabled ? "live" : "paper"}>
+                    {readiness.live_execution_enabled ? "LIVE EXECUTION ENABLED" : "LIVE EXECUTION OFF"}
+                  </StatusPill>
+                </div>
+                {readinessError && (
+                  <div className="text-loss">Last refresh failed: {readinessError} (showing previous values)</div>
+                )}
+              </>
+            )}
           </div>
-          {integrations.map((item) => (
-            <div key={item.service_name} className="terminal-card p-4 text-xs font-mono space-y-1">
+
+          {signedIn && integrations === null && !integrationsError && (
+            <div className="terminal-card p-4">
+              <SkeletonRows rows={3} />
+            </div>
+          )}
+          {signedIn && integrationsError && (
+            <PanelError
+              message={`Integration status unavailable: ${integrationsError}`}
+              onRetry={() => void loadAll()}
+              className="md:col-span-2"
+            />
+          )}
+          {signedIn && integrations !== null && integrations.length === 0 && !integrationsError && (
+            <div className="terminal-card p-4 text-xs text-terminal-muted md:col-span-2">
+              No integration health records reported by the backend yet.
+            </div>
+          )}
+          {integrations?.map((item) => (
+            <div key={item.service_name} className="terminal-card p-4 text-xs font-mono space-y-1.5">
               <div className="text-[11px] text-terminal-muted uppercase">{item.service_name}</div>
-              <div className="text-base font-semibold text-sky-700">{item.status}</div>
-              <div className="text-terminal-muted truncate">
-                {item.last_error || JSON.stringify(item.details)}
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusPill tone={integrationTone(item.status)}>{item.status}</StatusPill>
+                <span className="text-terminal-muted tabular-nums">
+                  Latency: {item.latency_ms !== null && item.latency_ms !== undefined ? `${item.latency_ms} ms` : "Unavailable"}
+                </span>
               </div>
+              <div className="text-terminal-muted">Checked: {formatIstDateTime(item.last_checked_at)}</div>
+              {item.last_error && <div className="text-loss break-words">Error: {item.last_error}</div>}
+              {item.details && Object.keys(item.details).length > 0 && (
+                <details className="text-terminal-muted">
+                  <summary className="cursor-pointer min-h-[40px] flex items-center text-terminal-secondary font-semibold">
+                    Details
+                  </summary>
+                  <pre className="whitespace-pre-wrap break-words text-[11px] bg-terminal-bg border border-terminal-border rounded p-2 mt-1">
+                    {JSON.stringify(item.details, null, 2)}
+                  </pre>
+                </details>
+              )}
             </div>
           ))}
         </div>
 
-        {authNotice && (
-          <NoticeBanner message={authNotice} tone="warning" showSignIn={!getStoredAccessToken()} />
+        {marketError && !marketStatus && (
+          <PanelError message={`Market session status unavailable: ${marketError}`} onRetry={() => void loadAll()} />
+        )}
+
+        {!marketStatus && !marketError && (
+          <div className="terminal-card p-4">
+            <SkeletonRows rows={3} />
+          </div>
         )}
 
         {marketStatus && (
@@ -110,31 +281,29 @@ export default function SystemPage() {
                   NSE Market Session &amp; Stop-All Guard
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <span
-                    className={`px-2 py-0.5 rounded border font-mono font-semibold text-[11px] ${marketStatus.is_open
-                        ? "bg-emerald-50 border-emerald-200 text-emerald-800"
-                        : "bg-rose-50 border-rose-200 text-rose-800"
-                      }`}
-                  >
-                    {marketStatus.state}
-                  </span>
+                  <StatusPill tone={marketStatus.is_open ? "profit" : "loss"}>{marketStatus.state}</StatusPill>
                   <span className="text-terminal-secondary">{marketStatus.reason}</span>
                 </div>
+                {marketError && (
+                  <div className="text-loss">Last refresh failed: {marketError} (showing previous values)</div>
+                )}
               </div>
-              <button
-                type="button"
-                disabled={marketBusy || !getStoredAccessToken() || Boolean(readiness?.live_execution_enabled)}
-                onClick={() => void saveMarketControls(!marketStatus.after_hours_override)}
-                className={`px-3 py-1.5 rounded-md border font-mono font-semibold transition-colors disabled:opacity-50 ${marketStatus.after_hours_override
-                    ? "bg-sky-700 border-sky-700 text-white hover:bg-sky-800"
-                    : "bg-terminal-panel border-terminal-border-strong text-terminal-text hover:bg-terminal-surface"
-                  }`}
+              <Button
+                variant={marketStatus.after_hours_override ? "primary" : "outline"}
+                busy={marketBusy}
+                disabled={!signedIn || liveEnabled}
+                onClick={() => setConfirmOverride(!marketStatus.after_hours_override)}
               >
                 {marketStatus.after_hours_override
                   ? "Disable After-Hours Override"
                   : "Enable After-Hours Testing Override"}
-              </button>
+              </Button>
             </div>
+            {liveEnabled && (
+              <div role="alert" className="rounded-md border border-loss-border bg-loss-bg text-loss px-3 py-2 font-medium">
+                After-hours override is locked while live execution is enabled.
+              </div>
+            )}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 font-mono text-[11px]">
               <div className="rounded border border-terminal-border bg-terminal-bg/50 p-2.5 space-y-1">
                 <div className="text-terminal-muted">PAUSED SERVICES WHEN CLOSED</div>
@@ -144,31 +313,41 @@ export default function SystemPage() {
                     : "None (all streaming, monitors & scanner active)"}
                 </div>
                 <div className="text-terminal-muted">Next NSE Open (IST): {marketStatus.next_open_ist}</div>
+                <div className="text-terminal-muted">Current IST: {marketStatus.current_ist}</div>
               </div>
               <div className="rounded border border-terminal-border bg-terminal-bg/50 p-2.5 space-y-1.5">
-                <label className="block text-terminal-muted">
+                <label htmlFor="system-holidays" className="block text-terminal-muted">
                   Custom NSE Holidays (YYYY-MM-DD, comma-separated)
                 </label>
                 <div className="flex gap-2">
                   <input
+                    id="system-holidays"
                     type="text"
                     value={holidayInput}
-                    onChange={(e) => setHolidayInput(e.target.value)}
+                    disabled={!signedIn || marketBusy}
+                    aria-invalid={holidayError ? true : undefined}
+                    aria-describedby={holidayError ? "system-holidays-error" : undefined}
+                    onChange={(e) => {
+                      setHolidayInput(e.target.value);
+                      setHolidayError(null);
+                    }}
                     placeholder="2026-12-25, 2027-01-26"
-                    className="terminal-input flex-1"
+                    className="terminal-input flex-1 min-h-[40px]"
                   />
-                  <button
-                    type="button"
-                    disabled={marketBusy || !getStoredAccessToken()}
-                    onClick={() => void saveMarketControls()}
-                    className="px-3 py-1 rounded border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface disabled:opacity-50 text-terminal-text font-semibold"
-                  >
+                  <Button variant="outline" busy={marketBusy} disabled={!signedIn} onClick={() => void saveMarketControls()}>
                     Save Holidays
-                  </button>
+                  </Button>
                 </div>
+                {holidayError && (
+                  <div id="system-holidays-error" role="alert" className="text-loss font-sans">
+                    {holidayError}
+                  </div>
+                )}
               </div>
             </div>
-            {marketNotice && <NoticeBanner message={marketNotice} tone="info" />}
+            {marketNotice && (
+              <NoticeBanner message={marketNotice.text} tone={marketNotice.tone === "error" ? "error" : "success"} />
+            )}
           </div>
         )}
 
@@ -176,42 +355,98 @@ export default function SystemPage() {
           <div className="px-4 py-2.5 border-b border-terminal-border text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted bg-terminal-bg/60">
             Recent Audit Events
           </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs font-mono">
-              <thead className="terminal-table-head">
-                <tr>
-                  <th className="px-3 py-2.5">Timestamp (UTC)</th>
-                  <th className="px-3 py-2.5">Action</th>
-                  <th className="px-3 py-2.5">Resource</th>
-                  <th className="px-3 py-2.5">Correlation ID</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-terminal-border">
-                {logs.length === 0 ? (
+          {signedIn && logs === null && !logsError && (
+            <div className="p-4">
+              <SkeletonRows rows={4} />
+            </div>
+          )}
+          {signedIn && logsError && (
+            <div className="p-4">
+              <PanelError message={`Audit logs unavailable: ${logsError}`} onRetry={() => void loadAll()} />
+            </div>
+          )}
+          {signedIn === false && (
+            <div className="p-4">
+              <EmptyState
+                title="Sign in to view the audit trail"
+                description="Audit events are restricted to signed-in TRADER and ADMIN accounts."
+                action={
+                  <Link
+                    href="/login?next=/system"
+                    className="inline-flex items-center min-h-[40px] px-3.5 rounded-md bg-sky-700 hover:bg-sky-800 text-white text-xs font-semibold"
+                  >
+                    Sign in
+                  </Link>
+                }
+              />
+            </div>
+          )}
+          {logs !== null && logs.length === 0 && !logsError && (
+            <div className="p-4">
+              <EmptyState title="No audit events yet" description="The backend returned an empty audit log for this account." />
+            </div>
+          )}
+          {logs !== null && logs.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs font-mono tabular-nums">
+                <caption className="sr-only">Recent audit events, newest first. Timestamps shown in IST.</caption>
+                <thead className="terminal-table-head">
                   <tr>
-                    <td colSpan={4} className="px-3 py-6 text-center text-terminal-muted font-sans">
-                      No audit records loaded.
-                    </td>
+                    <th scope="col" className="px-3 py-2.5">Timestamp (IST)</th>
+                    <th scope="col" className="px-3 py-2.5">Action</th>
+                    <th scope="col" className="px-3 py-2.5">Resource</th>
+                    <th scope="col" className="px-3 py-2.5">Correlation ID</th>
                   </tr>
-                ) : (
-                  logs.map((row) => (
+                </thead>
+                <tbody className="divide-y divide-terminal-border">
+                  {logs.map((row) => (
                     <tr key={row.id} className="hover:bg-terminal-surface/60 transition-colors">
-                      <td className="px-3 py-2 whitespace-nowrap text-terminal-secondary">
-                        {row.occurred_at}
+                      <td className="px-3 py-2 whitespace-nowrap text-terminal-secondary" title={row.occurred_at}>
+                        {formatIstDateTime(row.occurred_at)}
                       </td>
-                      <td className="px-3 py-2 text-sky-700 font-semibold">{row.action}</td>
+                      <th scope="row" className="px-3 py-2 text-sky-700 font-semibold text-left">
+                        {row.action}
+                      </th>
                       <td className="px-3 py-2 text-terminal-text">{row.resource_type}</td>
-                      <td className="px-3 py-2 text-terminal-muted">
-                        {row.correlation_id || "-"}
-                      </td>
+                      <td className="px-3 py-2 text-terminal-muted break-all">{row.correlation_id || "—"}</td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       </div>
+
+      <ConfirmAction
+        open={confirmOverride !== null}
+        title={confirmOverride ? "Enable after-hours testing override?" : "Disable after-hours override?"}
+        tone={confirmOverride ? "default" : "danger"}
+        confirmLabel={confirmOverride ? "Enable override (PAPER only)" : "Disable override"}
+        busy={marketBusy}
+        requireCheckboxLabel={
+          confirmOverride
+            ? "I understand this only affects simulated PAPER testing and never enables live orders."
+            : undefined
+        }
+        body={
+          <div className="space-y-2">
+            <p>
+              {confirmOverride
+                ? "Scanners, monitors and paper auto-trade will keep running outside NSE hours for simulated PAPER testing. Live execution stays governed by the mode switch and compliance gate — this override cannot place real orders."
+                : "Strict NSE market-closed stop-all enforcement resumes: streaming, monitors and scanner pause outside market hours."}
+            </p>
+            <p className="font-mono">
+              Market state: {marketStatus?.state ?? "Unavailable"} · Live execution:{" "}
+              {liveEnabled ? "ENABLED" : "OFF"}
+            </p>
+          </div>
+        }
+        onConfirm={() => {
+          if (confirmOverride !== null) void saveMarketControls(confirmOverride);
+        }}
+        onCancel={() => setConfirmOverride(null)}
+      />
     </AppShell>
   );
 }

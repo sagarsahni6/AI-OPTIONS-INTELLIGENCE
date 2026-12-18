@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Activity, BarChart3, LineChart, RefreshCw, X } from "lucide-react";
 import {
   CandlestickChart,
@@ -42,11 +42,49 @@ export function SignalChartDrawer({
   target2?: number;
   onClose: () => void;
 }) {
+  const titleId = useId();
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const closeRef = useRef<HTMLButtonElement | null>(null);
+  const previouslyFocusedRef = useRef<Element | null>(null);
   const [candles, setCandles] = useState<CandlePoint[]>([]);
   const [loadingChart, setLoadingChart] = useState(false);
   const [backtest, setBacktest] = useState<BacktestResult | null>(null);
   const [runningBt, setRunningBt] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Modal drawer semantics (M36): focus moves in on open and is restored on
+  // close, Escape closes, Tab stays trapped inside the dialog.
+  useEffect(() => {
+    previouslyFocusedRef.current = document.activeElement;
+    const t = window.setTimeout(() => closeRef.current?.focus(), 0);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+        return;
+      }
+      if (e.key !== "Tab" || !panelRef.current) return;
+      const focusables = panelRef.current.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.clearTimeout(t);
+      window.removeEventListener("keydown", onKeyDown);
+      const prev = previouslyFocusedRef.current;
+      if (prev instanceof HTMLElement) prev.focus();
+    };
+  }, [onClose]);
 
   useEffect(() => {
     let cancelled = false;
@@ -116,37 +154,51 @@ export function SignalChartDrawer({
   }, [entryPrice, stopLoss, target1, target2]);
 
   return (
-    <section className="terminal-card overflow-hidden border-sky-500/40">
+    <div className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center p-3 sm:p-4" role="presentation">
+      <button
+        type="button"
+        aria-label="Close chart dialog"
+        className="absolute inset-0 bg-slate-950/50 backdrop-blur-[1px] cursor-default"
+        onClick={onClose}
+      />
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="relative w-full max-w-5xl max-h-[92vh] overflow-y-auto rounded-lg border border-sky-500/40 bg-terminal-panel shadow-panel-md"
+      >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-terminal-border px-4 py-2.5 bg-terminal-surface/50">
         <div className="flex items-center gap-2">
           <LineChart className="w-4 h-4 text-sky-500" />
-          <span className="text-sm font-semibold text-terminal-text">
+          <h2 id={titleId} className="text-sm font-semibold text-terminal-text">
             {symbol} — Daily Candlestick + EMA 9/20 + Risk Levels ({horizon})
-          </span>
+          </h2>
         </div>
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={handleRunBacktest}
             disabled={runningBt}
-            className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-2.5 py-1 text-xs font-semibold text-white"
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-2.5 py-1 text-xs font-semibold text-white"
           >
             {runningBt ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <BarChart3 className="w-3.5 h-3.5" />}
             <span>{runningBt ? "Simulating 90D..." : "Run 90D Backtest"}</span>
           </button>
           <button
+            ref={closeRef}
             type="button"
             onClick={onClose}
-            className="rounded-md border border-terminal-border p-1 text-terminal-muted hover:text-terminal-text"
-            aria-label="Close chart panel"
+            className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md border border-terminal-border p-1 text-terminal-muted hover:text-terminal-text"
+            aria-label={`Close chart dialog for ${symbol}`}
           >
-            <X className="w-4 h-4" />
+            <X className="w-4 h-4" aria-hidden="true" />
           </button>
         </div>
       </div>
 
       {error && (
-        <div className="px-4 py-2 text-xs text-rose-600 dark:text-rose-400 bg-rose-500/10 border-b border-terminal-border">
+        <div role="alert" className="px-4 py-2 text-xs text-rose-600 dark:text-rose-400 bg-rose-500/10 border-b border-terminal-border">
           {error}
         </div>
       )}
@@ -249,6 +301,7 @@ export function SignalChartDrawer({
           )}
         </div>
       </div>
-    </section>
+      </div>
+    </div>
   );
 }

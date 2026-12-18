@@ -1,11 +1,25 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { AlertOctagon, ShieldCheck } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
-import { NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
-import { apiRequest, getStoredAccessToken } from "@/lib/api";
+import { ConfirmAction } from "@/components/common/ConfirmAction";
+import {
+  Button,
+  NoticeBanner,
+  PageHeader,
+  PanelError,
+  SectionHeader,
+  SkeletonRows,
+  StaleChip,
+  StatCard,
+  StatusPill,
+  type NoticeTone,
+} from "@/components/common/TerminalUI";
+import { apiRequest, getStoredAccessToken, setStoredTokens } from "@/lib/api";
+import { formatInr, formatIstTime } from "@/lib/format";
+import { usePolling } from "@/lib/polling";
 import type { FiiDiiSnapshotItem, MarketEventsResponse, RiskCockpitResponse, ScalingLadderItem } from "@/types/v2";
 
 interface RiskStatus {
@@ -24,6 +38,13 @@ interface RiskStatus {
   live_safety_incident_reason?: string | null;
   live_safety_incident_at?: string | null;
   live_safety_reviewed_at?: string | null;
+  drawdown_ladder?: {
+    daily_pnl_pct?: string;
+    weekly_pnl_pct?: string;
+    size_multiplier?: string;
+    peak_drawdown_pct?: string;
+    reasons?: string[];
+  };
 }
 
 interface RiskLimits {
@@ -52,61 +73,307 @@ interface RiskEventRow {
   occurred_at: string;
 }
 
+type DraftLimits = {
+  capital_inr: string;
+  risk_per_trade_pct: string;
+  scalping_risk_pct: string;
+  intraday_risk_pct: string;
+  swing_risk_pct: string;
+  max_risk_per_trade_pct: string;
+  daily_loss_limit_pct: string;
+  weekly_loss_limit_pct: string;
+  max_simultaneous_positions: string;
+  consecutive_loss_pause_count: string;
+  max_open_exposure_pct: string;
+  max_bid_ask_spread_pct: string;
+};
+
+const DRAFT_FIELDS: Array<{
+  key: keyof DraftLimits;
+  label: string;
+  minExclusive?: number;
+  min?: number;
+  max: number;
+  step: string;
+  integer?: boolean;
+  hint: string;
+}> = [
+  { key: "capital_inr", label: "Capital (INR)", minExclusive: 0, max: 100000000, step: "1000", hint: "Must be greater than ₹0" },
+  { key: "risk_per_trade_pct", label: "Risk / Trade (%)", minExclusive: 0, max: 5, step: "0.05", hint: "0–5%" },
+  { key: "max_risk_per_trade_pct", label: "Max Risk / Trade (%)", minExclusive: 0, max: 5, step: "0.05", hint: "0–5%" },
+  { key: "scalping_risk_pct", label: "Scalping Risk (%)", minExclusive: 0, max: 5, step: "0.05", hint: "0–5%" },
+  { key: "intraday_risk_pct", label: "Intraday Risk (%)", minExclusive: 0, max: 5, step: "0.05", hint: "0–5%" },
+  { key: "swing_risk_pct", label: "Swing Risk (%)", minExclusive: 0, max: 5, step: "0.05", hint: "0–5%" },
+  { key: "daily_loss_limit_pct", label: "Daily Loss Cap (%)", minExclusive: 0, max: 10, step: "0.1", hint: "0–10%" },
+  { key: "weekly_loss_limit_pct", label: "Weekly Loss Cap (%)", minExclusive: 0, max: 20, step: "0.1", hint: "0–20%" },
+  { key: "max_simultaneous_positions", label: "Max Open Positions", min: 1, max: 10, step: "1", integer: true, hint: "1–10" },
+  { key: "consecutive_loss_pause_count", label: "Consecutive-Loss Pause", min: 1, max: 5, step: "1", integer: true, hint: "1–5 losses" },
+  { key: "max_open_exposure_pct", label: "Max Open Exposure (%)", minExclusive: 0, max: 100, step: "1", hint: "0–100%" },
+  { key: "max_bid_ask_spread_pct", label: "Max Bid-Ask Spread (%)", minExclusive: 0, max: 10, step: "0.05", hint: "0–10%" },
+];
+
+function limitsToDraft(l: RiskLimits): DraftLimits {
+  return {
+    capital_inr: l.capital_inr,
+    risk_per_trade_pct: l.risk_per_trade_pct,
+    scalping_risk_pct: l.scalping_risk_pct ?? l.risk_per_trade_pct,
+    intraday_risk_pct: l.intraday_risk_pct ?? l.risk_per_trade_pct,
+    swing_risk_pct: l.swing_risk_pct ?? l.risk_per_trade_pct,
+    max_risk_per_trade_pct: l.max_risk_per_trade_pct,
+    daily_loss_limit_pct: l.daily_loss_limit_pct,
+    weekly_loss_limit_pct: l.weekly_loss_limit_pct,
+    max_simultaneous_positions: String(l.max_simultaneous_positions),
+    consecutive_loss_pause_count: String(l.consecutive_loss_pause_count),
+    max_open_exposure_pct: l.max_open_exposure_pct,
+    max_bid_ask_spread_pct: l.max_bid_ask_spread_pct,
+  };
+}
+
+function validateDraft(draft: DraftLimits): Partial<Record<keyof DraftLimits, string>> {
+  const errors: Partial<Record<keyof DraftLimits, string>> = {};
+  for (const f of DRAFT_FIELDS) {
+    const raw = draft[f.key].trim();
+    if (raw === "") {
+      errors[f.key] = `${f.label} is required (${f.hint}).`;
+      continue;
+    }
+    const n = Number(raw);
+    if (!Number.isFinite(n)) {
+      errors[f.key] = `${f.label} must be a number (${f.hint}).`;
+      continue;
+    }
+    if (f.integer && !Number.isInteger(n)) {
+      errors[f.key] = `${f.label} must be a whole number (${f.hint}).`;
+      continue;
+    }
+    if (f.minExclusive !== undefined && n <= f.minExclusive) {
+      errors[f.key] = `${f.label} must be greater than ${f.minExclusive} (${f.hint}).`;
+      continue;
+    }
+    if (f.min !== undefined && n < f.min) {
+      errors[f.key] = `${f.label} must be at least ${f.min} (${f.hint}).`;
+      continue;
+    }
+    if (n > f.max) {
+      errors[f.key] = `${f.label} must be at most ${f.max} (${f.hint}).`;
+    }
+  }
+  // Cross-field: per-trade risk cannot exceed the max per-trade cap.
+  const rpt = Number(draft.risk_per_trade_pct);
+  const maxRpt = Number(draft.max_risk_per_trade_pct);
+  if (Number.isFinite(rpt) && Number.isFinite(maxRpt) && rpt > maxRpt && !errors.risk_per_trade_pct) {
+    errors.risk_per_trade_pct = "Risk / Trade cannot exceed Max Risk / Trade.";
+  }
+  const daily = Number(draft.daily_loss_limit_pct);
+  const weekly = Number(draft.weekly_loss_limit_pct);
+  if (Number.isFinite(daily) && Number.isFinite(weekly) && weekly < daily && !errors.weekly_loss_limit_pct) {
+    errors.weekly_loss_limit_pct = "Weekly loss cap should be at least the daily cap.";
+  }
+  return errors;
+}
+
+function num(v: string | number | null | undefined): number | null {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Limit-consumption bar: amber at 60%, rose at 85% (M13). */
+function ConsumptionBar({
+  label,
+  usedLabel,
+  pct,
+  unavailableNote,
+}: {
+  label: string;
+  usedLabel: string;
+  pct: number | null;
+  unavailableNote?: string;
+}) {
+  if (pct === null) {
+    return (
+      <div className="space-y-1">
+        <div className="flex items-center justify-between gap-2 text-[11px]">
+          <span className="font-medium text-terminal-text">{label}</span>
+          <span className="font-mono text-warn">Unavailable</span>
+        </div>
+        <p className="text-[11px] text-terminal-muted">{unavailableNote ?? "The API does not report this value."}</p>
+      </div>
+    );
+  }
+  const clamped = Math.max(0, Math.min(100, pct));
+  const tone = pct >= 85 ? "bg-loss" : pct >= 60 ? "bg-warn" : "bg-profit";
+  const textTone = pct >= 85 ? "text-loss" : pct >= 60 ? "text-warn" : "text-terminal-text";
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between gap-2 text-[11px]">
+        <span className="font-medium text-terminal-text">{label}</span>
+        <span className={`font-mono tabular-nums font-semibold ${textTone}`}>
+          {usedLabel} · {pct.toFixed(1)}%
+        </span>
+      </div>
+      <div
+        role="progressbar"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(clamped)}
+        aria-valuetext={`${pct.toFixed(1)}% of limit used`}
+        className="relative h-2.5 rounded-full bg-terminal-border/60 overflow-visible"
+      >
+        <div className={`h-full rounded-full ${tone}`} style={{ width: `${clamped}%` }} />
+        <span aria-hidden="true" className="absolute -top-0.5 h-3.5 w-px bg-terminal-muted/70" style={{ left: "60%" }} />
+        <span aria-hidden="true" className="absolute -top-0.5 h-3.5 w-px bg-terminal-muted/70" style={{ left: "85%" }} />
+      </div>
+      <div className="flex justify-between text-[10px] font-mono text-terminal-muted">
+        <span>0%</span>
+        <span>60% caution</span>
+        <span>85% critical</span>
+        <span>100%</span>
+      </div>
+    </div>
+  );
+}
+
+function humanStressLabel(sc: { scenario: string; spot_shock_pct: number; vol_shock_pts: number }): string {
+  const spot = `${sc.spot_shock_pct > 0 ? "+" : ""}${sc.spot_shock_pct}%`;
+  const vol = `${sc.vol_shock_pts > 0 ? "+" : ""}${sc.vol_shock_pts} pts`;
+  return `Spot ${spot} · Vol ${vol}`;
+}
+
 export default function RiskPage() {
   const [status, setStatus] = useState<RiskStatus | null>(null);
   const [limits, setLimits] = useState<RiskLimits | null>(null);
+  const [draft, setDraft] = useState<DraftLimits | null>(null);
+  const [draftTouched, setDraftTouched] = useState(false);
   const [events, setEvents] = useState<RiskEventRow[]>([]);
   const [ksReason, setKsReason] = useState("Manual trader safety halt");
   const [confirmEdit, setConfirmEdit] = useState(false);
+  const [limitsBusy, setLimitsBusy] = useState(false);
   const [fiiList, setFiiList] = useState<FiiDiiSnapshotItem[]>([]);
   const [marketEvents, setMarketEvents] = useState<MarketEventsResponse | null>(null);
   const [fiiCash, setFiiCash] = useState("0.00");
   const [diiCash, setDiiCash] = useState("0.00");
   const [fiiFut, setFiiFut] = useState("0.00");
+  const [fiiError, setFiiError] = useState<string | null>(null);
   const [fiiSyncing, setFiiSyncing] = useState(false);
+  const [fiiSaving, setFiiSaving] = useState(false);
   const [eventTitle, setEventTitle] = useState("");
   const [eventCategory, setEventCategory] = useState("MACRO");
   const [eventImpact, setEventImpact] = useState<"HIGH" | "MEDIUM" | "LOW">("HIGH");
   const [eventBlockTrades, setEventBlockTrades] = useState(true);
+  const [eventError, setEventError] = useState<string | null>(null);
+  const [eventBusy, setEventBusy] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState<{
+    id: string;
+    title: string;
+    category: string;
+    impact: string;
+    blocksTrades: boolean;
+  } | null>(null);
+  const [deletingEventId, setDeletingEventId] = useState<string | null>(null);
   const [ladderSummary, setLadderSummary] = useState<ScalingLadderItem[]>([]);
   const [cockpit, setCockpit] = useState<RiskCockpitResponse | null>(null);
+  const [cockpitError, setCockpitError] = useState<string | null>(null);
   const [reviewNotes, setReviewNotes] = useState("Root cause audited; reconciliation and risk controls verified");
   const [confirmReview, setConfirmReview] = useState(false);
+  const [safetyBusy, setSafetyBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [noticeTone, setNoticeTone] = useState<NoticeTone>("info");
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [subPanelWarning, setSubPanelWarning] = useState<string | null>(null);
+  const [lastUpdatedMs, setLastUpdatedMs] = useState<number | null>(null);
+  const [ksConfirm, setKsConfirm] = useState<"activate" | "deactivate" | null>(null);
+  const [ksBusy, setKsBusy] = useState(false);
+  const [ksTotp, setKsTotp] = useState("");
+  const [ksError, setKsError] = useState<string | null>(null);
+  const draftDirtyRef = useRef(false);
 
-  async function refreshAll() {
+  const showNotice = useCallback((text: string, tone: NoticeTone = "info") => {
+    setNotice(text);
+    setNoticeTone(tone);
+  }, []);
+
+  const refreshAll = useCallback(async () => {
     if (!getStoredAccessToken()) {
-      setNotice("Sign in on /login to view and manage deterministic risk controls.");
+      setLoadError("Sign in to view and manage deterministic risk controls.");
+      setLoading(false);
       return;
     }
-    try {
-      const [s, l, e, fii, evs, lad, ck] = await Promise.all([
-        apiRequest<RiskStatus>("/risk/status"),
-        apiRequest<RiskLimits>("/risk/limits"),
-        apiRequest<RiskEventRow[]>("/risk/events"),
-        apiRequest<FiiDiiSnapshotItem[]>("/intel/fii-dii").catch(() => []),
-        apiRequest<MarketEventsResponse>("/intel/events").catch(() => null),
-        apiRequest<ScalingLadderItem[]>("/strategies/scaling-ladder").catch(() => []),
-        apiRequest<RiskCockpitResponse>("/risk/cockpit").catch(() => null),
-      ]);
-      setStatus(s);
-      setLimits(l);
-      setEvents(e);
-      setFiiList(fii);
-      setMarketEvents(evs);
-      setLadderSummary(lad);
-      setCockpit(ck);
-      if (fii.length > 0) {
-        setFiiCash(fii[0].fii_net_cash_inr);
-        setDiiCash(fii[0].dii_net_cash_inr);
-        setFiiFut(fii[0].fii_index_fut_net_inr);
-      }
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : "Failed to load risk status");
+    const [s, l, e, fii, evs, lad, ck] = await Promise.allSettled([
+      apiRequest<RiskStatus>("/risk/status"),
+      apiRequest<RiskLimits>("/risk/limits"),
+      apiRequest<RiskEventRow[]>("/risk/events"),
+      apiRequest<FiiDiiSnapshotItem[]>("/intel/fii-dii"),
+      apiRequest<MarketEventsResponse>("/intel/events"),
+      apiRequest<ScalingLadderItem[]>("/strategies/scaling-ladder"),
+      apiRequest<RiskCockpitResponse>("/risk/cockpit"),
+    ]);
+
+    let coreOk = false;
+    if (s.status === "fulfilled") {
+      setStatus(s.value);
+      coreOk = true;
     }
-  }
+    if (l.status === "fulfilled") {
+      setLimits(l.value);
+      // Never clobber an in-progress edit with a poll (M15/M16).
+      if (!draftDirtyRef.current) {
+        setDraft(limitsToDraft(l.value));
+      }
+      coreOk = true;
+    }
+    if (e.status === "fulfilled") setEvents(e.value);
+    if (fii.status === "fulfilled") {
+      setFiiList(fii.value);
+      if (fii.value.length > 0) {
+        setFiiCash(fii.value[0].fii_net_cash_inr);
+        setDiiCash(fii.value[0].dii_net_cash_inr);
+        setFiiFut(fii.value[0].fii_index_fut_net_inr);
+      }
+    }
+    if (evs.status === "fulfilled") setMarketEvents(evs.value);
+    if (lad.status === "fulfilled") setLadderSummary(lad.value);
+    if (ck.status === "fulfilled") {
+      setCockpit(ck.value);
+      setCockpitError(null);
+    } else {
+      setCockpitError(ck.reason instanceof Error ? ck.reason.message : "Risk cockpit unavailable");
+    }
+
+    const subFailures = [
+      fii.status === "rejected" ? "FII/DII" : null,
+      evs.status === "rejected" ? "event calendar" : null,
+      lad.status === "rejected" ? "scaling ladder" : null,
+      e.status === "rejected" ? "risk events" : null,
+    ].filter(Boolean);
+    setSubPanelWarning(
+      subFailures.length > 0
+        ? `Some panels failed to refresh (${subFailures.join(", ")}) — their last loaded values are shown.`
+        : null
+    );
+
+    if (coreOk) {
+      setLoadError(null);
+      setLastUpdatedMs(Date.now());
+    } else {
+      const firstRejected = [s, l, e].find(
+        (r): r is PromiseRejectedResult => r.status === "rejected"
+      );
+      setLoadError(
+        firstRejected?.reason instanceof Error
+          ? firstRejected.reason.message
+          : "Failed to load risk status"
+      );
+    }
+    setLoading(false);
+  }, []);
+
+  usePolling(refreshAll, 10000);
 
   async function syncFiiDiiFromNse() {
+    if (fiiSyncing) return;
     setFiiSyncing(true);
     setNotice(null);
     try {
@@ -119,14 +386,15 @@ export default function RiskPage() {
       }>("/intel/fii-dii/sync-nse?force=true", { method: "POST" });
       await refreshAll();
       if (res.synced) {
-        setNotice(
-          `Synced live NSE FII/DII data for ${res.trade_date ?? "latest session"} (${res.net_bias ?? "NEUTRAL"}).`
+        showNotice(
+          `Synced live NSE FII/DII data for ${res.trade_date ?? "latest session"} (${res.net_bias ?? "NEUTRAL"}).`,
+          "success"
         );
       } else {
-        setNotice(res.reason ?? "NSE feed unavailable; manual override remains available.");
+        showNotice(res.reason ?? "NSE feed unavailable; manual override remains available.", "warning");
       }
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : "Failed to auto-sync FII/DII from NSE");
+      showNotice(err instanceof Error ? err.message : "Failed to auto-sync FII/DII from NSE", "error");
     } finally {
       setFiiSyncing(false);
     }
@@ -134,6 +402,20 @@ export default function RiskPage() {
 
   async function saveFiiDii(e: React.FormEvent) {
     e.preventDefault();
+    if (fiiSaving) return;
+    const fields: Array<[string, string]> = [
+      ["FII Cash", fiiCash],
+      ["DII Cash", diiCash],
+      ["FII Index Futures", fiiFut],
+    ];
+    for (const [label, v] of fields) {
+      if (v.trim() === "" || !Number.isFinite(Number(v))) {
+        setFiiError(`${label} must be a number (negative values are allowed for net selling).`);
+        return;
+      }
+    }
+    setFiiError(null);
+    setFiiSaving(true);
     setNotice(null);
     const todayIst = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
     try {
@@ -148,15 +430,23 @@ export default function RiskPage() {
         }),
       });
       await refreshAll();
-      setNotice("FII/DII flow snapshot recorded.");
+      showNotice("FII/DII flow snapshot recorded.", "success");
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : "Failed to save FII/DII data");
+      showNotice(err instanceof Error ? err.message : "Failed to save FII/DII data", "error");
+    } finally {
+      setFiiSaving(false);
     }
   }
 
   async function createMarketEvent(e: React.FormEvent) {
     e.preventDefault();
-    if (!eventTitle.trim()) return;
+    if (eventBusy) return;
+    if (!eventTitle.trim()) {
+      setEventError("Event title is required — e.g. “RBI MPC decision”. Nothing was saved.");
+      return;
+    }
+    setEventError(null);
+    setEventBusy(true);
     setNotice(null);
     const todayIst = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
     try {
@@ -172,71 +462,178 @@ export default function RiskPage() {
       });
       setEventTitle("");
       await refreshAll();
-      setNotice("Macro/news event logged to risk & AI context.");
+      showNotice("Macro/news event logged to risk & AI context.", "success");
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : "Failed to log market event");
+      showNotice(err instanceof Error ? err.message : "Failed to log market event", "error");
+    } finally {
+      setEventBusy(false);
     }
   }
 
-  async function deleteMarketEvent(id: string) {
+  async function deleteMarketEvent() {
+    if (!deleteConfirm || deletingEventId) return;
+    setDeletingEventId(deleteConfirm.id);
     try {
-      await apiRequest(`/intel/events/${id}`, { method: "DELETE" });
+      await apiRequest(`/intel/events/${deleteConfirm.id}`, { method: "DELETE" });
+      setDeleteConfirm(null);
       await refreshAll();
+      showNotice(`Event “${deleteConfirm.title}” removed from the risk calendar.`, "success");
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : "Failed to remove event");
+      showNotice(err instanceof Error ? err.message : "Failed to remove event", "error");
+    } finally {
+      setDeletingEventId(null);
     }
   }
 
   async function clearSafetyReview(e: React.FormEvent) {
     e.preventDefault();
+    if (safetyBusy || !confirmReview || reviewNotes.trim().length < 5) return;
+    setSafetyBusy(true);
     setNotice(null);
     try {
       await apiRequest("/risk/safety-review/clear", {
         method: "POST",
-        body: JSON.stringify({ resolution_notes: reviewNotes, confirmed: confirmReview }),
+        body: JSON.stringify({ resolution_notes: reviewNotes.trim(), confirmed: true }),
       });
       setConfirmReview(false);
       await refreshAll();
-      setNotice("Manual safety review cleared. Live execution remains OFF until explicit mode switch.");
+      showNotice("Manual safety review cleared. Live execution remains OFF until explicit mode switch.", "success");
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : "Failed to clear safety review lock");
+      showNotice(err instanceof Error ? err.message : "Failed to clear safety review lock", "error");
+    } finally {
+      setSafetyBusy(false);
     }
   }
 
-  useEffect(() => {
-    refreshAll();
-  }, []);
+  const killDeactRequiresMfa =
+    cockpit?.mfa_controls?.kill_switch_deactivate_requires_mfa !== false;
 
   async function toggleKillSwitch(activate: boolean) {
+    if (ksBusy) return;
+    if (ksReason.trim().length < 3) {
+      setKsError("Enter an audit reason of at least 3 characters before confirming.");
+      return;
+    }
+    if (!activate && killDeactRequiresMfa && !/^\d{6}$/.test(ksTotp.trim())) {
+      setKsError("Kill-switch deactivation requires a fresh 6-digit TOTP step-up. Enter the code to continue.");
+      return;
+    }
+    setKsBusy(true);
+    setKsError(null);
     setNotice(null);
     try {
+      if (!activate && ksTotp.trim()) {
+        // Backend verify route: POST /auth/mfa/step-up (fresh TOTP <= 5 min).
+        const res = await apiRequest<{ access_token?: string }>("/auth/mfa/step-up", {
+          method: "POST",
+          body: JSON.stringify({ code: ksTotp.trim() }),
+        });
+        if (res.access_token && typeof window !== "undefined") {
+          const refTok = window.localStorage.getItem("aioi_refresh_token") || "";
+          setStoredTokens(res.access_token, refTok, false);
+        }
+        setKsTotp("");
+      }
       await apiRequest(`/risk/kill-switch/${activate ? "activate" : "deactivate"}`, {
         method: "POST",
-        body: JSON.stringify({ reason: ksReason }),
+        body: JSON.stringify({ reason: ksReason.trim() }),
       });
+      setKsConfirm(null);
       await refreshAll();
-      setNotice(activate ? "GLOBAL KILL SWITCH ACTIVATED." : "Kill switch deactivated.");
+      showNotice(
+        activate
+          ? "GLOBAL KILL SWITCH ACTIVATED. New proposals/orders are halted."
+          : "Kill switch deactivated. Live trading guards are re-armed per current mode.",
+        activate ? "warning" : "success"
+      );
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : "Kill switch action failed");
+      const message = err instanceof Error ? err.message : "Kill switch action failed";
+      setKsError(`${message} The kill-switch state was not changed by this attempt — verify the state above before retrying.`);
+    } finally {
+      setKsBusy(false);
     }
   }
+
+  const draftErrors = useMemo(() => (draft ? validateDraft(draft) : {}), [draft]);
+  const draftDiff = useMemo(() => {
+    if (!draft || !limits) return [] as Array<{ label: string; from: string; to: string }>;
+    const saved = limitsToDraft(limits);
+    return DRAFT_FIELDS.filter((f) => {
+      const a = Number(saved[f.key]);
+      const b = Number(draft[f.key]);
+      return Number.isFinite(a) && Number.isFinite(b) ? a !== b : saved[f.key] !== draft[f.key];
+    }).map((f) => ({ label: f.label, from: saved[f.key], to: draft[f.key] }));
+  }, [draft, limits]);
+
+  useEffect(() => {
+    draftDirtyRef.current = draftDiff.length > 0;
+  }, [draftDiff]);
+
+  const draftValid = Object.keys(draftErrors).length === 0;
+  const canSaveLimits = Boolean(draft && limits && draftDiff.length > 0 && draftValid && confirmEdit && !limitsBusy);
 
   async function saveLimits(e: React.FormEvent) {
     e.preventDefault();
-    if (!limits) return;
+    if (!draft || !limits || !canSaveLimits) return;
+    setLimitsBusy(true);
     setNotice(null);
     try {
-      await apiRequest("/risk/limits", {
+      const payload: Record<string, unknown> = { ...limits, confirmed: true };
+      for (const f of DRAFT_FIELDS) {
+        payload[f.key] = f.integer ? Number(draft[f.key]) : draft[f.key].trim();
+      }
+      const saved = await apiRequest<RiskLimits>("/risk/limits", {
         method: "PUT",
-        body: JSON.stringify({ ...limits, confirmed: confirmEdit }),
+        body: JSON.stringify(payload),
       });
+      setLimits(saved);
+      setDraft(limitsToDraft(saved));
+      setDraftTouched(false);
       setConfirmEdit(false);
       await refreshAll();
-      setNotice("Risk limits updated and audit-logged.");
+      showNotice("Risk limits updated and audit-logged.", "success");
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : "Update failed");
+      showNotice(err instanceof Error ? err.message : "Update failed — limits unchanged", "error");
+    } finally {
+      setLimitsBusy(false);
     }
   }
+
+  // ---- Loss Budget derivations (H6): only from fetched API data. ----
+  const capital = num(status?.capital_inr);
+  const dailyCapInr = num(status?.daily_loss_limit_inr);
+  const weeklyCapInr = num(status?.weekly_loss_limit_inr);
+  const todayPnl = num(cockpit?.today_pnl_inr);
+  const dailyPnlPct = num(status?.drawdown_ladder?.daily_pnl_pct);
+  const weeklyPnlPct = num(status?.drawdown_ladder?.weekly_pnl_pct);
+  const dayLossInr =
+    todayPnl !== null
+      ? Math.max(0, -todayPnl)
+      : dailyPnlPct !== null && capital !== null
+        ? Math.max(0, (-dailyPnlPct / 100) * capital)
+        : null;
+  const weekLossInr =
+    weeklyPnlPct !== null && capital !== null ? Math.max(0, (-weeklyPnlPct / 100) * capital) : null;
+  const dayLossPct = dayLossInr !== null && dailyCapInr ? (dayLossInr / dailyCapInr) * 100 : null;
+  const weekLossPct = weekLossInr !== null && weeklyCapInr ? (weekLossInr / weeklyCapInr) * 100 : null;
+  const pauseThreshold = limits?.consecutive_loss_pause_count ?? null;
+  const consecPct =
+    status && pauseThreshold ? (status.consecutive_losses / pauseThreshold) * 100 : null;
+  const positionsPct =
+    status && status.max_simultaneous_positions > 0
+      ? (status.open_positions / status.max_simultaneous_positions) * 100
+      : null;
+
+  const marginPct = cockpit?.margin_utilization_pct ?? null;
+  const greeks = cockpit?.portfolio_greeks;
+  const deltaPer1Pct =
+    greeks && Number.isFinite(greeks.net_delta) && Number.isFinite(greeks.spot_ref_price)
+      ? greeks.net_delta * greeks.spot_ref_price * 0.01
+      : null;
+  const gammaPer1Pct =
+    greeks && Number.isFinite(greeks.net_gamma) && Number.isFinite(greeks.spot_ref_price)
+      ? 0.5 * greeks.net_gamma * Math.pow(greeks.spot_ref_price * 0.01, 2)
+      : null;
 
   return (
     <AppShell>
@@ -245,117 +642,283 @@ export default function RiskPage() {
           title="Risk Center & Kill Switch"
           subtitle="Independent 15-point deterministic risk engine — AI models cannot override these limits"
           actions={
-            status && (
-              <span
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-mono font-semibold border ${
-                  status.kill_switch_active
-                    ? "bg-rose-50 border-rose-300 text-rose-800"
-                    : "bg-emerald-50 border-emerald-200 text-emerald-800"
-                }`}
-              >
-                {status.kill_switch_active ? (
-                  <>
-                    <AlertOctagon className="w-3.5 h-3.5" aria-hidden="true" />
-                    KILL SWITCH ACTIVE
-                  </>
-                ) : (
-                  <>
-                    <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                    RISK ENGINE NORMAL
-                  </>
-                )}
-              </span>
-            )
+            <>
+              <StaleChip updatedAt={lastUpdatedMs} staleAfterMs={25000} warnAfterMs={12000} />
+              <span className="text-[11px] font-mono text-terminal-muted">auto-refresh 10s</span>
+              {status ? (
+                <StatusPill tone={status.kill_switch_active ? "live" : "profit"}>
+                  {status.kill_switch_active ? (
+                    <>
+                      <AlertOctagon className="w-3.5 h-3.5" aria-hidden="true" /> KILL SWITCH ACTIVE
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" /> RISK ENGINE NORMAL
+                    </>
+                  )}
+                </StatusPill>
+              ) : (
+                <StatusPill tone="warn">Kill-switch state: Unavailable</StatusPill>
+              )}
+            </>
           }
         />
 
-        {notice && <NoticeBanner message={notice} tone="info" />}
+        {notice && <NoticeBanner message={notice} tone={noticeTone} />}
+        {loadError && !status && <PanelError message={loadError} onRetry={() => void refreshAll()} />}
+        {subPanelWarning && !loadError && (
+          <NoticeBanner tone="warning" message={subPanelWarning} action={{ label: "Retry", onClick: () => void refreshAll() }} />
+        )}
+        {loadError && status && (
+          <PanelError
+            message={`Refresh failed — showing risk data as of ${formatIstTime(lastUpdatedMs)}. ${loadError}`}
+            onRetry={() => void refreshAll()}
+          />
+        )}
 
-        {cockpit && (
-          <div className="terminal-card p-4 space-y-3 text-xs">
+        {/* Loss Budget (H6/M13) */}
+        <section aria-label="Loss budget" className="terminal-card p-4 space-y-3">
+          <SectionHeader
+            title="Loss Budget"
+            actions={
+              <>
+                {status?.daily_lockout_triggered && <StatusPill tone="loss">DAILY LOCKOUT</StatusPill>}
+                {status?.weekly_lockout_triggered && <StatusPill tone="loss">WEEKLY LOCKOUT</StatusPill>}
+                <span className="text-[11px] font-mono text-terminal-muted">
+                  as of {formatIstTime(lastUpdatedMs)}
+                </span>
+              </>
+            }
+          />
+          {loading && !status ? (
+            <SkeletonRows rows={3} />
+          ) : (
+            <>
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+                <StatCard
+                  label="Capital"
+                  value={capital !== null ? formatInr(capital, 0) : "Unavailable"}
+                  tone={capital === null ? "warn" : "neutral"}
+                />
+                <StatCard
+                  label="Today P&L"
+                  value={todayPnl !== null ? formatInr(todayPnl, 0, { signed: true }) : "Unavailable"}
+                  sub={
+                    dailyPnlPct !== null
+                      ? `${dailyPnlPct >= 0 ? "+" : ""}${dailyPnlPct.toFixed(2)}% of capital`
+                      : "Daily % unavailable"
+                  }
+                  tone={todayPnl === null ? "warn" : todayPnl < 0 ? "loss" : "profit"}
+                />
+                <StatCard
+                  label="Open positions"
+                  value={status ? `${status.open_positions} / ${status.max_simultaneous_positions}` : "Unavailable"}
+                  tone={status === null ? "warn" : "neutral"}
+                />
+                <StatCard
+                  label="Consecutive losses"
+                  value={
+                    status
+                      ? `${status.consecutive_losses}${pauseThreshold ? ` / ${pauseThreshold} pause` : ""}`
+                      : "Unavailable"
+                  }
+                  tone={
+                    status && pauseThreshold && status.consecutive_losses >= pauseThreshold
+                      ? "loss"
+                      : "neutral"
+                  }
+                />
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <ConsumptionBar
+                  label="Day loss vs daily cap"
+                  usedLabel={
+                    dayLossInr !== null && dailyCapInr !== null
+                      ? `${formatInr(dayLossInr, 0)} of ${formatInr(dailyCapInr, 0)}`
+                      : ""
+                  }
+                  pct={dayLossPct}
+                  unavailableNote="Daily P&L is not reported by the status/cockpit payloads yet."
+                />
+                <ConsumptionBar
+                  label="Week loss vs weekly cap"
+                  usedLabel={
+                    weekLossInr !== null && weeklyCapInr !== null
+                      ? `${formatInr(weekLossInr, 0)} of ${formatInr(weeklyCapInr, 0)}`
+                      : ""
+                  }
+                  pct={weekLossPct}
+                  unavailableNote="Weekly P&L % is not reported by the status payload yet."
+                />
+                <ConsumptionBar
+                  label="Consecutive losses vs pause threshold"
+                  usedLabel={
+                    status && pauseThreshold
+                      ? `${status.consecutive_losses} of ${pauseThreshold}`
+                      : ""
+                  }
+                  pct={consecPct}
+                  unavailableNote="Pause threshold loads with risk limits."
+                />
+                <ConsumptionBar
+                  label="Positions used"
+                  usedLabel={
+                    status ? `${status.open_positions} of ${status.max_simultaneous_positions}` : ""
+                  }
+                  pct={positionsPct}
+                />
+              </div>
+            </>
+          )}
+        </section>
+
+        {loading && !cockpit && !cockpitError ? (
+          <section className="terminal-card p-4">
+            <SkeletonRows rows={3} />
+          </section>
+        ) : cockpitError && !cockpit ? (
+          <PanelError message={`Risk cockpit unavailable: ${cockpitError}`} onRetry={() => void refreshAll()} />
+        ) : cockpit ? (
+          <section aria-label="Unified risk cockpit" className="terminal-card p-4 space-y-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-semibold text-terminal-text">
                   Unified Risk Cockpit (Single-Screen Control)
                 </h2>
                 <p className="text-[11px] text-terminal-muted">
-                  Live portfolio Greeks, -3% spot / +10 vol pts stress loss, margin utilization trajectory, drawdown ladder &amp; MFA controls.
+                  Live portfolio Greeks, spot/vol stress loss, margin utilization, drawdown ladder &amp; MFA controls.
                 </p>
               </div>
-              <span
-                className={`px-2 py-0.5 rounded border font-mono text-[11px] font-semibold ${
-                  cockpit.portfolio_stress.stress_gate_passed
-                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                    : "border-rose-200 bg-rose-50 text-rose-800"
-                }`}
-              >
-                STRESS GATE: {cockpit.portfolio_stress.stress_gate_passed ? "PASS" : "BREACH"} · Worst ₹
-                {cockpit.portfolio_stress.worst_stress_loss_inr} ({cockpit.portfolio_stress.worst_stress_loss_pct}%)
-              </span>
+              <StatusPill tone={cockpit.portfolio_stress.stress_gate_passed ? "profit" : "loss"}>
+                STRESS GATE: {cockpit.portfolio_stress.stress_gate_passed ? "PASS" : "BREACH"} · Worst{" "}
+                {formatInr(cockpit.portfolio_stress.worst_stress_loss_inr, 0)} (
+                {cockpit.portfolio_stress.worst_stress_loss_pct}%)
+              </StatusPill>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 font-mono tabular-nums">
               <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1">
-                <div className="text-[10px] text-terminal-muted">PORTFOLIO GREEKS (SPOT {cockpit.portfolio_greeks.spot_ref_price})</div>
+                <div className="text-[11px] text-terminal-muted">
+                  PORTFOLIO GREEKS (SPOT {formatInr(greeks?.spot_ref_price, 2)})
+                </div>
                 <div className="text-terminal-text font-semibold">
-                  Δ {cockpit.portfolio_greeks.net_delta} · Γ {cockpit.portfolio_greeks.net_gamma}
+                  Δ {greeks?.net_delta} · Γ {greeks?.net_gamma}
                 </div>
                 <div className="text-terminal-secondary">
-                  Vega ₹{cockpit.portfolio_greeks.net_vega} · Θ ₹{cockpit.portfolio_greeks.net_theta}/d
-                </div>
-              </div>
-              <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1">
-                <div className="text-[10px] text-terminal-muted">MARGIN UTILIZATION ({cockpit.margin_utilization_pct}%)</div>
-                <div className="text-terminal-text font-semibold">
-                  Used ₹{cockpit.used_margin_inr} / Avail ₹{cockpit.available_margin_inr}
+                  Vega {formatInr(greeks?.net_vega, 0)}/vol pt · Θ {formatInr(greeks?.net_theta, 0)}/day
                 </div>
                 <div className="text-terminal-secondary">
-                  Equity ₹{cockpit.broker_equity_inr} · Day P&amp;L ₹{cockpit.today_pnl_inr}
+                  Δ P&amp;L per +1% spot ≈{" "}
+                  {deltaPer1Pct !== null ? formatInr(deltaPer1Pct, 0, { signed: true }) : "Unavailable"}
+                  {gammaPer1Pct !== null && (
+                    <> · Γ add-on ≈ {formatInr(gammaPer1Pct, 0, { signed: true })}</>
+                  )}
+                </div>
+                <div className="text-[10px] font-sans text-terminal-muted">
+                  Linear delta approximation at the reference spot; stress grid below is authoritative.
                 </div>
               </div>
+              <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-2">
+                <div className="text-[11px] text-terminal-muted">
+                  MARGIN UTILIZATION ({marginPct !== null ? `${marginPct}%` : "Unavailable"})
+                </div>
+                <div className="text-terminal-text font-semibold">
+                  Used {formatInr(cockpit.used_margin_inr, 0)} / Avail {formatInr(cockpit.available_margin_inr, 0)}
+                </div>
+                <div className="text-terminal-secondary">
+                  Equity {formatInr(cockpit.broker_equity_inr, 0)} · Day P&amp;L{" "}
+                  {formatInr(cockpit.today_pnl_inr, 0, { signed: true })}
+                </div>
+                <ConsumptionBar
+                  label="Margin used"
+                  usedLabel={marginPct !== null ? `${marginPct}%` : ""}
+                  pct={marginPct}
+                />
+              </div>
               <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1">
-                <div className="text-[10px] text-terminal-muted">DRAWDOWN LADDER</div>
-                <div className="font-semibold text-amber-800">
+                <div className="text-[11px] text-terminal-muted">DRAWDOWN LADDER</div>
+                <div className="font-semibold text-warn">
                   Tier {cockpit.drawdown_ladder.current_tier} ({cockpit.drawdown_ladder.size_multiplier}x size)
                 </div>
-                <div className="text-[11px] text-terminal-muted truncate">{cockpit.drawdown_ladder.reason}</div>
+                <div className="text-terminal-secondary">
+                  Day DD{" "}
+                  {cockpit.drawdown_ladder.day_drawdown_pct !== undefined
+                    ? `${cockpit.drawdown_ladder.day_drawdown_pct}%`
+                    : "Unavailable"}{" "}
+                  · Week DD{" "}
+                  {cockpit.drawdown_ladder.week_drawdown_pct !== undefined
+                    ? `${cockpit.drawdown_ladder.week_drawdown_pct}%`
+                    : "Unavailable"}
+                </div>
+                <details className="text-[11px]">
+                  <summary className="cursor-pointer font-sans font-semibold text-terminal-secondary min-h-[40px] flex items-center">
+                    Why this tier? (full reason)
+                  </summary>
+                  <p className="font-sans text-terminal-secondary pt-1">{cockpit.drawdown_ladder.reason}</p>
+                  <p className="font-sans text-terminal-muted pt-1">
+                    Size multiplier {cockpit.drawdown_ladder.size_multiplier}x applies to new
+                    position sizing until drawdown recovers above this tier&apos;s threshold.
+                  </p>
+                </details>
               </div>
               <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1">
-                <div className="text-[10px] text-terminal-muted">MFA GOVERNANCE SWITCHES</div>
+                <div className="text-[11px] text-terminal-muted">MFA GOVERNANCE SWITCHES (server-reported)</div>
                 <div className="text-terminal-text font-semibold">
-                  Kill Deact MFA: YES · Approvals MFA: YES
+                  Kill-switch deactivation MFA:{" "}
+                  {cockpit.mfa_controls?.kill_switch_deactivate_requires_mfa === undefined ? (
+                    <span className="text-warn">Unknown</span>
+                  ) : cockpit.mfa_controls.kill_switch_deactivate_requires_mfa ? (
+                    "YES — fresh TOTP required"
+                  ) : (
+                    "NO"
+                  )}
+                </div>
+                <div className="text-terminal-text font-semibold">
+                  Approvals MFA:{" "}
+                  {cockpit.mfa_controls?.proposal_approval_requires_mfa === undefined ? (
+                    <span className="text-warn">Unknown</span>
+                  ) : cockpit.mfa_controls.proposal_approval_requires_mfa ? (
+                    "YES"
+                  ) : (
+                    "NO"
+                  )}
                 </div>
                 <div className="text-[11px] text-terminal-secondary">
-                  Live Stages: {cockpit.scaling_ladders.filter((x) => x.current_stage !== "PAPER_SHADOW").length} /{" "}
-                  {cockpit.scaling_ladders.length}
+                  Live stages: {cockpit.scaling_ladders.filter((x) => x.current_stage !== "PAPER_SHADOW").length} /{" "}
+                  {cockpit.scaling_ladders.length} · as of {formatIstTime(lastUpdatedMs)}
                 </div>
               </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-1.5 font-mono text-[11px] tabular-nums">
-              {cockpit.portfolio_stress.scenarios.map((sc) => (
-                <div
-                  key={sc.scenario}
-                  className={`rounded border px-2 py-1.5 ${
-                    sc.scenario === "SPOT_-3PCT_VOL_+10PTS"
-                      ? "border-amber-300 bg-amber-50/70"
-                      : "border-terminal-border bg-terminal-bg"
-                  }`}
-                >
-                  <div className="text-[10px] text-terminal-muted truncate">{sc.scenario}</div>
+            <div>
+              <div className="text-[11px] font-medium text-terminal-muted mb-1.5">
+                Stress scenarios — estimated P&amp;L if spot and volatility move as labelled
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-1.5 font-mono text-[11px] tabular-nums">
+                {cockpit.portfolio_stress.scenarios.map((sc) => (
                   <div
-                    className={`font-semibold ${
-                      Number(sc.estimated_pnl_inr) < 0 ? "text-rose-700" : "text-emerald-700"
+                    key={sc.scenario}
+                    className={`rounded border px-2 py-1.5 ${
+                      sc.spot_shock_pct <= -3
+                        ? "border-warn-border bg-warn-bg/60"
+                        : "border-terminal-border bg-terminal-bg"
                     }`}
                   >
-                    ₹{sc.estimated_pnl_inr}
+                    <div className="text-[10px] text-terminal-muted">{humanStressLabel(sc)}</div>
+                    <div
+                      className={`font-semibold ${
+                        Number(sc.estimated_pnl_inr) < 0 ? "text-loss" : "text-profit"
+                      }`}
+                    >
+                      {formatInr(sc.estimated_pnl_inr, 0, { signed: true })}
+                    </div>
                   </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
 
             {cockpit.margin_trajectory.length > 0 && (
-              <div className="space-y-1 font-mono text-[10px]">
+              <div className="space-y-1 font-mono text-[11px]">
                 <div className="text-terminal-muted">RECENT MARGIN UTILIZATION TRAJECTORY</div>
                 <div className="flex flex-wrap gap-1.5">
                   {cockpit.margin_trajectory.map((m) => (
@@ -363,16 +926,16 @@ export default function RiskPage() {
                       key={m.trade_date}
                       className="px-2 py-0.5 rounded border border-terminal-border bg-terminal-bg text-terminal-secondary"
                     >
-                      {m.trade_date}: {m.utilization_pct}% (₹{m.open_exposure_inr})
+                      {m.trade_date}: {m.utilization_pct}% ({formatInr(m.open_exposure_inr, 0)})
                     </span>
                   ))}
                 </div>
               </div>
             )}
-          </div>
-        )}
+          </section>
+        ) : null}
 
-        <div className="terminal-card p-4 space-y-3 text-xs">
+        <section aria-label="Safety incident lock and scaling ladder" className="terminal-card p-4 space-y-3 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold text-terminal-text">
@@ -384,188 +947,223 @@ export default function RiskPage() {
             </div>
             <Link
               href="/strategy-lab"
-              className="px-2.5 py-1 rounded border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 font-mono font-semibold"
+              className="inline-flex min-h-[40px] items-center px-2.5 rounded border border-info-border bg-info-bg text-info font-mono font-semibold"
             >
               Manage Scaling Ladder ({ladderSummary.filter((x) => x.current_stage !== "PAPER_SHADOW").length} Live /{" "}
               {ladderSummary.filter((x) => x.demotion.is_demoted).length} Demoted)
             </Link>
           </div>
           {status?.live_safety_review_required ? (
-            <form onSubmit={clearSafetyReview} className="rounded border border-rose-300 bg-rose-50/70 p-3 space-y-2.5">
-              <div className="font-mono font-semibold text-rose-900">
+            <form onSubmit={clearSafetyReview} className="rounded border border-loss-border bg-loss-bg/60 p-3 space-y-2.5">
+              <div className="font-mono font-semibold text-loss">
                 LIVE SAFETY REVIEW REQUIRED: {status.live_safety_incident_reason ?? "SAFETY_INCIDENT"} (
-                {status.live_safety_incident_at ?? ""})
+                {status.live_safety_incident_at ?? "time unavailable"})
               </div>
-              <input
-                type="text"
-                aria-label="Safety review resolution notes"
-                value={reviewNotes}
-                onChange={(e) => setReviewNotes(e.target.value)}
-                className="terminal-input w-full font-mono"
-              />
-              <label className="flex items-center gap-2 text-rose-900 cursor-pointer">
+              <label className="block space-y-1">
+                <span className="font-medium text-terminal-text">Resolution notes (min 5 characters)</span>
+                <input
+                  type="text"
+                  aria-label="Safety review resolution notes"
+                  value={reviewNotes}
+                  onChange={(e) => setReviewNotes(e.target.value)}
+                  className="terminal-input w-full font-mono min-h-[40px]"
+                />
+              </label>
+              <label className="flex items-start gap-2 text-terminal-text cursor-pointer">
                 <input
                   type="checkbox"
                   checked={confirmReview}
                   onChange={(e) => setConfirmReview(e.target.checked)}
+                  className="mt-0.5"
                 />
-                <span>Confirm manual incident review completed (fresh MFA step-up required)</span>
+                <span>Confirm manual incident review completed (fresh MFA step-up required by the server)</span>
               </label>
-              <button
+              <Button
                 type="submit"
-                className="px-3 py-1.5 rounded bg-rose-700 hover:bg-rose-800 text-white font-semibold"
+                variant="danger"
+                busy={safetyBusy}
+                busyLabel="Clearing…"
+                disabled={!confirmReview || reviewNotes.trim().length < 5}
               >
                 Clear Safety Lock (Keep Live OFF)
-              </button>
+              </Button>
+              {(!confirmReview || reviewNotes.trim().length < 5) && (
+                <p className="text-[11px] text-terminal-muted">
+                  Tick the confirmation and enter resolution notes to enable clearing.
+                </p>
+              )}
             </form>
           ) : (
-            <div className="text-[11px] font-mono text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-2.5 py-1.5">
+            <div className="text-[11px] font-mono text-profit bg-profit-bg border border-profit-border rounded px-2.5 py-1.5">
               SAFETY INCIDENT LOCK: CLEAR{" "}
               {status?.live_safety_reviewed_at ? `(Last reviewed: ${status.live_safety_reviewed_at})` : ""}
             </div>
           )}
-        </div>
+        </section>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div
+          <section
+            aria-label="Emergency global kill switch"
             className={`rounded-lg border p-4 space-y-3 shadow-panel ${
-              status?.kill_switch_active
-                ? "border-rose-300 bg-rose-50/50"
-                : "border-rose-200 bg-terminal-panel"
+              status?.kill_switch_active ? "border-loss-border bg-loss-bg/50" : "border-terminal-border bg-terminal-panel"
             }`}
           >
-            <h2 className="text-sm font-semibold text-rose-800 flex items-center gap-2">
-              <AlertOctagon className="w-4 h-4 text-rose-700" aria-hidden="true" />
+            <h2 className="text-sm font-semibold text-loss flex items-center gap-2">
+              <AlertOctagon className="w-4 h-4" aria-hidden="true" />
               <span>Emergency Global Kill Switch</span>
+              {status ? (
+                <StatusPill tone={status.kill_switch_active ? "live" : "profit"}>
+                  {status.kill_switch_active ? "ACTIVE" : "INACTIVE"}
+                </StatusPill>
+              ) : (
+                <StatusPill tone="warn">STATE UNAVAILABLE</StatusPill>
+              )}
             </h2>
             <p className="text-xs text-terminal-muted">
               Immediately halts new proposals/orders and cancels open orders with broker confirmation.
+              Deactivation re-arms trading and requires a fresh TOTP step-up
+              {killDeactRequiresMfa ? " (server-reported: required)" : " (server-reported: not required)"}.
             </p>
-            <input
-              type="text"
-              aria-label="Kill switch reason"
-              value={ksReason}
-              onChange={(e) => setKsReason(e.target.value)}
-              className="terminal-input w-full text-xs"
-              placeholder="Reason for activation/deactivation"
-            />
+            <label className="block space-y-1 text-xs">
+              <span className="font-medium text-terminal-text">Audit reason (min 3 characters)</span>
+              <input
+                type="text"
+                aria-label="Kill switch reason"
+                value={ksReason}
+                onChange={(e) => setKsReason(e.target.value)}
+                className="terminal-input w-full min-h-[40px]"
+                placeholder="Reason for activation/deactivation"
+              />
+            </label>
             <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={() => toggleKillSwitch(true)}
-                className="px-3 py-1.5 rounded-md bg-rose-700 hover:bg-rose-800 text-xs font-semibold text-white shadow-panel transition-colors"
+              <Button
+                variant="danger"
+                disabled={ksBusy || status?.kill_switch_active === true}
+                onClick={() => {
+                  setKsError(null);
+                  setKsConfirm("activate");
+                }}
               >
                 Activate Kill Switch
-              </button>
-              <button
-                type="button"
-                onClick={() => toggleKillSwitch(false)}
-                className="px-3 py-1.5 rounded-md border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface text-xs font-medium text-terminal-secondary shadow-panel transition-colors"
+              </Button>
+              <Button
+                variant="outline"
+                disabled={ksBusy || status?.kill_switch_active === false}
+                onClick={() => {
+                  setKsError(null);
+                  setKsConfirm("deactivate");
+                }}
               >
                 Deactivate
-              </button>
+              </Button>
             </div>
-          </div>
+            <p className="text-[11px] text-terminal-muted">
+              Current state:{" "}
+              <span className="font-mono font-semibold text-terminal-text">
+                {status
+                  ? status.kill_switch_active
+                    ? "ACTIVE — new proposals/orders halted"
+                    : "INACTIVE — trading guards armed"
+                  : "Unavailable"}
+              </span>{" "}
+              · Last updated {formatIstTime(lastUpdatedMs)}
+            </p>
+          </section>
 
-          {limits && (
-            <form onSubmit={saveLimits} className="terminal-card p-4 space-y-3 text-xs">
-              <h2 className="text-sm font-semibold text-terminal-text">
-                Configurable Capital &amp; Loss Limits
-              </h2>
+          {draft && limits ? (
+            <form onSubmit={saveLimits} className="terminal-card p-4 space-y-3 text-xs" noValidate>
+              <SectionHeader
+                title="Configurable Capital & Loss Limits"
+                actions={
+                  draftDiff.length > 0 ? (
+                    <Button
+                      variant="ghost"
+                      disabled={limitsBusy}
+                      onClick={() => {
+                        setDraft(limitsToDraft(limits));
+                        setConfirmEdit(false);
+                        setDraftTouched(false);
+                      }}
+                    >
+                      Reset to saved
+                    </Button>
+                  ) : undefined
+                }
+              />
               <div className="grid grid-cols-2 gap-2.5 font-mono tabular-nums">
-                <label className="space-y-1">
-                  <span className="text-terminal-muted font-medium block">Capital (INR)</span>
-                  <input
-                    type="text"
-                    value={limits.capital_inr}
-                    onChange={(e) => setLimits({ ...limits, capital_inr: e.target.value })}
-                    className="terminal-input w-full"
-                  />
-                </label>
-                <label className="space-y-1">
-                  <span className="text-terminal-muted font-medium block">Risk / Trade (%)</span>
-                  <input
-                    type="text"
-                    value={limits.risk_per_trade_pct}
-                    onChange={(e) =>
-                      setLimits({ ...limits, risk_per_trade_pct: e.target.value })
-                    }
-                    className="terminal-input w-full"
-                  />
-                </label>
-                <label className="col-span-2 space-y-1">
-                  <span className="text-terminal-muted font-medium block">
-                    Style Risk Caps: Scalping / Intraday / Swing (%)
-                  </span>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    <input
-                      type="text"
-                      aria-label="Scalping risk %"
-                      value={limits.scalping_risk_pct ?? "1.00"}
-                      onChange={(e) =>
-                        setLimits({ ...limits, scalping_risk_pct: e.target.value })
-                      }
-                      className="terminal-input w-full"
-                    />
-                    <input
-                      type="text"
-                      aria-label="Intraday risk %"
-                      value={limits.intraday_risk_pct ?? limits.risk_per_trade_pct}
-                      onChange={(e) =>
-                        setLimits({ ...limits, intraday_risk_pct: e.target.value })
-                      }
-                      className="terminal-input w-full"
-                    />
-                    <input
-                      type="text"
-                      aria-label="Swing risk %"
-                      value={limits.swing_risk_pct ?? "1.50"}
-                      onChange={(e) =>
-                        setLimits({ ...limits, swing_risk_pct: e.target.value })
-                      }
-                      className="terminal-input w-full"
-                    />
-                  </div>
-                </label>
-                <label className="space-y-1">
-                  <span className="text-terminal-muted font-medium block">Daily Loss Cap (%)</span>
-                  <input
-                    type="text"
-                    value={limits.daily_loss_limit_pct}
-                    onChange={(e) =>
-                      setLimits({ ...limits, daily_loss_limit_pct: e.target.value })
-                    }
-                    className="terminal-input w-full"
-                  />
-                </label>
-                <label className="space-y-1">
-                  <span className="text-terminal-muted font-medium block">Max Open Positions</span>
-                  <input
-                    type="number"
-                    value={limits.max_simultaneous_positions}
-                    onChange={(e) =>
-                      setLimits({ ...limits, max_simultaneous_positions: Number(e.target.value) })
-                    }
-                    className="terminal-input w-full"
-                  />
-                </label>
+                {DRAFT_FIELDS.map((f) => {
+                  const err = draftTouched ? draftErrors[f.key] : undefined;
+                  const errId = `risk-limit-${f.key}-error`;
+                  return (
+                    <label key={f.key} className="space-y-1">
+                      <span className="text-terminal-muted font-medium block font-sans">
+                        {f.label} <span className="text-[10px]">({f.hint})</span>
+                      </span>
+                      <input
+                        type="number"
+                        inputMode="decimal"
+                        min={f.min ?? f.minExclusive}
+                        max={f.max}
+                        step={f.step}
+                        value={draft[f.key]}
+                        aria-invalid={err ? true : undefined}
+                        aria-describedby={err ? errId : undefined}
+                        onChange={(e) => {
+                          setDraftTouched(true);
+                          setDraft((d) => (d ? { ...d, [f.key]: e.target.value } : d));
+                        }}
+                        onBlur={() => setDraftTouched(true)}
+                        className="terminal-input w-full min-h-[40px]"
+                      />
+                      {err && (
+                        <span id={errId} role="alert" className="block font-sans text-[11px] font-semibold text-loss">
+                          {err}
+                        </span>
+                      )}
+                    </label>
+                  );
+                })}
               </div>
-              <label className="flex items-center gap-2 text-terminal-secondary cursor-pointer">
+
+              {draftDiff.length > 0 && (
+                <div className="rounded-md border border-warn-border bg-warn-bg px-3 py-2 space-y-1">
+                  <div className="font-semibold text-warn">Pending changes (not saved yet)</div>
+                  <ul className="font-mono text-[11px] text-terminal-secondary space-y-0.5">
+                    {draftDiff.map((d) => (
+                      <li key={d.label}>
+                        {d.label}: {d.from} → <strong className="text-terminal-text">{d.to}</strong>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              <label className="flex items-start gap-2 text-terminal-secondary cursor-pointer">
                 <input
                   type="checkbox"
                   checked={confirmEdit}
                   onChange={(e) => setConfirmEdit(e.target.checked)}
-                  className="rounded border-terminal-border-strong text-sky-700 focus:ring-sky-600"
+                  className="mt-0.5 rounded border-terminal-border-strong"
                 />
                 <span>Confirm audit-logged modification of risk limits</span>
               </label>
-              <button
-                type="submit"
-                className="px-3 py-1.5 rounded-md bg-sky-700 hover:bg-sky-800 text-white font-semibold shadow-panel transition-colors"
-              >
+              <Button type="submit" variant="primary" busy={limitsBusy} busyLabel="Saving…" disabled={!canSaveLimits}>
                 Update Risk Limits
-              </button>
+              </Button>
+              {!canSaveLimits && (
+                <p className="text-[11px] text-terminal-muted">
+                  {draftDiff.length === 0
+                    ? "No changes to save."
+                    : !draftValid
+                      ? "Fix the highlighted fields before saving."
+                      : "Tick the confirmation above to enable saving."}
+                </p>
+              )}
             </form>
+          ) : (
+            <section className="terminal-card p-4">
+              {loading ? <SkeletonRows rows={4} /> : <PanelError message="Risk limits unavailable." onRetry={() => void refreshAll()} />}
+            </section>
           )}
         </div>
 
@@ -579,24 +1177,36 @@ export default function RiskPage() {
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="terminal-card p-4 space-y-3 text-xs">
+          <section aria-label="Macro and news event calendar guard" className="terminal-card p-4 space-y-3 text-xs">
             <h2 className="text-sm font-semibold text-terminal-text">
               Macro / News Event Calendar Guard
             </h2>
-            <form onSubmit={createMarketEvent} className="grid grid-cols-1 sm:grid-cols-4 gap-2 font-mono">
-              <input
-                type="text"
-                aria-label="Event title"
-                placeholder="e.g. RBI MPC / CPI Print"
-                value={eventTitle}
-                onChange={(e) => setEventTitle(e.target.value)}
-                className="terminal-input sm:col-span-2"
-              />
+            <form onSubmit={createMarketEvent} className="grid grid-cols-1 sm:grid-cols-4 gap-2 font-mono" noValidate>
+              <div className="sm:col-span-2 space-y-1">
+                <input
+                  type="text"
+                  aria-label="Event title"
+                  aria-invalid={eventError ? true : undefined}
+                  aria-describedby={eventError ? "event-title-error" : undefined}
+                  placeholder="e.g. RBI MPC / CPI Print"
+                  value={eventTitle}
+                  onChange={(e) => {
+                    setEventTitle(e.target.value);
+                    if (eventError) setEventError(null);
+                  }}
+                  className="terminal-input w-full min-h-[40px]"
+                />
+                {eventError && (
+                  <p id="event-title-error" role="alert" className="font-sans text-[11px] font-semibold text-loss">
+                    {eventError}
+                  </p>
+                )}
+              </div>
               <select
                 aria-label="Event category"
                 value={eventCategory}
                 onChange={(e) => setEventCategory(e.target.value)}
-                className="terminal-input"
+                className="terminal-input min-h-[40px]"
               >
                 <option value="MACRO">MACRO</option>
                 <option value="EXPIRY">EXPIRY</option>
@@ -607,13 +1217,13 @@ export default function RiskPage() {
                 aria-label="Event impact"
                 value={eventImpact}
                 onChange={(e) => setEventImpact(e.target.value as "HIGH" | "MEDIUM" | "LOW")}
-                className="terminal-input"
+                className="terminal-input min-h-[40px]"
               >
                 <option value="HIGH">HIGH</option>
                 <option value="MEDIUM">MEDIUM</option>
                 <option value="LOW">LOW</option>
               </select>
-              <label className="sm:col-span-2 flex items-center gap-2 text-terminal-secondary cursor-pointer font-sans">
+              <label className="sm:col-span-2 flex items-center gap-2 text-terminal-secondary cursor-pointer font-sans min-h-[40px]">
                 <input
                   type="checkbox"
                   checked={eventBlockTrades}
@@ -621,12 +1231,9 @@ export default function RiskPage() {
                 />
                 <span>Block new proposals/orders during event</span>
               </label>
-              <button
-                type="submit"
-                className="sm:col-span-2 px-3 py-1.5 rounded-md bg-sky-700 hover:bg-sky-800 text-white font-sans font-semibold"
-              >
+              <Button type="submit" variant="primary" busy={eventBusy} busyLabel="Adding…" className="sm:col-span-2">
                 Add Macro Event
-              </button>
+              </Button>
             </form>
             <div className="space-y-1.5 font-mono">
               {(marketEvents?.events ?? []).length === 0 ? (
@@ -640,7 +1247,7 @@ export default function RiskPage() {
                     <div>
                       <div className="font-semibold text-terminal-text">
                         {ev.title}{" "}
-                        <span className="text-[10px] text-amber-700">
+                        <span className="text-[10px] text-warn">
                           [{ev.category} · {ev.impact_level}]
                         </span>
                       </div>
@@ -648,89 +1255,85 @@ export default function RiskPage() {
                         {ev.event_date} · {ev.block_new_trades ? "BLOCKS TRADES" : "ADVISORY"}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => deleteMarketEvent(ev.id)}
-                      className="px-2 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-700 text-[10px] font-semibold"
+                    <Button
+                      variant="outline"
+                      busy={deletingEventId === ev.id}
+                      busyLabel="Removing…"
+                      disabled={deletingEventId !== null}
+                      onClick={() =>
+                        setDeleteConfirm({
+                          id: ev.id,
+                          title: ev.title,
+                          category: ev.category,
+                          impact: ev.impact_level,
+                          blocksTrades: ev.block_new_trades,
+                        })
+                      }
                     >
                       Remove
-                    </button>
+                    </Button>
                   </div>
                 ))
               )}
             </div>
-          </div>
+          </section>
 
-          <div className="terminal-card p-4 space-y-3 text-xs">
+          <section aria-label="FII DII institutional flow" className="terminal-card p-4 space-y-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold text-terminal-text">
                   FII / DII Institutional Flow (Cr INR)
                 </h2>
                 {fiiList[0] && (
-                  <span
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold border ${
+                  <StatusPill
+                    tone={
                       fiiList[0].source === "NSE_AUTO" || (fiiList[0].notes ?? "").startsWith("NSE Auto-Sync")
-                        ? "border-sky-200 bg-sky-50 text-sky-700"
-                        : "border-slate-200 bg-slate-50 text-slate-600"
-                    }`}
+                        ? "info"
+                        : "neutral"
+                    }
                   >
                     {fiiList[0].source === "NSE_AUTO" || (fiiList[0].notes ?? "").startsWith("NSE Auto-Sync")
                       ? "NSE AUTO-SYNC"
                       : "MANUAL"}
-                  </span>
+                  </StatusPill>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={syncFiiDiiFromNse}
-                disabled={fiiSyncing}
-                className="px-2.5 py-1 rounded border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-800 text-[11px] font-semibold disabled:opacity-60"
-              >
-                {fiiSyncing ? "Syncing NSE..." : "Sync Live from NSE"}
-              </button>
+              <Button variant="outline" busy={fiiSyncing} busyLabel="Syncing NSE…" onClick={() => void syncFiiDiiFromNse()}>
+                Sync Live from NSE
+              </Button>
             </div>
             <p className="text-[11px] text-terminal-muted">
               Auto-syncs official NSE Cash FII/DII &amp; Index Futures OI on startup and hourly (EOD published
               ~18:30 IST). Use the inputs below only for a manual override.
             </p>
-            <form onSubmit={saveFiiDii} className="grid grid-cols-3 gap-2 font-mono">
-              <label className="space-y-1">
-                <span className="text-terminal-muted block">FII Cash</span>
-                <input
-                  type="text"
-                  aria-label="FII net cash"
-                  value={fiiCash}
-                  onChange={(e) => setFiiCash(e.target.value)}
-                  className="terminal-input w-full"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-terminal-muted block">DII Cash</span>
-                <input
-                  type="text"
-                  aria-label="DII net cash"
-                  value={diiCash}
-                  onChange={(e) => setDiiCash(e.target.value)}
-                  className="terminal-input w-full"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-terminal-muted block">FII Idx Fut</span>
-                <input
-                  type="text"
-                  aria-label="FII index futures"
-                  value={fiiFut}
-                  onChange={(e) => setFiiFut(e.target.value)}
-                  className="terminal-input w-full"
-                />
-              </label>
-              <button
-                type="submit"
-                className="col-span-3 px-3 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white font-sans font-semibold"
-              >
+            <form onSubmit={saveFiiDii} className="grid grid-cols-3 gap-2 font-mono" noValidate>
+              {(
+                [
+                  ["FII Cash", fiiCash, setFiiCash],
+                  ["DII Cash", diiCash, setDiiCash],
+                  ["FII Idx Fut", fiiFut, setFiiFut],
+                ] as const
+              ).map(([label, value, setter]) => (
+                <label key={label} className="space-y-1">
+                  <span className="text-terminal-muted block">{label}</span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    aria-label={`${label} net value in crore INR`}
+                    value={value}
+                    onChange={(e) => setter(e.target.value)}
+                    className="terminal-input w-full min-h-[40px]"
+                  />
+                </label>
+              ))}
+              {fiiError && (
+                <p role="alert" className="col-span-3 font-sans text-[11px] font-semibold text-loss">
+                  {fiiError}
+                </p>
+              )}
+              <Button type="submit" variant="primary" busy={fiiSaving} busyLabel="Saving…" className="col-span-3">
                 Save Manual Override
-              </button>
+              </Button>
             </form>
             <div className="space-y-1.5 font-mono">
               {fiiList.slice(0, 4).map((f) => (
@@ -740,60 +1343,206 @@ export default function RiskPage() {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-terminal-secondary">
-                      {f.trade_date} · FII ₹{f.fii_net_cash_inr} · DII ₹{f.dii_net_cash_inr}
+                      {f.trade_date} · FII {formatInr(f.fii_net_cash_inr, 0)} · DII {formatInr(f.dii_net_cash_inr, 0)}
                     </span>
                     <span
                       className={`font-semibold ${
                         f.net_bias === "BULLISH"
-                          ? "text-emerald-700"
+                          ? "text-profit"
                           : f.net_bias === "BEARISH"
-                            ? "text-rose-700"
+                            ? "text-loss"
                             : "text-terminal-muted"
                       }`}
                     >
                       {f.net_bias}
                     </span>
                   </div>
-                  {f.notes && <div className="text-[10px] font-sans text-terminal-muted truncate">{f.notes}</div>}
+                  {f.notes && <div className="text-[10px] font-sans text-terminal-muted">{f.notes}</div>}
                 </div>
               ))}
             </div>
-          </div>
+          </section>
         </div>
 
-        <div className="terminal-card overflow-x-auto">
+        <section aria-label="Risk events and rejections" className="terminal-card overflow-hidden">
           <div className="px-4 py-2.5 border-b border-terminal-border text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted bg-terminal-bg/60">
             Risk Events &amp; Rejections
           </div>
-          <table className="w-full text-left text-xs font-mono">
-            <thead className="terminal-table-head">
-              <tr>
-                <th className="px-3 py-2.5">Timestamp</th>
-                <th className="px-3 py-2.5">Severity</th>
-                <th className="px-3 py-2.5">Event</th>
-                <th className="px-3 py-2.5">Message</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-terminal-border">
-              {events.length === 0 ? (
-                <tr>
-                  <td colSpan={4} className="px-3 py-6 text-center text-terminal-muted font-sans">
-                    No risk events recorded.
-                  </td>
-                </tr>
-              ) : (
-                events.map((ev) => (
-                  <tr key={ev.id} className="hover:bg-terminal-surface/60 transition-colors">
-                    <td className="px-3 py-2 text-terminal-secondary">{ev.occurred_at}</td>
-                    <td className="px-3 py-2 text-amber-800 font-semibold">{ev.severity}</td>
-                    <td className="px-3 py-2 text-sky-700 font-semibold">{ev.event_type}</td>
-                    <td className="px-3 py-2 text-terminal-text font-sans">{ev.message}</td>
+          {loading && events.length === 0 ? (
+            <div className="p-4">
+              <SkeletonRows rows={3} />
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[720px] text-left text-xs font-mono">
+                <caption className="sr-only">Risk engine events and rejections with severity and message</caption>
+                <thead className="terminal-table-head">
+                  <tr>
+                    <th scope="col" className="px-3 py-2.5">Timestamp</th>
+                    <th scope="col" className="px-3 py-2.5">Severity</th>
+                    <th scope="col" className="px-3 py-2.5">Event</th>
+                    <th scope="col" className="px-3 py-2.5">Message</th>
                   </tr>
-                ))
+                </thead>
+                <tbody className="divide-y divide-terminal-border">
+                  {events.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="px-3 py-6 text-center text-terminal-muted font-sans">
+                        No risk events recorded.
+                      </td>
+                    </tr>
+                  ) : (
+                    events.map((ev) => (
+                      <tr key={ev.id} className="hover:bg-terminal-surface/60 transition-colors">
+                        <td className="px-3 py-2 text-terminal-secondary">{ev.occurred_at}</td>
+                        <td className="px-3 py-2">
+                          <StatusPill
+                            tone={
+                              ev.severity.toUpperCase().includes("CRITICAL") ||
+                              ev.severity.toUpperCase().includes("HIGH")
+                                ? "loss"
+                                : ev.severity.toUpperCase().includes("WARN")
+                                  ? "warn"
+                                  : "info"
+                            }
+                          >
+                            {ev.severity}
+                          </StatusPill>
+                        </td>
+                        <td className="px-3 py-2 text-info font-semibold">{ev.event_type}</td>
+                        <td className="px-3 py-2 text-terminal-text font-sans">{ev.message}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        <ConfirmAction
+          open={ksConfirm === "activate"}
+          tone="danger"
+          title="Activate global kill switch?"
+          confirmLabel="Activate kill switch"
+          cancelLabel="Cancel"
+          busy={ksBusy}
+          onCancel={() => {
+            setKsConfirm(null);
+            setKsError(null);
+          }}
+          onConfirm={() => void toggleKillSwitch(true)}
+          body={
+            <div className="space-y-2">
+              <p>
+                This immediately halts new proposals and orders and cancels open orders with
+                broker confirmation.
+              </p>
+              <p className="font-mono text-[11px] text-terminal-muted">
+                Reason (audit-logged): {ksReason.trim() || "—"} · State as of {formatIstTime(lastUpdatedMs)}
+              </p>
+              {ksError && (
+                <p role="alert" className="font-semibold text-loss">
+                  {ksError}
+                </p>
               )}
-            </tbody>
-          </table>
-        </div>
+            </div>
+          }
+        />
+
+        <ConfirmAction
+          open={ksConfirm === "deactivate"}
+          tone="live"
+          title="Deactivate kill switch and re-arm trading?"
+          confirmLabel="Deactivate kill switch"
+          cancelLabel="Keep kill switch active"
+          busy={ksBusy}
+          requireCheckboxLabel="I understand deactivation re-arms live trading guards and new orders can be placed again."
+          onCancel={() => {
+            setKsConfirm(null);
+            setKsTotp("");
+            setKsError(null);
+          }}
+          onConfirm={() => void toggleKillSwitch(false)}
+          body={
+            <div className="space-y-3">
+              <div className="rounded-md border border-live-border bg-live-bg px-3 py-2 font-semibold text-live">
+                Deactivating removes the emergency halt. Only do this after the incident that
+                triggered it is resolved.
+              </div>
+              <p className="font-mono text-[11px] text-terminal-muted">
+                Reason (audit-logged): {ksReason.trim() || "—"} · Kill-switch state as of{" "}
+                {formatIstTime(lastUpdatedMs)} · Server MFA requirement:{" "}
+                {cockpit?.mfa_controls?.kill_switch_deactivate_requires_mfa === undefined
+                  ? "Unknown (treating as required)"
+                  : killDeactRequiresMfa
+                    ? "Fresh TOTP required"
+                    : "Not required"}
+              </p>
+              <div className="space-y-1.5">
+                <label htmlFor="ks-totp" className="block font-medium text-terminal-text">
+                  6-digit TOTP (fresh MFA step-up{killDeactRequiresMfa ? ", required" : ", optional"})
+                </label>
+                <input
+                  id="ks-totp"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  pattern="[0-9]*"
+                  maxLength={6}
+                  value={ksTotp}
+                  disabled={ksBusy}
+                  aria-invalid={ksError ? true : undefined}
+                  onChange={(e) => setKsTotp(e.target.value.replace(/[^\d]/g, "").slice(0, 6))}
+                  placeholder="123456"
+                  className="terminal-input w-full font-mono min-h-[44px]"
+                />
+                <p className="text-[11px] text-terminal-muted">
+                  The code is verified via the backend MFA step-up endpoint before the kill
+                  switch is deactivated. A wrong or expired code leaves the kill switch active.
+                </p>
+              </div>
+              {ksError && (
+                <p role="alert" className="font-semibold text-loss">
+                  {ksError}
+                </p>
+              )}
+            </div>
+          }
+        />
+
+        <ConfirmAction
+          open={deleteConfirm !== null}
+          tone="danger"
+          title="Remove this risk-calendar event?"
+          confirmLabel="Remove event"
+          cancelLabel="Keep event"
+          busy={deletingEventId !== null}
+          onCancel={() => setDeleteConfirm(null)}
+          onConfirm={() => void deleteMarketEvent()}
+          body={
+            deleteConfirm ? (
+              <div className="space-y-2">
+                <p>
+                  Removing this event takes it out of the risk &amp; AI context immediately.
+                  {deleteConfirm.blocksTrades
+                    ? " This event currently BLOCKS new trades — removing it lifts that block."
+                    : " This event is advisory only."}
+                </p>
+                <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono tabular-nums">
+                  <dt className="text-terminal-muted">Event</dt>
+                  <dd className="font-semibold text-terminal-text text-right">{deleteConfirm.title}</dd>
+                  <dt className="text-terminal-muted">Category / Impact</dt>
+                  <dd className="text-right">
+                    {deleteConfirm.category} · {deleteConfirm.impact}
+                  </dd>
+                  <dt className="text-terminal-muted">Blocks trades</dt>
+                  <dd className="text-right">{deleteConfirm.blocksTrades ? "YES" : "No"}</dd>
+                </dl>
+              </div>
+            ) : null
+          }
+        />
       </div>
     </AppShell>
   );

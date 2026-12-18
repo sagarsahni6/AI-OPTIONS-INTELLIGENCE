@@ -16,6 +16,28 @@ html {
   --terminal-text: 15 23 42;
   --terminal-secondary: 51 65 85;
   --terminal-muted: 82 96 117;
+
+  /* Semantic tones (UI/UX audit H29): one meaning per hue, light/dark values.
+     Components must use these tokens (via Tailwind: text-profit, bg-loss-bg,
+     border-warn-border, …) instead of raw palette classes. */
+  --profit: 4 120 87;
+  --profit-bg: 236 253 245;
+  --profit-border: 167 243 208;
+  --loss: 190 18 60;
+  --loss-bg: 255 241 242;
+  --loss-border: 254 205 211;
+  --warn: 180 83 9;
+  --warn-bg: 255 251 235;
+  --warn-border: 253 230 138;
+  --live: 190 18 60;
+  --live-bg: 255 241 242;
+  --live-border: 244 63 94;
+  --paper: 3 105 161;
+  --paper-bg: 240 249 255;
+  --paper-border: 186 230 253;
+  --info: 3 105 161;
+  --info-bg: 240 249 255;
+  --info-border: 186 230 253;
 }
 
 .dark {
@@ -28,6 +50,25 @@ html {
   --terminal-text: 241 245 249;
   --terminal-secondary: 203 213 225;
   --terminal-muted: 148 163 184;
+
+  --profit: 110 231 183;
+  --profit-bg: 6 40 30;
+  --profit-border: 4 120 87;
+  --loss: 253 164 175;
+  --loss-bg: 48 10 22;
+  --loss-border: 190 18 60;
+  --warn: 252 211 77;
+  --warn-bg: 45 26 4;
+  --warn-border: 180 83 9;
+  --live: 253 164 175;
+  --live-bg: 48 10 22;
+  --live-border: 244 63 94;
+  --paper: 125 211 252;
+  --paper-bg: 8 47 73;
+  --paper-border: 3 105 161;
+  --info: 125 211 252;
+  --info-bg: 8 47 73;
+  --info-border: 3 105 161;
 }
 
 body {
@@ -86,6 +127,29 @@ button:disabled {
   }
 }
 
+/* SHADOW provenance (L10): distinct by pattern + dashed border, not color alone. */
+.prov-shadow {
+  border-style: dashed;
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgb(124 58 237 / 0.14) 0 5px,
+    transparent 5px 10px
+  );
+}
+.dark .prov-shadow {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgb(196 181 253 / 0.16) 0 5px,
+    transparent 5px 10px
+  );
+}
+
+/*
+ * DEPRECATED (H29): legacy dark-mode remapping for pages still using raw
+ * palette classes. New/migrated components use the semantic tokens above
+ * (--profit/--loss/--warn/--live/--paper/--info), which need no overrides.
+ * Delete this block once every page has migrated off raw palette classes.
+ */
 /* Automatic dark-mode contrast tuning for light semantic badges, option shading, and cards */
 .dark .bg-white {
   background-color: rgb(15 23 42);
