@@ -105,6 +105,9 @@ class Settings(BaseSettings):
     ml_meta_filter_enabled: bool = True
     ml_min_win_prob_pct: float = Field(default=34.0, ge=20.0, le=90.0)
     ml_model_dir: str = "./ml_artifacts"
+    ml_enforce_promotion_gate: bool = True
+    ml_min_shadow_days: int = Field(default=28, ge=1, le=365)
+    ml_min_oos_auc: float = Field(default=0.55, ge=0.50, le=0.99)
 
     # Angel One SmartAPI
     angel_api_key: str = ""
@@ -135,6 +138,13 @@ class Settings(BaseSettings):
     consecutive_loss_pause_count: int = Field(default=2, ge=1, le=10)
     max_open_exposure_pct: Decimal = Decimal("40.00")
     market_data_stale_ms: int = 5000
+    ws_max_tokens_per_session: int = Field(default=1000, ge=10, le=1000)
+    option_chain_record_interval_seconds: int = Field(default=60, ge=15, le=600)
+    stock_fno_watchlist_symbols: str = "RELIANCE,HDFCBANK,ICICIBANK,INFY,TCS,SBIN"
+    tick_persist_flush_interval_seconds: float = Field(default=2.0, ge=0.2, le=30.0)
+    min_symbol_data_quality_score: float = Field(default=50.0, ge=0.0, le=100.0)
+    economic_calendar_path: str = ""
+    event_risk_buffer_minutes: int = Field(default=30, ge=0, le=240)
 
     # Telegram Notifications & Advanced Automation Controls
     telegram_enabled: bool = False

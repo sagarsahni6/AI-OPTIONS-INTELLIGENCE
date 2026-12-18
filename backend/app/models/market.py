@@ -20,7 +20,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.time_utils import utc_now
-from app.database.base import Base, PriceNumeric, TimestampMixin, UUIDPrimaryKeyMixin
+from app.database.base import Base, MetricNumeric, PriceNumeric, TimestampMixin, UUIDPrimaryKeyMixin
 
 
 class Instrument(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -101,6 +101,9 @@ class MarketCandle(Base):
     close_price: Mapped[Decimal] = mapped_column(PriceNumeric, nullable=False)
     volume: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     open_interest: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    adjustment_factor_applied: Mapped[Decimal] = mapped_column(
+        MetricNumeric, nullable=False, default=Decimal("1.000000")
+    )
     provenance: Mapped[str] = mapped_column(String(16), nullable=False, default="LIVE")
 
 
@@ -194,3 +197,24 @@ class MarketSession(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     close_time_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     notes: Mapped[str | None] = mapped_column(String(255), nullable=True)
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class CorporateAction(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """Corporate-action ledger for deterministic split/bonus/dividend historical adjustments."""
+
+    __tablename__ = "corporate_actions"
+    __table_args__ = (
+        UniqueConstraint("underlying_name", "ex_date", "action_type", name="uq_corporate_actions_key"),
+        Index("ix_corporate_actions_ex_date", "ex_date"),
+    )
+
+    underlying_name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    symbol_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    action_type: Mapped[str] = mapped_column(String(24), nullable=False)  # SPLIT, BONUS, DIVIDEND, RIGHTS
+    ex_date: Mapped[date] = mapped_column(Date, nullable=False)
+    ratio_numerator: Mapped[Decimal] = mapped_column(MetricNumeric, nullable=False, default=Decimal("1.000000"))
+    ratio_denominator: Mapped[Decimal] = mapped_column(MetricNumeric, nullable=False, default=Decimal("1.000000"))
+    adjustment_factor: Mapped[Decimal] = mapped_column(MetricNumeric, nullable=False, default=Decimal("1.000000"))
+    applied: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    notes: Mapped[str | None] = mapped_column(String(255), nullable=True)

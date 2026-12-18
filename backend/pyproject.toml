@@ -2,7 +2,7 @@
 name = "ai-options-intelligence-backend"
 version = "0.1.0"
 description = "Backend engine for AI Options Intelligence Indian NSE F&O trading platform"
-requires-python = ">=3.11,<3.13"
+requires-python = ">=3.11,<3.12"
 dependencies = [
     "fastapi>=0.115.6",
     "uvicorn[standard]>=0.32.1",
@@ -15,9 +15,9 @@ dependencies = [
     "redis>=5.2.1",
     "celery>=5.4.0",
     "httpx[http2]>=0.28.1",
-    "scikit-learn>=1.5.0",
-    "lightgbm>=4.5.0",
-    "joblib>=1.4.0",
+    "scikit-learn==1.9.1",
+    "lightgbm==4.7.0",
+    "joblib==1.6.0",
     "argon2-cffi>=23.1.0",
     "PyJWT>=2.10.1",
     "pyotp>=2.9.0",

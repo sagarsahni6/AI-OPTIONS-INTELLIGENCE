@@ -8,7 +8,7 @@ from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, String, Text,
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.time_utils import utc_now
-from app.database.base import Base, MoneyNumeric, TimestampMixin, UUIDPrimaryKeyMixin
+from app.database.base import Base, JSONBType, MoneyNumeric, TimestampMixin, UUIDPrimaryKeyMixin
 
 
 class FiiDiiSnapshot(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -38,6 +38,8 @@ class MarketEventEntry(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     end_time_ist: Mapped[str | None] = mapped_column(String(8), nullable=True)
     impact_level: Mapped[str] = mapped_column(String(16), nullable=False, default="HIGH")
     block_new_trades: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    affected_symbols: Mapped[list[str]] = mapped_column(JSONBType, nullable=False, default=list)
+    source: Mapped[str] = mapped_column(String(32), nullable=False, default="MANUAL")
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(

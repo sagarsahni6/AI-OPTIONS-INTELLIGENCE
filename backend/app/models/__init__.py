@@ -26,6 +26,7 @@ from app.models.backtest import (
 )
 from app.models.equity_delivery import DeliveryPosition, DeliverySignal
 from app.models.market import (
+    CorporateAction,
     Instrument,
     InstrumentExpiry,
     MarketCandle,
@@ -36,6 +37,7 @@ from app.models.market import (
     OptionContractHistory,
 )
 from app.models.market_intel import FiiDiiSnapshot, MarketEventEntry
+from app.models.ml import MLShadowPrediction
 from app.models.paper import (
     PaperAccount,
     PaperExecution,
@@ -103,6 +105,7 @@ __all__ = [
     "BrokerOrder",
     "BrokerOrderEvent",
     "ComplianceAttestation",
+    "CorporateAction",
     "DailyRiskSnapshot",
     "DeliveryPosition",
     "DeliverySignal",
@@ -123,6 +126,7 @@ __all__ = [
     "MarketQuote",
     "MarketSession",
     "MarketTick",
+    "MLShadowPrediction",
     "NotificationEvent",
     "OptionChainSnapshot",
     "OptionContractHistory",
