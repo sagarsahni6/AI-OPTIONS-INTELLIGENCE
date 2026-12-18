@@ -1,21 +1,34 @@
-"""Fast calibrated LightGBM inference wrappers with SHAP-style feature driver explanations."""
+"""Verified, checksum-guarded LightGBM meta-models with strict promotion gate & shadow logging."""
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import importlib.metadata
 import json
 import os
+import platform
+import uuid
+import warnings
 from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import joblib
 import numpy as np
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
+from app.core.time_utils import utc_now
 from app.ml.features import DELIVERY_FEATURE_NAMES, OPTIONS_FEATURE_NAMES
+from app.models.ml import MLShadowPrediction
 
 logger = get_logger(__name__)
+
+_PROMOTION_VALID_LABEL_SOURCES = frozenset({"option_chain_snapshots"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,16 +40,110 @@ class MLPrediction:
     oos_roc_auc: float | None = None
     quality_delta: float = 0.0
     top_drivers: list[dict[str, Any]] = field(default_factory=list)
+    shadow_mode: bool = False
+    shadow_win_prob_pct: float | None = None
+    promotion_blockers: tuple[str, ...] = ()
+    checksum_verified: bool = False
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Compute hex SHA-256 checksum of an ML artifact file."""
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(65536):
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
+def current_ml_library_versions() -> dict[str, str]:
+    pkgs = ("scikit-learn", "lightgbm", "joblib", "numpy")
+    versions: dict[str, str] = {"python": platform.python_version()}
+    for p in pkgs:
+        try:
+            versions[p] = importlib.metadata.version(p)
+        except importlib.metadata.PackageNotFoundError:
+            versions[p] = "unknown"
+    return versions
+
+
+def check_library_version_compatibility(meta: dict[str, Any]) -> tuple[bool, list[str]]:
+    """Verify recorded build library versions against current runtime pins."""
+    expected = meta.get("library_versions") or (meta.get("provenance") or {}).get("library_versions") or {}
+    if not isinstance(expected, dict) or not expected:
+        return False, ["MISSING_LIBRARY_VERSION_PIN"]
+    actual = current_ml_library_versions()
+    mismatches: list[str] = []
+    for lib in ("scikit-learn", "lightgbm", "joblib"):
+        exp_v = expected.get(lib)
+        act_v = actual.get(lib)
+        if not exp_v:
+            mismatches.append(f"MISSING_{lib.upper()}_VERSION")
+        elif exp_v != act_v:
+            mismatches.append(f"VERSION_MISMATCH:{lib}:{exp_v}!={act_v}")
+    return len(mismatches) == 0, mismatches
+
+
+def evaluate_promotion_gate(
+    meta: dict[str, Any],
+    *,
+    min_roc_auc: float | None = None,
+    min_shadow_days: int | None = None,
+    min_profit_factor: float = 1.10,
+) -> tuple[bool, list[str]]:
+    """Strictly enforce OOS AUC >= 0.55, option-chain labels, provenance, and >=4w shadow lift."""
+    s = get_settings()
+    auc_floor = float(min_roc_auc if min_roc_auc is not None else s.ml_min_oos_auc)
+    shadow_days_floor = int(min_shadow_days if min_shadow_days is not None else s.ml_min_shadow_days)
+
+    blockers: list[str] = []
+    label_source = str(meta.get("label_source") or "").strip()
+    if label_source not in _PROMOTION_VALID_LABEL_SOURCES:
+        blockers.append("LABELS_NOT_FROM_OPTION_CHAIN")
+
+    prov = meta.get("provenance")
+    if not isinstance(prov, dict) or not prov.get("source") or not prov.get("date_range") or not prov.get(
+        "label_definition"
+    ):
+        blockers.append("INCOMPLETE_TRAINING_PROVENANCE")
+
+    auc_val = meta.get("oos_roc_auc")
+    if auc_val is None or float(auc_val) < auc_floor:
+        blockers.append(f"OOS_AUC_BELOW_{auc_floor:.2f}")
+
+    pf_val = meta.get("oos_profit_factor")
+    if pf_val is None or float(pf_val) < min_profit_factor:
+        blockers.append(f"OOS_PF_BELOW_{min_profit_factor:.2f}")
+
+    shadow_eval = meta.get("shadow_eval")
+    if not isinstance(shadow_eval, dict):
+        blockers.append("SHADOW_EVAL_MISSING")
+    else:
+        s_days = int(shadow_eval.get("shadow_days") or 0)
+        exp_delta = float(shadow_eval.get("expectancy_delta_inr") or 0.0)
+        if s_days < shadow_days_floor:
+            blockers.append(f"SHADOW_WINDOW_UNDER_{shadow_days_floor}_DAYS")
+        if exp_delta <= 0.0:
+            blockers.append("NO_SHADOW_EXPECTANCY_IMPROVEMENT")
+
+    if bool(meta.get("shadow_only", False)):
+        blockers.append("MARKED_SHADOW_ONLY")
+
+    return len(blockers) == 0, blockers
 
 
 class _BaseCalibratedMetaModel:
-    """Thread-safe lazy loader & sub-5ms LightGBM+Platt-calibrated predictor."""
+    """Checksum-verified lazy loader & calibrated LightGBM predictor enforcing shadow/promotion gates."""
 
     def __init__(self, artifact_name: str, feature_names: tuple[str, ...]) -> None:
         self.artifact_name = artifact_name
         self.feature_names = feature_names
         self._loaded_mtime: float = -1.0
         self._bundle: dict[str, Any] | None = None
+        self._integrity_ok: bool = False
+        self._promotion_passed: bool = False
+        self._promotion_blockers: list[str] = ["NOT_LOADED"]
+        self._file_meta: dict[str, Any] | None = None
+        self._unpickle_warnings: list[str] = []
 
     def _artifact_path(self) -> Path:
         base_dir = Path(get_settings().ml_model_dir)
@@ -49,57 +156,134 @@ class _BaseCalibratedMetaModel:
     def invalidate(self) -> None:
         self._loaded_mtime = -1.0
         self._bundle = None
+        self._integrity_ok = False
+        self._promotion_passed = False
+        self._promotion_blockers = ["NOT_LOADED"]
+        self._file_meta = None
+        self._unpickle_warnings = []
 
     def _ensure_loaded(self) -> dict[str, Any] | None:
-        if not get_settings().ml_meta_filter_enabled:
+        settings = get_settings()
+        if not settings.ml_meta_filter_enabled:
             return None
         path = self._artifact_path()
+        meta_path = self._metadata_path()
         if not path.exists():
-            self._bundle = None
-            self._loaded_mtime = -1.0
+            self.invalidate()
             return None
+
         try:
             mtime = os.path.getmtime(path)
-            if self._bundle is None or mtime != self._loaded_mtime:
+            meta_mtime = os.path.getmtime(meta_path) if meta_path.exists() else -1.0
+            combined_mtime = mtime + meta_mtime
+            if self._bundle is not None and combined_mtime == self._loaded_mtime and self._integrity_ok:
+                return self._bundle
+
+            if not meta_path.exists():
+                self.invalidate()
+                self._promotion_blockers = ["META_JSON_MISSING"]
+                logger.warning("ml_artifact_meta_missing", artifact=self.artifact_name)
+                return None
+
+            file_meta = dict(json.loads(meta_path.read_text(encoding="utf-8")))
+            expected_sha = str(file_meta.get("sha256") or "").strip().lower()
+            actual_sha = compute_file_sha256(path)
+            if not expected_sha or not hmac.compare_digest(expected_sha, actual_sha):
+                self.invalidate()
+                self._file_meta = file_meta
+                self._promotion_blockers = ["SHA256_CHECKSUM_MISMATCH"]
+                logger.error(
+                    "ml_artifact_checksum_mismatch",
+                    artifact=self.artifact_name,
+                    expected_prefix=expected_sha[:12],
+                    actual_prefix=actual_sha[:12],
+                )
+                return None
+
+            lib_ok, lib_issues = check_library_version_compatibility(file_meta)
+            if not lib_ok:
+                logger.warning(
+                    "ml_artifact_version_warning",
+                    artifact=self.artifact_name,
+                    issues=lib_issues,
+                )
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
                 bundle = joblib.load(path)
-                if not isinstance(bundle, dict) or "booster" not in bundle:
-                    return None
-                meta = bundle.get("metadata") or {}
-                if not meta.get("promoted", False):
-                    return None
-                self._bundle = bundle
-                self._loaded_mtime = mtime
+            unpickle_warns = [str(w.message) for w in caught]
+            if unpickle_warns:
+                logger.warning(
+                    "ml_artifact_unpickle_warnings",
+                    artifact=self.artifact_name,
+                    warnings=unpickle_warns[:5],
+                )
+
+            if not isinstance(bundle, dict) or "booster" not in bundle:
+                self.invalidate()
+                self._promotion_blockers = ["INVALID_BUNDLE_FORMAT"]
+                return None
+
+            if settings.ml_enforce_promotion_gate:
+                gate_ok, blockers = evaluate_promotion_gate(file_meta)
+                promoted_ok = bool(file_meta.get("promoted", False)) and gate_ok
+                if not promoted_ok and not blockers:
+                    blockers = ["NOT_PROMOTED"]
+            else:
+                promoted_ok = bool(file_meta.get("promoted", False))
+                blockers = [] if promoted_ok else ["NOT_PROMOTED"]
+
+            self._bundle = bundle
+            self._file_meta = file_meta
+            self._integrity_ok = True
+            self._promotion_passed = promoted_ok
+            self._promotion_blockers = blockers
+            self._unpickle_warnings = unpickle_warns
+            self._loaded_mtime = combined_mtime
         except Exception as exc:
-            logger.debug("ml_artifact_load_skipped", artifact=self.artifact_name, error=str(exc))
+            self.invalidate()
+            self._promotion_blockers = [f"LOAD_ERROR:{type(exc).__name__}"]
+            logger.warning("ml_artifact_load_failed", artifact=self.artifact_name, error=str(exc))
             return None
         return self._bundle
 
     def get_metadata(self) -> dict[str, Any]:
         meta_path = self._metadata_path()
+        meta: dict[str, Any] = {"artifact": self.artifact_name, "promoted": False, "status": "NOT_TRAINED"}
         if meta_path.exists():
             try:
-                return dict(json.loads(meta_path.read_text(encoding="utf-8")))
+                meta = dict(json.loads(meta_path.read_text(encoding="utf-8")))
             except Exception:
-                pass
-        bundle = self._ensure_loaded()
-        if bundle and isinstance(bundle.get("metadata"), dict):
-            return dict(bundle["metadata"])
-        return {"artifact": self.artifact_name, "promoted": False, "status": "NOT_TRAINED"}
+                meta = {"artifact": self.artifact_name, "promoted": False, "status": "CORRUPT_METADATA"}
+        self._ensure_loaded()
+        gate_ok, blockers = evaluate_promotion_gate(meta)
+        return {
+            **meta,
+            "checksum_verified": self._integrity_ok,
+            "promotion_gate_passed": self._promotion_passed and gate_ok,
+            "shadow_only": not self._promotion_passed,
+            "promotion_blockers": self._promotion_blockers or blockers,
+            "unpickle_warnings": self._unpickle_warnings,
+        }
 
     def predict_one(self, feature_vec: np.ndarray, *, fallback_prob_pct: float = 52.0) -> MLPrediction:
         bundle = self._ensure_loaded()
-        if bundle is None:
+        if bundle is None or not self._integrity_ok:
             return MLPrediction(
                 win_prob_pct=round(fallback_prob_pct, 2),
-                raw_prob=fallback_prob_pct / 100.0,
+                raw_prob=round(fallback_prob_pct / 100.0, 4),
                 model_active=False,
-                model_version="untrained_prior",
+                model_version="untrusted_or_unloaded_prior",
+                shadow_mode=False,
+                shadow_win_prob_pct=None,
+                promotion_blockers=tuple(self._promotion_blockers),
+                checksum_verified=False,
             )
 
         x = np.asarray(feature_vec, dtype=np.float64).reshape(1, -1)
         booster = bundle["booster"]
         calibrator = bundle.get("calibrator")
-        meta = bundle.get("metadata") or {}
+        meta = self._file_meta or bundle.get("metadata") or {}
 
         raw_scores = booster.predict(x, raw_score=True)
         raw_margin = float(raw_scores[0])
@@ -110,7 +294,6 @@ class _BaseCalibratedMetaModel:
         cal_prob = max(0.05, min(0.95, cal_prob))
         win_pct = round(cal_prob * 100.0, 2)
 
-        # LightGBM TreeSHAP additive contributions for instant transparency
         drivers: list[dict[str, Any]] = []
         try:
             contribs = booster.predict(x, pred_contrib=True)[0][:-1]
@@ -130,7 +313,22 @@ class _BaseCalibratedMetaModel:
         except Exception:
             drivers = []
 
-        # Bounded quality adjustment in [-8, +8] centered on empirical training base rate
+        if not self._promotion_passed:
+            # Shadow-only mode: record shadow probability & drivers, NEVER gate or alter POP/score
+            return MLPrediction(
+                win_prob_pct=round(fallback_prob_pct, 2),
+                raw_prob=round(cal_prob, 4),
+                model_active=False,
+                model_version=str(meta.get("version") or "lgbm-shadow"),
+                oos_roc_auc=float(meta["oos_roc_auc"]) if meta.get("oos_roc_auc") is not None else None,
+                quality_delta=0.0,
+                top_drivers=drivers,
+                shadow_mode=True,
+                shadow_win_prob_pct=win_pct,
+                promotion_blockers=tuple(self._promotion_blockers),
+                checksum_verified=True,
+            )
+
         base_wr = float(meta.get("baseline_win_rate_pct") or 52.0)
         q_delta = round(max(-8.0, min(8.0, (win_pct - base_wr) * 0.35)), 2)
         return MLPrediction(
@@ -141,7 +339,74 @@ class _BaseCalibratedMetaModel:
             oos_roc_auc=float(meta["oos_roc_auc"]) if meta.get("oos_roc_auc") is not None else None,
             quality_delta=q_delta,
             top_drivers=drivers,
+            shadow_mode=False,
+            shadow_win_prob_pct=win_pct,
+            promotion_blockers=(),
+            checksum_verified=True,
         )
+
+
+def build_shadow_prediction_record(
+    *,
+    artifact_name: str,
+    prediction: MLPrediction,
+    underlying_name: str,
+    strategy_code: str | None = None,
+    trading_symbol: str | None = None,
+    direction: str = "NEUTRAL",
+    feature_ts: datetime | None = None,
+    features_payload: dict[str, Any] | None = None,
+) -> MLShadowPrediction | None:
+    """Create MLShadowPrediction ORM instance when checksum-verified shadow/active inference ran."""
+    if not prediction.checksum_verified and not prediction.model_active and not prediction.shadow_mode:
+        return None
+    logged_pct = (
+        prediction.shadow_win_prob_pct
+        if prediction.shadow_win_prob_pct is not None
+        else prediction.win_prob_pct
+    )
+    return MLShadowPrediction(
+        id=uuid.uuid4(),
+        artifact_name=artifact_name,
+        model_version=prediction.model_version,
+        underlying_name=underlying_name.strip().upper(),
+        strategy_code=strategy_code,
+        trading_symbol=trading_symbol,
+        direction=direction.strip().upper(),
+        feature_ts=feature_ts or utc_now(),
+        predicted_prob_pct=Decimal(str(round(float(logged_pct), 2))),
+        raw_prob=Decimal(str(round(float(prediction.raw_prob), 6))),
+        shadow_only=not prediction.model_active,
+        model_active=prediction.model_active,
+        features_payload=features_payload or {},
+    )
+
+
+async def log_ml_shadow_prediction(
+    db: AsyncSession,
+    *,
+    artifact_name: str,
+    prediction: MLPrediction,
+    underlying_name: str,
+    strategy_code: str | None = None,
+    trading_symbol: str | None = None,
+    direction: str = "NEUTRAL",
+    feature_ts: datetime | None = None,
+    features_payload: dict[str, Any] | None = None,
+) -> MLShadowPrediction | None:
+    row = build_shadow_prediction_record(
+        artifact_name=artifact_name,
+        prediction=prediction,
+        underlying_name=underlying_name,
+        strategy_code=strategy_code,
+        trading_symbol=trading_symbol,
+        direction=direction,
+        feature_ts=feature_ts,
+        features_payload=features_payload,
+    )
+    if row is not None:
+        db.add(row)
+    return row
 
 
 class OptionsMetaModel(_BaseCalibratedMetaModel):

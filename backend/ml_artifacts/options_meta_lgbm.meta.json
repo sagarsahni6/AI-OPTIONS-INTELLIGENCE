@@ -2,7 +2,7 @@
   "artifact": "options_meta_lgbm",
   "version": "lgbm-202612160730",
   "trained_at_utc": "2026-12-16T07:30:20.554730+00:00",
-  "promoted": true,
+  "promoted": false,
   "sample_count": 33723,
   "oof_samples": 28100,
   "oos_roc_auc": 0.606,
@@ -48,5 +48,38 @@
   "gate_thresholds": {
     "min_roc_auc": 0.54,
     "min_profit_factor": 1.1
-  }
+  },
+  "sha256": "b7605979326befba0db644be2dd8c30fba6fcbd457c7a5e3adeeaa4ebc2c20f4",
+  "library_versions": {
+    "python": "3.11.15",
+    "scikit-learn": "1.9.1",
+    "lightgbm": "4.7.0",
+    "joblib": "1.6.0",
+    "numpy": "2.4.6"
+  },
+  "label_source": "underlying_candle_proxy",
+  "shadow_only": true,
+  "provenance": {
+    "source": "market_candles",
+    "date_range": "pre-phase2-historical",
+    "label_definition": "underlying candle triple-barrier proxy (shadow-only until option_chain_snapshots labels & 4w shadow eval)",
+    "library_versions": {
+      "python": "3.11.15",
+      "scikit-learn": "1.9.1",
+      "lightgbm": "4.7.0",
+      "joblib": "1.6.0",
+      "numpy": "2.4.6"
+    }
+  },
+  "shadow_eval": {
+    "shadow_days": 0,
+    "evaluated_predictions": 0,
+    "expectancy_delta_inr": 0.0
+  },
+  "promotion_blockers": [
+    "LABELS_NOT_FROM_OPTION_CHAIN",
+    "SHADOW_WINDOW_UNDER_28_DAYS",
+    "NO_SHADOW_EXPECTANCY_IMPROVEMENT",
+    "MARKED_SHADOW_ONLY"
+  ]
 }

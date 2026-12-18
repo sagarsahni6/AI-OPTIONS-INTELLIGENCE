@@ -132,10 +132,15 @@ def test_purged_walk_forward_train_promotes_and_predicts(tmp_path: Path, monkeyp
         artifact_name="options_meta_lgbm",
         model_dir=tmp_path,
         purge_gap_samples=15,
-        min_roc_auc=0.54,
+        min_roc_auc=0.55,
         min_profit_factor=1.10,
+        label_source="option_chain_snapshots",
+        provenance_source="option_chain_snapshots",
+        label_definition="synthetic option-chain 30m return outcome",
+        shadow_eval={"shadow_days": 30, "evaluated_predictions": 60, "expectancy_delta_inr": 250.0},
     )
     assert res["promoted"] is True
+    assert res["shadow_only"] is False
     assert res["oos_roc_auc"] > 0.70
 
     monkeypatch.setenv("ML_MODEL_DIR", str(tmp_path))
@@ -148,6 +153,7 @@ def test_purged_walk_forward_train_promotes_and_predicts(tmp_path: Path, monkeyp
     pos_vec[4] = -2.0
     pred = model.predict_one(pos_vec, fallback_prob_pct=50.0)
     assert pred.model_active is True
+    assert pred.shadow_mode is False
     assert pred.win_prob_pct > 65.0
     assert len(pred.top_drivers) == 3
     assert "impact_logit" in pred.top_drivers[0]

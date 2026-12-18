@@ -21,7 +21,7 @@ from app.core.time_utils import IST, NSE_MARKET_CLOSE, utc_now
 from app.intel.market_pulse import get_market_pulse
 from app.intel.service import get_intel_context
 from app.ml.features import extract_options_features_from_context
-from app.ml.models import get_options_meta_model
+from app.ml.models import get_options_meta_model, log_ml_shadow_prediction
 from app.models.backtest import BacktestMetric, BacktestParameter, BacktestRun
 from app.models.market import Instrument
 from app.models.risk import RiskProfile
@@ -1561,6 +1561,17 @@ class StrategyEngine:
                     )
                     fallback_p = float(pop_pct) if pop_pct is not None else 52.0
                     ml_pred = get_options_meta_model().predict_one(feat_vec, fallback_prob_pct=fallback_p)
+                    if ml_pred.shadow_mode or ml_pred.model_active:
+                        await log_ml_shadow_prediction(
+                            db,
+                            artifact_name="options_meta_lgbm",
+                            prediction=ml_pred,
+                            underlying_name=u_name,
+                            strategy_code=spec.strategy_code,
+                            trading_symbol=legs[0].trading_symbol if legs else None,
+                            direction=direction,
+                            features_payload={"spot": str(spot_dec), "rr": str(rr)},
+                        )
                     if ml_pred.model_active:
                         bsm_p = float(pop_pct) if pop_pct is not None else 50.0
                         pop_pct = Decimal(str(round(0.40 * bsm_p + 0.60 * ml_pred.win_prob_pct, 2)))
@@ -1667,6 +1678,9 @@ class StrategyEngine:
                     "win_prob_pct": ml_pred.win_prob_pct,
                     "raw_prob": ml_pred.raw_prob,
                     "model_active": ml_pred.model_active,
+                    "shadow_mode": ml_pred.shadow_mode,
+                    "shadow_win_prob_pct": ml_pred.shadow_win_prob_pct,
+                    "promotion_blockers": list(ml_pred.promotion_blockers),
                     "model_version": ml_pred.model_version,
                     "oos_roc_auc": ml_pred.oos_roc_auc,
                     "quality_delta": ml_pred.quality_delta,

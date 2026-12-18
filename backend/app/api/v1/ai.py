@@ -27,7 +27,12 @@ from app.database.session import get_db_session
 from app.execution.approval_service import ProposalApprovalService
 from app.intel.market_pulse import get_market_pulse
 from app.intel.service import get_intel_context
-from app.ml.trainer import get_ml_status_summary, train_and_validate_meta_models
+from app.ml.trainer import (
+    get_ml_shadow_report,
+    get_ml_status_summary,
+    train_and_validate_meta_models,
+    train_options_model_from_recorded_chains,
+)
 from app.models.ai import AIAgent, AIAgentOutput, AIAnalysis, AICostRecord, AIModelRegistry, AIModelRun, AIPromptVersion
 from app.models.market import OptionChainSnapshot
 from app.models.paper import PaperAccount, PaperPosition
@@ -962,7 +967,7 @@ async def trigger_ml_meta_training(
     current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    """Train & walk-forward validate F&O + Equity Delivery LightGBM meta-models on historical candles."""
+    """Train & walk-forward validate F&O + Equity Delivery LightGBM meta-models cleanly."""
     summary = await train_and_validate_meta_models(db)
     await record_audit_log(
         db,
@@ -973,6 +978,31 @@ async def trigger_ml_meta_training(
     )
     await db.commit()
     return summary
+
+
+@router.get("/ml/shadow-summary")
+async def get_ml_shadow_summary_endpoint(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    return await get_ml_shadow_report(db)
+
+
+@router.post("/ml/train-from-chains")
+async def train_ml_from_recorded_chains_endpoint(
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    res = await train_options_model_from_recorded_chains(db)
+    await record_audit_log(
+        db,
+        action="ML_CHAIN_MODEL_TRAINED",
+        resource_type="ml_meta_models",
+        actor_user_id=current_user.id,
+        details=res,
+    )
+    await db.commit()
+    return res
 
 
 @router.post("/performance-review")
