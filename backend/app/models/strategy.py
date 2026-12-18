@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Boolean, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.database.base import Base, MetricNumeric, TimestampMixin, UUIDPrimaryKeyMixin
+from app.database.base import Base, JSONBType, MetricNumeric, TimestampMixin, UUIDPrimaryKeyMixin
 
 
 class StrategyTemplate(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -38,6 +39,10 @@ class StrategyVersion(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     backtest_config: Mapped[dict[str, Any]] = mapped_column(nullable=False, default=dict)
     max_holding_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=120)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    lifecycle_mode: Mapped[str] = mapped_column(String(24), default="SHADOW", nullable=False)
+    live_eligible: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    promoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    shadow_metrics: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
 
 
 class StrategyCandidate(Base, UUIDPrimaryKeyMixin, TimestampMixin):

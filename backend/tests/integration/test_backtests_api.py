@@ -19,7 +19,8 @@ async def test_backtest_run_persistence_and_metrics_api(client: AsyncClient) -> 
     )
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
-    create_res = await client.post(
+    # Default omits synthetic opt-in -> fails closed when recorded snapshots are absent
+    fail_default = await client.post(
         "/api/v1/backtests",
         headers=headers,
         json={
@@ -30,15 +31,35 @@ async def test_backtest_run_persistence_and_metrics_api(client: AsyncClient) -> 
             "initial_capital_inr": "50000.00",
         },
     )
+    assert fail_default.status_code == 422
+
+    # Explicit synthetic opt-in runs & labels is_synthetic clearly
+    create_res = await client.post(
+        "/api/v1/backtests",
+        headers=headers,
+        json={
+            "strategy_code": "LONG_CALL_MOMENTUM",
+            "underlying_name": "NIFTY",
+            "start_date": "2026-11-02",
+            "end_date": "2026-11-11",
+            "initial_capital_inr": "50000.00",
+            "data_source_mode": "SYNTHETIC",
+            "allow_synthetic": True,
+        },
+    )
     assert create_res.status_code == 200
     bt_body = create_res.json()
     bt_id = bt_body["id"]
     assert bt_body["status"] == "COMPLETED"
     assert bt_body["data_source"] == "SYNTHETIC_BSM_REPLAY"
+    assert bt_body["is_synthetic"] is True
+    assert "deflated_sharpe_ratio" in bt_body["metrics"]
 
     detail_res = await client.get(f"/api/v1/backtests/{bt_id}", headers=headers)
     assert detail_res.status_code == 200
+    assert detail_res.json()["is_synthetic"] is True
     assert detail_res.json()["reports"]["monte_carlo"]["iterations"] >= 100
+    assert detail_res.json()["reports"]["monte_carlo"]["method"] == "BLOCK_BOOTSTRAP"
 
     trades_res = await client.get(f"/api/v1/backtests/{bt_id}/trades", headers=headers)
     assert trades_res.status_code == 200

@@ -9,7 +9,12 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.learning import compute_learning_scoreboard
-from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
+from app.analytics.payoff import (
+    OptionLegSpec,
+    SurfacePopEvResult,
+    analyze_strategy_payoff,
+    compute_surface_implied_pop_and_ev,
+)
 from app.analytics.sector import compute_sector_rotation_and_correlation
 from app.analytics.service import AnalyticsService
 from app.backtesting.charges import calculate_trade_charges
@@ -17,7 +22,8 @@ from app.brokers.base import BrokerAdapter, BrokerOrderRequest, MarginLegRequest
 from app.core.cache import shared_cache
 from app.core.config import get_settings
 from app.core.logging import get_logger
-from app.core.time_utils import IST, NSE_MARKET_CLOSE, utc_now
+from app.core.time_utils import IST, NSE_MARKET_CLOSE, UTC, utc_now
+from app.greeks.bsm import time_to_expiry_years
 from app.intel.market_pulse import get_market_pulse
 from app.intel.service import get_intel_context
 from app.ml.features import extract_options_features_from_context
@@ -1046,6 +1052,7 @@ class StrategyEngine:
             tgt_px = Decimal("0.05")
             net_entry = Decimal("0.00")
             rr = Decimal("1.00")
+            payoff_legs: list[OptionLegSpec] = []
 
             if spec.asset_class in {"FUTURES", "EQUITY"}:
                 asset_inst = fut_inst if spec.asset_class == "FUTURES" else eq_inst
@@ -1515,6 +1522,113 @@ class StrategyEngine:
                 ),
                 Decimal("0.00"),
             ).quantize(Decimal("0.01"))
+
+            # Build option surface IV map & compute true payoff-breakeven POP + managed-exit distribution EV
+            surface_stats: SurfacePopEvResult | None = None
+            if spec.asset_class == "OPTIONS" and payoff_legs and all(
+                leg_spec.option_type in {"CE", "PE"} for leg_spec in payoff_legs
+            ):
+                active_expiry_dt = legs[0].expiry_date if legs else expiry_dt
+                active_chain_meta = (
+                    swing_chain
+                    if (active_expiry_dt == swing_expiry_dt and swing_expiry_dt != expiry_dt)
+                    else chain
+                )
+                iv_surf: dict[Decimal, float] = {}
+                for row_s in active_chain_meta.get("strikes") or []:
+                    raw_ks = row_s.get("strike_price")
+                    if raw_ks is None:
+                        continue
+                    try:
+                        k_s = Decimal(str(raw_ks))
+                    except (TypeError, ValueError):
+                        k_s = Decimal("0")
+                    if k_s <= Decimal("0"):
+                        continue
+                    ivs_here = []
+                    for opt_k in ("CE", "PE"):
+                        cell = row_s.get(opt_k)
+                        if not isinstance(cell, dict):
+                            continue
+                        raw_iv = cell.get("implied_volatility")
+                        if raw_iv is None:
+                            raw_iv = cell.get("iv")
+                        if raw_iv is not None:
+                            try:
+                                ivs_here.append(float(raw_iv))
+                            except (TypeError, ValueError):
+                                continue
+                    if ivs_here and k_s > Decimal("0"):
+                        iv_surf[k_s] = sum(ivs_here) / len(ivs_here)
+
+                if len(legs) == 1:
+                    qty_0 = Decimal(legs[0].lot_size * max(1, legs[0].lots))
+                    tp_target_inr = max(Decimal("1.00"), (tgt_px - legs[0].entry_price) * qty_0)
+                    sl_cap_inr = max(Decimal("1.00"), (legs[0].entry_price - sl_px) * qty_0)
+                elif spec.category == "DEFINED_RISK_SELLING" and net_entry < Decimal("0"):
+                    qty_0 = Decimal(legs[0].lot_size * max(1, legs[0].lots))
+                    tp_target_inr = max(Decimal("1.00"), abs(net_entry) * Decimal("0.55") * qty_0)
+                    sl_cap_inr = max(Decimal("1.00"), abs(net_entry) * Decimal("1.00") * qty_0)
+                else:
+                    tp_target_inr = max_profit_lot or (max_loss_lot * max(Decimal("0.50"), rr))
+                    sl_cap_inr = max_loss_lot
+
+                eff_now_utc = eff_now_ist.astimezone(UTC).replace(second=0, microsecond=0)
+                if active_expiry_dt == today_ist:
+                    close_ist = datetime.combine(active_expiry_dt, NSE_MARKET_CLOSE, tzinfo=IST)
+                    rem_mins = max(10.0, (close_ist - eff_now_ist).total_seconds() / 60.0)
+                    t_exp_yrs = max(1e-4, rem_mins / (252.0 * 375.0))
+                else:
+                    t_exp_yrs = max(1e-4, time_to_expiry_years(active_expiry_dt, as_of_utc=eff_now_utc))
+
+                hold_mins = int(spec.max_holding_minutes or 180)
+                t_hold_cap = max(1.0 / (252.0 * 375.0), float(hold_mins) / (252.0 * 375.0))
+                t_hold_est = min(t_exp_yrs, max(t_hold_cap, t_exp_yrs * 0.25 if hold_mins >= 240 else t_hold_cap))
+                sigma_atm = max(0.05, float(atm_iv) / 100.0 if atm_iv is not None else 0.15)
+                phys_drift: float | None = None
+                if direction in {"BULLISH", "BEARISH"}:
+                    dir_sign = 1.0 if direction == "BULLISH" else -1.0
+                    regime_aligned = (direction == "BULLISH" and regime.bias == "BULLISH") or (
+                        direction == "BEARISH" and regime.bias == "BEARISH"
+                    )
+                    mtf_val = int(mtf.get("alignment_score") or 0)
+                    mtf_aligned = (direction == "BULLISH" and mtf_val >= 30) or (
+                        direction == "BEARISH" and mtf_val <= -30
+                    )
+                    of_aligned = (of_ratio is not None) and (
+                        (direction == "BULLISH" and float(of_ratio) >= 1.15)
+                        or (direction == "BEARISH" and float(of_ratio) <= 0.85)
+                    )
+                    gb_aligned = (
+                        spec.strategy_code == "EXPIRY_GAMMA_BLAST"
+                        and spec_gamma_blast is not None
+                        and bool(spec_gamma_blast.get("active"))
+                    )
+                    k_edge = (
+                        (0.14 if regime_aligned else (-0.10 if regime.bias in {"BULLISH", "BEARISH"} else 0.0))
+                        + (0.12 if mtf_aligned else 0.0)
+                        + (0.08 if of_aligned else 0.0)
+                        + (0.22 if gb_aligned else 0.0)
+                    )
+                    k_edge = max(-0.35, min(0.45, k_edge))
+                    phys_drift = 0.068 + dir_sign * k_edge * sigma_atm / math.sqrt(max(1e-5, t_hold_est))
+
+                realized_hv_pct = float(ref_hv) if (ref_hv is not None and ref_hv > Decimal("0")) else None
+                surface_stats = compute_surface_implied_pop_and_ev(
+                    legs=payoff_legs,
+                    spot_price=spot_dec,
+                    t_expiry_years=t_exp_yrs,
+                    surface_iv_by_strike=iv_surf,
+                    fallback_iv_pct=float(atm_iv) if atm_iv is not None else 15.0,
+                    estimated_charges_inr=total_charges,
+                    estimated_slippage_inr=Decimal("0.00"),
+                    stop_loss_inr=sl_cap_inr,
+                    target_profit_inr=tp_target_inr,
+                    max_holding_minutes=hold_mins,
+                    physical_drift_annual=phys_drift,
+                    realized_vol_pct=realized_hv_pct,
+                )
+                pop_pct = surface_stats.surface_pop_pct
             be_dist_pts: Decimal | None = None
             if payoff_breakevens and spot_dec > Decimal("0") and spec.asset_class == "OPTIONS":
                 be_dist_pts = min(abs(be - spot_dec) for be in payoff_breakevens).quantize(Decimal("0.01"))
@@ -1578,14 +1692,21 @@ class StrategyEngine:
                 except Exception:
                     ml_pred = None
 
-            pop_frac = (pop_pct / Decimal("100")) if pop_pct is not None else Decimal("0.50")
-            if spec.category == "DEFINED_RISK_SELLING" and net_entry < Decimal("0") and legs:
-                est_win_inr = (abs(net_entry) * Decimal("0.55") * Decimal(legs[0].lot_size)) - total_charges
-                est_stop_inr = (abs(net_entry) * Decimal("1.00") * Decimal(legs[0].lot_size)) + total_charges
+            if surface_stats is not None:
+                scoring_ev_inr = surface_stats.managed_ev_inr
+                ev_inr = (surface_stats.managed_ev_inr - est_slippage_inr).quantize(Decimal("0.01"))
             else:
-                est_win_inr = max_profit_lot if max_profit_lot is not None else max_loss_lot
-                est_stop_inr = max_loss_lot
-            ev_inr = ((pop_frac * est_win_inr) - ((Decimal("1") - pop_frac) * est_stop_inr)).quantize(Decimal("0.01"))
+                pop_frac = (pop_pct / Decimal("100")) if pop_pct is not None else Decimal("0.50")
+                if spec.category == "DEFINED_RISK_SELLING" and net_entry < Decimal("0") and legs:
+                    est_win_inr = (abs(net_entry) * Decimal("0.55") * Decimal(legs[0].lot_size)) - total_charges
+                    est_stop_inr = (abs(net_entry) * Decimal("1.00") * Decimal(legs[0].lot_size)) + total_charges
+                else:
+                    est_win_inr = max_profit_lot if max_profit_lot is not None else max_loss_lot
+                    est_stop_inr = max_loss_lot
+                scoring_ev_inr = (
+                    (pop_frac * est_win_inr) - ((Decimal("1") - pop_frac) * est_stop_inr)
+                ).quantize(Decimal("0.01"))
+                ev_inr = scoring_ev_inr
 
             # Automatic hedged-spread preference when IV is elevated, VIX >= 17, or opposing OI wall is < 0.75%
             hedge_rec = False
@@ -1642,7 +1763,7 @@ class StrategyEngine:
             pair_key = (spec.strategy_code.upper(), regime.regime.upper())
             is_quarantined = pair_key in quarantined_pairs
             quant_ctx.learning_calibration_pts = float(cal_map.get(spec.strategy_code, 0.0))
-            quant_ctx.expected_value_inr = ev_inr
+            quant_ctx.expected_value_inr = scoring_ev_inr
             quant_ctx.prob_of_profit_pct = pop_pct
             quant_ctx.risk_budget_inr = risk_budget_inr
             quant_ctx.breakeven_distance_pts = be_dist_pts
@@ -1823,6 +1944,8 @@ class StrategyEngine:
                 "strategy_code": spec.strategy_code,
                 "strategy_name": spec.name,
                 "strategy_version": spec.version,
+                "lifecycle_mode": ver_row.lifecycle_mode,
+                "live_eligible": bool(ver_row.live_eligible),
                 "asset_class": spec.asset_class,
                 "trading_style": spec.trading_style,
                 "holding_mode": "SWING" if spec.trading_style == "SWING" else "INTRADAY",
@@ -1855,6 +1978,20 @@ class StrategyEngine:
                 "legs": db_cand.legs_spec,
                 "score_breakdown": {
                     **score_res.breakdown,
+                    **(
+                        {
+                            "pop_method": surface_stats.pop_method,
+                            "ev_method": surface_stats.ev_method,
+                            "managed_exit_distribution": {
+                                "managed_pop_pct": str(surface_stats.managed_pop_pct),
+                                "tp_hit_prob_pct": str(surface_stats.tp_hit_prob_pct),
+                                "sl_hit_prob_pct": str(surface_stats.sl_hit_prob_pct),
+                                "horizon_exit_prob_pct": str(surface_stats.horizon_exit_prob_pct),
+                            },
+                        }
+                        if surface_stats is not None
+                        else {}
+                    ),
                     **({"gamma_blast": spec_gamma_blast} if spec_gamma_blast is not None else {}),
                 },
                 "veto_reasons": score_res.breakdown.get("veto_reasons", []),
@@ -1917,6 +2054,9 @@ class StrategyEngine:
                 "oi_dominant_positioning": greeks_flow.get("dominant_positioning"),
                 "order_flow_pressure": (spot_quote.get("order_flow") or {}).get("pressure"),
                 "volume_profile": indicators.volume_profile,
+                "signal_bars_mode": getattr(indicators, "signal_bars_mode", "CLOSED_BARS_ONLY"),
+                "forming_bar_excluded": bool(getattr(indicators, "forming_bar_excluded", False)),
+                "forming_bar": getattr(indicators, "forming_bar", None),
                 "provenance": chain.get("provenance") or spot_quote.get("provenance"),
             },
             "candidates": persisted_records,

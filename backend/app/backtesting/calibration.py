@@ -44,9 +44,11 @@ def calibrate_gamma_blast_parameters(
             "top_candidates": [],
         }
 
-    split_idx = max(25, int(len(bars) * 0.65))
+    split_idx = max(25, int(len(bars) * 0.62))
+    embargo_bars = max(6, min(20, len(bars) // 25))
     in_bars = bars[:split_idx]
-    out_bars = bars[max(0, split_idx - 20) :]
+    oos_start = min(len(bars) - 25, split_idx + embargo_bars) if (len(bars) - split_idx) > 30 else split_idx
+    out_bars = bars[oos_start:]
     pit = PointInTimeWindow(ds)
     bt = EventDrivenBacktester(cost_config=cost_config)
     signals_cache: dict[Any, tuple[Any, Any]] = {}

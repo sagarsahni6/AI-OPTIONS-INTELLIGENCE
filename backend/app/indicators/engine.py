@@ -11,7 +11,7 @@ import pandas as pd
 
 from app.brokers.base import BrokerCandle
 from app.core.config import DataProvenance
-from app.core.time_utils import IST, UTC, to_ist
+from app.core.time_utils import IST, NSE_MARKET_CLOSE, UTC, to_ist, to_utc, utc_now
 
 TIMEFRAME_MINUTES = {
     "1m": 1,
@@ -22,6 +22,32 @@ TIMEFRAME_MINUTES = {
     "60m": 60,
     "1D": 1440,
 }
+
+
+def split_closed_and_forming_bars(
+    candles: list[BrokerCandle],
+    timeframe: str = "5m",
+    *,
+    now_utc: datetime | None = None,
+) -> tuple[list[BrokerCandle], BrokerCandle | None]:
+    """Separate confirmed closed bars from an open/incomplete forming bar for strict signal discipline."""
+    bars = sorted(candles, key=lambda c: c.candle_ts_utc)
+    if not bars:
+        return [], None
+    last = bars[-1]
+    ref_utc = to_utc(now_utc or utc_now())
+    if timeframe == "1D":
+        bar_ist = to_ist(last.candle_ts_utc)
+        ref_ist = to_ist(ref_utc)
+        is_forming = bar_ist.date() == ref_ist.date() and ref_ist.time() < NSE_MARKET_CLOSE
+    else:
+        step_mins = TIMEFRAME_MINUTES.get(timeframe, 5)
+        bar_start = to_utc(last.candle_ts_utc)
+        bar_end = bar_start + timedelta(minutes=step_mins)
+        is_forming = bar_start <= ref_utc < bar_end
+    if is_forming:
+        return bars[:-1], last
+    return bars, None
 
 
 def aggregate_candles(candles: list[BrokerCandle], target_timeframe: str) -> list[BrokerCandle]:
@@ -486,6 +512,9 @@ class IndicatorBundle:
     vwap_cross_count_12: int = 0
     choppiness_index: Decimal | None = None
     candle_body_ratio: Decimal | None = None
+    signal_bars_mode: str = "ALL_BARS"
+    forming_bar_excluded: bool = False
+    forming_bar: dict[str, Any] | None = None
 
 
 def compute_choppiness_index(
@@ -548,11 +577,27 @@ def calculate_indicators(
     timeframe: str = "5m",
     *,
     closed_bars_only: bool = False,
+    now_utc: datetime | None = None,
 ) -> IndicatorBundle:
-    """Compute full technical indicator suite from ordered candles."""
-    bars = sorted(candles, key=lambda c: c.candle_ts_utc)
-    if closed_bars_only and len(bars) >= 22:
-        bars = bars[:-1]
+    """Compute full technical indicator suite from ordered candles (closed bars when closed_bars_only=True)."""
+    ordered_bars = sorted(candles, key=lambda c: c.candle_ts_utc)
+    closed_bars, forming = split_closed_and_forming_bars(ordered_bars, timeframe=timeframe, now_utc=now_utc)
+    forming_payload: dict[str, Any] | None = (
+        {
+            "candle_ts_utc": forming.candle_ts_utc.isoformat(),
+            "open": str(forming.open_price),
+            "high": str(forming.high_price),
+            "low": str(forming.low_price),
+            "close": str(forming.close_price),
+            "volume": int(forming.volume or 0),
+            "display_only": True,
+        }
+        if forming is not None
+        else None
+    )
+    forming_excluded = bool(closed_bars_only and forming is not None and len(closed_bars) >= 1)
+    bars = closed_bars if forming_excluded else ordered_bars
+    signal_mode = "CLOSED_BARS_ONLY" if closed_bars_only else "INCLUDING_FORMING"
     if not bars:
         return IndicatorBundle(
             timeframe=timeframe,
@@ -579,6 +624,9 @@ def calculate_indicators(
             resistance_levels=[],
             breakout_signal="NONE",
             series={"ema9": [], "ema20": [], "vwap": []},
+            signal_bars_mode=signal_mode,
+            forming_bar_excluded=forming_excluded,
+            forming_bar=forming_payload,
         )
 
     opens = np.array([float(b.open_price) for b in bars], dtype=float)
@@ -733,4 +781,7 @@ def calculate_indicators(
         vwap_cross_count_12=vwap_crosses,
         choppiness_index=_to_dec(chop_idx, "0.01") if chop_idx is not None else None,
         candle_body_ratio=_to_dec(body_ratio, "0.001"),
+        signal_bars_mode=signal_mode,
+        forming_bar_excluded=forming_excluded,
+        forming_bar=forming_payload,
     )

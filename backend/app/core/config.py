@@ -108,6 +108,12 @@ class Settings(BaseSettings):
     ml_enforce_promotion_gate: bool = True
     ml_min_shadow_days: int = Field(default=28, ge=1, le=365)
     ml_min_oos_auc: float = Field(default=0.55, ge=0.50, le=0.99)
+    backtest_allow_synthetic_default: bool = False
+    strategy_shadow_min_days: int = Field(default=28, ge=1, le=365)
+    strategy_shadow_min_trades: int = Field(default=30, ge=1, le=500)
+    strategy_shadow_max_divergence_pct: float = Field(default=30.0, ge=1.0, le=100.0)
+    strategy_enforce_promotion_gate: bool = False
+    enforce_closed_bars_for_signals: bool = True
 
     # Angel One SmartAPI
     angel_api_key: str = ""

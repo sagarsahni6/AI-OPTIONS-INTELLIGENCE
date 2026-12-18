@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from decimal import Decimal
+
+import numpy as np
+
+from app.backtesting.charges import calculate_option_exercise_stt
 
 
 @dataclass(slots=True)
@@ -122,4 +127,248 @@ def analyze_strategy_payoff(
         is_defined_risk=is_defined_risk,
         breakevens=sorted(set(breakevens)),
         reward_to_risk=rr,
+    )
+
+
+@dataclass(slots=True)
+class SurfacePopEvResult:
+    surface_pop_pct: Decimal
+    managed_pop_pct: Decimal
+    managed_ev_inr: Decimal
+    tp_hit_prob_pct: Decimal
+    sl_hit_prob_pct: Decimal
+    horizon_exit_prob_pct: Decimal
+    pop_method: str = "SURFACE_PAYOFF_BREAKEVEN"
+    ev_method: str = "MANAGED_EXIT_DISTRIBUTION"
+
+
+def _vec_bsm_price(
+    spots: np.ndarray,
+    strike: float,
+    t_years: float,
+    vol: float,
+    option_type: str,
+    rate: float = 0.068,
+) -> np.ndarray:
+    """Vectorized European BSM pricing for lattice & surface density calculations."""
+    is_call = option_type.upper() in {"CE", "CALL"}
+    if t_years <= 1e-6 or vol <= 1e-6:
+        return np.maximum(0.0, spots - strike) if is_call else np.maximum(0.0, strike - spots)
+
+    sqrt_t = math.sqrt(t_years)
+    v_sqrt_t = vol * sqrt_t
+    safe_s = np.maximum(spots, 1e-6)
+    d1 = (np.log(safe_s / strike) + (rate + 0.5 * vol * vol) * t_years) / v_sqrt_t
+    d2 = d1 - v_sqrt_t
+    # Vectorized erf approximation via math.erf comprehension cleanly in O(N) micro-loop
+    inv_rt2 = 1.0 / math.sqrt(2.0)
+    nd1 = np.fromiter((0.5 * (1.0 + math.erf(float(x) * inv_rt2)) for x in d1), dtype=float, count=len(d1))
+    nd2 = np.fromiter((0.5 * (1.0 + math.erf(float(x) * inv_rt2)) for x in d2), dtype=float, count=len(d2))
+    disc = math.exp(-rate * t_years)
+    if is_call:
+        return np.maximum(0.0, spots * nd1 - strike * disc * nd2)
+    return np.maximum(0.0, strike * disc * (1.0 - nd2) - spots * (1.0 - nd1))
+
+
+def compute_surface_implied_pop_and_ev(
+    *,
+    legs: list[OptionLegSpec],
+    spot_price: Decimal,
+    t_expiry_years: float,
+    surface_iv_by_strike: dict[Decimal, float] | None = None,
+    fallback_iv_pct: float = 15.0,
+    estimated_charges_inr: Decimal = Decimal("0.00"),
+    estimated_slippage_inr: Decimal = Decimal("0.00"),
+    stop_loss_inr: Decimal | None = None,
+    target_profit_inr: Decimal | None = None,
+    max_holding_minutes: int = 180,
+    rate: float = 0.068,
+    num_steps: int = 20,
+    physical_drift_annual: float | None = None,
+    realized_vol_pct: float | None = None,
+) -> SurfacePopEvResult:
+    """Compute payoff-breakeven POP from implied vol surface density & EV from managed TP/SL lattice."""
+    s0 = max(1.0, float(spot_price))
+    t_exp = max(1.0 / (365.0 * 24.0), float(t_expiry_years))
+    base_vol = max(0.05, min(1.50, float(fallback_iv_pct) / 100.0))
+
+    # Build monotonic strike -> vol surface interpolator (linear interpolation, flat wings)
+    surf_items = sorted(
+        (float(k), max(0.04, min(1.50, float(v) / 100.0))) for k, v in (surface_iv_by_strike or {}).items()
+    )
+    surf_strikes = np.array([k for k, _ in surf_items], dtype=float) if surf_items else np.array([s0], dtype=float)
+    surf_vols = np.array([v for _, v in surf_items], dtype=float) if surf_items else np.array([base_vol], dtype=float)
+
+    def _vol_at(k_val: float) -> float:
+        return float(np.interp(k_val, surf_strikes, surf_vols))
+
+    atm_sigma = _vol_at(s0)
+    total_costs = float(estimated_charges_inr + estimated_slippage_inr)
+
+    # 1. Surface-implied terminal spot probability density & Payoff-Breakeven POP
+    grid_n = 161
+    half_span = max(3.6 * atm_sigma * math.sqrt(t_exp), 0.03)
+    log_s = np.linspace(math.log(s0) - half_span, math.log(s0) + half_span, grid_n)
+    spot_grid = np.exp(log_s)
+
+    # Lognormal baseline at local surface volatility + Breeden-Litzenberger skew adjustment when >= 5 strikes exist
+    sig_local = np.array([_vol_at(float(k)) for k in spot_grid], dtype=float)
+    drift = (rate - 0.5 * sig_local * sig_local) * t_exp
+    z_grid = (log_s - math.log(s0) - drift) / (sig_local * math.sqrt(t_exp))
+    lognorm_density = np.exp(-0.5 * z_grid * z_grid) / np.maximum(
+        spot_grid * sig_local * math.sqrt(2.0 * math.pi * t_exp), 1e-9
+    )
+    ds = np.gradient(spot_grid)
+    weights = np.maximum(lognorm_density * ds, 0.0)
+
+    if len(surf_items) >= 5:
+        u_grid = np.linspace(float(spot_grid[0]), float(spot_grid[-1]), grid_n)
+        u_dk = float(u_grid[1] - u_grid[0])
+        c_curve = np.array(
+            [
+                float(_vec_bsm_price(np.array([s0]), float(k_i), t_exp, _vol_at(float(k_i)), "CE", rate)[0])
+                for k_i in u_grid
+            ],
+            dtype=float,
+        )
+        bl_sec = np.zeros_like(u_grid)
+        bl_sec[1:-1] = np.maximum(
+            0.0,
+            math.exp(rate * t_exp) * (c_curve[2:] - 2.0 * c_curve[1:-1] + c_curve[:-2]) / max(u_dk * u_dk, 1e-9),
+        )
+        bl_interp = np.interp(spot_grid, u_grid, bl_sec)
+        bl_weights = np.maximum(bl_interp * ds, 0.0)
+        if np.sum(bl_weights) > 0.25:
+            bl_norm = bl_weights / np.sum(bl_weights)
+            ln_norm = weights / max(np.sum(weights), 1e-12)
+            weights = 0.70 * bl_norm + 0.30 * ln_norm
+
+    probs = weights / max(float(np.sum(weights)), 1e-12)
+
+    net_entry_paid = sum(
+        (float(leg.premium) * leg.quantity if leg.side.upper() == "BUY" else -float(leg.premium) * leg.quantity)
+        for leg in legs
+    )
+    expiry_pnl = np.full(grid_n, -net_entry_paid - total_costs, dtype=float)
+    for leg in legs:
+        k_f = float(leg.strike)
+        intr = (
+            np.maximum(0.0, spot_grid - k_f)
+            if leg.option_type.upper() == "CE"
+            else np.maximum(0.0, k_f - spot_grid)
+        )
+        sign = 1.0 if leg.side.upper() == "BUY" else -1.0
+        expiry_pnl += sign * intr * float(leg.quantity)
+
+    raw_surface_pop = float(np.sum(probs[expiry_pnl > 0.0])) * 100.0
+    surface_pop_pct = Decimal(str(round(min(99.5, max(0.5, raw_surface_pop)), 2))).quantize(Decimal("0.01"))
+
+    # 2. Managed-Exit Outcome Distribution via Multi-Step Binomial MTM Barrier Lattice
+    # Convert trading minutes (375 NSE mins/day) into ACT/365 expiry-consistent holding fraction
+    t_hold_cap = max(1.0 / (252.0 * 375.0), float(max_holding_minutes) / (252.0 * 375.0))
+    t_hold = min(t_exp, max(t_hold_cap, t_exp * 0.25 if max_holding_minutes >= 240 else t_hold_cap))
+    steps = max(8, min(24, int(num_steps)))
+    dt = max(1e-6, t_hold / float(steps))
+    lattice_vol = (
+        max(0.04, min(1.50, float(realized_vol_pct) / 100.0)) if realized_vol_pct is not None else atm_sigma
+    )
+    mu_phys = float(physical_drift_annual) if physical_drift_annual is not None else rate
+    u = math.exp(lattice_vol * math.sqrt(dt))
+    d = 1.0 / u
+    disc_step = math.exp(mu_phys * dt)
+    p_up = min(0.98, max(0.02, (disc_step - d) / max(u - d, 1e-9)))
+    p_dn = 1.0 - p_up
+
+    tp_cap = float(target_profit_inr) if target_profit_inr is not None and target_profit_inr > Decimal("0") else None
+    sl_cap = float(stop_loss_inr) if stop_loss_inr is not None and stop_loss_inr > Decimal("0") else None
+
+    state_probs = np.array([1.0], dtype=float)
+    tp_prob = 0.0
+    sl_prob = 0.0
+    horizon_ev = 0.0
+    horizon_win_prob = 0.0
+    horizon_total_prob = 0.0
+
+    leg_vols = [_vol_at(float(leg.strike)) for leg in legs]
+    s0_arr = np.array([s0], dtype=float)
+    model_entry_val = 0.0
+    for leg, l_vol in zip(legs, leg_vols, strict=True):
+        v0_leg = float(_vec_bsm_price(s0_arr, float(leg.strike), t_exp, l_vol, leg.option_type, rate)[0])
+        sign = 1.0 if leg.side.upper() == "BUY" else -1.0
+        model_entry_val += sign * v0_leg * float(leg.quantity)
+
+    for step_idx in range(1, steps + 1):
+        # Propagate binomial probabilities to step_idx nodes
+        next_probs = np.zeros(step_idx + 1, dtype=float)
+        next_probs[:-1] += state_probs * p_dn
+        next_probs[1:] += state_probs * p_up
+
+        j_arr = np.arange(step_idx + 1, dtype=float)
+        spots_k = s0 * (u ** j_arr) * (d ** (step_idx - j_arr))
+        t_rem = max(1e-5, t_exp - step_idx * dt)
+
+        mtm_val = np.full(step_idx + 1, -model_entry_val, dtype=float)
+        for leg, l_vol in zip(legs, leg_vols, strict=True):
+            leg_px = _vec_bsm_price(spots_k, float(leg.strike), t_rem, l_vol, leg.option_type, rate)
+            sign = 1.0 if leg.side.upper() == "BUY" else -1.0
+            mtm_val += sign * leg_px * float(leg.quantity)
+
+        if step_idx < steps:
+            hit_tp = (mtm_val >= tp_cap) if tp_cap is not None else np.zeros(step_idx + 1, dtype=bool)
+            hit_sl = (mtm_val <= -sl_cap) if sl_cap is not None else np.zeros(step_idx + 1, dtype=bool)
+            # Conservative tie-break: stop loss checked if both violated
+            hit_tp = hit_tp & (~hit_sl)
+            if np.any(hit_tp):
+                tp_prob += float(np.sum(next_probs[hit_tp]))
+                next_probs[hit_tp] = 0.0
+            if np.any(hit_sl):
+                sl_prob += float(np.sum(next_probs[hit_sl]))
+                next_probs[hit_sl] = 0.0
+            state_probs = next_probs
+        else:
+            # Surviving horizon exits (incorporating exercise STT if settling near expiry)
+            surv = next_probs
+            horizon_total_prob = float(np.sum(surv))
+            net_horizon = mtm_val - total_costs
+            if t_rem <= 1e-4:
+                for node_i in range(len(spots_k)):
+                    ex_stt_tot = 0.0
+                    s_node = float(spots_k[node_i])
+                    for leg in legs:
+                        if leg.side.upper() != "BUY":
+                            continue
+                        intr_n = (
+                            max(0.0, s_node - float(leg.strike))
+                            if leg.option_type.upper() == "CE"
+                            else max(0.0, float(leg.strike) - s_node)
+                        )
+                        if intr_n > 0.0:
+                            ex_stt_tot += float(
+                                calculate_option_exercise_stt(
+                                    intrinsic_value=Decimal(str(round(intr_n, 2))),
+                                    quantity=leg.quantity,
+                                )
+                            )
+                    net_horizon[node_i] -= ex_stt_tot
+            if tp_cap is not None:
+                net_horizon = np.minimum(net_horizon, tp_cap - total_costs)
+            if sl_cap is not None:
+                net_horizon = np.maximum(net_horizon, -sl_cap - total_costs)
+            horizon_ev = float(np.sum(surv * net_horizon))
+            horizon_win_prob = float(np.sum(surv[net_horizon > 0.0]))
+
+    tp_net = (tp_cap - total_costs) if tp_cap is not None else 0.0
+    sl_net = (-sl_cap - total_costs) if sl_cap is not None else 0.0
+    managed_ev = (tp_prob * tp_net) + (sl_prob * sl_net) + horizon_ev
+    managed_pop = ((tp_prob if tp_net > 0 else 0.0) + horizon_win_prob) * 100.0
+
+    # Guard against numerical drift
+    managed_pop_dec = Decimal(str(round(min(99.5, max(0.5, managed_pop)), 2))).quantize(Decimal("0.01"))
+    return SurfacePopEvResult(
+        surface_pop_pct=surface_pop_pct,
+        managed_pop_pct=managed_pop_dec,
+        managed_ev_inr=Decimal(str(round(managed_ev, 2))).quantize(Decimal("0.01")),
+        tp_hit_prob_pct=Decimal(str(round(tp_prob * 100.0, 2))).quantize(Decimal("0.01")),
+        sl_hit_prob_pct=Decimal(str(round(sl_prob * 100.0, 2))).quantize(Decimal("0.01")),
+        horizon_exit_prob_pct=Decimal(str(round(horizon_total_prob * 100.0, 2))).quantize(Decimal("0.01")),
     )

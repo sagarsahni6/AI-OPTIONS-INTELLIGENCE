@@ -31,7 +31,11 @@ from app.equity_delivery.mtf import analyze_weekly_daily_mtf
 from app.equity_delivery.risk_manager import DeliveryRiskManager, DeliveryRiskPlan
 from app.equity_delivery.sentiment_feeds import NewsAndSocialBundle, NewsAndSocialCollector
 from app.equity_delivery.universe import EquityCandidate, get_delivery_universe
-from app.indicators.engine import calculate_indicators, compute_ema_series
+from app.indicators.engine import (
+    calculate_indicators,
+    compute_ema_series,
+    split_closed_and_forming_bars,
+)
 from app.intel.service import get_intel_context
 from app.market_data.ingestion.service import MarketDataService
 from app.ml.features import extract_delivery_features_from_inputs
@@ -146,7 +150,10 @@ class EquityDeliveryScanner:
         with contextlib.suppress(Exception):
             _, nifty_bars = await market_svc.get_candles(db, "NIFTY", timeframe="1D", limit=90)
             if len(nifty_bars) >= 20:
-                nifty_ind = calculate_indicators(nifty_bars, timeframe="1D")
+                closed_only = get_settings().enforce_closed_bars_for_signals
+                nifty_closed, _ = split_closed_and_forming_bars(nifty_bars, timeframe="1D")
+                eff_nifty = nifty_closed if (closed_only and len(nifty_closed) >= 20) else nifty_bars
+                nifty_ind = calculate_indicators(eff_nifty, timeframe="1D", closed_bars_only=closed_only)
                 nifty_reg = classify_market_regime(nifty_ind)
                 nifty_regime_label = nifty_reg.regime
                 if nifty_reg.bias == "BULLISH":
@@ -155,8 +162,8 @@ class EquityDeliveryScanner:
                     nifty_regime_score = 38.0
                 else:
                     nifty_regime_score = 58.0
-                c0 = float(nifty_bars[-20].close_price)
-                c1 = float(nifty_bars[-1].close_price)
+                c0 = float(eff_nifty[-20].close_price)
+                c1 = float(eff_nifty[-1].close_price)
                 if c0 > 0:
                     nifty_ret_20d = (c1 - c0) / c0
 
@@ -559,8 +566,11 @@ class EquityDeliveryScanner:
         event_risk_active: bool,
         delivery_info: dict[str, Any] | None = None,
     ) -> tuple[FactorInputs | None, float, float, str]:
-        bars = sorted(candles, key=lambda c: c.candle_ts_utc)
-        ind = calculate_indicators(bars, timeframe="1D")
+        raw_bars = sorted(candles, key=lambda c: c.candle_ts_utc)
+        closed_only = get_settings().enforce_closed_bars_for_signals
+        closed_bars, forming_bar = split_closed_and_forming_bars(raw_bars, timeframe="1D")
+        bars = closed_bars if (closed_only and forming_bar is not None and len(closed_bars) >= 20) else raw_bars
+        ind = calculate_indicators(bars, timeframe="1D", closed_bars_only=closed_only)
         closes = np.array([float(b.close_price) for b in bars], dtype=float)
         highs = np.array([float(b.high_price) for b in bars], dtype=float)
         lows = np.array([float(b.low_price) for b in bars], dtype=float)

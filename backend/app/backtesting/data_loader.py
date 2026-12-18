@@ -40,6 +40,7 @@ class HistoricalDataset:
     dataset_version: str
     underlying_bars: list[BrokerCandle]
     option_bars_by_ts: dict[datetime, list[HistoricalOptionBar]]
+    is_synthetic: bool = False
 
 
 def parse_nse_option_csv(
@@ -382,6 +383,7 @@ def generate_synthetic_historical_dataset(
         dataset_version="bsm-replay-v2.0",
         underlying_bars=underlying_bars,
         option_bars_by_ts=option_bars_by_ts,
+        is_synthetic=True,
     )
 
 
@@ -409,29 +411,15 @@ async def load_dataset_from_recorded_history(
     start_date: date,
     end_date: date,
 ) -> HistoricalDataset | None:
-    """Build point-in-time HistoricalDataset from recorded OptionContractHistory & MarketCandle rows."""
+    """Build point-in-time HistoricalDataset primarily from recorded OptionChainSnapshots, or OptionContractHistory."""
     from sqlalchemy import select
 
     from app.market_data.recorder import resolve_spot_instrument
-    from app.models.market import Instrument, MarketCandle, OptionContractHistory
+    from app.models.market import Instrument, MarketCandle, OptionChainSnapshot, OptionContractHistory
 
     u_name = underlying_name.strip().upper()
     start_utc = to_utc(datetime.combine(start_date, time(9, 15), tzinfo=IST))
     end_utc = to_utc(datetime.combine(end_date, time(15, 45), tzinfo=IST))
-
-    opt_rows = (
-        await db.scalars(
-            select(OptionContractHistory)
-            .where(
-                OptionContractHistory.underlying_name == u_name,
-                OptionContractHistory.bar_ts >= start_utc,
-                OptionContractHistory.bar_ts <= end_utc,
-            )
-            .order_by(OptionContractHistory.bar_ts.asc())
-        )
-    ).all()
-    if not opt_rows:
-        return None
 
     spot_inst = await resolve_spot_instrument(db, u_name)
     opt_lot = await db.scalar(
@@ -443,11 +431,12 @@ async def load_dataset_from_recorded_history(
         )
         .limit(1)
     )
-    default_lot = 30 if u_name == "BANKNIFTY" else 65
+    default_lot = 30 if u_name == "BANKNIFTY" else (60 if u_name == "FINNIFTY" else 65)
     lot_sz = int(
         opt_lot
         or (spot_inst.lot_size if (spot_inst and spot_inst.lot_size > 1) else default_lot)
     )
+
     candle_rows = []
     if spot_inst is not None:
         candle_rows = (
@@ -475,6 +464,152 @@ async def load_dataset_from_recorded_history(
         )
         for c in candle_rows
     }
+
+    # 1. Prefer Phase 2 recorded 1m OptionChainSnapshots directly (aggregated cleanly to 5m or raw timestamps)
+    chain_snaps = (
+        await db.scalars(
+            select(OptionChainSnapshot)
+            .where(
+                OptionChainSnapshot.underlying_name == u_name,
+                OptionChainSnapshot.snapshot_ts >= start_utc,
+                OptionChainSnapshot.snapshot_ts <= end_utc,
+            )
+            .order_by(OptionChainSnapshot.snapshot_ts.asc())
+        )
+    ).all()
+
+    if len(chain_snaps) >= 25:
+        bucket_5m_set = {
+            to_utc(s.snapshot_ts).replace(minute=(to_utc(s.snapshot_ts).minute // 5) * 5, second=0, microsecond=0)
+            for s in chain_snaps
+        }
+        use_5m_buckets = len(bucket_5m_set) >= 25
+        snaps_by_ts: dict[datetime, list[OptionChainSnapshot]] = {}
+        for snap in chain_snaps:
+            st = to_utc(snap.snapshot_ts).replace(second=0, microsecond=0)
+            if use_5m_buckets:
+                st = st.replace(minute=(st.minute // 5) * 5)
+            snaps_by_ts.setdefault(st, []).append(snap)
+
+        chain_bars_by_ts: dict[datetime, list[HistoricalOptionBar]] = {}
+        chain_spot_bars: dict[datetime, BrokerCandle] = {}
+        for b_ts in sorted(snaps_by_ts.keys()):
+            group = snaps_by_ts[b_ts]
+            spots = [s.spot_price for s in group if s.spot_price and s.spot_price > Decimal("0")]
+            if b_ts in candles_by_ts:
+                chain_spot_bars[b_ts] = candles_by_ts[b_ts]
+            elif spots:
+                chain_spot_bars[b_ts] = BrokerCandle(
+                    candle_ts_utc=b_ts,
+                    open_price=spots[0],
+                    high_price=max(spots),
+                    low_price=min(spots),
+                    close_price=spots[-1],
+                    volume=0,
+                    provenance=DataProvenance.LIVE,
+                )
+            per_symbol_accum: dict[str, dict[str, Any]] = {}
+            for snap in group:
+                payload = snap.chain_payload if isinstance(snap.chain_payload, dict) else {}
+                for row in payload.get("strikes") or []:
+                    try:
+                        strike_dec = Decimal(str(row.get("strike_price") or "0"))
+                    except Exception:
+                        strike_dec = Decimal("0")
+                    if strike_dec <= Decimal("0"):
+                        continue
+                    exp_lbl = snap.expiry_date.strftime("%d%b%y").upper()
+                    for opt_type in ("CE", "PE"):
+                        leg = row.get(opt_type)
+                        if not isinstance(leg, dict):
+                            continue
+                        ltp_raw = leg.get("ltp")
+                        if ltp_raw is None:
+                            continue
+                        close_p = max(Decimal("0.05"), Decimal(str(ltp_raw)))
+                        sym = str(leg.get("trading_symbol") or f"{u_name}{exp_lbl}{int(strike_dec)}{opt_type}")
+                        bid_p = (
+                            max(Decimal("0.05"), Decimal(str(leg["bid_price"])))
+                            if leg.get("bid_price")
+                            else close_p
+                        )
+                        ask_p = max(bid_p, Decimal(str(leg["ask_price"]))) if leg.get("ask_price") else close_p
+                        vol_i = int(leg.get("volume") or 0)
+                        oi_i = int(leg.get("open_interest") or 0)
+                        leg_lot = int(leg.get("lot_size") or lot_sz)
+                        acc = per_symbol_accum.get(sym)
+                        if acc is None:
+                            per_symbol_accum[sym] = {
+                                "expiry_date": snap.expiry_date,
+                                "strike_price": strike_dec,
+                                "option_type": opt_type,
+                                "open_price": close_p,
+                                "high_price": close_p,
+                                "low_price": close_p,
+                                "close_price": close_p,
+                                "bid_price": bid_p,
+                                "ask_price": ask_p,
+                                "volume": vol_i,
+                                "open_interest": oi_i,
+                                "lot_size": leg_lot,
+                            }
+                        else:
+                            acc["high_price"] = max(acc["high_price"], close_p)
+                            acc["low_price"] = min(acc["low_price"], close_p)
+                            acc["close_price"] = close_p
+                            acc["bid_price"] = bid_p
+                            acc["ask_price"] = ask_p
+                            acc["volume"] = max(acc["volume"], vol_i)
+                            acc["open_interest"] = oi_i
+            bars_at_ts = [
+                HistoricalOptionBar(
+                    bar_ts_utc=b_ts,
+                    underlying_name=u_name,
+                    trading_symbol=sym,
+                    expiry_date=acc["expiry_date"],
+                    strike_price=acc["strike_price"],
+                    option_type=acc["option_type"],
+                    open_price=acc["open_price"],
+                    high_price=acc["high_price"],
+                    low_price=acc["low_price"],
+                    close_price=acc["close_price"],
+                    bid_price=acc["bid_price"],
+                    ask_price=acc["ask_price"],
+                    volume=acc["volume"],
+                    open_interest=acc["open_interest"],
+                    lot_size=acc["lot_size"],
+                )
+                for sym, acc in per_symbol_accum.items()
+            ]
+            if bars_at_ts:
+                chain_bars_by_ts[b_ts] = bars_at_ts
+
+        ordered_chain_bars = [chain_spot_bars[ts] for ts in sorted(chain_spot_bars.keys()) if ts in chain_bars_by_ts]
+        if len(ordered_chain_bars) >= 25:
+            return HistoricalDataset(
+                underlying_name=u_name,
+                data_source="RECORDED_OPTION_CHAIN_SNAPSHOTS",
+                dataset_version="recorded-chains-v2.0",
+                underlying_bars=ordered_chain_bars,
+                option_bars_by_ts=chain_bars_by_ts,
+                is_synthetic=False,
+            )
+
+    # 2. Fall back cleanly to recorded OptionContractHistory rows when snapshot density is insufficient
+    opt_rows = (
+        await db.scalars(
+            select(OptionContractHistory)
+            .where(
+                OptionContractHistory.underlying_name == u_name,
+                OptionContractHistory.bar_ts >= start_utc,
+                OptionContractHistory.bar_ts <= end_utc,
+            )
+            .order_by(OptionContractHistory.bar_ts.asc())
+        )
+    ).all()
+    if not opt_rows:
+        return None
+
     option_bars_by_ts: dict[datetime, list[HistoricalOptionBar]] = {}
     for row in opt_rows:
         bar_utc = to_utc(row.bar_ts)
@@ -522,4 +657,5 @@ async def load_dataset_from_recorded_history(
         dataset_version="recorded-v1.0",
         underlying_bars=underlying_bars,
         option_bars_by_ts=option_bars_by_ts,
+        is_synthetic=False,
     )

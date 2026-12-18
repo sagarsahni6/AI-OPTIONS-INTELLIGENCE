@@ -5,7 +5,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Date, DateTime, ForeignKey, Integer, String, Text, Uuid
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.time_utils import utc_now
@@ -29,6 +29,7 @@ class BacktestRun(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     end_date: Mapped[date] = mapped_column(Date, nullable=False)
     initial_capital_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("50000.00"))
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING")
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -80,6 +81,7 @@ class BacktestMetric(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     expectancy_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
     max_drawdown_pct: Mapped[Decimal] = mapped_column(MetricNumeric, nullable=False, default=Decimal("0.00"))
     sharpe_ratio: Mapped[Decimal] = mapped_column(MetricNumeric, nullable=False, default=Decimal("0.00"))
+    deflated_sharpe_ratio: Mapped[Decimal | None] = mapped_column(MetricNumeric, nullable=True)
     sortino_ratio: Mapped[Decimal] = mapped_column(MetricNumeric, nullable=False, default=Decimal("0.00"))
     avg_winner_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
     avg_loser_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))

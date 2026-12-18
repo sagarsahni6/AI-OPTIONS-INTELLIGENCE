@@ -12,10 +12,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.analytics.sector import compute_sector_rotation_and_correlation
 from app.brokers.base import BrokerAdapter
 from app.core.cache import shared_cache
+from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.core.time_utils import IST, UTC, to_ist, to_utc, utc_now
 from app.greeks.bsm import compute_option_greeks, time_to_expiry_years
-from app.indicators.engine import IndicatorBundle, calculate_indicators, compute_mtf_confluence
+from app.indicators.engine import (
+    IndicatorBundle,
+    calculate_indicators,
+    compute_mtf_confluence,
+    split_closed_and_forming_bars,
+)
 from app.market_data.ingestion.service import MarketDataService
 from app.models.analytics import (
     GreeksSnapshot,
@@ -59,9 +65,15 @@ class AnalyticsService:
         timeframe: str = "5m",
         limit: int = 120,
     ) -> tuple[str, IndicatorBundle]:
-        inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=timeframe, limit=limit)
+        closed_only = get_settings().enforce_closed_bars_for_signals
+        fetch_limit = min(500, limit + 1) if closed_only else limit
+        inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=timeframe, limit=fetch_limit)
         candles = await self.market_svc.attach_index_futures_proxy(db, inst, candles, timeframe)
-        bundle = calculate_indicators(candles, timeframe=timeframe)
+        if closed_only and candles:
+            closed_candles, forming_candle = split_closed_and_forming_bars(candles, timeframe=timeframe)
+            if len(closed_candles) > limit:
+                candles = closed_candles[-limit:] + ([forming_candle] if forming_candle is not None else [])
+        bundle = calculate_indicators(candles, timeframe=timeframe, closed_bars_only=closed_only)
         if bundle.latest_ts_utc is not None:
             latest_ind = await db.scalar(
                 select(IndicatorSnapshot)
@@ -489,31 +501,38 @@ class AnalyticsService:
         else:
             inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=timeframe, limit=100)
             candles = await self.market_svc.attach_index_futures_proxy(db, inst, candles, timeframe)
-            indicators = calculate_indicators(candles, timeframe=timeframe)
+            indicators = calculate_indicators(
+                candles,
+                timeframe=timeframe,
+                closed_bars_only=get_settings().enforce_closed_bars_for_signals,
+            )
         hv_20 = compute_historical_volatility(candles, window=20, timeframe=timeframe)
 
         higher_tf_ind: IndicatorBundle | None = None
         secondary_htf_ind: IndicatorBundle | None = None
+        closed_only = get_settings().enforce_closed_bars_for_signals
         if timeframe in {"1m", "3m", "5m"}:
             if preloaded_bundles and "15m" in preloaded_bundles:
                 higher_tf_ind = preloaded_bundles["15m"][2]
             else:
                 _, htf_candles = await self.market_svc.get_candles(db, symbol, timeframe="15m", limit=80)
                 htf_candles = await self.market_svc.attach_index_futures_proxy(db, inst, htf_candles, "15m")
-                higher_tf_ind = calculate_indicators(htf_candles, timeframe="15m")
+                higher_tf_ind = calculate_indicators(htf_candles, timeframe="15m", closed_bars_only=closed_only)
             if preloaded_bundles and "60m" in preloaded_bundles:
                 secondary_htf_ind = preloaded_bundles["60m"][2]
             else:
                 _, htf60_candles = await self.market_svc.get_candles(db, symbol, timeframe="60m", limit=60)
                 htf60_candles = await self.market_svc.attach_index_futures_proxy(db, inst, htf60_candles, "60m")
-                secondary_htf_ind = calculate_indicators(htf60_candles, timeframe="60m")
+                secondary_htf_ind = calculate_indicators(
+                    htf60_candles, timeframe="60m", closed_bars_only=closed_only
+                )
         elif timeframe in {"15m", "30m"}:
             if preloaded_bundles and "60m" in preloaded_bundles:
                 higher_tf_ind = preloaded_bundles["60m"][2]
             else:
                 _, htf60_candles = await self.market_svc.get_candles(db, symbol, timeframe="60m", limit=60)
                 htf60_candles = await self.market_svc.attach_index_futures_proxy(db, inst, htf60_candles, "60m")
-                higher_tf_ind = calculate_indicators(htf60_candles, timeframe="60m")
+                higher_tf_ind = calculate_indicators(htf60_candles, timeframe="60m", closed_bars_only=closed_only)
 
         regime = classify_market_regime(
             indicators,
@@ -614,7 +633,11 @@ class AnalyticsService:
             try:
                 inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=tf, limit=80)
                 inst_sym = inst.trading_symbol
-                bundles[tf] = calculate_indicators(candles, timeframe=tf)
+                bundles[tf] = calculate_indicators(
+                    candles,
+                    timeframe=tf,
+                    closed_bars_only=get_settings().enforce_closed_bars_for_signals,
+                )
             except Exception as exc:
                 get_logger(__name__).debug("mtf_timeframe_fetch_skipped", symbol=symbol, timeframe=tf, error=str(exc))
                 continue
@@ -642,7 +665,15 @@ class AnalyticsService:
                 inst, candles = await self.market_svc.get_candles(db, u_name, timeframe=tf, limit=lim)
                 if tf != "1D":
                     candles = await self.market_svc.attach_index_futures_proxy(db, inst, candles, tf)
-                preloaded[tf] = (inst, candles, calculate_indicators(candles, timeframe=tf))
+                preloaded[tf] = (
+                    inst,
+                    candles,
+                    calculate_indicators(
+                        candles,
+                        timeframe=tf,
+                        closed_bars_only=get_settings().enforce_closed_bars_for_signals,
+                    ),
+                )
             except Exception as exc:
                 _analytics_logger.debug("symbol_context_tf_skipped", symbol=u_name, tf=tf, error=str(exc))
 

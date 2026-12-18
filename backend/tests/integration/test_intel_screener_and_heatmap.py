@@ -120,7 +120,7 @@ async def test_intel_event_blocking_screener_heatmap_and_compare(client: AsyncCl
     assert len(hm["stress_scenarios"]) == 4
     assert float(hm["total_risk_at_sl_inr"]) > 0
 
-    # 5. Multi-strategy backtest comparison
+    # 5. Multi-strategy backtest comparison (explicit synthetic opt-in)
     cmp_res = await client.post(
         "/api/v1/backtests/compare",
         headers=headers,
@@ -129,6 +129,8 @@ async def test_intel_event_blocking_screener_heatmap_and_compare(client: AsyncCl
             "underlying_name": "NIFTY",
             "start_date": "2026-11-02",
             "end_date": "2026-11-11",
+            "data_source_mode": "SYNTHETIC",
+            "allow_synthetic": True,
         },
     )
     assert cmp_res.status_code == 200

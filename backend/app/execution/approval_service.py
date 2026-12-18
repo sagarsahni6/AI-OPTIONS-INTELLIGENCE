@@ -27,6 +27,7 @@ from app.notifications.service import NotificationService, NotificationType
 from app.risk.engine import DeterministicRiskEngine, RiskEvaluationInput
 from app.risk.kill_switch import count_open_baskets, get_or_create_risk_profile, list_open_symbols
 from app.risk.state import compute_live_risk_state, compute_stress_loss_per_lot
+from app.strategies.promotion import assert_strategy_live_eligible
 from app.strategies.registry import sync_strategy_catalog
 
 
@@ -120,6 +121,8 @@ class ProposalApprovalService:
         ver: StrategyVersion | None = versions.get(strategy_code)
         if ver is None:
             ver = next(iter(versions.values()))
+        if settings.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED:
+            await assert_strategy_live_eligible(db, strategy_code=strategy_code)
 
         inst = await self.market_svc.get_instrument(db, trading_symbol)
         is_equity = inst.instrument_type == "EQ"

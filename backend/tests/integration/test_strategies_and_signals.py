@@ -53,7 +53,7 @@ async def test_strategy_catalog_generation_and_signals_lifecycle(client: AsyncCl
     bt_res = await client.post(
         "/api/v1/strategies/LONG_CALL_MOMENTUM/backtest",
         headers=headers,
-        json={"underlying_name": "NIFTY"},
+        json={"underlying_name": "NIFTY", "data_source_mode": "SYNTHETIC", "allow_synthetic": True},
     )
     assert bt_res.status_code == 200
     bt_body = bt_res.json()

@@ -50,7 +50,8 @@ class RunBacktestRequest(BaseModel):
     holding_mode: str = Field(default="INTRADAY", pattern=r"^(INTRADAY|SWING)$")
     asset_class: str = Field(default="OPTIONS", pattern=r"^(OPTIONS|FUTURES|EQUITY)$")
     enable_quant_filters: bool = True
-    data_source_mode: str = Field(default="AUTO", pattern=r"^(AUTO|SYNTHETIC|CSV|RECORDED_HISTORY)$")
+    data_source_mode: str = Field(default="RECORDED_HISTORY", pattern=r"^(RECORDED_HISTORY|SYNTHETIC|CSV|AUTO)$")
+    allow_synthetic: bool = False
     dataset_id: uuid.UUID | None = None
 
 
@@ -74,7 +75,8 @@ class CompareBacktestsRequest(BaseModel):
     slippage_bps: Decimal = Field(default=Decimal("15.0"), ge=Decimal("0"))
     holding_mode: str = Field(default="INTRADAY", pattern=r"^(INTRADAY|SWING)$")
     enable_quant_filters: bool = True
-    data_source_mode: str = Field(default="AUTO", pattern=r"^(AUTO|SYNTHETIC|CSV|RECORDED_HISTORY)$")
+    data_source_mode: str = Field(default="RECORDED_HISTORY", pattern=r"^(RECORDED_HISTORY|SYNTHETIC|CSV|AUTO)$")
+    allow_synthetic: bool = False
     dataset_id: uuid.UUID | None = None
 
 
@@ -97,9 +99,70 @@ class CalibrateGammaBlastRequest(BaseModel):
     start_date: date = Field(default=date(2026, 11, 2))
     end_date: date = Field(default=date(2026, 11, 13))
     initial_capital_inr: Decimal = Field(default=Decimal("50000.00"), gt=Decimal("0"))
-    data_source_mode: str = Field(default="AUTO", pattern=r"^(AUTO|SYNTHETIC|CSV|RECORDED_HISTORY)$")
+    data_source_mode: str = Field(default="RECORDED_HISTORY", pattern=r"^(RECORDED_HISTORY|SYNTHETIC|CSV|AUTO)$")
+    allow_synthetic: bool = False
     dataset_id: uuid.UUID | None = None
     limit: int = Field(default=200, ge=30, le=500)
+
+
+async def _resolve_backtest_dataset(
+    db: AsyncSession,
+    *,
+    underlying_name: str,
+    start_date: date,
+    end_date: date,
+    data_source_mode: str,
+    allow_synthetic: bool,
+    dataset_id: uuid.UUID | None,
+) -> Any:
+    """Resolve point-in-time historical dataset, defaulting to recorded chains & blocking implicit synthetic."""
+    u_name = underlying_name.strip().upper()
+    if dataset_id is not None:
+        rec = await db.scalar(select(HistoricalDatasetRecord).where(HistoricalDatasetRecord.id == dataset_id))
+        if rec is None:
+            raise NotFoundError("HistoricalDataset", str(dataset_id))
+        return load_dataset_from_csv(
+            rec.csv_payload,
+            underlying_name=rec.underlying_name,
+            dataset_version=rec.dataset_version,
+            lot_size=rec.lot_size,
+            data_source=rec.data_source,
+        )
+
+    if data_source_mode == "SYNTHETIC":
+        if not allow_synthetic:
+            raise ValidationError(
+                "Synthetic BSM replay requires explicit allow_synthetic=true opt-in."
+            )
+        return generate_synthetic_historical_dataset(
+            underlying_name=u_name,
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+    if data_source_mode == "CSV":
+        raise ValidationError("data_source_mode='CSV' requires a valid dataset_id.")
+
+    dataset = await load_dataset_from_recorded_history(
+        db,
+        underlying_name=u_name,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    if dataset is not None:
+        return dataset
+
+    if allow_synthetic:
+        return generate_synthetic_historical_dataset(
+            underlying_name=u_name,
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+    raise ValidationError(
+        "Insufficient recorded option-chain snapshots for that date range (< 25 bars); "
+        "record snapshots first, upload CSV, or pass allow_synthetic=true explicitly."
+    )
 
 
 @router.get("/datasets")
@@ -239,30 +302,15 @@ async def create_backtest(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     backtester = EventDrivenBacktester()
-    dataset = None
-    if payload.dataset_id is not None:
-        rec = await db.scalar(select(HistoricalDatasetRecord).where(HistoricalDatasetRecord.id == payload.dataset_id))
-        if rec is None:
-            raise NotFoundError("HistoricalDataset", str(payload.dataset_id))
-        dataset = load_dataset_from_csv(
-            rec.csv_payload,
-            underlying_name=rec.underlying_name,
-            dataset_version=rec.dataset_version,
-            lot_size=rec.lot_size,
-            data_source=rec.data_source,
-        )
-    elif payload.data_source_mode == "RECORDED_HISTORY":
-        dataset = await load_dataset_from_recorded_history(
-            db,
-            underlying_name=payload.underlying_name.upper(),
-            start_date=payload.start_date,
-            end_date=payload.end_date,
-        )
-        if dataset is None:
-            raise ValidationError(
-                "Insufficient recorded option-chain history for that date range (< 25 5m bars); "
-                "record more market snapshots first or use SYNTHETIC/CSV."
-            )
+    dataset = await _resolve_backtest_dataset(
+        db,
+        underlying_name=payload.underlying_name,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        data_source_mode=payload.data_source_mode,
+        allow_synthetic=payload.allow_synthetic,
+        dataset_id=payload.dataset_id,
+    )
 
     cfg = BacktestConfig(
         strategy_code=payload.strategy_code,
@@ -278,7 +326,13 @@ async def create_backtest(
         asset_class=payload.asset_class,
         enable_quant_filters=payload.enable_quant_filters,
     )
-    return await backtester.run_and_persist(db, user_id=current_user.id, cfg=cfg, dataset=dataset)
+    return await backtester.run_and_persist(
+        db,
+        user_id=current_user.id,
+        cfg=cfg,
+        dataset=dataset,
+        allow_synthetic=payload.allow_synthetic,
+    )
 
 
 @router.post("/calibrate-gamma-blast")
@@ -288,29 +342,15 @@ async def calibrate_gamma_blast_route(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     """Run walk-forward SL/target/trailing calibration for EXPIRY_GAMMA_BLAST."""
-    dataset = None
-    if payload.dataset_id is not None:
-        rec = await db.scalar(select(HistoricalDatasetRecord).where(HistoricalDatasetRecord.id == payload.dataset_id))
-        if rec is None:
-            raise NotFoundError("HistoricalDataset", str(payload.dataset_id))
-        dataset = load_dataset_from_csv(
-            rec.csv_payload,
-            underlying_name=rec.underlying_name,
-            dataset_version=rec.dataset_version,
-            lot_size=rec.lot_size,
-            data_source=rec.data_source,
-        )
-    elif payload.data_source_mode == "RECORDED_HISTORY":
-        dataset = await load_dataset_from_recorded_history(
-            db,
-            underlying_name=payload.underlying_name.upper(),
-            start_date=payload.start_date,
-            end_date=payload.end_date,
-        )
-        if dataset is None:
-            raise ValidationError(
-                "Insufficient recorded option-chain history for that date range (< 25 5m bars)."
-            )
+    dataset = await _resolve_backtest_dataset(
+        db,
+        underlying_name=payload.underlying_name,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        data_source_mode=payload.data_source_mode,
+        allow_synthetic=payload.allow_synthetic,
+        dataset_id=payload.dataset_id,
+    )
     return calibrate_gamma_blast_parameters(
         underlying_name=payload.underlying_name.upper(),
         start_date=payload.start_date,
@@ -328,36 +368,15 @@ async def compare_strategy_backtests(
 ) -> dict[str, Any]:
     """Compare expectancy, profit factor, drawdown, and net P&L across multiple strategies."""
     backtester = EventDrivenBacktester()
-    dataset = None
-    if payload.dataset_id is not None:
-        rec = await db.scalar(select(HistoricalDatasetRecord).where(HistoricalDatasetRecord.id == payload.dataset_id))
-        if rec is None:
-            raise NotFoundError("HistoricalDataset", str(payload.dataset_id))
-        dataset = load_dataset_from_csv(
-            rec.csv_payload,
-            underlying_name=rec.underlying_name,
-            dataset_version=rec.dataset_version,
-            lot_size=rec.lot_size,
-            data_source=rec.data_source,
-        )
-    elif payload.data_source_mode == "RECORDED_HISTORY":
-        dataset = await load_dataset_from_recorded_history(
-            db,
-            underlying_name=payload.underlying_name.upper(),
-            start_date=payload.start_date,
-            end_date=payload.end_date,
-        )
-        if dataset is None:
-            raise ValidationError(
-                "Insufficient recorded option-chain history for that date range (< 25 5m bars); "
-                "record more market snapshots first or use SYNTHETIC/CSV."
-            )
-    else:
-        dataset = generate_synthetic_historical_dataset(
-            underlying_name=payload.underlying_name.upper(),
-            start_date=payload.start_date,
-            end_date=payload.end_date,
-        )
+    dataset = await _resolve_backtest_dataset(
+        db,
+        underlying_name=payload.underlying_name,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        data_source_mode=payload.data_source_mode,
+        allow_synthetic=payload.allow_synthetic,
+        dataset_id=payload.dataset_id,
+    )
 
     comparisons: list[dict[str, Any]] = []
     for code in payload.strategy_codes:
@@ -389,6 +408,10 @@ async def compare_strategy_backtests(
     return {
         "underlying_name": payload.underlying_name.upper(),
         "data_source": dataset.data_source,
+        "is_synthetic": bool(dataset.is_synthetic),
+        "synthetic_warning": (
+            "SYNTHETIC_BSM_REPLAY — Not valid for live strategy promotion" if dataset.is_synthetic else None
+        ),
         "count": len(comparisons),
         "results": comparisons,
     }
@@ -416,6 +439,7 @@ async def list_backtests(
                 "id": str(r.id),
                 "underlying_name": r.underlying_name,
                 "data_source": r.data_source,
+                "is_synthetic": r.is_synthetic,
                 "dataset_version": r.dataset_version,
                 "start_date": r.start_date.isoformat(),
                 "end_date": r.end_date.isoformat(),
@@ -443,6 +467,10 @@ async def get_backtest_detail(
         "id": str(run.id),
         "underlying_name": run.underlying_name,
         "data_source": run.data_source,
+        "is_synthetic": run.is_synthetic,
+        "synthetic_warning": (
+            "SYNTHETIC_BSM_REPLAY — Not valid for live strategy promotion" if run.is_synthetic else None
+        ),
         "dataset_version": run.dataset_version,
         "software_version": run.software_version,
         "start_date": run.start_date.isoformat(),
@@ -456,6 +484,9 @@ async def get_backtest_detail(
             "expectancy_inr": str(metric.expectancy_inr),
             "max_drawdown_pct": str(metric.max_drawdown_pct),
             "sharpe_ratio": str(metric.sharpe_ratio),
+            "deflated_sharpe_ratio": (
+                str(metric.deflated_sharpe_ratio) if metric.deflated_sharpe_ratio is not None else None
+            ),
             "sortino_ratio": str(metric.sortino_ratio),
             "regime_breakdown": metric.regime_breakdown,
         }

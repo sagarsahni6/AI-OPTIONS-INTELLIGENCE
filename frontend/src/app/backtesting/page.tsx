@@ -34,6 +34,8 @@ interface DatasetItem {
 interface BacktestDetail {
   id: string;
   data_source: string;
+  is_synthetic?: boolean;
+  synthetic_warning?: string | null;
   dataset_version: string;
   metrics: {
     total_trades: number;
@@ -102,7 +104,7 @@ export default function BacktestingPage() {
   const [runs, setRuns] = useState<BacktestSummary[]>([]);
   const [datasets, setDatasets] = useState<DatasetItem[]>([]);
   const [selectedDatasetId, setSelectedDatasetId] = useState<string>("");
-  const [dataSourceMode, setDataSourceMode] = useState<"AUTO" | "RECORDED_HISTORY">("AUTO");
+  const [dataSourceMode, setDataSourceMode] = useState<"RECORDED_HISTORY" | "SYNTHETIC">("RECORDED_HISTORY");
   const [historyBarsCount, setHistoryBarsCount] = useState<number>(0);
   const [selected, setSelected] = useState<BacktestDetail | null>(null);
   const [strategyCode, setStrategyCode] = useState("LONG_CALL_MOMENTUM");
@@ -168,6 +170,7 @@ export default function BacktestingPage() {
           holding_mode: resolvedHolding,
           asset_class: assetClass,
           data_source_mode: selectedDatasetId ? "CSV" : dataSourceMode,
+          allow_synthetic: !selectedDatasetId && dataSourceMode === "SYNTHETIC",
           dataset_id: selectedDatasetId || null,
         }),
       });
@@ -202,6 +205,8 @@ export default function BacktestingPage() {
           end_date: "2026-11-13",
           holding_mode: holdingMode,
           initial_capital_inr: "50000.00",
+          data_source_mode: selectedDatasetId ? "CSV" : dataSourceMode,
+          allow_synthetic: !selectedDatasetId && dataSourceMode === "SYNTHETIC",
           dataset_id: selectedDatasetId || null,
         }),
       });
@@ -298,23 +303,26 @@ export default function BacktestingPage() {
               </select>
               <select
                 aria-label="Select dataset"
-                value={selectedDatasetId || (dataSourceMode === "RECORDED_HISTORY" ? "__RECORDED__" : "")}
+                value={selectedDatasetId || (dataSourceMode === "SYNTHETIC" ? "__SYNTHETIC__" : "__RECORDED__")}
                 onChange={(e) => {
                   const v = e.target.value;
-                  if (v === "__RECORDED__") {
+                  if (v === "__SYNTHETIC__") {
+                    setSelectedDatasetId("");
+                    setDataSourceMode("SYNTHETIC");
+                  } else if (v === "__RECORDED__") {
                     setSelectedDatasetId("");
                     setDataSourceMode("RECORDED_HISTORY");
                   } else {
-                    setDataSourceMode("AUTO");
+                    setDataSourceMode("RECORDED_HISTORY");
                     setSelectedDatasetId(v);
                   }
                 }}
                 className="terminal-input"
               >
-                <option value="">SYNTHETIC_BSM_REPLAY</option>
                 <option value="__RECORDED__">
                   RECORDED_OPTION_HISTORY ({historyBarsCount} bars)
                 </option>
+                <option value="__SYNTHETIC__">SYNTHETIC_BSM_REPLAY (Explicit Simulation Only)</option>
                 {datasets.map((d) => (
                   <option key={d.id} value={d.id}>
                     {d.name} ({d.data_source})
@@ -447,6 +455,11 @@ export default function BacktestingPage() {
           <div className="space-y-3">
             <div className="text-[11px] font-mono text-terminal-muted">
               Dataset: {selected.data_source} ({selected.dataset_version})
+              {selected.is_synthetic && (
+                <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">
+                  SYNTHETIC REPLAY ONLY
+                </span>
+              )}
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 text-xs font-mono tabular-nums">
               <div className="terminal-card p-3">

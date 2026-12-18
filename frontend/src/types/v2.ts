@@ -217,6 +217,8 @@ export interface MarketEventsResponse {
 export interface BacktestCompareResponse {
   underlying_name: string;
   data_source: string;
+  is_synthetic?: boolean;
+  synthetic_warning?: string | null;
   count: number;
   results: Array<{
     strategy_code: string;

@@ -61,6 +61,9 @@ async def get_indicators(
         "orb": b.orb,
         "volume_profile": b.volume_profile,
         "series": b.series,
+        "signal_bars_mode": b.signal_bars_mode,
+        "forming_bar_excluded": b.forming_bar_excluded,
+        "forming_bar": b.forming_bar,
     }
 
 
