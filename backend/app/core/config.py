@@ -60,7 +60,11 @@ class Settings(BaseSettings):
     # Execution safety defaults
     trading_mode: TradingMode = TradingMode.PAPER
     live_execution_enabled: bool = False
+    equity_delivery_live_enabled: bool = False
     broker_adapter: Literal["mock", "angel_one"] = "mock"
+    inprocess_monitors_enabled: bool = True
+    inprocess_scanner_enabled: bool = True
+    inprocess_ws_streamer_enabled: bool = True
 
     # Security
     jwt_secret_key: str = ""
@@ -70,6 +74,7 @@ class Settings(BaseSettings):
     encryption_master_key: str = ""
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     mfa_issuer: str = "AI Options Intelligence"
+    mfa_step_up_ttl_seconds: int = Field(default=300, ge=60, le=900)
     rate_limit_per_minute: int = 1200
     auth_rate_limit_per_minute: int = 20
 

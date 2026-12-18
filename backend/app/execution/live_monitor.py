@@ -8,16 +8,20 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.brokers.base import BrokerAdapter
+from app.brokers.base import BrokerAdapter, BrokerOrderRequest
 from app.core.config import get_settings
+from app.core.exceptions import BrokerError, ConflictError
+from app.core.logging import get_logger
 from app.core.time_utils import to_ist, utc_now
 from app.execution.live_exit import submit_live_position_exit
 from app.execution.reconciler import reconcile_orders_and_trades
 from app.market_data.ingestion.service import MarketDataService
 from app.models.market import Instrument
-from app.models.trading import Position
+from app.models.trading import BrokerOrder, Position
 from app.notifications.service import NotificationService, NotificationType
-from app.websocket.hub import ws_hub
+from app.websocket.hub import publish_ws_event
+
+logger = get_logger(__name__)
 
 
 def _round_to_tick(price: Decimal, tick: Decimal = Decimal("0.05")) -> Decimal:
@@ -191,6 +195,48 @@ class LivePositionMonitor:
                 }
             )
 
+            # Sync trailed broker-side STOPLOSS_LIMIT trigger when SL ratchets
+            if pos.sl_broker_order_id and pos.stop_loss_price > Decimal("0"):
+                sl_order = await db.scalar(
+                    select(BrokerOrder).where(BrokerOrder.broker_order_id == pos.sl_broker_order_id)
+                )
+                new_trig = _round_to_tick(pos.stop_loss_price)
+                if (
+                    sl_order is not None
+                    and sl_order.status in {"TRIGGER_PENDING", "OPEN", "SUBMITTED", "PENDING_FILL"}
+                    and sl_order.trigger_price != new_trig
+                ):
+                    sl_side = "SELL" if pos.side.upper() == "BUY" else "BUY"
+                    new_limit = (
+                        max(Decimal("0.05"), _round_to_tick(new_trig * Decimal("0.98")))
+                        if sl_side == "SELL"
+                        else _round_to_tick(new_trig * Decimal("1.02"))
+                    )
+                    try:
+                        mod_res = await self.broker.modify_order(
+                            pos.sl_broker_order_id,
+                            BrokerOrderRequest(
+                                exchange=pos.exchange,
+                                trading_symbol=pos.trading_symbol,
+                                symbol_token=pos.symbol_token,
+                                side=sl_side,
+                                order_type="STOPLOSS_LIMIT",
+                                product_type=pos.product_type,
+                                variety="STOPLOSS",
+                                duration="DAY",
+                                quantity=pos.quantity,
+                                price=new_limit,
+                                trigger_price=new_trig,
+                                order_tag=sl_order.order_tag,
+                                idempotency_key=f"sl-mod-{pos.id}-{new_trig}",
+                            ),
+                        )
+                        if mod_res.accepted:
+                            sl_order.trigger_price = new_trig
+                            sl_order.limit_price = new_limit
+                    except (BrokerError, Exception) as exc:
+                        logger.warning("sl_modify_failed", position_id=str(pos.id), error=str(exc))
+
             reason: str | None = None
             expiry_date = inst.expiry_date if inst else None
 
@@ -229,18 +275,21 @@ class LivePositionMonitor:
                 reason = "LIVE_EOD_INTRADAY_SQUAREOFF"
 
             if reason is not None:
-                res = await submit_live_position_exit(
-                    db,
-                    broker=self.broker,
-                    pos=pos,
-                    user_id=user_id,
-                    reason=reason,
-                )
-                exited.append(res)
+                try:
+                    res = await submit_live_position_exit(
+                        db,
+                        broker=self.broker,
+                        pos=pos,
+                        user_id=user_id,
+                        reason=reason,
+                    )
+                    exited.append(res)
+                except ConflictError:
+                    continue
 
         await db.commit()
         if mtm_updates:
-            await ws_hub.broadcast(
+            await publish_ws_event(
                 f"user:{user_id}:positions",
                 "POSITION_MTM_UPDATE",
                 {"positions": mtm_updates},

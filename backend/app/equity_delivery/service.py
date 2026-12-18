@@ -10,16 +10,31 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
-from app.brokers.base import BrokerAdapter, BrokerOrderRequest, BrokerQuote
+from app.brokers.base import (
+    BrokerAdapter,
+    BrokerOrderRequest,
+    BrokerOrderResult,
+    BrokerQuote,
+    MarginLegRequest,
+)
+from app.compliance.service import evaluate_live_compliance_gate
 from app.core.cache import shared_cache
 from app.core.config import TradingMode, get_settings
-from app.core.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
+from app.core.exceptions import (
+    AuthorizationError,
+    BrokerError,
+    ConflictError,
+    NotFoundError,
+    SafetyViolationError,
+    ValidationError,
+)
+from app.core.locks import acquire_position_lock
 from app.core.logging import get_logger
-from app.core.time_utils import IST, to_utc, utc_now
+from app.core.time_utils import IST, to_ist, to_utc, utc_now
 from app.equity_delivery.backtester import DeliveryBacktester
 from app.equity_delivery.ensemble import DeliveryHorizon
 from app.equity_delivery.risk_manager import (
@@ -36,7 +51,9 @@ from app.models.market import Instrument
 from app.models.trading import BrokerOrder
 from app.notifications.service import NotificationService, NotificationType
 from app.regimes.classifier import classify_market_regime
-from app.risk.kill_switch import get_or_create_risk_profile
+from app.risk.engine import DeterministicRiskEngine, RiskEvaluationInput
+from app.risk.kill_switch import count_open_baskets, get_or_create_risk_profile, list_open_symbols
+from app.risk.state import compute_live_risk_state
 
 logger = get_logger(__name__)
 _SCAN_LOCKS: dict[tuple[int, str, str], asyncio.Lock] = {}
@@ -482,57 +499,178 @@ class EquityDeliveryService:
             await db.scalars(
                 select(DeliveryPosition).where(
                     DeliveryPosition.user_id == user_id,
-                    DeliveryPosition.status == "OPEN",
+                    DeliveryPosition.status.in_(["OPEN", "PENDING_FILL", "EXIT_PENDING"]),
                 )
             )
         ).all()
-        if len(open_positions) >= max(profile.max_simultaneous_positions, 12):
+        if len(open_positions) >= profile.max_simultaneous_positions:
             raise ValidationError("Maximum open Equity Delivery positions reached")
 
-        qty = int(qty_override or sig.suggested_qty)
+        qty = int(sig.suggested_qty)
+        if qty_override is not None:
+            qty = min(int(qty_override), int(sig.suggested_qty))
         if qty < 1:
             raise ValidationError("Order quantity must be >= 1")
 
         norm_mode = mode.upper()
         settings = get_settings()
+        live_equity_for_exposure: float | None = None
+
         if norm_mode == "LIVE":
             if (
-                settings.trading_mode != TradingMode.LIVE_APPROVAL_REQUIRED
+                not settings.equity_delivery_live_enabled
+                or settings.trading_mode != TradingMode.LIVE_APPROVAL_REQUIRED
                 or not settings.live_execution_enabled
             ):
                 raise AuthorizationError(
-                    "Live CNC execution is disabled. Enable LIVE_APPROVAL_REQUIRED & "
-                    "live execution in Settings, or use Paper Mode."
+                    "Live CNC execution is disabled. Enable EQUITY_DELIVERY_LIVE_ENABLED, "
+                    "LIVE_APPROVAL_REQUIRED & live execution in Settings, or use Paper Mode."
+                )
+            comp_ok, comp_blockers, _ = await evaluate_live_compliance_gate(db, user_id, settings)
+            if not comp_ok:
+                raise SafetyViolationError(
+                    "Live CNC compliance gate failed: " + "; ".join(comp_blockers),
+                    details={"blockers": comp_blockers},
                 )
 
-        # Resolve NSE EQ instrument & fresh fill price
-        trading_symbol = sig.trading_symbol or f"{sig.symbol}-EQ"
-        symbol_token = sig.symbol_token
-        exchange = sig.exchange or "NSE"
-        fill_price = sig.entry_price
-
-        with contextlib.suppress(Exception):
             inst = await self.market_svc.get_instrument(db, sig.symbol)
             trading_symbol = inst.trading_symbol
             symbol_token = inst.token
             exchange = inst.exchange
             quote = await self.broker.get_quote(exchange, symbol_token, trading_symbol)
-            if quote.ltp > Decimal("0"):
-                fill_price = quote.ltp
+            now = utc_now()
+            age_ms = max(0, int((now - quote.quote_ts_utc).total_seconds() * 1000))
+            if (
+                quote.ltp <= Decimal("0")
+                or age_ms > settings.market_data_stale_ms
+                or quote.provenance.value == "STALE"
+            ):
+                raise SafetyViolationError(
+                    f"Stale or invalid quote for {trading_symbol} "
+                    f"(age_ms={age_ms}, provenance={quote.provenance.value})"
+                )
+            fill_price = quote.ltp
+
+            live_state = await compute_live_risk_state(
+                db,
+                broker=self.broker,
+                user_id=user_id,
+                execution_mode=TradingMode.LIVE_APPROVAL_REQUIRED.value,
+                profile=profile,
+            )
+            margin_est = await self.broker.get_margin(
+                [
+                    MarginLegRequest(
+                        exchange=exchange,
+                        token=symbol_token,
+                        trading_symbol=trading_symbol,
+                        side="BUY",
+                        quantity=1,
+                        price=fill_price,
+                        product_type="DELIVERY",
+                    )
+                ]
+            )
+            open_fno = await count_open_baskets(
+                db,
+                user_id=user_id,
+                execution_mode=TradingMode.LIVE_APPROVAL_REQUIRED.value,
+            )
+            open_syms = await list_open_symbols(
+                db,
+                user_id=user_id,
+                execution_mode=TradingMode.LIVE_APPROVAL_REQUIRED.value,
+            )
+            for p in open_positions:
+                if p.symbol not in open_syms:
+                    open_syms.append(p.symbol)
+
+            risk_out = DeterministicRiskEngine().evaluate(
+                profile,
+                RiskEvaluationInput(
+                    user_id=user_id,
+                    execution_mode=TradingMode.LIVE_APPROVAL_REQUIRED.value,
+                    underlying_name=sig.symbol,
+                    trading_symbol=trading_symbol,
+                    instrument_active=inst.is_active,
+                    is_eligible_fno=inst.is_eligible_fno,
+                    expiry_date=to_ist(now).date(),
+                    lot_size=1,
+                    freeze_quantity=inst.freeze_quantity,
+                    side="BUY",
+                    is_defined_risk=True,
+                    is_multi_leg=False,
+                    entry_price=fill_price,
+                    stop_loss_price=sig.stop_loss,
+                    target_price=sig.target_1,
+                    bid_price=quote.bid_price,
+                    ask_price=quote.ask_price,
+                    live_ltp=quote.ltp,
+                    quote_ts_utc=quote.quote_ts_utc,
+                    quote_provenance=quote.provenance.value,
+                    available_funds_inr=live_state.available_funds_inr,
+                    broker_equity_inr=live_state.broker_equity_inr,
+                    required_margin_per_lot_inr=margin_est.total_margin_inr,
+                    margin_is_estimated=margin_est.is_estimated,
+                    estimated_charges_per_lot_inr=Decimal("2.00"),
+                    today_realized_pnl_inr=live_state.today_realized_pnl_inr,
+                    today_unrealized_pnl_inr=live_state.today_unrealized_pnl_inr,
+                    weekly_realized_pnl_inr=live_state.weekly_realized_pnl_inr,
+                    open_positions_count=open_fno + len(open_positions),
+                    open_exposure_inr=live_state.open_exposure_inr,
+                    open_remaining_max_loss_inr=live_state.open_remaining_max_loss_inr,
+                    open_symbols=open_syms,
+                    consecutive_losses=live_state.consecutive_losses,
+                    daily_lockout=live_state.daily_lockout,
+                    weekly_lockout=live_state.weekly_lockout,
+                    broker_healthy=live_state.broker_healthy,
+                    compliance_gate_passed=True,
+                    is_equity_cash=True,
+                    trading_style="SWING",
+                    now_utc=now,
+                ),
+            )
+            if not risk_out.passed:
+                raise SafetyViolationError(
+                    "Live CNC risk engine rejected order: " + "; ".join(risk_out.failed_rules),
+                    details={"failed_rules": risk_out.failed_rules, "checks": risk_out.check_results},
+                )
+            qty = min(qty, int(risk_out.computed_quantity))
+            if qty < 1:
+                raise SafetyViolationError("Risk-adjusted CNC quantity < 1")
+            live_equity_for_exposure = float(live_state.broker_equity_inr)
+        else:
+            # Resolve NSE EQ instrument & fresh fill price in paper mode
+            trading_symbol = sig.trading_symbol or f"{sig.symbol}-EQ"
+            symbol_token = sig.symbol_token
+            exchange = sig.exchange or "NSE"
+            fill_price = sig.entry_price
+
+            with contextlib.suppress(Exception):
+                inst = await self.market_svc.get_instrument(db, sig.symbol)
+                trading_symbol = inst.trading_symbol
+                symbol_token = inst.token
+                exchange = inst.exchange
+                quote = await self.broker.get_quote(exchange, symbol_token, trading_symbol)
+                if quote.ltp > Decimal("0"):
+                    fill_price = quote.ltp
 
         prefs = await self.get_delivery_settings(user_id)
+        exposure_capital = (
+            live_equity_for_exposure if live_equity_for_exposure is not None else float(prefs["capital_inr"])
+        )
         exposure = check_sector_exposure(
             proposed_value=float(fill_price) * qty,
             sector=sig.sector,
             open_positions=[
-                {"sector": p.sector, "avg_price": float(p.avg_price), "qty": p.qty}
+                {"sector": p.sector, "avg_price": float(p.avg_price), "qty": max(p.qty, p.initial_qty)}
                 for p in open_positions
             ],
-            total_capital_inr=float(prefs["capital_inr"]),
+            total_capital_inr=exposure_capital,
             max_sector_pct=float(prefs["max_sector_pct"]),
             max_deployed_pct=float(prefs["max_deployed_pct"]),
         )
-        if not exposure["allowed"] and not bypass_sector_cap:
+        if not exposure["allowed"] and (norm_mode == "LIVE" or not bypass_sector_cap):
             if exposure["sector_breached"]:
                 raise ValidationError(
                     f"Sector cap exceeded for {sig.sector}: projected {exposure['projected_sector_pct']}% > "
@@ -543,84 +681,159 @@ class EquityDeliveryService:
                 f"limit {exposure['max_deployed_pct']}%."
             )
 
-        idemp_key = f"del-buy-{sig.id}-{uuid.uuid4().hex[:8]}"
-        order_tag = f"DEL_{sig.symbol}"[:20]
+        idemp_key = f"del-buy-{sig.id}"
+        order_tag = f"DEL_{sig.id.hex[:6]}_{sig.symbol}"[:20]
 
         if norm_mode == "LIVE":
+            cas = await db.execute(
+                update(DeliverySignal)
+                .where(
+                    DeliverySignal.id == sig.id,
+                    DeliverySignal.user_id == user_id,
+                    DeliverySignal.status == "PENDING",
+                )
+                .values(status="APPROVED")
+            )
+            if (cas.rowcount or 0) == 0:
+                raise ConflictError("Delivery signal already processed")
+
+            raw_limit = (fill_price * Decimal("1.005") / Decimal("0.05")).quantize(Decimal("1")) * Decimal("0.05")
+            limit_px = raw_limit.quantize(Decimal("0.01"))
+            broker_order = BrokerOrder(
+                user_id=user_id,
+                idempotency_key=idemp_key,
+                broker_name=getattr(self.broker, "adapter_name", "angel_one"),
+                broker_order_id=None,
+                order_tag=order_tag,
+                order_purpose="ENTRY",
+                exchange=exchange,
+                trading_symbol=trading_symbol,
+                symbol_token=symbol_token,
+                side="BUY",
+                order_type="LIMIT",
+                product_type="DELIVERY",
+                limit_price=limit_px,
+                quantity=qty,
+                filled_quantity=0,
+                average_fill_price=None,
+                status="PENDING_SUBMIT",
+            )
+            pos = DeliveryPosition(
+                user_id=user_id,
+                signal_id=sig.id,
+                symbol=sig.symbol,
+                trading_symbol=trading_symbol,
+                exchange=exchange,
+                symbol_token=symbol_token,
+                sector=sig.sector,
+                horizon=sig.horizon,
+                mode=norm_mode,
+                product_type="DELIVERY",
+                initial_qty=qty,
+                qty=0,
+                avg_price=fill_price,
+                current_price=fill_price,
+                highest_price=fill_price,
+                atr_14=sig.atr_14,
+                initial_stop_loss=sig.stop_loss,
+                stop_loss=sig.stop_loss,
+                trailing_sl=sig.stop_loss,
+                target_1=sig.target_1,
+                target_2=sig.target_2,
+                t1_hit=False,
+                unrealized_pnl=Decimal("0.00"),
+                realized_pnl=Decimal("0.00"),
+                broker_order_id=idemp_key,
+                status="PENDING_FILL",
+            )
+            db.add(broker_order)
+            db.add(pos)
+            await db.flush()
+            # Persist PENDING_SUBMIT + PENDING_FILL BEFORE calling broker API
+            await db.commit()
+
             req = BrokerOrderRequest(
                 exchange=exchange,
                 trading_symbol=trading_symbol,
                 symbol_token=symbol_token,
                 side="BUY",
-                order_type="MARKET",
+                order_type="LIMIT",
                 product_type="DELIVERY",
                 variety="NORMAL",
                 duration="DAY",
                 quantity=qty,
-                price=Decimal("0.00"),
+                price=limit_px,
                 trigger_price=Decimal("0.00"),
                 order_tag=order_tag,
                 idempotency_key=idemp_key,
             )
-            res = await self.broker.place_order(req)
-            broker_order = BrokerOrder(
-                user_id=user_id,
-                idempotency_key=idemp_key,
-                broker_name=getattr(self.broker, "adapter_name", "angel_one"),
-                broker_order_id=res.broker_order_id,
-                order_tag=order_tag,
-                exchange=exchange,
-                trading_symbol=trading_symbol,
-                symbol_token=symbol_token,
-                side="BUY",
-                order_type="MARKET",
-                product_type="DELIVERY",
-                quantity=qty,
-                filled_quantity=qty if res.accepted else 0,
-                average_fill_price=fill_price if res.accepted else None,
-                status=res.status,
-                rejection_reason=None if res.accepted else res.message,
-                raw_response=res.raw_response,
-            )
-            db.add(broker_order)
+            try:
+                res: BrokerOrderResult = await self.broker.place_order(req)
+            except (BrokerError, Exception) as exc:
+                broker_order.status = "UNCERTAIN_RECONCILE"
+                broker_order.rejection_reason = str(exc)
+                await db.commit()
+                raise BrokerError(f"CNC live order submission error (reconcile required): {exc}") from exc
+
+            if res.uncertain:
+                broker_order.status = "UNCERTAIN_RECONCILE"
+                broker_order.broker_order_id = res.broker_order_id
+                broker_order.rejection_reason = res.message
+                broker_order.raw_response = res.raw_response
+                await db.commit()
+                raise BrokerError(f"CNC live order status uncertain: {res.message}")
+
             if not res.accepted:
+                broker_order.status = "REJECTED"
+                broker_order.broker_order_id = res.broker_order_id
+                broker_order.rejection_reason = res.message
+                broker_order.raw_response = res.raw_response
+                pos.status = "REJECTED"
                 await db.commit()
                 raise ValidationError(f"Broker rejected CNC order: {res.message}")
-            broker_order_id = res.broker_order_id or f"CNC-{uuid.uuid4().hex[:8].upper()}"
+
+            broker_order_id = res.broker_order_id or idemp_key
+            broker_order.broker_order_id = broker_order_id
+            # Never fabricate fills synchronously — wait for order-book reconciliation
+            broker_order.filled_quantity = 0
+            broker_order.average_fill_price = None
+            broker_order.status = "PENDING_FILL"
+            broker_order.raw_response = res.raw_response
+            pos.broker_order_id = broker_order_id
+            pos.status = "PENDING_FILL"
         else:
             broker_order_id = f"PAPER-CNC-{uuid.uuid4().hex[:8].upper()}"
-
-        sig.status = "APPROVED"
-        pos = DeliveryPosition(
-            user_id=user_id,
-            signal_id=sig.id,
-            symbol=sig.symbol,
-            trading_symbol=trading_symbol,
-            exchange=exchange,
-            symbol_token=symbol_token,
-            sector=sig.sector,
-            horizon=sig.horizon,
-            mode=norm_mode,
-            product_type="DELIVERY",
-            initial_qty=qty,
-            qty=qty,
-            avg_price=fill_price,
-            current_price=fill_price,
-            highest_price=fill_price,
-            atr_14=sig.atr_14,
-            initial_stop_loss=sig.stop_loss,
-            stop_loss=sig.stop_loss,
-            trailing_sl=sig.stop_loss,
-            target_1=sig.target_1,
-            target_2=sig.target_2,
-            t1_hit=False,
-            unrealized_pnl=Decimal("0.00"),
-            realized_pnl=Decimal("0.00"),
-            broker_order_id=broker_order_id,
-            status="OPEN",
-        )
-        db.add(pos)
-        await db.flush()
+            sig.status = "APPROVED"
+            pos = DeliveryPosition(
+                user_id=user_id,
+                signal_id=sig.id,
+                symbol=sig.symbol,
+                trading_symbol=trading_symbol,
+                exchange=exchange,
+                symbol_token=symbol_token,
+                sector=sig.sector,
+                horizon=sig.horizon,
+                mode=norm_mode,
+                product_type="DELIVERY",
+                initial_qty=qty,
+                qty=qty,
+                avg_price=fill_price,
+                current_price=fill_price,
+                highest_price=fill_price,
+                atr_14=sig.atr_14,
+                initial_stop_loss=sig.stop_loss,
+                stop_loss=sig.stop_loss,
+                trailing_sl=sig.stop_loss,
+                target_1=sig.target_1,
+                target_2=sig.target_2,
+                t1_hit=False,
+                unrealized_pnl=Decimal("0.00"),
+                realized_pnl=Decimal("0.00"),
+                broker_order_id=broker_order_id,
+                status="OPEN",
+            )
+            db.add(pos)
+            await db.flush()
 
         await record_audit_log(
             db,
@@ -693,41 +906,69 @@ class EquityDeliveryService:
         position_id: uuid.UUID,
         reason: str = "MANUAL_EXIT",
     ) -> dict[str, Any]:
-        pos = await db.scalar(
-            select(DeliveryPosition).where(DeliveryPosition.id == position_id, DeliveryPosition.user_id == user_id)
-        )
-        if pos is None:
-            raise NotFoundError("DeliveryPosition", str(position_id))
-        if pos.status != "OPEN":
-            raise ConflictError("Delivery position already closed")
+        async with acquire_position_lock(user_id, position_id) as acquired:
+            if not acquired:
+                raise ConflictError("Delivery position exit already in progress")
+            pos = await db.scalar(
+                select(DeliveryPosition).where(
+                    DeliveryPosition.id == position_id,
+                    DeliveryPosition.user_id == user_id,
+                )
+            )
+            if pos is None:
+                raise NotFoundError("DeliveryPosition", str(position_id))
+            if pos.status != "OPEN":
+                raise ConflictError("Delivery position already closed or exit pending")
 
-        exit_price = pos.current_price
-        with contextlib.suppress(Exception):
-            if pos.symbol_token:
-                q = await self.broker.get_quote(pos.exchange, pos.symbol_token, pos.trading_symbol)
-                if q.ltp > Decimal("0"):
-                    exit_price = q.ltp
+            exit_price = pos.current_price
+            with contextlib.suppress(Exception):
+                if pos.symbol_token:
+                    q = await self.broker.get_quote(pos.exchange, pos.symbol_token, pos.trading_symbol)
+                    if q.ltp > Decimal("0"):
+                        exit_price = q.ltp
 
-        exit_order_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=exit_price)
-        pnl_chunk = ((exit_price - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
-        pos.current_price = exit_price
-        pos.realized_pnl = (pos.realized_pnl + pnl_chunk).quantize(Decimal("0.01"))
-        pos.unrealized_pnl = Decimal("0.00")
-        pos.exit_order_id = exit_order_id
-        pos.exit_reason = reason
-        pos.status = "CLOSED"
-        pos.closed_at = utc_now()
+            if pos.mode == "LIVE":
+                cas = await db.execute(
+                    update(DeliveryPosition)
+                    .where(
+                        DeliveryPosition.id == pos.id,
+                        DeliveryPosition.user_id == user_id,
+                        DeliveryPosition.status == "OPEN",
+                    )
+                    .values(status="EXIT_PENDING", exit_reason=reason)
+                )
+                if (cas.rowcount or 0) == 0:
+                    raise ConflictError("Delivery position already closed or exit pending")
+                exit_order_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=exit_price)
+                pos.exit_order_id = exit_order_id
+                pos.exit_reason = reason
+                pos.status = "EXIT_PENDING"
+            else:
+                exit_order_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=exit_price)
+                pnl_chunk = ((exit_price - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
+                pos.current_price = exit_price
+                pos.realized_pnl = (pos.realized_pnl + pnl_chunk).quantize(Decimal("0.01"))
+                pos.unrealized_pnl = Decimal("0.00")
+                pos.exit_order_id = exit_order_id
+                pos.exit_reason = reason
+                pos.status = "CLOSED"
+                pos.closed_at = utc_now()
 
-        await record_audit_log(
-            db,
-            actor_user_id=user_id,
-            action="EQUITY_DELIVERY_EXIT",
-            resource_type="DeliveryPosition",
-            resource_id=str(pos.id),
-            details={"symbol": pos.symbol, "reason": reason, "realized_pnl": str(pos.realized_pnl)},
-        )
-        await db.commit()
-        return serialize_position(pos)
+            await record_audit_log(
+                db,
+                actor_user_id=user_id,
+                action="EQUITY_DELIVERY_EXIT",
+                resource_type="DeliveryPosition",
+                resource_id=str(pos.id),
+                details={
+                    "symbol": pos.symbol,
+                    "reason": reason,
+                    "status": pos.status,
+                    "realized_pnl": str(pos.realized_pnl),
+                },
+            )
+            await db.commit()
+            return serialize_position(pos)
 
     async def monitor_open_positions(
         self,
@@ -776,47 +1017,79 @@ class EquityDeliveryService:
             # 1. Check stop-loss / trailing SL breach
             if ltp <= pos.trailing_sl:
                 reason = "TRAILING_SL_TRIGGERED" if pos.trailing_sl > pos.initial_stop_loss else "STOP_LOSS_TRIGGERED"
-                exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
-                pnl_chunk = ((ltp - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
-                pos.realized_pnl = (pos.realized_pnl + pnl_chunk).quantize(Decimal("0.01"))
-                pos.unrealized_pnl = Decimal("0.00")
-                pos.exit_order_id = exit_id
-                pos.exit_reason = reason
-                pos.status = "CLOSED"
-                pos.closed_at = utc_now()
-                await self.notifier.emit(
-                    db,
-                    user_id=user_id,
-                    event_type=NotificationType.STOP_LOSS_TRIGGERED,
-                    severity="WARNING",
-                    title=f"Delivery SL Hit: {pos.symbol}",
-                    message=f"{pos.symbol} exited @ ₹{ltp} ({reason}). Realized P&L ₹{pos.realized_pnl}",
-                    dedup_key=f"delivery-sl-{pos.id}",
-                )
-                closed.append(serialize_position(pos))
+                async with acquire_position_lock(user_id, pos.id) as acquired:
+                    if not acquired:
+                        continue
+                    if pos.mode == "LIVE":
+                        cas = await db.execute(
+                            update(DeliveryPosition)
+                            .where(DeliveryPosition.id == pos.id, DeliveryPosition.status == "OPEN")
+                            .values(status="EXIT_PENDING", exit_reason=reason)
+                        )
+                        if (cas.rowcount or 0) == 0:
+                            continue
+                        exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
+                        pos.exit_order_id = exit_id
+                        pos.exit_reason = reason
+                        pos.status = "EXIT_PENDING"
+                    else:
+                        exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
+                        pnl_chunk = ((ltp - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
+                        pos.realized_pnl = (pos.realized_pnl + pnl_chunk).quantize(Decimal("0.01"))
+                        pos.unrealized_pnl = Decimal("0.00")
+                        pos.exit_order_id = exit_id
+                        pos.exit_reason = reason
+                        pos.status = "CLOSED"
+                        pos.closed_at = utc_now()
+                        closed.append(serialize_position(pos))
+                    await self.notifier.emit(
+                        db,
+                        user_id=user_id,
+                        event_type=NotificationType.STOP_LOSS_TRIGGERED,
+                        severity="WARNING",
+                        title=f"Delivery SL Hit: {pos.symbol}",
+                        message=f"{pos.symbol} exit submitted @ ₹{ltp} ({reason}).",
+                        dedup_key=f"delivery-sl-{pos.id}",
+                    )
                 updated += 1
                 continue
 
             # 2. Check Target 2 full profit exit
             if ltp >= pos.target_2:
-                exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
-                pnl_chunk = ((ltp - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
-                pos.realized_pnl = (pos.realized_pnl + pnl_chunk).quantize(Decimal("0.01"))
-                pos.unrealized_pnl = Decimal("0.00")
-                pos.exit_order_id = exit_id
-                pos.exit_reason = "TARGET_2_REACHED"
-                pos.status = "CLOSED"
-                pos.closed_at = utc_now()
-                await self.notifier.emit(
-                    db,
-                    user_id=user_id,
-                    event_type=NotificationType.TARGET_REACHED,
-                    severity="INFO",
-                    title=f"Delivery Target 2 Hit: {pos.symbol}",
-                    message=f"{pos.symbol} booked full profit @ ₹{ltp}. Realized P&L ₹{pos.realized_pnl}",
-                    dedup_key=f"delivery-t2-{pos.id}",
-                )
-                closed.append(serialize_position(pos))
+                async with acquire_position_lock(user_id, pos.id) as acquired:
+                    if not acquired:
+                        continue
+                    if pos.mode == "LIVE":
+                        cas = await db.execute(
+                            update(DeliveryPosition)
+                            .where(DeliveryPosition.id == pos.id, DeliveryPosition.status == "OPEN")
+                            .values(status="EXIT_PENDING", exit_reason="TARGET_2_REACHED")
+                        )
+                        if (cas.rowcount or 0) == 0:
+                            continue
+                        exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
+                        pos.exit_order_id = exit_id
+                        pos.exit_reason = "TARGET_2_REACHED"
+                        pos.status = "EXIT_PENDING"
+                    else:
+                        exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
+                        pnl_chunk = ((ltp - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
+                        pos.realized_pnl = (pos.realized_pnl + pnl_chunk).quantize(Decimal("0.01"))
+                        pos.unrealized_pnl = Decimal("0.00")
+                        pos.exit_order_id = exit_id
+                        pos.exit_reason = "TARGET_2_REACHED"
+                        pos.status = "CLOSED"
+                        pos.closed_at = utc_now()
+                        closed.append(serialize_position(pos))
+                    await self.notifier.emit(
+                        db,
+                        user_id=user_id,
+                        event_type=NotificationType.TARGET_REACHED,
+                        severity="INFO",
+                        title=f"Delivery Target 2 Hit: {pos.symbol}",
+                        message=f"{pos.symbol} target 2 exit submitted @ ₹{ltp}.",
+                        dedup_key=f"delivery-t2-{pos.id}",
+                    )
                 updated += 1
                 continue
 
@@ -825,10 +1098,13 @@ class EquityDeliveryService:
                 pos.t1_hit = True
                 if pos.qty >= 2:
                     half_qty = pos.qty // 2
-                    await self._submit_exit_order(db, pos, qty=half_qty, price=ltp)
-                    partial_pnl = ((ltp - pos.avg_price) * Decimal(half_qty)).quantize(Decimal("0.01"))
-                    pos.realized_pnl = (pos.realized_pnl + partial_pnl).quantize(Decimal("0.01"))
-                    pos.qty = pos.qty - half_qty
+                    exit_id = await self._submit_exit_order(db, pos, qty=half_qty, price=ltp)
+                    if pos.mode == "LIVE":
+                        pos.exit_order_id = exit_id
+                    else:
+                        partial_pnl = ((ltp - pos.avg_price) * Decimal(half_qty)).quantize(Decimal("0.01"))
+                        pos.realized_pnl = (pos.realized_pnl + partial_pnl).quantize(Decimal("0.01"))
+                        pos.qty = pos.qty - half_qty
                 await self.notifier.emit(
                     db,
                     user_id=user_id,
@@ -879,48 +1155,79 @@ class EquityDeliveryService:
         if pos.mode != "LIVE":
             return f"PAPER-SELL-{uuid.uuid4().hex[:8].upper()}"
 
-        idemp_key = f"del-sell-{pos.id}-{uuid.uuid4().hex[:8]}"
-        order_tag = f"DEL_X_{pos.symbol}"[:20]
+        idemp_key = f"del-sell-{pos.id}-{qty}-{uuid.uuid4().hex[:8]}"
+        order_tag = f"DELX_{pos.id.hex[:6]}_{pos.symbol}"[:20]
+        limit_px = ((price * Decimal("0.995") / Decimal("0.05")).quantize(Decimal("1")) * Decimal("0.05")).quantize(
+            Decimal("0.01")
+        )
+        limit_px = max(Decimal("0.05"), limit_px)
+        broker_order = BrokerOrder(
+            user_id=pos.user_id,
+            idempotency_key=idemp_key,
+            broker_name=getattr(self.broker, "adapter_name", "angel_one"),
+            broker_order_id=None,
+            order_tag=order_tag,
+            order_purpose="EXIT",
+            exchange=pos.exchange or "NSE",
+            trading_symbol=pos.trading_symbol or f"{pos.symbol}-EQ",
+            symbol_token=pos.symbol_token,
+            side="SELL",
+            order_type="LIMIT",
+            product_type="DELIVERY",
+            limit_price=limit_px,
+            quantity=qty,
+            filled_quantity=0,
+            average_fill_price=None,
+            status="PENDING_SUBMIT",
+        )
+        db.add(broker_order)
+        await db.commit()
+
         req = BrokerOrderRequest(
             exchange=pos.exchange or "NSE",
             trading_symbol=pos.trading_symbol or f"{pos.symbol}-EQ",
             symbol_token=pos.symbol_token,
             side="SELL",
-            order_type="MARKET",
+            order_type="LIMIT",
             product_type="DELIVERY",
             variety="NORMAL",
             duration="DAY",
             quantity=qty,
-            price=Decimal("0.00"),
+            price=limit_px,
             trigger_price=Decimal("0.00"),
             order_tag=order_tag,
             idempotency_key=idemp_key,
         )
-        res = await self.broker.place_order(req)
-        db.add(
-            BrokerOrder(
-                user_id=pos.user_id,
-                idempotency_key=idemp_key,
-                broker_name=getattr(self.broker, "adapter_name", "angel_one"),
-                broker_order_id=res.broker_order_id,
-                order_tag=order_tag,
-                exchange=pos.exchange or "NSE",
-                trading_symbol=pos.trading_symbol or f"{pos.symbol}-EQ",
-                symbol_token=pos.symbol_token,
-                side="SELL",
-                order_type="MARKET",
-                product_type="DELIVERY",
-                quantity=qty,
-                filled_quantity=qty if res.accepted else 0,
-                average_fill_price=price if res.accepted else None,
-                status=res.status,
-                rejection_reason=None if res.accepted else res.message,
-                raw_response=res.raw_response,
-            )
-        )
+        try:
+            res = await self.broker.place_order(req)
+        except (BrokerError, Exception) as exc:
+            broker_order.status = "UNCERTAIN_RECONCILE"
+            broker_order.rejection_reason = str(exc)
+            await db.commit()
+            raise BrokerError(f"CNC live exit submission error (reconcile required): {exc}") from exc
+
+        if res.uncertain:
+            broker_order.status = "UNCERTAIN_RECONCILE"
+            broker_order.broker_order_id = res.broker_order_id
+            broker_order.rejection_reason = res.message
+            broker_order.raw_response = res.raw_response
+            await db.commit()
+            raise BrokerError(f"CNC live exit status uncertain: {res.message}")
+
         if not res.accepted:
+            broker_order.status = "REJECTED"
+            broker_order.broker_order_id = res.broker_order_id
+            broker_order.rejection_reason = res.message
+            broker_order.raw_response = res.raw_response
+            await db.commit()
             raise ValidationError(f"Broker rejected CNC exit order: {res.message}")
-        return res.broker_order_id or f"CNC-SELL-{uuid.uuid4().hex[:8].upper()}"
+
+        broker_order.broker_order_id = res.broker_order_id or idemp_key
+        broker_order.filled_quantity = 0
+        broker_order.average_fill_price = None
+        broker_order.status = "PENDING_FILL"
+        broker_order.raw_response = res.raw_response
+        return broker_order.broker_order_id
 
     @staticmethod
     async def get_delivery_settings(user_id: uuid.UUID) -> dict[str, Any]:

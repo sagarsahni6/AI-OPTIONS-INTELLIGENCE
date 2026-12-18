@@ -548,8 +548,33 @@ class MockBrokerAdapter(BrokerAdapter):
 
     async def place_order(self, order: BrokerOrderRequest) -> BrokerOrderResult:
         order_id = f"MOCK-{uuid.uuid4().hex[:12].upper()}"
-        fill_price = order.price if order.price > Decimal("0") else Decimal("120.00")
         now = utc_now()
+        if order.order_type.upper() in {"STOPLOSS_LIMIT", "STOPLOSS_MARKET"} or order.variety.upper() == "STOPLOSS":
+            sl_px = order.price if order.price > Decimal("0") else order.trigger_price
+            item = BrokerOrderStatusItem(
+                broker_order_id=order_id,
+                trading_symbol=order.trading_symbol,
+                symbol_token=order.symbol_token,
+                side=order.side,
+                order_type=order.order_type,
+                quantity=order.quantity,
+                filled_quantity=0,
+                average_price=sl_px,
+                status="TRIGGER_PENDING",
+                order_tag=order.order_tag,
+                updated_at_utc=now,
+                raw_payload={"trigger_price": str(order.trigger_price), "variety": order.variety},
+            )
+            self._orders[order_id] = item
+            return BrokerOrderResult(
+                accepted=True,
+                uncertain=False,
+                broker_order_id=order_id,
+                status="TRIGGER_PENDING",
+                message="Mock stop-loss order resting",
+            )
+
+        fill_price = order.price if order.price > Decimal("0") else Decimal("120.00")
         item = BrokerOrderStatusItem(
             broker_order_id=order_id,
             trading_symbol=order.trading_symbol,
@@ -575,6 +600,29 @@ class MockBrokerAdapter(BrokerAdapter):
                 executed_at_utc=now,
             )
         )
+        pos_key = f"{order.exchange}:{order.symbol_token}:{order.product_type}"
+        delta_qty = order.quantity if order.side.upper() == "BUY" else -order.quantity
+        cur_pos = self._positions.get(pos_key)
+        if cur_pos is None:
+            self._positions[pos_key] = BrokerPositionItem(
+                exchange=order.exchange,
+                trading_symbol=order.trading_symbol,
+                symbol_token=order.symbol_token,
+                product_type=order.product_type,
+                net_quantity=delta_qty,
+                buy_avg_price=fill_price if delta_qty > 0 else Decimal("0.00"),
+                sell_avg_price=fill_price if delta_qty < 0 else Decimal("0.00"),
+                ltp=fill_price,
+                realized_pnl_inr=Decimal("0.00"),
+                unrealized_pnl_inr=Decimal("0.00"),
+            )
+        else:
+            cur_pos.net_quantity += delta_qty
+            cur_pos.ltp = fill_price
+            if delta_qty > 0:
+                cur_pos.buy_avg_price = fill_price
+            else:
+                cur_pos.sell_avg_price = fill_price
         return BrokerOrderResult(
             accepted=True,
             uncertain=False,

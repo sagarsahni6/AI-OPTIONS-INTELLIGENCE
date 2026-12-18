@@ -40,13 +40,16 @@ class RiskEvaluationInput:
     available_funds_inr: Decimal
     required_margin_per_lot_inr: Decimal
     margin_is_estimated: bool
+    broker_equity_inr: Decimal | None = None
     max_loss_per_lot_override_inr: Decimal | None = None
+    stress_loss_per_lot_inr: Decimal | None = None
     estimated_charges_per_lot_inr: Decimal = Decimal("40.00")
     today_realized_pnl_inr: Decimal = Decimal("0.00")
     today_unrealized_pnl_inr: Decimal = Decimal("0.00")
     weekly_realized_pnl_inr: Decimal = Decimal("0.00")
     open_positions_count: int = 0
     open_exposure_inr: Decimal = Decimal("0.00")
+    open_remaining_max_loss_inr: Decimal = Decimal("0.00")
     open_symbols: list[str] = field(default_factory=list)
     consecutive_losses: int = 0
     daily_lockout: bool = False
@@ -156,7 +159,13 @@ class DeterministicRiskEngine:
             f"price_ok={price_ok}, defined_risk={req.is_defined_risk}, naked_allowed={profile.allow_naked_short}",
         )
 
-        # 6 & 7. Calculate max loss & FLOOR position size
+        # 6 & 7. Calculate max loss & FLOOR position size based on broker equity
+        if req.execution_mode == TradingMode.LIVE_APPROVAL_REQUIRED.value:
+            effective_equity = req.broker_equity_inr if req.broker_equity_inr is not None else Decimal("0.00")
+        else:
+            effective_equity = req.broker_equity_inr if req.broker_equity_inr is not None else profile.capital_inr
+        effective_equity = max(Decimal("0.00"), effective_equity)
+
         style_key = (req.trading_style or "INTRADAY").upper()
         style_pct = {
             "SCALPING": getattr(profile, "scalping_risk_pct", None),
@@ -166,10 +175,14 @@ class DeterministicRiskEngine:
         if style_pct is None or (style_pct == Decimal("0.50") and profile.risk_per_trade_pct != Decimal("0.50")):
             style_pct = profile.risk_per_trade_pct
         effective_risk_pct = min(style_pct, profile.max_risk_per_trade_pct)
-        if req.is_multi_leg or req.max_loss_per_lot_override_inr is not None:
-            per_lot_loss = req.max_loss_per_lot_override_inr or req.required_margin_per_lot_inr
+        if req.is_multi_leg:
+            if req.is_defined_risk:
+                per_lot_loss = req.max_loss_per_lot_override_inr or Decimal("0.00")
+            else:
+                # Undefined-risk structures are never sized by margin substitution; require stress loss
+                per_lot_loss = req.stress_loss_per_lot_inr or Decimal("0.00")
             sizing = calculate_multi_leg_size(
-                capital_inr=profile.capital_inr,
+                capital_inr=effective_equity,
                 risk_pct=effective_risk_pct,
                 max_loss_per_lot_inr=per_lot_loss,
                 lot_size=req.lot_size,
@@ -177,11 +190,19 @@ class DeterministicRiskEngine:
             )
         elif req.side.upper() == "SELL":
             stop_dist = max(Decimal("0.00"), req.stop_loss_price - req.entry_price)
-            per_lot_loss = (stop_dist * Decimal(req.lot_size) + req.estimated_charges_per_lot_inr).quantize(
+            stop_loss_est = (stop_dist * Decimal(req.lot_size) + req.estimated_charges_per_lot_inr).quantize(
                 Decimal("0.01")
             )
+            if req.is_defined_risk:
+                per_lot_loss = stop_loss_est
+            else:
+                per_lot_loss = (
+                    max(stop_loss_est, req.stress_loss_per_lot_inr)
+                    if (req.stress_loss_per_lot_inr is not None and req.stress_loss_per_lot_inr > Decimal("0"))
+                    else Decimal("0.00")
+                )
             sizing = calculate_multi_leg_size(
-                capital_inr=profile.capital_inr,
+                capital_inr=effective_equity,
                 risk_pct=effective_risk_pct,
                 max_loss_per_lot_inr=per_lot_loss,
                 lot_size=req.lot_size,
@@ -189,7 +210,7 @@ class DeterministicRiskEngine:
             )
         else:
             sizing = calculate_long_option_size(
-                capital_inr=profile.capital_inr,
+                capital_inr=effective_equity,
                 risk_pct=effective_risk_pct,
                 entry_price=req.entry_price,
                 stop_loss_price=req.stop_loss_price,
@@ -209,11 +230,15 @@ class DeterministicRiskEngine:
         # 8. Verify capital & 9. Verify margin
         lots_dec = Decimal(max(1, sizing.lots))
         required_margin = (req.required_margin_per_lot_inr * lots_dec).quantize(Decimal("0.01"))
-        r08_ok = req.available_funds_inr >= required_margin and required_margin > Decimal("0")
+        r08_ok = (
+            effective_equity > Decimal("0")
+            and req.available_funds_inr >= required_margin
+            and required_margin > Decimal("0")
+        )
         record(
             "R08_CAPITAL_AVAILABLE",
             r08_ok,
-            f"available={req.available_funds_inr}, required={required_margin}",
+            f"equity={effective_equity}, available={req.available_funds_inr}, required={required_margin}",
         )
 
         margin_label = "ESTIMATED" if req.margin_is_estimated else "CONFIRMED"
@@ -222,30 +247,39 @@ class DeterministicRiskEngine:
         )
         record("R09_MARGIN_CHECK", r09_ok, f"margin={required_margin} ({margin_label})")
 
-        # 10. Check daily loss limit
-        daily_limit_inr = (profile.capital_inr * profile.daily_loss_limit_pct / Decimal("100")).quantize(
+        # 10. Check daily loss limit (based on broker equity & open remaining max-loss)
+        daily_limit_inr = (effective_equity * profile.daily_loss_limit_pct / Decimal("100")).quantize(
             Decimal("0.01")
         )
         current_daily_pnl = req.today_realized_pnl_inr + req.today_unrealized_pnl_inr
-        worst_daily_loss = max(Decimal("0.00"), -current_daily_pnl) + sizing.total_max_loss_inr
-        r10_ok = not req.daily_lockout and worst_daily_loss <= daily_limit_inr
+        worst_daily_loss = (
+            max(Decimal("0.00"), -current_daily_pnl) + req.open_remaining_max_loss_inr + sizing.total_max_loss_inr
+        )
+        r10_ok = not req.daily_lockout and effective_equity > Decimal("0") and worst_daily_loss <= daily_limit_inr
         record(
             "R10_DAILY_LOSS_LIMIT",
             r10_ok,
             f"worst_loss={worst_daily_loss}, daily_limit={daily_limit_inr}, lockout={req.daily_lockout}",
         )
 
-        # 11. Check open exposure & weekly loss limit
-        weekly_limit_inr = (profile.capital_inr * profile.weekly_loss_limit_pct / Decimal("100")).quantize(
+        # 11. Check open exposure & weekly loss limit (based on broker equity)
+        weekly_limit_inr = (effective_equity * profile.weekly_loss_limit_pct / Decimal("100")).quantize(
             Decimal("0.01")
         )
-        max_exposure_inr = (profile.capital_inr * profile.max_open_exposure_pct / Decimal("100")).quantize(
+        max_exposure_inr = (effective_equity * profile.max_open_exposure_pct / Decimal("100")).quantize(
             Decimal("0.01")
         )
         projected_exposure = req.open_exposure_inr + required_margin
-        worst_weekly_loss = max(Decimal("0.00"), -req.weekly_realized_pnl_inr) + sizing.total_max_loss_inr
+        worst_weekly_loss = (
+            max(Decimal("0.00"), -(req.weekly_realized_pnl_inr + min(Decimal("0.00"), req.today_unrealized_pnl_inr)))
+            + req.open_remaining_max_loss_inr
+            + sizing.total_max_loss_inr
+        )
         r11_ok = (
-            not req.weekly_lockout and worst_weekly_loss <= weekly_limit_inr and projected_exposure <= max_exposure_inr
+            not req.weekly_lockout
+            and effective_equity > Decimal("0")
+            and worst_weekly_loss <= weekly_limit_inr
+            and projected_exposure <= max_exposure_inr
         )
         record(
             "R11_OPEN_EXPOSURE_AND_WEEKLY",

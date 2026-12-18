@@ -1,18 +1,20 @@
 from __future__ import annotations
 
+import contextlib
 import uuid
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
-from app.brokers.base import BrokerAdapter, BrokerOrderRequest
+from app.brokers.base import BrokerAdapter, BrokerOrderRequest, BrokerOrderResult
 from app.core.config import get_settings
-from app.core.exceptions import ConflictError
+from app.core.exceptions import BrokerError, ConflictError
+from app.core.locks import acquire_position_lock
 from app.models.market import Instrument
 from app.models.trading import BrokerOrder, BrokerOrderEvent, Position, PositionEvent, TradeApproval
-from app.websocket.hub import ws_hub
+from app.websocket.hub import publish_ws_event
 
 
 async def submit_live_position_exit(
@@ -24,65 +26,78 @@ async def submit_live_position_exit(
     actor_user_id: uuid.UUID | None = None,
     reason: str = "MANUAL_EXIT",
 ) -> dict[str, Any]:
-    """Persist an exit BrokerOrder, place a closing order with the broker, and log events."""
-    if pos.status not in {"OPEN", "EXIT_REJECTED"}:
-        raise ConflictError(f"Position is already '{pos.status}'", code="POSITION_NOT_OPEN")
+    """Acquire per-(user, position) lock, CAS OPEN->EXIT_PENDING, commit PENDING_SUBMIT, then exit."""
+    async with acquire_position_lock(user_id, pos.id, ttl_seconds=30) as acquired:
+        if not acquired:
+            raise ConflictError(
+                f"Position '{pos.id}' exit already in progress",
+                code="EXIT_LOCK_CONTENTION",
+            )
 
-    settings = get_settings()
-    exchange = pos.exchange or "NFO"
-    if exchange == "NFO":
-        inst = await db.scalar(select(Instrument).where(Instrument.token == pos.symbol_token))
-        if inst is not None and inst.exchange:
-            exchange = inst.exchange
+        cas_res = await db.execute(
+            update(Position)
+            .where(
+                Position.id == pos.id,
+                Position.user_id == user_id,
+                Position.status.in_(["OPEN", "EXIT_REJECTED"]),
+            )
+            .values(status="EXIT_PENDING", exit_reason=reason)
+        )
+        if cas_res.rowcount != 1:
+            await db.rollback()
+            raise ConflictError(f"Position is already '{pos.status}'", code="POSITION_NOT_OPEN")
 
-    exit_side = "SELL" if pos.side.upper() == "BUY" else "BUY"
-    quote = await broker.get_quote(exchange, pos.symbol_token, pos.trading_symbol)
-    exit_px = (quote.bid_price if exit_side == "SELL" else quote.ask_price) or quote.ltp
+        settings = get_settings()
+        exchange = pos.exchange or "NFO"
+        if exchange == "NFO":
+            inst = await db.scalar(select(Instrument).where(Instrument.token == pos.symbol_token))
+            if inst is not None and inst.exchange:
+                exchange = inst.exchange
 
-    prior_exits = int(
-        (
-            await db.scalar(
-                select(func.count(BrokerOrder.id)).where(
-                    BrokerOrder.user_id == user_id,
-                    BrokerOrder.idempotency_key.like(f"exit-{pos.id}%"),
+        # Cancel any resting broker-side stop-loss order before submitting active exit
+        if pos.sl_broker_order_id:
+            with contextlib.suppress(BrokerError, Exception):
+                await broker.cancel_order(pos.sl_broker_order_id, variety="STOPLOSS")
+                sl_order = await db.scalar(
+                    select(BrokerOrder).where(BrokerOrder.broker_order_id == pos.sl_broker_order_id)
+                )
+                if sl_order is not None:
+                    sl_order.status = "CANCEL_REQUESTED"
+
+        exit_side = "SELL" if pos.side.upper() == "BUY" else "BUY"
+        quote = await broker.get_quote(exchange, pos.symbol_token, pos.trading_symbol)
+        exit_px = (quote.bid_price if exit_side == "SELL" else quote.ask_price) or quote.ltp
+
+        prior_exits = int(
+            (
+                await db.scalar(
+                    select(func.count(BrokerOrder.id)).where(
+                        BrokerOrder.user_id == user_id,
+                        BrokerOrder.idempotency_key.like(f"exit-{pos.id}%"),
+                    )
                 )
             )
+            or 0
         )
-        or 0
-    )
-    idem_key = f"exit-{pos.id}" if prior_exits == 0 else f"exit-{pos.id}-{prior_exits}"
-    order_tag = f"{settings.angel_order_tag_prefix}_EXIT_{str(pos.id)[:8]}"[:20]
+        idem_key = f"exit-{pos.id}" if prior_exits == 0 else f"exit-{pos.id}-{prior_exits}"
+        tag_prefix = settings.angel_order_tag_prefix[:4]
+        order_tag = f"{tag_prefix}X{str(pos.id).replace('-', '')[:10]}R{prior_exits}"[:20]
 
-    approval_id: uuid.UUID | None = None
-    if pos.proposal_id is not None:
-        approval_id = await db.scalar(select(TradeApproval.id).where(TradeApproval.proposal_id == pos.proposal_id))
+        approval_id: uuid.UUID | None = None
+        if pos.proposal_id is not None:
+            approval_id = await db.scalar(select(TradeApproval.id).where(TradeApproval.proposal_id == pos.proposal_id))
 
-    product_type = pos.product_type or (
-        "CARRYFORWARD" if pos.holding_mode == "SWING" and exchange in {"NFO", "BFO"} else "INTRADAY"
-    )
-    exit_order = BrokerOrder(
-        user_id=user_id,
-        proposal_id=pos.proposal_id,
-        approval_id=approval_id,
-        basket_id=pos.basket_id,
-        idempotency_key=idem_key,
-        broker_name=broker.adapter_name,
-        order_tag=order_tag,
-        exchange=exchange,
-        trading_symbol=pos.trading_symbol,
-        symbol_token=pos.symbol_token,
-        side=exit_side,
-        order_type="MARKET",
-        product_type=product_type,
-        quantity=pos.quantity,
-        limit_price=exit_px,
-        status="PENDING_SUBMIT",
-    )
-    db.add(exit_order)
-    await db.flush()
-
-    res = await broker.place_order(
-        BrokerOrderRequest(
+        product_type = pos.product_type or (
+            "CARRYFORWARD" if pos.holding_mode == "SWING" and exchange in {"NFO", "BFO"} else "INTRADAY"
+        )
+        exit_order = BrokerOrder(
+            user_id=user_id,
+            proposal_id=pos.proposal_id,
+            approval_id=approval_id,
+            basket_id=pos.basket_id,
+            idempotency_key=idem_key,
+            broker_name=broker.adapter_name,
+            order_tag=order_tag,
             exchange=exchange,
             trading_symbol=pos.trading_symbol,
             symbol_token=pos.symbol_token,
@@ -90,79 +105,106 @@ async def submit_live_position_exit(
             order_type="MARKET",
             product_type=product_type,
             quantity=pos.quantity,
-            price=exit_px,
-            order_tag=order_tag,
-            idempotency_key=idem_key,
+            limit_price=exit_px,
+            status="PENDING_SUBMIT",
+            order_purpose="EXIT",
         )
-    )
+        db.add(exit_order)
+        # C3: Commit PENDING_SUBMIT exit order + EXIT_PENDING CAS before calling broker
+        await db.commit()
+        await db.refresh(pos)
 
-    exit_order.broker_order_id = res.broker_order_id
-    exit_order.raw_response = res.raw_response
-    pos.exit_reason = reason
-    if res.uncertain:
-        exit_order.status = "UNCERTAIN_RECONCILE"
-        pos.status = "UNCERTAIN_RECONCILE"
-    elif res.accepted:
-        exit_order.status = res.status or "SUBMITTED"
-        pos.status = "EXIT_PENDING"
-    else:
-        exit_order.status = "REJECTED"
-        exit_order.rejection_reason = res.message
-        pos.status = "EXIT_REJECTED"
+        try:
+            res = await broker.place_order(
+                BrokerOrderRequest(
+                    exchange=exchange,
+                    trading_symbol=pos.trading_symbol,
+                    symbol_token=pos.symbol_token,
+                    side=exit_side,
+                    order_type="MARKET",
+                    product_type=product_type,
+                    quantity=pos.quantity,
+                    price=exit_px,
+                    order_tag=order_tag,
+                    idempotency_key=idem_key,
+                )
+            )
+        except (BrokerError, Exception) as exc:
+            res = BrokerOrderResult(
+                accepted=False,
+                uncertain=True,
+                broker_order_id=None,
+                status="UNCERTAIN",
+                message=str(exc),
+            )
 
-    db.add(
-        BrokerOrderEvent(
-            broker_order_id_fk=exit_order.id,
-            event_type="EXIT_SUBMIT_RESULT",
-            status=exit_order.status,
-            payload={"broker_order_id": res.broker_order_id, "reason": reason, "message": res.message},
+        exit_order.broker_order_id = res.broker_order_id
+        exit_order.raw_response = res.raw_response
+        pos.exit_reason = reason
+        if res.uncertain:
+            exit_order.status = "UNCERTAIN_RECONCILE"
+            pos.status = "UNCERTAIN_RECONCILE"
+        elif res.accepted:
+            exit_order.status = res.status or "SUBMITTED"
+            pos.status = "EXIT_PENDING"
+        else:
+            exit_order.status = "REJECTED"
+            exit_order.rejection_reason = res.message
+            pos.status = "EXIT_REJECTED"
+
+        db.add(
+            BrokerOrderEvent(
+                broker_order_id_fk=exit_order.id,
+                event_type="EXIT_SUBMIT_RESULT",
+                status=exit_order.status,
+                payload={"broker_order_id": res.broker_order_id, "reason": reason, "message": res.message},
+            )
         )
-    )
-    db.add(
-        PositionEvent(
-            position_id=pos.id,
-            event_type="EXIT_ORDER_SUBMITTED",
-            price=exit_px,
-            pnl_inr=pos.unrealized_pnl_inr,
-            notes=f"reason={reason}, broker_order_id={res.broker_order_id}, status={pos.status}, msg={res.message}",
+        db.add(
+            PositionEvent(
+                position_id=pos.id,
+                event_type="EXIT_ORDER_SUBMITTED",
+                price=exit_px,
+                pnl_inr=pos.unrealized_pnl_inr,
+                notes=f"reason={reason}, broker_order_id={res.broker_order_id}, status={pos.status}, msg={res.message}",
+            )
         )
-    )
-    await record_audit_log(
-        db,
-        action="LIVE_POSITION_EXIT_SUBMITTED",
-        resource_type="position",
-        actor_user_id=actor_user_id or user_id,
-        resource_id=str(pos.id),
-        details={
-            "order_id": str(exit_order.id),
-            "trading_symbol": pos.trading_symbol,
-            "exit_side": exit_side,
-            "quantity": pos.quantity,
-            "broker_order_id": res.broker_order_id,
-            "status": pos.status,
-            "uncertain": res.uncertain,
-            "reason": reason,
-        },
-    )
-    await db.commit()
-    await ws_hub.broadcast(
-        f"user:{user_id}:positions",
-        "POSITION_EXIT_SUBMITTED",
-        {
+        await record_audit_log(
+            db,
+            action="LIVE_POSITION_EXIT_SUBMITTED",
+            resource_type="position",
+            actor_user_id=actor_user_id or user_id,
+            resource_id=str(pos.id),
+            details={
+                "order_id": str(exit_order.id),
+                "trading_symbol": pos.trading_symbol,
+                "exit_side": exit_side,
+                "quantity": pos.quantity,
+                "broker_order_id": res.broker_order_id,
+                "status": pos.status,
+                "uncertain": res.uncertain,
+                "reason": reason,
+            },
+        )
+        await db.commit()
+        await publish_ws_event(
+            f"user:{user_id}:positions",
+            "POSITION_EXIT_SUBMITTED",
+            {
+                "position_id": str(pos.id),
+                "order_id": str(exit_order.id),
+                "trading_symbol": pos.trading_symbol,
+                "status": pos.status,
+                "reason": reason,
+            },
+        )
+        return {
             "position_id": str(pos.id),
             "order_id": str(exit_order.id),
-            "trading_symbol": pos.trading_symbol,
             "status": pos.status,
+            "broker_order_id": res.broker_order_id,
+            "broker_accepted": res.accepted,
+            "uncertain": res.uncertain,
+            "message": res.message,
             "reason": reason,
-        },
-    )
-    return {
-        "position_id": str(pos.id),
-        "order_id": str(exit_order.id),
-        "status": pos.status,
-        "broker_order_id": res.broker_order_id,
-        "broker_accepted": res.accepted,
-        "uncertain": res.uncertain,
-        "message": res.message,
-        "reason": reason,
-    }
+        }

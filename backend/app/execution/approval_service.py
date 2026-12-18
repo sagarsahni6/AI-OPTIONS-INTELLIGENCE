@@ -20,12 +20,12 @@ from app.core.time_utils import IST, utc_now
 from app.intel.service import is_event_risk_active
 from app.journal.service import record_journal_entry
 from app.market_data.ingestion.service import MarketDataService
-from app.models.risk import DailyRiskSnapshot
 from app.models.strategy import StrategyVersion
 from app.models.trading import TradeApproval, TradeProposal
 from app.notifications.service import NotificationService, NotificationType
 from app.risk.engine import DeterministicRiskEngine, RiskEvaluationInput
 from app.risk.kill_switch import count_open_baskets, get_or_create_risk_profile, list_open_symbols
+from app.risk.state import compute_live_risk_state, compute_stress_loss_per_lot
 from app.strategies.registry import sync_strategy_catalog
 
 
@@ -103,7 +103,6 @@ class ProposalApprovalService:
         ttl_seconds: int = 90,
         analysis_snapshot: dict[str, Any] | None = None,
         legs_override: list[dict[str, Any]] | None = None,
-        max_loss_per_lot_override: Decimal | None = None,
         trailing_sl_pct: Decimal | None = None,
         holding_mode: str = "INTRADAY",
         product_type: str | None = None,
@@ -147,7 +146,8 @@ class ProposalApprovalService:
             else ("DELIVERY" if normalized_holding == "SWING" else "INTRADAY")
         )
 
-        per_lot_loss_override: Decimal | None = max_loss_per_lot_override
+        per_lot_loss_internal: Decimal | None = None
+        stress_loss_per_lot: Decimal | None = None
         resolved_legs: list[dict[str, Any]] = []
         multi_leg_max_profit: Decimal | None = None
         estimated_charges_per_lot = Decimal("50.00")
@@ -162,8 +162,12 @@ class ProposalApprovalService:
                 leg_quote = await self.broker.get_quote(leg_inst.exchange, leg_inst.token, leg_inst.trading_symbol)
                 leg_side = str(raw_leg["side"]).upper()
                 leg_px = (leg_quote.ask_price if leg_side == "BUY" else leg_quote.bid_price) or leg_quote.ltp
-                leg_lots = max(1, int(raw_leg.get("lots") or 1))
-                leg_qty = int(raw_leg.get("lot_size") or leg_inst.lot_size) * leg_lots
+                leg_lot_size = int(raw_leg.get("lot_size") or leg_inst.lot_size)
+                raw_ratio = raw_leg.get("ratio") or raw_leg.get("lots")
+                if raw_ratio is None and raw_leg.get("quantity"):
+                    raw_ratio = max(1, int(raw_leg["quantity"]) // max(1, leg_lot_size))
+                leg_ratio = max(1, int(raw_ratio or 1))
+                leg_qty = leg_lot_size * leg_ratio
                 resolved_legs.append(
                     {
                         "exchange": leg_inst.exchange,
@@ -173,7 +177,8 @@ class ProposalApprovalService:
                         "strike_price": str(leg_inst.strike_price),
                         "side": leg_side,
                         "lot_size": leg_inst.lot_size,
-                        "lots": leg_lots,
+                        "ratio": leg_ratio,
+                        "lots": leg_ratio,
                         "quantity": leg_qty,
                         "price": str(leg_px),
                     }
@@ -203,13 +208,28 @@ class ProposalApprovalService:
             margin_est = await self.broker.get_margin(margin_reqs)
             margin_per_lot = margin_est.total_margin_inr
             margin_is_est = margin_est.is_estimated
-            per_lot_loss_override = max_loss_per_lot_override or payoff.max_loss_inr or margin_per_lot
-            multi_leg_max_profit = payoff.max_profit_inr
             defined_risk = payoff.is_defined_risk
+            # Never substitute margin for undefined-risk max loss; use payoff max loss or stress loss
+            per_lot_loss_internal = payoff.max_loss_inr if defined_risk else None
+            if not defined_risk:
+                spot_px = entry_px
+                try:
+                    spot_inst = await self.market_svc.get_instrument(db, inst.underlying_name)
+                    spot_q = await self.broker.get_quote(spot_inst.exchange, spot_inst.token, spot_inst.trading_symbol)
+                    if spot_q.ltp > Decimal("0"):
+                        spot_px = spot_q.ltp
+                except Exception:
+                    spot_px = max(Decimal("1.00"), inst.strike_price or entry_px)
+                stress_loss_per_lot = compute_stress_loss_per_lot(
+                    legs=payoff_specs,
+                    spot_price=spot_px,
+                    estimated_charges_inr=estimated_charges_per_lot,
+                )
+            multi_leg_max_profit = payoff.max_profit_inr
             signed_net = sum(
                 (
                     Decimal(leg["price"])
-                    * Decimal(max(1, int(leg.get("lots") or 1)))
+                    * Decimal(max(1, int(leg.get("ratio") or leg.get("lots") or 1)))
                     * (1 if leg["side"] == "BUY" else -1)
                     for leg in resolved_legs
                 ),
@@ -268,16 +288,38 @@ class ProposalApprovalService:
             except Exception:
                 pass
             defined_risk = side == "BUY"
+            if side == "SELL" and inst.strike_price is not None and inst.option_type in {"CE", "PE"}:
+                spot_px = inst.strike_price
+                try:
+                    spot_inst = await self.market_svc.get_instrument(db, inst.underlying_name)
+                    spot_q = await self.broker.get_quote(spot_inst.exchange, spot_inst.token, spot_inst.trading_symbol)
+                    if spot_q.ltp > Decimal("0"):
+                        spot_px = spot_q.ltp
+                except Exception:
+                    pass
+                stress_loss_per_lot = compute_stress_loss_per_lot(
+                    legs=[
+                        OptionLegSpec(
+                            option_type=inst.option_type,
+                            side="SELL",
+                            strike=inst.strike_price,
+                            premium=entry_px,
+                            quantity=inst.lot_size,
+                        )
+                    ],
+                    spot_price=spot_px,
+                    estimated_charges_inr=estimated_charges_per_lot,
+                )
 
         mode_key = "LIVE" if settings.trading_mode.value.startswith("LIVE") else "PAPER"
         open_baskets_count = await count_open_baskets(db, user_id=user_id, execution_mode=mode_key)
         open_symbols = await list_open_symbols(db, user_id=user_id, execution_mode=mode_key)
-        daily_snap = await db.scalar(
-            select(DailyRiskSnapshot).where(
-                DailyRiskSnapshot.user_id == user_id,
-                DailyRiskSnapshot.trading_date == today_ist,
-                DailyRiskSnapshot.execution_mode == mode_key,
-            )
+        risk_state = await compute_live_risk_state(
+            db,
+            broker=self.broker,
+            user_id=user_id,
+            execution_mode=settings.trading_mode.value,
+            profile=profile,
         )
         if settings.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED:
             compliance_ok, compliance_blockers, _ = await evaluate_live_compliance_gate(db, user_id, settings)
@@ -311,17 +353,24 @@ class ProposalApprovalService:
                 live_ltp=quote.ltp,
                 quote_ts_utc=quote.quote_ts_utc,
                 quote_provenance=quote.provenance.value,
-                available_funds_inr=profile.capital_inr,
+                available_funds_inr=risk_state.available_funds_inr,
+                broker_equity_inr=risk_state.broker_equity_inr,
                 required_margin_per_lot_inr=margin_per_lot,
                 margin_is_estimated=margin_is_est,
-                max_loss_per_lot_override_inr=per_lot_loss_override,
+                max_loss_per_lot_override_inr=per_lot_loss_internal,
+                stress_loss_per_lot_inr=stress_loss_per_lot,
                 estimated_charges_per_lot_inr=estimated_charges_per_lot,
                 open_positions_count=open_baskets_count,
+                open_exposure_inr=risk_state.open_exposure_inr,
+                open_remaining_max_loss_inr=risk_state.open_remaining_max_loss_inr,
                 open_symbols=open_symbols,
-                today_realized_pnl_inr=daily_snap.realized_pnl_inr if daily_snap else Decimal("0.00"),
-                consecutive_losses=daily_snap.consecutive_losses if daily_snap else 0,
-                daily_lockout=bool(daily_snap.daily_lockout_triggered) if daily_snap else False,
-                weekly_lockout=bool(daily_snap.weekly_lockout_triggered) if daily_snap else False,
+                today_realized_pnl_inr=risk_state.today_realized_pnl_inr,
+                today_unrealized_pnl_inr=risk_state.today_unrealized_pnl_inr,
+                weekly_realized_pnl_inr=risk_state.weekly_realized_pnl_inr,
+                consecutive_losses=risk_state.consecutive_losses,
+                daily_lockout=risk_state.daily_lockout,
+                weekly_lockout=risk_state.weekly_lockout,
+                broker_healthy=risk_state.broker_healthy,
                 event_risk_active=event_active,
                 compliance_gate_passed=compliance_ok,
             ),
@@ -351,10 +400,13 @@ class ProposalApprovalService:
                 },
             )
 
-        lots_count = max(1, risk_out.computed_quantity // max(1, inst.lot_size))
+        lots_count = max(1, risk_out.computed_lots or (risk_out.computed_quantity // max(1, inst.lot_size)))
         if is_multi_leg:
             for leg in resolved_legs:
-                leg["quantity"] = int(leg["lot_size"]) * lots_count
+                leg_ratio = max(1, int(leg.get("ratio") or leg.get("lots") or 1))
+                leg["ratio"] = leg_ratio
+                leg["lots"] = leg_ratio * lots_count
+                leg["quantity"] = int(leg["lot_size"]) * leg_ratio * lots_count
         else:
             resolved_legs = [
                 {
@@ -367,13 +419,14 @@ class ProposalApprovalService:
                 }
             ]
 
+        unit_loss_for_rr = per_lot_loss_internal or stress_loss_per_lot
         if (
             is_multi_leg
             and multi_leg_max_profit is not None
-            and per_lot_loss_override
-            and per_lot_loss_override > Decimal("0")
+            and unit_loss_for_rr
+            and unit_loss_for_rr > Decimal("0")
         ):
-            rr = (multi_leg_max_profit / per_lot_loss_override).quantize(Decimal("0.01"))
+            rr = (multi_leg_max_profit / unit_loss_for_rr).quantize(Decimal("0.01"))
         else:
             rr = (
                 ((tgt_px - entry_px) / (entry_px - sl_px)).quantize(Decimal("0.01"))

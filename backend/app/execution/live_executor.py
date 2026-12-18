@@ -1,35 +1,201 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import uuid
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
 from app.audit.service import record_audit_log
-from app.brokers.base import BrokerAdapter, BrokerOrderRequest, MarginLegRequest
+from app.brokers.base import BrokerAdapter, BrokerOrderRequest, BrokerOrderResult, MarginLegRequest
 from app.compliance.service import evaluate_live_compliance_gate
 from app.core.config import TradingMode, get_settings
-from app.core.exceptions import ConflictError, NotFoundError, SafetyViolationError
-from app.core.time_utils import IST, utc_now
+from app.core.exceptions import BrokerError, ConflictError, NotFoundError, SafetyViolationError
+from app.core.logging import get_logger
+from app.core.time_utils import utc_now
 from app.execution.approval_service import compute_proposal_binding_hash
 from app.execution.smart_executor import SmartLimitChaseConfig, execute_with_smart_limit_chase
+from app.intel.service import is_event_risk_active
 from app.market_data.ingestion.service import MarketDataService
-from app.models.risk import DailyRiskSnapshot
-from app.models.trading import BrokerOrder, BrokerOrderEvent, TradeApproval, TradeProposal
+from app.models.trading import (
+    BrokerOrder,
+    BrokerOrderEvent,
+    ExecutionIdempotencyClaim,
+    TradeApproval,
+    TradeProposal,
+)
 from app.monitoring.metrics import order_submissions_total
 from app.notifications.service import NotificationService, NotificationType
 from app.risk.engine import DeterministicRiskEngine, RiskEvaluationInput
 from app.risk.kill_switch import count_open_baskets, get_or_create_risk_profile, list_open_symbols
+from app.risk.state import compute_live_risk_state, compute_stress_loss_per_lot
+
+logger = get_logger(__name__)
+
+_FILLED_STATUSES = {"COMPLETE", "FILLED", "EXECUTED"}
+_TERMINAL_FAILURE_STATUSES = {"REJECTED", "CANCELLED"}
+
+
+def _round_to_tick(price: Decimal, tick: Decimal = Decimal("0.05")) -> Decimal:
+    return ((price / tick).quantize(Decimal("1")) * tick).quantize(Decimal("0.01"))
 
 
 class LiveOrderExecutor:
     """Executes ONLY explicitly approved, non-expired, hash-bound, compliance-verified proposals."""
 
-    def __init__(self, broker: BrokerAdapter) -> None:
+    def __init__(
+        self,
+        broker: BrokerAdapter,
+        *,
+        hedge_poll_attempts: int = 8,
+        hedge_poll_interval_s: float = 0.25,
+    ) -> None:
         self.broker = broker
         self.market_svc = MarketDataService(broker)
+        self.hedge_poll_attempts = max(1, hedge_poll_attempts)
+        self.hedge_poll_interval_s = max(0.05, hedge_poll_interval_s)
+
+    async def _poll_order_fill(
+        self,
+        broker_order_id: str | None,
+        expected_qty: int,
+        initial_status: str,
+    ) -> tuple[str, int, Decimal | None]:
+        """Poll broker order status until confirmed filled, rejected/cancelled, or poll budget exhausted."""
+        if not broker_order_id:
+            return initial_status, 0, None
+        st_upper = (initial_status or "").upper()
+        for attempt in range(self.hedge_poll_attempts):
+            try:
+                st = await self.broker.get_order_status(broker_order_id)
+            except Exception:
+                st = None
+            if st is not None:
+                st_upper = (st.status or "").upper()
+                if st_upper in _FILLED_STATUSES and st.filled_quantity >= expected_qty:
+                    return st_upper, st.filled_quantity, st.average_price
+                if st_upper in _TERMINAL_FAILURE_STATUSES:
+                    return st_upper, st.filled_quantity, st.average_price
+            if attempt < self.hedge_poll_attempts - 1:
+                await asyncio.sleep(self.hedge_poll_interval_s)
+        if st is not None:
+            return (st.status or st_upper).upper(), st.filled_quantity, st.average_price
+        return st_upper, 0, None
+
+    async def _cancel_and_flatten_legs(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        proposal: TradeProposal,
+        approval_id: uuid.UUID,
+        basket_id: uuid.UUID,
+        submitted_legs: list[dict[str, Any]],
+        order_tag_base: str,
+        server_idem_key: str,
+    ) -> list[dict[str, Any]]:
+        """Cancel any resting legs and flatten any partial/filled legs on basket failure."""
+        cleanup_actions: list[dict[str, Any]] = []
+        for idx, info in enumerate(submitted_legs):
+            order_row: BrokerOrder = info["order_row"]
+            broker_oid = order_row.broker_order_id
+            filled_qty = int(info.get("filled_qty") or 0)
+
+            if broker_oid and order_row.status not in _FILLED_STATUSES | _TERMINAL_FAILURE_STATUSES:
+                try:
+                    c_res = await self.broker.cancel_order(broker_oid)
+                    if c_res.accepted:
+                        order_row.status = "CANCEL_REQUESTED"
+                    st = await self.broker.get_order_status(broker_oid)
+                    if st is not None:
+                        filled_qty = max(filled_qty, int(st.filled_quantity or 0))
+                        order_row.filled_quantity = filled_qty
+                        order_row.status = (st.status or order_row.status).upper()
+                except (BrokerError, Exception) as exc:
+                    order_row.status = "UNCERTAIN_RECONCILE"
+                    cleanup_actions.append({"leg_index": idx, "action": "CANCEL_ERROR", "error": str(exc)})
+
+            if filled_qty > 0:
+                close_side = "SELL" if order_row.side.upper() == "BUY" else "BUY"
+                close_px = order_row.limit_price or Decimal("1.00")
+                with contextlib.suppress(Exception):
+                    q = await self.broker.get_quote(
+                        order_row.exchange, order_row.symbol_token, order_row.trading_symbol
+                    )
+                    close_px = (q.bid_price if close_side == "SELL" else q.ask_price) or q.ltp
+                # Marketable limit band to guarantee algo-compliant non-MARKET flatten
+                band = Decimal("0.97") if close_side == "SELL" else Decimal("1.03")
+                flat_px = max(Decimal("0.05"), _round_to_tick(close_px * band))
+                flat_idem = f"{server_idem_key}-flatten-{idx}"
+                flat_tag = f"{order_tag_base[:14]}FLT{idx}"[:20]
+
+                flat_row = BrokerOrder(
+                    user_id=user_id,
+                    proposal_id=proposal.id,
+                    approval_id=approval_id,
+                    basket_id=basket_id,
+                    leg_index=idx,
+                    idempotency_key=flat_idem,
+                    broker_name=self.broker.adapter_name,
+                    order_tag=flat_tag,
+                    exchange=order_row.exchange,
+                    trading_symbol=order_row.trading_symbol,
+                    symbol_token=order_row.symbol_token,
+                    side=close_side,
+                    order_type="LIMIT",
+                    product_type=order_row.product_type,
+                    quantity=filled_qty,
+                    limit_price=flat_px,
+                    status="PENDING_SUBMIT",
+                    order_purpose="FLATTEN",
+                )
+                db.add(flat_row)
+                await db.commit()
+
+                try:
+                    f_res = await self.broker.place_order(
+                        BrokerOrderRequest(
+                            exchange=order_row.exchange,
+                            trading_symbol=order_row.trading_symbol,
+                            symbol_token=order_row.symbol_token,
+                            side=close_side,
+                            order_type="LIMIT",
+                            product_type=order_row.product_type,
+                            quantity=filled_qty,
+                            price=flat_px,
+                            order_tag=flat_tag,
+                            idempotency_key=flat_idem,
+                        )
+                    )
+                except (BrokerError, Exception) as exc:
+                    f_res = BrokerOrderResult(
+                        accepted=False, uncertain=True, status="UNCERTAIN", message=str(exc)
+                    )
+                flat_row.broker_order_id = f_res.broker_order_id
+                flat_row.raw_response = f_res.raw_response
+                flat_row.status = (
+                    "UNCERTAIN_RECONCILE"
+                    if f_res.uncertain
+                    else (f_res.status if f_res.accepted else "REJECTED")
+                )
+                if not f_res.accepted and not f_res.uncertain:
+                    flat_row.rejection_reason = f_res.message
+                cleanup_actions.append(
+                    {
+                        "leg_index": idx,
+                        "action": "FLATTEN",
+                        "side": close_side,
+                        "quantity": filled_qty,
+                        "status": flat_row.status,
+                        "broker_order_id": f_res.broker_order_id,
+                    }
+                )
+        return cleanup_actions
 
     async def execute_approved_proposal(
         self,
@@ -38,19 +204,13 @@ class LiveOrderExecutor:
         user_id: uuid.UUID,
         proposal_id: uuid.UUID,
         approval_id: uuid.UUID,
-        idempotency_key: str,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        del idempotency_key  # Server always derives idempotency key from approval_id (C2)
         settings = get_settings()
+        server_idem_key = f"approval-{approval_id}"
 
-        # 1. Duplicate / idempotency check
-        existing_order = await db.scalar(select(BrokerOrder).where(BrokerOrder.idempotency_key == idempotency_key))
-        if existing_order is not None:
-            raise ConflictError(
-                f"Duplicate order blocked for idempotency_key '{idempotency_key}'",
-                code="DUPLICATE_ORDER_IDEMPOTENCY",
-            )
-
-        # 2. Verify proposal and approval binding
+        # 1. Verify proposal and approval binding
         proposal = await db.scalar(
             select(TradeProposal).where(TradeProposal.id == proposal_id, TradeProposal.user_id == user_id)
         )
@@ -95,9 +255,72 @@ class LiveOrderExecutor:
             await db.commit()
             raise SafetyViolationError("Approval hash mismatch; proposal invalidated", code="APPROVAL_TAMPERED")
 
-        # 3. Regulatory compliance gate MUST pass before any live broker execution
+        # 2. Atomic CAS APPROVED -> EXECUTING + idempotency record in the same transaction BEFORE any broker call
+        existing_claim = await db.scalar(
+            select(ExecutionIdempotencyClaim).where(
+                (ExecutionIdempotencyClaim.idempotency_key == server_idem_key)
+                | (ExecutionIdempotencyClaim.proposal_id == proposal.id)
+                | (ExecutionIdempotencyClaim.approval_id == approval.id)
+            )
+        )
+        if existing_claim is not None or proposal.status != "APPROVED":
+            raise ConflictError(
+                f"Duplicate order blocked for approval '{approval_id}' (proposal status={proposal.status})",
+                code="DUPLICATE_ORDER_IDEMPOTENCY",
+            )
+
+        cas_res = await db.execute(
+            update(TradeProposal)
+            .where(
+                TradeProposal.id == proposal.id,
+                TradeProposal.user_id == user_id,
+                TradeProposal.status == "APPROVED",
+            )
+            .values(status="EXECUTING")
+        )
+        if cas_res.rowcount != 1:
+            await db.rollback()
+            raise ConflictError(
+                f"Duplicate execution blocked; proposal '{proposal_id}' already claimed",
+                code="DUPLICATE_ORDER_IDEMPOTENCY",
+            )
+        claim = ExecutionIdempotencyClaim(
+            idempotency_key=server_idem_key,
+            user_id=user_id,
+            proposal_id=proposal.id,
+            approval_id=approval.id,
+            status="CLAIMED",
+        )
+        db.add(claim)
+        try:
+            await db.commit()
+        except IntegrityError as exc:
+            await db.rollback()
+            raise ConflictError(
+                f"Duplicate order blocked for approval '{approval_id}'",
+                code="DUPLICATE_ORDER_IDEMPOTENCY",
+            ) from exc
+
+        await db.refresh(proposal)
+
+        # 3. Regulatory compliance gate MUST pass before any live broker execution; release claim if blocked
         compliance_ok, blockers, _ = await evaluate_live_compliance_gate(db, user_id, settings)
         if not compliance_ok:
+            await db.execute(
+                update(TradeProposal)
+                .where(
+                    TradeProposal.id == proposal.id,
+                    TradeProposal.user_id == user_id,
+                    TradeProposal.status == "EXECUTING",
+                )
+                .values(status="APPROVED")
+            )
+            await db.execute(
+                delete(ExecutionIdempotencyClaim).where(
+                    ExecutionIdempotencyClaim.idempotency_key == server_idem_key
+                )
+            )
+            await db.commit()
             order_submissions_total.labels("LIVE", "BLOCKED_COMPLIANCE").inc()
             raise SafetyViolationError(
                 f"Live execution blocked by regulatory/safety gate: {'; '.join(blockers)}",
@@ -105,11 +328,16 @@ class LiveOrderExecutor:
                 details={"blockers": blockers},
             )
 
-        # 4. Re-fetch current quote & margin and verify no material drift
+        # 4. Re-fetch current quote, margin, live risk state and verify no material drift or sizing mismatch
         inst = await self.market_svc.get_instrument(db, proposal.trading_symbol)
         quote = await self.broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
         fresh_px = (quote.ask_price if proposal.side == "BUY" else quote.bid_price) or quote.ltp
-        if proposal.is_multi_leg and proposal.legs_payload:
+
+        is_multi_leg = bool(proposal.is_multi_leg and len(proposal.legs_payload or []) > 1)
+        lots_count = max(1, proposal.quantity // max(1, inst.lot_size))
+        unit_payoff_specs: list[OptionLegSpec] = []
+
+        if is_multi_leg and proposal.legs_payload:
             for leg in proposal.legs_payload:
                 leg_inst = await self.market_svc.get_instrument(db, str(leg["trading_symbol"]))
                 leg_q = await self.broker.get_quote(leg_inst.exchange, leg_inst.token, leg_inst.trading_symbol)
@@ -121,10 +349,24 @@ class LiveOrderExecutor:
                 )
                 if leg_drift > Decimal("5.00"):
                     proposal.status = "INVALIDATED"
+                    claim.status = "INVALIDATED"
                     await db.commit()
                     raise SafetyViolationError(
                         f"Leg {leg_inst.trading_symbol} drifted {leg_drift:.2f}% since approval",
                         code="MATERIAL_PRICE_DRIFT",
+                    )
+                raw_ratio = int(leg.get("ratio") or (int(leg["quantity"]) // max(1, leg_inst.lot_size * lots_count)))
+                leg_ratio = max(1, raw_ratio)
+                unit_qty = leg_inst.lot_size * leg_ratio
+                if leg_inst.strike_price is not None and leg_inst.option_type in {"CE", "PE"}:
+                    unit_payoff_specs.append(
+                        OptionLegSpec(
+                            option_type=leg_inst.option_type,
+                            side=leg_side,
+                            strike=leg_inst.strike_price,
+                            premium=leg_fresh,
+                            quantity=unit_qty,
+                        )
                     )
         else:
             drift_pct = (
@@ -134,6 +376,7 @@ class LiveOrderExecutor:
             )
             if drift_pct > Decimal("5.00"):
                 proposal.status = "INVALIDATED"
+                claim.status = "INVALIDATED"
                 await db.commit()
                 raise SafetyViolationError(
                     f"Price drifted {drift_pct:.2f}% since approval; proposal invalidated",
@@ -163,23 +406,65 @@ class LiveOrderExecutor:
             )
         ]
         margin_est = await self.broker.get_margin(margin_legs)
-        funds = await self.broker.get_funds()
         profile = await get_or_create_risk_profile(db, user_id)
-        today_ist = utc_now().astimezone(IST).date()
-        daily_snap = await db.scalar(
-            select(DailyRiskSnapshot).where(
-                DailyRiskSnapshot.user_id == user_id,
-                DailyRiskSnapshot.trading_date == today_ist,
-                DailyRiskSnapshot.execution_mode == "LIVE",
-            )
+        risk_state = await compute_live_risk_state(
+            db,
+            broker=self.broker,
+            user_id=user_id,
+            execution_mode=TradingMode.LIVE_APPROVAL_REQUIRED.value,
+            profile=profile,
         )
         open_baskets_count = await count_open_baskets(db, user_id=user_id, execution_mode="LIVE")
         open_symbols = await list_open_symbols(db, user_id=user_id, execution_mode="LIVE")
+        event_active, _ = await is_event_risk_active(db)
 
-        lots_count = max(1, proposal.quantity // max(1, inst.lot_size))
         margin_per_lot = (margin_est.total_margin_inr / Decimal(lots_count)).quantize(Decimal("0.01"))
-        is_multi_leg = len(proposal.legs_payload or []) > 1
-        max_loss_per_lot = (proposal.max_loss_inr / Decimal(lots_count)).quantize(Decimal("0.01"))
+        estimated_charges_per_lot = (
+            (proposal.estimated_charges_inr / Decimal(lots_count)).quantize(Decimal("0.01"))
+            if proposal.estimated_charges_inr > Decimal("0")
+            else Decimal("40.00")
+        )
+
+        defined_risk = proposal.side == "BUY"
+        per_lot_loss_internal: Decimal | None = None
+        stress_loss_per_lot: Decimal | None = None
+
+        if is_multi_leg and unit_payoff_specs:
+            payoff = analyze_strategy_payoff(unit_payoff_specs, estimated_charges_inr=estimated_charges_per_lot)
+            defined_risk = payoff.is_defined_risk
+            per_lot_loss_internal = payoff.max_loss_inr if defined_risk else None
+            if not defined_risk:
+                spot_px = fresh_px
+                with contextlib.suppress(Exception):
+                    spot_inst = await self.market_svc.get_instrument(db, inst.underlying_name)
+                    spot_q = await self.broker.get_quote(spot_inst.exchange, spot_inst.token, spot_inst.trading_symbol)
+                    if spot_q.ltp > Decimal("0"):
+                        spot_px = spot_q.ltp
+                stress_loss_per_lot = compute_stress_loss_per_lot(
+                    legs=unit_payoff_specs,
+                    spot_price=spot_px,
+                    estimated_charges_inr=estimated_charges_per_lot,
+                )
+        elif proposal.side.upper() == "SELL" and inst.strike_price is not None and inst.option_type in {"CE", "PE"}:
+            spot_px = inst.strike_price
+            with contextlib.suppress(Exception):
+                spot_inst = await self.market_svc.get_instrument(db, inst.underlying_name)
+                spot_q = await self.broker.get_quote(spot_inst.exchange, spot_inst.token, spot_inst.trading_symbol)
+                if spot_q.ltp > Decimal("0"):
+                    spot_px = spot_q.ltp
+            stress_loss_per_lot = compute_stress_loss_per_lot(
+                legs=[
+                    OptionLegSpec(
+                        option_type=inst.option_type,
+                        side="SELL",
+                        strike=inst.strike_price,
+                        premium=fresh_px,
+                        quantity=inst.lot_size,
+                    )
+                ],
+                spot_price=spot_px,
+                estimated_charges_inr=estimated_charges_per_lot,
+            )
 
         risk_out = DeterministicRiskEngine().evaluate(
             profile,
@@ -190,11 +475,12 @@ class LiveOrderExecutor:
                 trading_symbol=inst.trading_symbol,
                 instrument_active=inst.is_active,
                 is_eligible_fno=inst.is_eligible_fno,
+                is_equity_cash=(inst.instrument_type == "EQ"),
                 expiry_date=proposal.expiry_date,
                 lot_size=inst.lot_size,
                 freeze_quantity=inst.freeze_quantity,
                 side=proposal.side,
-                is_defined_risk=(proposal.side == "BUY" or is_multi_leg),
+                is_defined_risk=defined_risk,
                 is_multi_leg=is_multi_leg,
                 entry_price=fresh_px,
                 stop_loss_price=proposal.stop_loss_price,
@@ -204,22 +490,32 @@ class LiveOrderExecutor:
                 live_ltp=quote.ltp,
                 quote_ts_utc=quote.quote_ts_utc,
                 quote_provenance=quote.provenance.value,
-                available_funds_inr=funds.net_available_inr,
+                available_funds_inr=risk_state.available_funds_inr,
+                broker_equity_inr=risk_state.broker_equity_inr,
                 required_margin_per_lot_inr=margin_per_lot,
                 margin_is_estimated=margin_est.is_estimated,
-                max_loss_per_lot_override_inr=max_loss_per_lot if is_multi_leg else None,
+                max_loss_per_lot_override_inr=per_lot_loss_internal,
+                stress_loss_per_lot_inr=stress_loss_per_lot,
+                estimated_charges_per_lot_inr=estimated_charges_per_lot,
                 open_positions_count=open_baskets_count,
+                open_exposure_inr=risk_state.open_exposure_inr,
+                open_remaining_max_loss_inr=risk_state.open_remaining_max_loss_inr,
                 open_symbols=open_symbols,
-                today_realized_pnl_inr=daily_snap.realized_pnl_inr if daily_snap else Decimal("0.00"),
-                consecutive_losses=daily_snap.consecutive_losses if daily_snap else 0,
-                daily_lockout=daily_snap.daily_lockout_triggered if daily_snap else False,
-                weekly_lockout=daily_snap.weekly_lockout_triggered if daily_snap else False,
+                today_realized_pnl_inr=risk_state.today_realized_pnl_inr,
+                today_unrealized_pnl_inr=risk_state.today_unrealized_pnl_inr,
+                weekly_realized_pnl_inr=risk_state.weekly_realized_pnl_inr,
+                consecutive_losses=risk_state.consecutive_losses,
+                daily_lockout=risk_state.daily_lockout,
+                weekly_lockout=risk_state.weekly_lockout,
+                broker_healthy=risk_state.broker_healthy,
+                event_risk_active=event_active,
                 compliance_gate_passed=compliance_ok,
                 proposal_id=proposal.id,
             ),
         )
         if not risk_out.passed:
             proposal.status = "INVALIDATED"
+            claim.status = "INVALIDATED"
             await db.commit()
             raise SafetyViolationError(
                 f"Final pre-trade risk check failed: {', '.join(risk_out.failed_rules)}",
@@ -227,25 +523,46 @@ class LiveOrderExecutor:
                 details={"failed_rules": risk_out.failed_rules},
             )
 
-        # 5. Execute single-leg OR buy-first hedged multi-leg basket
+        if risk_out.computed_quantity != proposal.quantity:
+            proposal.status = "INVALIDATED"
+            claim.status = "INVALIDATED"
+            await db.commit()
+            raise SafetyViolationError(
+                f"Recomputed quantity {risk_out.computed_quantity} != approved quantity {proposal.quantity}",
+                code="QUANTITY_MISMATCH_INVALIDATED",
+            )
+
+        # 5. Execute single-leg OR buy-first hedged multi-leg basket (commit PENDING_SUBMIT before broker submission!)
         order_tag = f"{settings.angel_order_tag_prefix}_{str(proposal.id)[:8]}"
         if is_multi_leg and proposal.legs_payload:
-            # Always place BUY (protective hedge) legs first before SELL legs for margin & safety
             ordered_legs = sorted(
                 proposal.legs_payload,
                 key=lambda leg: 0 if str(leg.get("side", "")).upper() == "BUY" else 1,
             )
+            buy_legs = [leg for leg in ordered_legs if str(leg.get("side", "")).upper() == "BUY"]
+            sell_legs = [leg for leg in ordered_legs if str(leg.get("side", "")).upper() != "BUY"]
+
             basket_id = uuid.uuid4()
             leg_results: list[dict[str, Any]] = []
+            submitted_buy_records: list[dict[str, Any]] = []
+            submitted_sell_records: list[dict[str, Any]] = []
             aborted = False
-            for idx, leg in enumerate(ordered_legs):
+            abort_reason = ""
+            cleanup_actions: list[dict[str, Any]] = []
+
+            async def _submit_leg(
+                idx: int,
+                leg: dict[str, Any],
+                target_list: list[dict[str, Any]],
+            ) -> tuple[bool, int]:
                 leg_sym = str(leg["trading_symbol"])
                 leg_inst = await self.market_svc.get_instrument(db, leg_sym)
                 leg_quote = await self.broker.get_quote(leg_inst.exchange, leg_inst.token, leg_inst.trading_symbol)
                 leg_side = str(leg["side"]).upper()
                 leg_px = (leg_quote.ask_price if leg_side == "BUY" else leg_quote.bid_price) or leg_quote.ltp
                 leg_qty = int(leg["quantity"])
-                leg_idem = f"{idempotency_key}-leg-{idx}" if idx > 0 else idempotency_key
+                leg_idem = f"{server_idem_key}-leg-{idx}" if idx > 0 else server_idem_key
+                leg_tag = f"{order_tag[:16]}L{idx}"[:20]
                 is_fno_swing = (
                     proposal.holding_mode == "SWING"
                     and leg_inst.exchange in {"NFO", "BFO"}
@@ -261,7 +578,7 @@ class LiveOrderExecutor:
                     leg_index=idx,
                     idempotency_key=leg_idem,
                     broker_name=self.broker.adapter_name,
-                    order_tag=f"{order_tag[:16]}L{idx}",
+                    order_tag=leg_tag,
                     exchange=leg_inst.exchange,
                     trading_symbol=leg_inst.trading_symbol,
                     symbol_token=leg_inst.token,
@@ -271,24 +588,35 @@ class LiveOrderExecutor:
                     quantity=leg_qty,
                     limit_price=leg_px if proposal.order_type == "LIMIT" else None,
                     status="PENDING_SUBMIT",
+                    order_purpose="ENTRY",
                 )
                 db.add(leg_row)
-                await db.flush()
+                claim.status = "SUBMITTED"
+                await db.commit()
 
-                res = await self.broker.place_order(
-                    BrokerOrderRequest(
-                        exchange=leg_inst.exchange,
-                        trading_symbol=leg_inst.trading_symbol,
-                        symbol_token=leg_inst.token,
-                        side=leg_side,
-                        order_type=proposal.order_type,
-                        product_type=leg_product,
-                        quantity=leg_qty,
-                        price=leg_px,
-                        order_tag=leg_row.order_tag,
-                        idempotency_key=leg_idem,
+                try:
+                    res = await self.broker.place_order(
+                        BrokerOrderRequest(
+                            exchange=leg_inst.exchange,
+                            trading_symbol=leg_inst.trading_symbol,
+                            symbol_token=leg_inst.token,
+                            side=leg_side,
+                            order_type=proposal.order_type,
+                            product_type=leg_product,
+                            quantity=leg_qty,
+                            price=leg_px,
+                            order_tag=leg_tag,
+                            idempotency_key=leg_idem,
+                        )
                     )
-                )
+                except (BrokerError, Exception) as exc:
+                    res = BrokerOrderResult(
+                        accepted=False,
+                        uncertain=True,
+                        broker_order_id=None,
+                        status="UNCERTAIN",
+                        message=str(exc),
+                    )
                 leg_row.broker_order_id = res.broker_order_id
                 leg_row.raw_response = res.raw_response
                 leg_row.status = (
@@ -306,19 +634,79 @@ class LiveOrderExecutor:
                         payload={"broker_order_id": res.broker_order_id, "message": res.message, "leg_index": idx},
                     )
                 )
+                await db.commit()
+
+                filled_qty = 0
+                if res.accepted and not res.uncertain:
+                    polled_status, filled_qty, avg_px = await self._poll_order_fill(
+                        res.broker_order_id, leg_qty, leg_row.status
+                    )
+                    leg_row.status = polled_status
+                    leg_row.filled_quantity = filled_qty
+                    if avg_px is not None:
+                        leg_row.average_fill_price = avg_px
+                    await db.commit()
+
+                leg_ok = (
+                    res.accepted
+                    and not res.uncertain
+                    and leg_row.status in _FILLED_STATUSES
+                    and filled_qty >= leg_qty
+                )
+                rec = {"order_row": leg_row, "filled_qty": filled_qty}
+                target_list.append(rec)
                 leg_results.append(
                     {
                         "order_id": str(leg_row.id),
                         "trading_symbol": leg_inst.trading_symbol,
                         "side": leg_side,
+                        "quantity": leg_qty,
+                        "filled_quantity": filled_qty,
                         "status": leg_row.status,
                         "broker_order_id": res.broker_order_id,
                     }
                 )
-                # Abort remaining SELL legs immediately if a BUY hedge leg did not accept
-                if leg_side == "BUY" and not res.accepted:
+                return leg_ok, filled_qty
+
+            # Phase A: Submit & poll ALL BUY hedge legs to confirmed fill before releasing any SELL leg
+            for idx, leg in enumerate(buy_legs):
+                leg_ok, _ = await _submit_leg(idx, leg, submitted_buy_records)
+                if not leg_ok:
                     aborted = True
+                    abort_reason = "BUY hedge leg failed or did not confirm full fill; SELL legs blocked."
+                    cleanup_actions = await self._cancel_and_flatten_legs(
+                        db,
+                        user_id=user_id,
+                        proposal=proposal,
+                        approval_id=approval.id,
+                        basket_id=basket_id,
+                        submitted_legs=submitted_buy_records,
+                        order_tag_base=order_tag,
+                        server_idem_key=server_idem_key,
+                    )
                     break
+
+            # Phase B: Release SELL legs only after all BUY hedge legs filled completely
+            if not aborted:
+                for offset, leg in enumerate(sell_legs):
+                    idx = len(buy_legs) + offset
+                    leg_ok, _ = await _submit_leg(idx, leg, submitted_sell_records)
+                    if not leg_ok:
+                        aborted = True
+                        abort_reason = (
+                            "SELL leg failed or timed out; cancelling resting legs and flattening filled legs."
+                        )
+                        cleanup_actions = await self._cancel_and_flatten_legs(
+                            db,
+                            user_id=user_id,
+                            proposal=proposal,
+                            approval_id=approval.id,
+                            basket_id=basket_id,
+                            submitted_legs=[*submitted_buy_records, *submitted_sell_records],
+                            order_tag_base=order_tag,
+                            server_idem_key=server_idem_key,
+                        )
+                        break
 
             proposal.status = "PARTIAL_ABORTED" if aborted else "EXECUTED"
             order_submissions_total.labels("LIVE", proposal.status).inc()
@@ -329,7 +717,7 @@ class LiveOrderExecutor:
                     event_type=NotificationType.ORDER_REJECTED,
                     severity="CRITICAL",
                     title=f"Live Basket Aborted: {proposal.underlying_name}",
-                    message="BUY hedge leg failed; remaining SELL legs blocked safely before submission.",
+                    message=abort_reason or "Basket leg failure; remaining legs blocked/flattened.",
                     dedup_key=f"live-abort-{proposal.id}",
                     payload={"proposal_id": str(proposal.id), "basket_id": str(basket_id)},
                 )
@@ -339,7 +727,7 @@ class LiveOrderExecutor:
                 resource_type="broker_order",
                 actor_user_id=user_id,
                 resource_id=str(basket_id),
-                details={"aborted": aborted, "legs": leg_results},
+                details={"aborted": aborted, "legs": leg_results, "cleanup": cleanup_actions},
             )
             await db.commit()
             return {
@@ -348,6 +736,7 @@ class LiveOrderExecutor:
                 "status": proposal.status,
                 "aborted": aborted,
                 "legs": leg_results,
+                "cleanup_actions": cleanup_actions,
                 "uncertain": any(item["status"] == "UNCERTAIN_RECONCILE" for item in leg_results),
             }
 
@@ -358,7 +747,7 @@ class LiveOrderExecutor:
             user_id=user_id,
             proposal_id=proposal.id,
             approval_id=approval.id,
-            idempotency_key=idempotency_key,
+            idempotency_key=server_idem_key,
             broker_name=self.broker.adapter_name,
             order_tag=order_tag,
             exchange=inst.exchange,
@@ -370,9 +759,12 @@ class LiveOrderExecutor:
             quantity=proposal.quantity,
             limit_price=fresh_px if proposal.order_type == "LIMIT" else None,
             status="PENDING_SUBMIT",
+            order_purpose="ENTRY",
         )
         db.add(order_row)
-        await db.flush()
+        claim.status = "SUBMITTED"
+        # C3: Commit PENDING_SUBMIT order row BEFORE any broker order submission
+        await db.commit()
 
         order_req = BrokerOrderRequest(
             exchange=inst.exchange,
@@ -384,24 +776,37 @@ class LiveOrderExecutor:
             quantity=proposal.quantity,
             price=fresh_px,
             order_tag=order_tag,
-            idempotency_key=idempotency_key,
+            idempotency_key=server_idem_key,
         )
-        res, chase_meta = await execute_with_smart_limit_chase(
-            self.broker,
-            order_req,
-            quote=quote,
-            config=SmartLimitChaseConfig(enabled=bool(settings.smart_limit_chase_enabled)),
-        )
+        try:
+            res, chase_meta = await execute_with_smart_limit_chase(
+                self.broker,
+                order_req,
+                quote=quote,
+                config=SmartLimitChaseConfig(enabled=bool(settings.smart_limit_chase_enabled)),
+            )
+        except (BrokerError, Exception) as exc:
+            res = BrokerOrderResult(
+                accepted=False,
+                uncertain=True,
+                broker_order_id=None,
+                status="UNCERTAIN",
+                message=str(exc),
+            )
+            chase_meta = {"smart_chase_used": False, "error": str(exc)}
+
         order_row.broker_order_id = res.broker_order_id
         order_row.raw_response = res.raw_response
         if res.uncertain:
             order_row.status = "UNCERTAIN_RECONCILE"
+            proposal.status = "EXECUTING"
         elif res.accepted:
             order_row.status = res.status
             proposal.status = "EXECUTED"
         else:
             order_row.status = "REJECTED"
             order_row.rejection_reason = res.message
+            proposal.status = "REJECTED"
 
         db.add(
             BrokerOrderEvent(

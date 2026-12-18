@@ -10,11 +10,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
 from app.brokers.base import BrokerAdapter
+from app.core.exceptions import BrokerError
+from app.core.logging import get_logger
 from app.core.time_utils import IST, utc_now
 from app.models.paper import PaperAccount, PaperOrder, PaperPosition
 from app.models.risk import DailyRiskSnapshot, KillSwitchEvent, RiskEvent, RiskProfile
-from app.models.trading import BrokerOrder, Position
+from app.models.trading import BrokerOrder, BrokerOrderEvent, Position
 from app.notifications.service import NotificationService, NotificationType
+
+logger = get_logger(__name__)
 
 
 async def get_or_create_risk_profile(db: AsyncSession, user_id: uuid.UUID) -> RiskProfile:
@@ -34,12 +38,23 @@ async def activate_kill_switch(
     reason: str,
     broker: BrokerAdapter | None = None,
 ) -> dict[str, Any]:
-    """Activate global kill switch and cancel pending orders only after broker/engine confirmation."""
+    """Commit kill_switch_active=True first in its own transaction, then cancel orders safely."""
     profile = await get_or_create_risk_profile(db, user_id)
     profile.kill_switch_active = True
+    await record_audit_log(
+        db,
+        action="KILL_SWITCH_ACTIVATED",
+        resource_type="risk_profile",
+        actor_user_id=user_id,
+        resource_id=str(profile.id),
+        details={"trigger_source": trigger_source, "reason": reason, "stage": "FLAG_COMMITTED"},
+    )
+    # Persist kill-switch activation in its own durable transaction before any broker calls
+    await db.commit()
 
     cancelled_count = 0
     uncertain_count = 0
+    uncertain_order_ids: list[str] = []
 
     # 1. Cancel open paper orders
     paper_acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == user_id))
@@ -57,25 +72,65 @@ async def activate_kill_switch(
             po.rejection_reason = f"KILL_SWITCH:{reason}"
             cancelled_count += 1
 
-    # 2. Cancel pending live broker orders — never assume cancelled until broker confirms
+    # 2. Cancel pending live broker orders — catch per-order errors and never roll back the flag
     pending_live = (
         await db.scalars(
             select(BrokerOrder).where(
                 BrokerOrder.user_id == user_id,
-                BrokerOrder.status.in_(["PENDING_SUBMIT", "SUBMITTED", "OPEN", "PARTIAL"]),
+                BrokerOrder.status.in_(["PENDING_SUBMIT", "SUBMITTED", "OPEN", "PARTIAL", "TRIGGER_PENDING"]),
             )
         )
     ).all()
     for bo in pending_live:
         if broker is not None and bo.broker_order_id:
-            res = await broker.cancel_order(bo.broker_order_id)
-            if res.accepted:
-                bo.status = "CANCEL_REQUESTED"
-                cancelled_count += 1
-            else:
+            try:
+                variety = "STOPLOSS" if bo.order_purpose == "STOPLOSS" else "NORMAL"
+                res = await broker.cancel_order(bo.broker_order_id, variety=variety)
+                if res.accepted:
+                    bo.status = "CANCEL_REQUESTED"
+                    cancelled_count += 1
+                    db.add(
+                        BrokerOrderEvent(
+                            broker_order_id_fk=bo.id,
+                            event_type="KILL_SWITCH_CANCEL_REQUESTED",
+                            status=bo.status,
+                            payload={"broker_order_id": bo.broker_order_id, "reason": reason},
+                        )
+                    )
+                else:
+                    uncertain_count += 1
+                    uncertain_order_ids.append(str(bo.id))
+                    bo.status = "UNCERTAIN_RECONCILE"
+                    db.add(
+                        BrokerOrderEvent(
+                            broker_order_id_fk=bo.id,
+                            event_type="KILL_SWITCH_CANCEL_UNCERTAIN",
+                            status=bo.status,
+                            payload={"broker_order_id": bo.broker_order_id, "message": res.message},
+                        )
+                    )
+            except (BrokerError, Exception) as exc:
                 uncertain_count += 1
+                uncertain_order_ids.append(str(bo.id))
+                bo.status = "UNCERTAIN_RECONCILE"
+                logger.warning(
+                    "kill_switch_cancel_order_failed",
+                    order_id=str(bo.id),
+                    broker_order_id=bo.broker_order_id,
+                    error=str(exc),
+                )
+                db.add(
+                    BrokerOrderEvent(
+                        broker_order_id_fk=bo.id,
+                        event_type="KILL_SWITCH_CANCEL_ERROR",
+                        status=bo.status,
+                        payload={"broker_order_id": bo.broker_order_id, "error": str(exc)},
+                    )
+                )
         else:
             uncertain_count += 1
+            uncertain_order_ids.append(str(bo.id))
+            bo.status = "UNCERTAIN_RECONCILE"
 
     db.add(
         KillSwitchEvent(
@@ -97,13 +152,14 @@ async def activate_kill_switch(
                 "trigger_source": trigger_source,
                 "cancelled_orders_count": cancelled_count,
                 "uncertain_cancellations": uncertain_count,
+                "uncertain_order_ids": uncertain_order_ids,
             },
             occurred_at=utc_now(),
         )
     )
     await record_audit_log(
         db,
-        action="KILL_SWITCH_ACTIVATED",
+        action="KILL_SWITCH_CANCELS_RECORDED",
         resource_type="risk_profile",
         actor_user_id=user_id,
         resource_id=str(profile.id),
@@ -111,6 +167,8 @@ async def activate_kill_switch(
             "trigger_source": trigger_source,
             "reason": reason,
             "cancelled_orders_count": cancelled_count,
+            "uncertain_cancellations": uncertain_count,
+            "uncertain_order_ids": uncertain_order_ids,
         },
     )
     await db.commit()
@@ -118,6 +176,7 @@ async def activate_kill_switch(
         "kill_switch_active": True,
         "cancelled_orders_count": cancelled_count,
         "uncertain_cancellations": uncertain_count,
+        "uncertain_order_ids": uncertain_order_ids,
         "reason": reason,
     }
 

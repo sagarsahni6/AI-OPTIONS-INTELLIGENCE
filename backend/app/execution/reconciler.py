@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import uuid
 from decimal import Decimal
 from typing import Any
@@ -7,12 +8,23 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.audit.service import record_audit_log
 from app.backtesting.charges import calculate_option_trade_charges
-from app.brokers.base import BrokerAdapter
+from app.brokers.base import BrokerAdapter, BrokerOrderRequest
+from app.core.exceptions import BrokerError
+from app.core.logging import get_logger
+from app.core.time_utils import utc_now
+from app.equity_delivery.risk_manager import calculate_cnc_charges
 from app.journal.service import record_journal_entry
+from app.models.equity_delivery import DeliveryPosition
+from app.models.risk import RiskEvent
 from app.models.trading import BrokerOrder, BrokerOrderEvent, Execution, Position, PositionEvent, TradeProposal
+from app.notifications.service import NotificationService, NotificationType
 from app.risk.kill_switch import get_or_create_risk_profile, record_daily_realized_pnl
-from app.websocket.hub import ws_hub
+from app.websocket.hub import publish_ws_event
+
+logger = get_logger(__name__)
+_notifier = NotificationService()
 
 
 def _round_to_tick(price: Decimal, tick: Decimal = Decimal("0.05")) -> Decimal:
@@ -50,19 +62,246 @@ def _compute_initial_sl_target(
     return sl_px, tgt_px
 
 
+async def _place_broker_stop_loss(
+    db: AsyncSession,
+    *,
+    broker: BrokerAdapter,
+    user_id: uuid.UUID,
+    order: BrokerOrder,
+    pos: Position,
+) -> str | None:
+    """Place a resting broker-side STOPLOSS_LIMIT order immediately after a live entry fill."""
+    if getattr(order, "order_purpose", "ENTRY") != "ENTRY":
+        return None
+    if pos.status != "OPEN" or pos.quantity <= 0 or pos.stop_loss_price <= Decimal("0"):
+        return None
+    if pos.sl_broker_order_id:
+        return pos.sl_broker_order_id
+
+    sl_side = "SELL" if pos.side.upper() == "BUY" else "BUY"
+    trigger_px = _round_to_tick(pos.stop_loss_price)
+    if sl_side == "SELL":
+        limit_px = max(Decimal("0.05"), _round_to_tick(trigger_px * Decimal("0.98")))
+    else:
+        limit_px = _round_to_tick(trigger_px * Decimal("1.02"))
+
+    idemp_key = f"sl-{pos.id}-{pos.quantity}"
+    order_tag = f"SL_{pos.id.hex[:8]}"[:20]
+    sl_order = BrokerOrder(
+        user_id=user_id,
+        proposal_id=pos.proposal_id,
+        basket_id=pos.basket_id,
+        idempotency_key=idemp_key,
+        broker_name=order.broker_name,
+        broker_order_id=None,
+        order_tag=order_tag,
+        order_purpose="STOPLOSS",
+        exchange=pos.exchange,
+        trading_symbol=pos.trading_symbol,
+        symbol_token=pos.symbol_token,
+        side=sl_side,
+        order_type="STOPLOSS_LIMIT",
+        product_type=pos.product_type,
+        limit_price=limit_px,
+        trigger_price=trigger_px,
+        quantity=pos.quantity,
+        filled_quantity=0,
+        average_fill_price=None,
+        status="PENDING_SUBMIT",
+    )
+    db.add(sl_order)
+    await db.commit()
+
+    req = BrokerOrderRequest(
+        exchange=pos.exchange,
+        trading_symbol=pos.trading_symbol,
+        symbol_token=pos.symbol_token,
+        side=sl_side,
+        order_type="STOPLOSS_LIMIT",
+        product_type=pos.product_type,
+        variety="STOPLOSS",
+        duration="DAY",
+        quantity=pos.quantity,
+        price=limit_px,
+        trigger_price=trigger_px,
+        order_tag=order_tag,
+        idempotency_key=idemp_key,
+    )
+    try:
+        res = await broker.place_order(req)
+    except (BrokerError, Exception) as exc:
+        sl_order.status = "UNCERTAIN_RECONCILE"
+        sl_order.rejection_reason = str(exc)
+        logger.warning("sl_order_place_error", position_id=str(pos.id), error=str(exc))
+        await _notifier.emit(
+            db,
+            user_id=user_id,
+            event_type=NotificationType.ORDER_REJECTED,
+            severity="CRITICAL",
+            title=f"Broker SL Order Unconfirmed: {pos.trading_symbol}",
+            message=f"Resting broker SL order failed to confirm ({exc}). In-app SL monitor remains active.",
+            dedup_key=f"sl-fail-{pos.id}",
+        )
+        return None
+
+    sl_order.raw_response = res.raw_response
+    if res.accepted:
+        sl_order.broker_order_id = res.broker_order_id
+        sl_order.status = res.status or "TRIGGER_PENDING"
+        pos.sl_broker_order_id = res.broker_order_id
+        db.add(
+            BrokerOrderEvent(
+                broker_order_id_fk=sl_order.id,
+                event_type="STOPLOSS_RESTING",
+                status=sl_order.status,
+                payload={"trigger_price": str(trigger_px), "limit_price": str(limit_px)},
+            )
+        )
+        return res.broker_order_id
+
+    sl_order.status = "REJECTED"
+    sl_order.rejection_reason = res.message
+    await _notifier.emit(
+        db,
+        user_id=user_id,
+        event_type=NotificationType.ORDER_REJECTED,
+        severity="CRITICAL",
+        title=f"Broker SL Order Rejected: {pos.trading_symbol}",
+        message=f"Resting broker SL order rejected: {res.message}. In-app SL monitor remains active.",
+        dedup_key=f"sl-rej-{pos.id}",
+    )
+    return None
+
+
+async def _reconcile_delivery_fill(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    order: BrokerOrder,
+    trd: Any,
+    exec_charges: Decimal,
+    broker_order_id: str,
+) -> int:
+    """Reconcile a CNC/DELIVERY execution strictly against DeliveryPosition (never F&O Position)."""
+    del_pos = await db.scalar(
+        select(DeliveryPosition)
+        .where(
+            DeliveryPosition.user_id == user_id,
+            DeliveryPosition.mode == "LIVE",
+            DeliveryPosition.status.in_(["PENDING_FILL", "OPEN", "EXIT_PENDING"]),
+            (
+                (DeliveryPosition.broker_order_id == broker_order_id)
+                | (DeliveryPosition.exit_order_id == broker_order_id)
+                | (DeliveryPosition.broker_order_id == order.idempotency_key)
+                | (DeliveryPosition.trading_symbol == trd.trading_symbol)
+            ),
+        )
+        .order_by(DeliveryPosition.created_at.desc())
+    )
+    if del_pos is None:
+        return 0
+
+    if trd.side.upper() == "BUY":
+        if del_pos.status == "PENDING_FILL" and del_pos.qty == 0:
+            del_pos.qty = trd.quantity
+            del_pos.avg_price = trd.fill_price
+        else:
+            new_qty = del_pos.qty + trd.quantity
+            weighted = (
+                (del_pos.avg_price * Decimal(del_pos.qty)) + (trd.fill_price * Decimal(trd.quantity))
+            ) / Decimal(max(1, new_qty))
+            del_pos.qty = new_qty
+            del_pos.avg_price = _round_to_tick(weighted)
+        del_pos.current_price = trd.fill_price
+        del_pos.highest_price = max(del_pos.highest_price, trd.fill_price)
+        del_pos.broker_order_id = broker_order_id
+        del_pos.status = "OPEN"
+        return 0
+
+    # Closing SELL fill on CNC delivery position
+    close_qty = min(del_pos.qty, trd.quantity)
+    if close_qty <= 0:
+        return 0
+    entry_ch = Decimal(
+        str(calculate_cnc_charges(qty=close_qty, price=float(del_pos.avg_price), side="BUY")["total_charges"])
+    )
+    exit_ch = (
+        exec_charges
+        if trd.quantity == close_qty
+        else Decimal(
+            str(calculate_cnc_charges(qty=close_qty, price=float(trd.fill_price), side="SELL")["total_charges"])
+        )
+    )
+    total_ch = (entry_ch + exit_ch).quantize(Decimal("0.01"))
+    gross_pnl = (trd.fill_price - del_pos.avg_price) * Decimal(close_qty)
+    net_pnl = (gross_pnl - total_ch).quantize(Decimal("0.01"))
+
+    del_pos.realized_pnl = (del_pos.realized_pnl + net_pnl).quantize(Decimal("0.01"))
+    del_pos.current_price = trd.fill_price
+    del_pos.exit_order_id = broker_order_id
+
+    profile = await get_or_create_risk_profile(db, user_id)
+    await record_daily_realized_pnl(
+        db,
+        user_id=user_id,
+        profile=profile,
+        execution_mode="LIVE",
+        realized_delta=net_pnl,
+    )
+
+    if close_qty >= del_pos.qty:
+        del_pos.qty = 0
+        del_pos.unrealized_pnl = Decimal("0.00")
+        del_pos.status = "CLOSED"
+        del_pos.exit_reason = del_pos.exit_reason or "RECONCILED_EXIT"
+        del_pos.closed_at = trd.executed_at_utc
+        outcome = "WIN" if net_pnl > Decimal("0") else ("LOSS" if net_pnl < Decimal("0") else "BREAKEVEN")
+        await record_journal_entry(
+            db,
+            user_id=user_id,
+            execution_mode="LIVE",
+            underlying_name=del_pos.symbol,
+            trading_symbol=del_pos.trading_symbol,
+            strategy_code=f"EQUITY_DELIVERY_{del_pos.horizon}",
+            market_regime="EQUITY_CNC",
+            outcome_status=outcome,
+            net_pnl_inr=net_pnl,
+            charges_inr=total_ch,
+            entry_ts=del_pos.created_at,
+            exit_ts=del_pos.closed_at,
+            proposal_id=None,
+            decision_snapshot={"symbol": del_pos.symbol, "horizon": del_pos.horizon, "product_type": "DELIVERY"},
+            notes=f"Reconciled CNC close via broker trade {trd.broker_trade_id}",
+        )
+        return 1
+
+    del_pos.qty -= close_qty
+    del_pos.status = "OPEN"
+    return 0
+
+
 async def reconcile_orders_and_trades(
     db: AsyncSession,
     *,
     broker: BrokerAdapter,
     user_id: uuid.UUID,
 ) -> dict[str, Any]:
-    """Reconcile BrokerOrder, Execution, Position, DailyRiskSnapshot, and TradeJournal with broker state."""
+    """Reconcile BrokerOrder, Execution, Position, DeliveryPosition, DailyRiskSnapshot, and TradeJournal with broker."""
     pending_orders = (
         await db.scalars(
             select(BrokerOrder).where(
                 BrokerOrder.user_id == user_id,
                 BrokerOrder.status.in_(
-                    ["PENDING_SUBMIT", "SUBMITTED", "OPEN", "PARTIAL", "UNCERTAIN_RECONCILE", "CANCEL_REQUESTED"]
+                    [
+                        "PENDING_SUBMIT",
+                        "PENDING_FILL",
+                        "SUBMITTED",
+                        "OPEN",
+                        "PARTIAL",
+                        "TRIGGER_PENDING",
+                        "UNCERTAIN_RECONCILE",
+                        "CANCEL_REQUESTED",
+                    ]
                 ),
             )
         )
@@ -89,13 +328,43 @@ async def reconcile_orders_and_trades(
         return proposal_cache[pid]
 
     for order in pending_orders:
-        matched = by_broker_id.get(order.broker_order_id) if order.broker_order_id else by_tag.get(order.order_tag)
+        matched = by_broker_id.get(order.broker_order_id) if order.broker_order_id else None
+        if matched is None and order.order_tag:
+            matched = by_tag.get(order.order_tag)
         if matched is None:
             continue
 
         order.broker_order_id = matched.broker_order_id
         order.filled_quantity = matched.filled_quantity
         order.average_fill_price = matched.average_price
+        is_delivery = order.product_type.upper() in {"DELIVERY", "CNC"}
+
+        if order.proposal_id is not None:
+            prop = await _get_proposal(order.proposal_id)
+            if prop is not None and prop.status == "EXECUTING":
+                if matched.status in {"REJECTED", "CANCELLED"}:
+                    prop.status = "PARTIAL_ABORTED"
+                elif matched.status in {"COMPLETE", "FILLED", "EXECUTED"}:
+                    sibling_open = await db.scalar(
+                        select(BrokerOrder.id).where(
+                            BrokerOrder.proposal_id == order.proposal_id,
+                            BrokerOrder.id != order.id,
+                            BrokerOrder.order_purpose == "ENTRY",
+                            BrokerOrder.status.in_(
+                                [
+                                    "PENDING_SUBMIT",
+                                    "PENDING_FILL",
+                                    "SUBMITTED",
+                                    "OPEN",
+                                    "PARTIAL",
+                                    "UNCERTAIN_RECONCILE",
+                                ]
+                            ),
+                        )
+                    )
+                    if sibling_open is None:
+                        prop.status = "EXECUTED"
+
         if matched.status != order.status:
             order.status = matched.status
             updated += 1
@@ -108,25 +377,44 @@ async def reconcile_orders_and_trades(
                 )
             )
             if matched.status in {"REJECTED", "CANCELLED"} and matched.filled_quantity == 0:
-                pending_pos = await db.scalar(
-                    select(Position).where(
-                        Position.user_id == user_id,
-                        Position.trading_symbol == order.trading_symbol,
-                        Position.status.in_(["EXIT_PENDING", "UNCERTAIN_RECONCILE"]),
-                        Position.side != order.side,
-                    )
-                )
-                if pending_pos is not None:
-                    pending_pos.status = "EXIT_REJECTED" if matched.status == "REJECTED" else "OPEN"
-                    db.add(
-                        PositionEvent(
-                            position_id=pending_pos.id,
-                            event_type=f"EXIT_ORDER_{matched.status}",
-                            price=pending_pos.current_price,
-                            pnl_inr=pending_pos.unrealized_pnl_inr,
-                            notes=f"Closing order {matched.broker_order_id} {matched.status} at broker.",
+                if is_delivery:
+                    pending_del = await db.scalar(
+                        select(DeliveryPosition).where(
+                            DeliveryPosition.user_id == user_id,
+                            DeliveryPosition.status.in_(["PENDING_FILL", "EXIT_PENDING"]),
+                            (
+                                (DeliveryPosition.broker_order_id == matched.broker_order_id)
+                                | (DeliveryPosition.exit_order_id == matched.broker_order_id)
+                                | (DeliveryPosition.trading_symbol == order.trading_symbol)
+                            ),
                         )
                     )
+                    if pending_del is not None:
+                        if order.side.upper() == "BUY" and pending_del.status == "PENDING_FILL":
+                            pending_del.status = matched.status
+                        elif order.side.upper() == "SELL" and pending_del.status == "EXIT_PENDING":
+                            pending_del.status = "OPEN"
+                            pending_del.exit_reason = None
+                else:
+                    pending_pos = await db.scalar(
+                        select(Position).where(
+                            Position.user_id == user_id,
+                            Position.trading_symbol == order.trading_symbol,
+                            Position.status.in_(["EXIT_PENDING", "UNCERTAIN_RECONCILE"]),
+                            Position.side != order.side,
+                        )
+                    )
+                    if pending_pos is not None:
+                        pending_pos.status = "EXIT_REJECTED" if matched.status == "REJECTED" else "OPEN"
+                        db.add(
+                            PositionEvent(
+                                position_id=pending_pos.id,
+                                event_type=f"EXIT_ORDER_{matched.status}",
+                                price=pending_pos.current_price,
+                                pnl_inr=pending_pos.unrealized_pnl_inr,
+                                notes=f"Closing order {matched.broker_order_id} {matched.status} at broker.",
+                            )
+                        )
 
         for trd in trade_book:
             if trd.broker_order_id != matched.broker_order_id:
@@ -135,11 +423,20 @@ async def reconcile_orders_and_trades(
             if exists is not None:
                 continue
 
-            exec_charges = calculate_option_trade_charges(
-                side=trd.side,
-                price=trd.fill_price,
-                quantity=trd.quantity,
-            ).total_charges_inr
+            if is_delivery:
+                exec_charges = Decimal(
+                    str(
+                        calculate_cnc_charges(qty=trd.quantity, price=float(trd.fill_price), side=trd.side)[
+                            "total_charges"
+                        ]
+                    )
+                )
+            else:
+                exec_charges = calculate_option_trade_charges(
+                    side=trd.side,
+                    price=trd.fill_price,
+                    quantity=trd.quantity,
+                ).total_charges_inr
             db.add(
                 Execution(
                     broker_order_id_fk=order.id,
@@ -153,6 +450,17 @@ async def reconcile_orders_and_trades(
                 )
             )
             fills_recorded += 1
+
+            if is_delivery:
+                closed_positions += await _reconcile_delivery_fill(
+                    db,
+                    user_id=user_id,
+                    order=order,
+                    trd=trd,
+                    exec_charges=exec_charges,
+                    broker_order_id=matched.broker_order_id,
+                )
+                continue
 
             pos = await db.scalar(
                 select(Position)
@@ -212,6 +520,13 @@ async def reconcile_orders_and_trades(
                         notes=f"Opened {trd.side} {trd.quantity} via broker trade {trd.broker_trade_id}",
                     )
                 )
+                await _place_broker_stop_loss(
+                    db,
+                    broker=broker,
+                    user_id=user_id,
+                    order=order,
+                    pos=new_pos,
+                )
             elif trd.side.upper() == pos.side.upper():
                 # Scale / additional fill on same side
                 new_qty = pos.quantity + trd.quantity
@@ -230,6 +545,13 @@ async def reconcile_orders_and_trades(
                         pnl_inr=pos.unrealized_pnl_inr,
                         notes=f"Added {trd.quantity} @ {trd.fill_price}, new qty={new_qty}",
                     )
+                )
+                await _place_broker_stop_loss(
+                    db,
+                    broker=broker,
+                    user_id=user_id,
+                    order=order,
+                    pos=pos,
                 )
             else:
                 # Opposite side closing fill (partial or full close)
@@ -271,8 +593,16 @@ async def reconcile_orders_and_trades(
                 )
 
                 if close_qty >= pos.quantity:
+                    if pos.sl_broker_order_id and getattr(order, "order_purpose", "ENTRY") != "STOPLOSS":
+                        with contextlib.suppress(Exception):
+                            await broker.cancel_order(pos.sl_broker_order_id, variety="STOPLOSS")
                     pos.status = "CLOSED"
-                    pos.exit_reason = pos.exit_reason or "RECONCILED_EXIT"
+                    default_reason = (
+                        "BROKER_STOP_LOSS_FILLED"
+                        if getattr(order, "order_purpose", "ENTRY") == "STOPLOSS"
+                        else "RECONCILED_EXIT"
+                    )
+                    pos.exit_reason = pos.exit_reason or default_reason
                     pos.closed_at = trd.executed_at_utc
                     pos.unrealized_pnl_inr = Decimal("0.00")
                     closed_positions += 1
@@ -324,7 +654,7 @@ async def reconcile_orders_and_trades(
 
     await db.commit()
     if updated > 0 or fills_recorded > 0 or closed_positions > 0:
-        await ws_hub.broadcast(
+        await publish_ws_event(
             f"user:{user_id}:positions",
             "ORDER_RECONCILED",
             {
@@ -340,3 +670,269 @@ async def reconcile_orders_and_trades(
         "fills_recorded": fills_recorded,
         "closed_positions": closed_positions,
     }
+
+
+async def reconcile_broker_positions(
+    db: AsyncSession,
+    *,
+    broker: BrokerAdapter,
+    user_id: uuid.UUID,
+) -> dict[str, Any]:
+    """Reconcile active DB positions against broker net positions (detect drift, adopt orphans)."""
+    db_positions = (
+        await db.scalars(
+            select(Position).where(
+                Position.user_id == user_id,
+                Position.status.in_(["OPEN", "EXIT_PENDING", "EXIT_REJECTED", "UNCERTAIN_RECONCILE"]),
+            )
+        )
+    ).all()
+    broker_positions = await broker.get_positions()
+
+    live_broker_fno = [
+        p
+        for p in broker_positions
+        if p.net_quantity != 0 and p.product_type.upper() not in {"DELIVERY", "CNC"}
+    ]
+    by_sym_token = {(p.trading_symbol, p.symbol_token): p for p in live_broker_fno}
+    by_sym = {p.trading_symbol: p for p in live_broker_fno}
+
+    matched_keys: set[tuple[str, str]] = set()
+    qty_mismatches = 0
+    missing_at_broker = 0
+    adopted = 0
+
+    for pos in db_positions:
+        bpos = by_sym_token.get((pos.trading_symbol, pos.symbol_token)) or by_sym.get(pos.trading_symbol)
+        if bpos is None:
+            missing_at_broker += 1
+            db.add(
+                PositionEvent(
+                    position_id=pos.id,
+                    event_type="POSITION_DRIFT_MISSING_AT_BROKER",
+                    price=pos.current_price,
+                    pnl_inr=pos.unrealized_pnl_inr,
+                    notes=f"Active DB position {pos.trading_symbol} (qty={pos.quantity}) not found in broker netbook.",
+                )
+            )
+            db.add(
+                RiskEvent(
+                    user_id=user_id,
+                    event_type="POSITION_DRIFT_MISSING",
+                    severity="CRITICAL",
+                    message=f"DB open position {pos.trading_symbol} missing at broker",
+                    metadata_payload={
+                        "rule_code": "H11_POSITION_RECONCILE",
+                        "position_id": str(pos.id),
+                        "db_qty": pos.quantity,
+                    },
+                )
+            )
+            continue
+
+        matched_keys.add((bpos.trading_symbol, bpos.symbol_token))
+        abs_broker_qty = abs(int(bpos.net_quantity))
+        broker_side = "BUY" if bpos.net_quantity > 0 else "SELL"
+        if abs_broker_qty != pos.quantity or broker_side != pos.side.upper():
+            qty_mismatches += 1
+            prev_qty = pos.quantity
+            pos.quantity = abs_broker_qty
+            pos.side = broker_side
+            pos.current_price = bpos.ltp if bpos.ltp > Decimal("0") else pos.current_price
+            pos.unrealized_pnl_inr = bpos.unrealized_pnl_inr
+            db.add(
+                PositionEvent(
+                    position_id=pos.id,
+                    event_type="POSITION_DRIFT_QTY_MISMATCH",
+                    price=pos.current_price,
+                    pnl_inr=pos.unrealized_pnl_inr,
+                    notes=f"Broker qty drift corrected: DB {prev_qty} -> broker {broker_side} {abs_broker_qty}.",
+                )
+            )
+            db.add(
+                RiskEvent(
+                    user_id=user_id,
+                    event_type="POSITION_DRIFT_QTY",
+                    severity="CRITICAL",
+                    message=f"Quantity mismatch corrected for {pos.trading_symbol}: {prev_qty} -> {abs_broker_qty}",
+                    metadata_payload={
+                        "rule_code": "H11_POSITION_RECONCILE",
+                        "position_id": str(pos.id),
+                        "prev_qty": prev_qty,
+                        "broker_qty": abs_broker_qty,
+                    },
+                )
+            )
+        else:
+            if bpos.ltp > Decimal("0"):
+                pos.current_price = bpos.ltp
+                pos.unrealized_pnl_inr = bpos.unrealized_pnl_inr
+
+    for bpos in live_broker_fno:
+        if (bpos.trading_symbol, bpos.symbol_token) in matched_keys:
+            continue
+        side = "BUY" if bpos.net_quantity > 0 else "SELL"
+        qty = abs(int(bpos.net_quantity))
+        entry_px = (
+            bpos.buy_avg_price
+            if side == "BUY" and bpos.buy_avg_price > Decimal("0")
+            else (
+                bpos.sell_avg_price
+                if side == "SELL" and bpos.sell_avg_price > Decimal("0")
+                else max(Decimal("0.05"), bpos.ltp)
+            )
+        )
+        cur_px = bpos.ltp if bpos.ltp > Decimal("0") else entry_px
+        sl_px = (
+            max(Decimal("0.05"), _round_to_tick(entry_px * Decimal("0.70")))
+            if side == "BUY"
+            else _round_to_tick(entry_px * Decimal("1.35"))
+        )
+        tgt_px = (
+            _round_to_tick(entry_px * Decimal("1.50"))
+            if side == "BUY"
+            else max(Decimal("0.05"), _round_to_tick(entry_px * Decimal("0.50")))
+        )
+        adopted_pos = Position(
+            user_id=user_id,
+            strategy_code="BROKER_ADOPTED_DRIFT",
+            exchange=bpos.exchange,
+            product_type=bpos.product_type,
+            holding_mode="INTRADAY",
+            trading_symbol=bpos.trading_symbol,
+            symbol_token=bpos.symbol_token,
+            side=side,
+            quantity=qty,
+            average_entry_price=entry_px,
+            current_price=cur_px,
+            initial_stop_loss_price=sl_px,
+            stop_loss_price=sl_px,
+            target_price=tgt_px,
+            highest_favorable_price=cur_px,
+            unrealized_pnl_inr=bpos.unrealized_pnl_inr,
+            status="OPEN",
+            opened_at=utc_now(),
+        )
+        db.add(adopted_pos)
+        await db.flush()
+        db.add(
+            PositionEvent(
+                position_id=adopted_pos.id,
+                event_type="POSITION_ADOPTED_FROM_BROKER",
+                price=cur_px,
+                pnl_inr=bpos.unrealized_pnl_inr,
+                notes=f"Untracked broker position adopted ({side} {qty} {bpos.trading_symbol}).",
+            )
+        )
+        db.add(
+            RiskEvent(
+                user_id=user_id,
+                event_type="POSITION_DRIFT_UNTRACKED",
+                severity="CRITICAL",
+                message=f"Untracked broker position adopted: {side} {qty} {bpos.trading_symbol}",
+                metadata_payload={
+                    "rule_code": "H11_POSITION_RECONCILE",
+                    "position_id": str(adopted_pos.id),
+                    "qty": qty,
+                },
+            )
+        )
+        await _notifier.emit(
+            db,
+            user_id=user_id,
+            event_type=NotificationType.ORDER_REJECTED,
+            severity="CRITICAL",
+            title=f"Untracked Broker Position Adopted: {bpos.trading_symbol}",
+            message=f"Adopted {side} {qty} {bpos.trading_symbol} from broker netbook with protective SL ₹{sl_px}.",
+            dedup_key=f"drift-adopt-{bpos.trading_symbol}-{qty}",
+        )
+        adopted += 1
+
+    if qty_mismatches > 0 or missing_at_broker > 0 or adopted > 0:
+        await record_audit_log(
+            db,
+            actor_user_id=user_id,
+            action="POSITION_RECONCILIATION_DRIFT",
+            resource_type="Position",
+            resource_id=str(user_id),
+            details={
+                "qty_mismatches": qty_mismatches,
+                "missing_at_broker": missing_at_broker,
+                "adopted": adopted,
+            },
+        )
+        await publish_ws_event(
+            f"user:{user_id}:positions",
+            "POSITION_DRIFT_DETECTED",
+            {
+                "qty_mismatches": qty_mismatches,
+                "missing_at_broker": missing_at_broker,
+                "adopted": adopted,
+            },
+        )
+
+    await db.commit()
+    return {
+        "checked": len(db_positions),
+        "broker_open": len(live_broker_fno),
+        "qty_mismatches": qty_mismatches,
+        "missing_at_broker": missing_at_broker,
+        "adopted": adopted,
+    }
+
+
+async def reconcile_startup_state(
+    db: AsyncSession,
+    *,
+    broker: BrokerAdapter,
+) -> dict[str, Any]:
+    """Run startup reconciliation for pending submissions (PENDING_SUBMIT by tag) and broker net positions."""
+    order_users = (
+        await db.scalars(
+            select(BrokerOrder.user_id)
+            .where(
+                BrokerOrder.status.in_(
+                    [
+                        "PENDING_SUBMIT",
+                        "PENDING_FILL",
+                        "SUBMITTED",
+                        "OPEN",
+                        "PARTIAL",
+                        "TRIGGER_PENDING",
+                        "UNCERTAIN_RECONCILE",
+                        "CANCEL_REQUESTED",
+                    ]
+                )
+            )
+            .distinct()
+        )
+    ).all()
+    pos_users = (
+        await db.scalars(
+            select(Position.user_id)
+            .where(Position.status.in_(["OPEN", "EXIT_PENDING", "EXIT_REJECTED", "UNCERTAIN_RECONCILE"]))
+            .distinct()
+        )
+    ).all()
+    del_users = (
+        await db.scalars(
+            select(DeliveryPosition.user_id)
+            .where(DeliveryPosition.status.in_(["PENDING_FILL", "EXIT_PENDING"]))
+            .distinct()
+        )
+    ).all()
+
+    user_ids = list({*order_users, *pos_users, *del_users})
+    orders_reconciled = 0
+    drifts_found = 0
+    for uid in user_ids:
+        res_o = await reconcile_orders_and_trades(db, broker=broker, user_id=uid)
+        orders_reconciled += int(res_o.get("updated", 0)) + int(res_o.get("fills_recorded", 0))
+        res_p = await reconcile_broker_positions(db, broker=broker, user_id=uid)
+        drifts_found += (
+            int(res_p.get("qty_mismatches", 0))
+            + int(res_p.get("missing_at_broker", 0))
+            + int(res_p.get("adopted", 0))
+        )
+
+    return {"users": len(user_ids), "orders_reconciled": orders_reconciled, "drifts_found": drifts_found}

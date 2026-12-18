@@ -87,6 +87,24 @@ class TradeApproval(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     approval_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class ExecutionIdempotencyClaim(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """Server-derived atomic idempotency claim committed with APPROVED -> EXECUTING CAS."""
+
+    __tablename__ = "execution_idempotency_claims"
+
+    idempotency_key: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    proposal_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("trade_proposals.id", ondelete="CASCADE"), unique=True, nullable=False
+    )
+    approval_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("trade_approvals.id", ondelete="CASCADE"), unique=True, nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="CLAIMED")
+
+
 class BrokerOrder(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "broker_orders"
     __table_args__ = (Index("ix_broker_orders_user_status", "user_id", "status"),)
@@ -118,6 +136,7 @@ class BrokerOrder(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     trigger_price: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
     average_fill_price: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING_SUBMIT")
+    order_purpose: Mapped[str] = mapped_column(String(24), nullable=False, default="ENTRY")
     rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     raw_response: Mapped[dict[str, Any]] = mapped_column(nullable=False, default=dict)
 
@@ -180,6 +199,7 @@ class Position(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     realized_pnl_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
     unrealized_pnl_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="OPEN")
+    sl_broker_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     exit_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
     opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
