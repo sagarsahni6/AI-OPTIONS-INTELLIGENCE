@@ -234,3 +234,50 @@ export interface BacktestCompareResponse {
     sortino_ratio: string;
   }>;
 }
+
+export interface ScalingLadderItem {
+  strategy_code: string;
+  current_stage: "PAPER_SHADOW" | "LIVE_MICRO_1_LOT" | "LIVE_SMALL_2_3_LOTS" | "LIVE_SCALE" | string;
+  current_stage_label: string;
+  allowed_max_lots: number;
+  lifecycle_mode: string;
+  live_eligible: boolean;
+  next_stage: string;
+  next_allowed_lots: number;
+  eligible_for_next_stage: boolean;
+  blockers: string[];
+  gate_progress: Record<string, unknown>;
+  paper_summary: {
+    trades: number;
+    days: number;
+    net_pnl_inr: number;
+    net_expectancy_inr: number;
+    win_rate_pct: number;
+    max_drawdown_pct: number;
+  };
+  live_stage_summary: {
+    trades: number;
+    days: number;
+    net_pnl_inr: number;
+    net_expectancy_inr: number;
+    win_rate_pct: number;
+    max_drawdown_pct: number;
+  };
+  demotion: {
+    demotion_window_trades: number;
+    trailing_live_trades: number;
+    trailing_live_expectancy_inr: number | null;
+    demoted_now: boolean;
+    is_demoted: boolean;
+    demotion_reason: string | null;
+  };
+  safety_lock: {
+    live_safety_review_required: boolean;
+    incident_reason: string | null;
+    incident_at: string | null;
+    reviewed_at: string | null;
+  };
+  stage_entered_at: string | null;
+  stage_baseline_equity_inr: string;
+  ladder_enforce_live_gate: boolean;
+}

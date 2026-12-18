@@ -265,6 +265,15 @@ async def switch_runtime_mode(
 
     if payload.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED or payload.live_execution_enabled:
         await verify_fresh_mfa_step_up(request, current_user, db)
+        from app.risk.kill_switch import get_or_create_risk_profile
+
+        risk_prof = await get_or_create_risk_profile(db, current_user.id)
+        if risk_prof.live_safety_review_required:
+            raise SafetyViolationError(
+                "Live execution cannot be enabled until manual safety review is completed on /risk "
+                f"({risk_prof.live_safety_incident_reason or 'SAFETY_INCIDENT'}).",
+                code="SAFETY_INCIDENT_REVIEW_REQUIRED",
+            )
         if current_user.role != UserRole.ADMIN.value:
             raise SafetyViolationError(
                 "Only ADMIN role may enable LIVE_APPROVAL_REQUIRED execution",

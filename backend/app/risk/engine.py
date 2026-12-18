@@ -109,6 +109,12 @@ class RiskEvaluationInput:
     enforce_phase4_caps: bool = False
     enforce_drawdown_ladder: bool = False
     enforce_0dte_cutoff: bool = False
+    # Phase 5 Scaling Ladder & safety-incident manual review inputs
+    ladder_max_lots: int | None = None
+    ladder_stage: str | None = None
+    ladder_block_reason: str | None = None
+    live_safety_review_required: bool = False
+    live_safety_incident_reason: str | None = None
 
 
 @dataclass(slots=True)
@@ -362,11 +368,28 @@ class DeterministicRiskEngine:
             eff_max_loss = (sizing.risk_per_lot_inr * Decimal(eff_lots)).quantize(Decimal("0.01"))
             kelly_notes = list(k_res.get("notes") or [])
 
+        ladder_capped = False
+        if (
+            req.execution_mode == TradingMode.LIVE_APPROVAL_REQUIRED.value
+            and req.ladder_max_lots is not None
+            and req.ladder_max_lots > 0
+            and eff_lots > req.ladder_max_lots
+        ):
+            eff_lots = req.ladder_max_lots
+            eff_qty = eff_lots * req.lot_size
+            eff_max_loss = (sizing.risk_per_lot_inr * Decimal(eff_lots)).quantize(Decimal("0.01"))
+            ladder_capped = True
+
         r07_ok = eff_lots >= 1 and eff_qty >= req.lot_size
         if req.freeze_quantity is not None and eff_qty > req.freeze_quantity:
             r07_ok = False
         k_suffix = f", kelly={','.join(kelly_notes)}" if kelly_notes else ""
-        record("R07_POSITION_SIZE", r07_ok, f"lots={eff_lots}, qty={eff_qty}, reason={sizing.reason}{k_suffix}")
+        l_suffix = f", ladder_cap={eff_lots}" if ladder_capped else ""
+        record(
+            "R07_POSITION_SIZE",
+            r07_ok,
+            f"lots={eff_lots}, qty={eff_qty}, reason={sizing.reason}{k_suffix}{l_suffix}",
+        )
 
         # 8. Verify capital & 9. Verify margin
         lots_dec = Decimal(max(1, eff_lots))
@@ -560,6 +583,28 @@ class DeterministicRiskEngine:
                 (
                     f"dd_halt={halt_dd} ({','.join(dd_state['reasons']) or 'OK'}), "
                     f"late_0dte={late_0dte}, zero_dte_budget_ok={zero_dte_ok}"
+                ),
+            )
+
+        # 20. Scaling ladder stage cap & safety-incident manual review gate (LIVE mode)
+        if req.execution_mode == TradingMode.LIVE_APPROVAL_REQUIRED.value and (
+            req.live_safety_review_required
+            or req.ladder_block_reason is not None
+            or req.ladder_max_lots is not None
+        ):
+            r20_ok = (
+                not req.live_safety_review_required
+                and req.ladder_block_reason is None
+                and (req.ladder_max_lots is None or req.ladder_max_lots >= 1)
+            )
+            record(
+                "R20_SCALING_LADDER_AND_SAFETY",
+                r20_ok,
+                (
+                    f"safety_review_required={req.live_safety_review_required}, "
+                    f"stage={req.ladder_stage or 'UNENFORCED'}, "
+                    f"max_lots={req.ladder_max_lots}, "
+                    f"block={req.ladder_block_reason or req.live_safety_incident_reason or 'NONE'}"
                 ),
             )
 

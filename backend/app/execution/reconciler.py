@@ -12,6 +12,7 @@ from app.analytics.slippage import compute_fill_slippage
 from app.audit.service import record_audit_log
 from app.backtesting.charges import calculate_option_trade_charges
 from app.brokers.base import BrokerAdapter, BrokerOrderRequest
+from app.core.config import get_settings
 from app.core.exceptions import BrokerError
 from app.core.logging import get_logger
 from app.core.time_utils import utc_now
@@ -23,6 +24,7 @@ from app.models.trading import BrokerOrder, BrokerOrderEvent, Execution, Positio
 from app.monitoring.metrics import execution_slippage_bps
 from app.notifications.service import NotificationService, NotificationType
 from app.risk.kill_switch import get_or_create_risk_profile, record_daily_realized_pnl
+from app.strategies.scaling_ladder import evaluate_and_apply_auto_demotion, trigger_safety_incident_live_lock
 from app.websocket.hub import publish_ws_event
 
 logger = get_logger(__name__)
@@ -144,6 +146,14 @@ async def _place_broker_stop_loss(
             message=f"Resting broker SL order failed to confirm ({exc}). In-app SL monitor remains active.",
             dedup_key=f"sl-fail-{pos.id}",
         )
+        if get_settings().live_execution_enabled:
+            await trigger_safety_incident_live_lock(
+                db,
+                user_id=user_id,
+                incident_code="BROKER_SL_UNCONFIRMED",
+                reason=f"Resting SL placement error for {pos.trading_symbol}: {exc}",
+                details={"position_id": str(pos.id)},
+            )
         return None
 
     sl_order.raw_response = res.raw_response
@@ -172,6 +182,14 @@ async def _place_broker_stop_loss(
         message=f"Resting broker SL order rejected: {res.message}. In-app SL monitor remains active.",
         dedup_key=f"sl-rej-{pos.id}",
     )
+    if get_settings().live_execution_enabled:
+        await trigger_safety_incident_live_lock(
+            db,
+            user_id=user_id,
+            incident_code="BROKER_SL_REJECTED",
+            reason=f"Resting SL placement rejected for {pos.trading_symbol}: {res.message}",
+            details={"position_id": str(pos.id)},
+        )
     return None
 
 
@@ -320,6 +338,7 @@ async def reconcile_orders_and_trades(
     updated = 0
     fills_recorded = 0
     closed_positions = 0
+    demote_check_codes: set[str] = set()
     proposal_cache: dict[uuid.UUID, TradeProposal | None] = {}
 
     async def _get_proposal(pid: uuid.UUID | None) -> TradeProposal | None:
@@ -636,6 +655,8 @@ async def reconcile_orders_and_trades(
                         )
                     )
                     outcome = "WIN" if net_pnl > Decimal("0") else ("LOSS" if net_pnl < Decimal("0") else "BREAKEVEN")
+                    closed_strat_code = pos.strategy_code or str(snap_meta.get("strategy_code") or "LIVE_APPROVED")
+                    demote_check_codes.add(closed_strat_code)
                     await record_journal_entry(
                         db,
                         user_id=user_id,
@@ -645,7 +666,7 @@ async def reconcile_orders_and_trades(
                             or (pos_prop.underlying_name if pos_prop else pos.trading_symbol[:6])
                         ),
                         trading_symbol=pos.trading_symbol,
-                        strategy_code=pos.strategy_code or str(snap_meta.get("strategy_code") or "LIVE_APPROVED"),
+                        strategy_code=closed_strat_code,
                         market_regime=str(snap_meta.get("market_regime") or snap_meta.get("regime") or "LIVE_SESSION"),
                         outcome_status=outcome,
                         net_pnl_inr=net_pnl,
@@ -668,6 +689,9 @@ async def reconcile_orders_and_trades(
                             notes=f"Partially closed {close_qty}, remaining={pos.quantity}",
                         )
                     )
+
+    for d_code in demote_check_codes:
+        await evaluate_and_apply_auto_demotion(db, strategy_code=d_code, user_id=user_id, commit=False)
 
     await db.commit()
     if updated > 0 or fills_recorded > 0 or closed_positions > 0:
@@ -882,6 +906,20 @@ async def reconcile_broker_positions(
             f"user:{user_id}:positions",
             "POSITION_DRIFT_DETECTED",
             {
+                "qty_mismatches": qty_mismatches,
+                "missing_at_broker": missing_at_broker,
+                "adopted": adopted,
+            },
+        )
+        await trigger_safety_incident_live_lock(
+            db,
+            user_id=user_id,
+            incident_code="POSITION_DRIFT",
+            reason=(
+                f"Broker position drift detected (mismatches={qty_mismatches}, "
+                f"missing={missing_at_broker}, adopted={adopted})"
+            ),
+            details={
                 "qty_mismatches": qty_mismatches,
                 "missing_at_broker": missing_at_broker,
                 "adopted": adopted,

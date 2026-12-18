@@ -1,11 +1,12 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import Link from "next/link";
 import { AlertOctagon, ShieldCheck } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
 import { NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
-import type { FiiDiiSnapshotItem, MarketEventsResponse } from "@/types/v2";
+import type { FiiDiiSnapshotItem, MarketEventsResponse, ScalingLadderItem } from "@/types/v2";
 
 interface RiskStatus {
   capital_inr: string;
@@ -19,6 +20,10 @@ interface RiskStatus {
   weekly_lockout_triggered: boolean;
   allow_naked_short: boolean;
   allow_averaging_losers: boolean;
+  live_safety_review_required?: boolean;
+  live_safety_incident_reason?: string | null;
+  live_safety_incident_at?: string | null;
+  live_safety_reviewed_at?: string | null;
 }
 
 interface RiskLimits {
@@ -63,6 +68,9 @@ export default function RiskPage() {
   const [eventCategory, setEventCategory] = useState("MACRO");
   const [eventImpact, setEventImpact] = useState<"HIGH" | "MEDIUM" | "LOW">("HIGH");
   const [eventBlockTrades, setEventBlockTrades] = useState(true);
+  const [ladderSummary, setLadderSummary] = useState<ScalingLadderItem[]>([]);
+  const [reviewNotes, setReviewNotes] = useState("Root cause audited; reconciliation and risk controls verified");
+  const [confirmReview, setConfirmReview] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   async function refreshAll() {
@@ -71,18 +79,20 @@ export default function RiskPage() {
       return;
     }
     try {
-      const [s, l, e, fii, evs] = await Promise.all([
+      const [s, l, e, fii, evs, lad] = await Promise.all([
         apiRequest<RiskStatus>("/risk/status"),
         apiRequest<RiskLimits>("/risk/limits"),
         apiRequest<RiskEventRow[]>("/risk/events"),
         apiRequest<FiiDiiSnapshotItem[]>("/intel/fii-dii").catch(() => []),
         apiRequest<MarketEventsResponse>("/intel/events").catch(() => null),
+        apiRequest<ScalingLadderItem[]>("/strategies/scaling-ladder").catch(() => []),
       ]);
       setStatus(s);
       setLimits(l);
       setEvents(e);
       setFiiList(fii);
       setMarketEvents(evs);
+      setLadderSummary(lad);
       if (fii.length > 0) {
         setFiiCash(fii[0].fii_net_cash_inr);
         setDiiCash(fii[0].dii_net_cash_inr);
@@ -174,6 +184,22 @@ export default function RiskPage() {
     }
   }
 
+  async function clearSafetyReview(e: React.FormEvent) {
+    e.preventDefault();
+    setNotice(null);
+    try {
+      await apiRequest("/risk/safety-review/clear", {
+        method: "POST",
+        body: JSON.stringify({ resolution_notes: reviewNotes, confirmed: confirmReview }),
+      });
+      setConfirmReview(false);
+      await refreshAll();
+      setNotice("Manual safety review cleared. Live execution remains OFF until explicit mode switch.");
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Failed to clear safety review lock");
+    }
+  }
+
   useEffect(() => {
     refreshAll();
   }, []);
@@ -241,6 +267,60 @@ export default function RiskPage() {
         />
 
         {notice && <NoticeBanner message={notice} tone="info" />}
+
+        <div className="terminal-card p-4 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-terminal-text">
+                Phase 5 Safety-Incident Lock &amp; Scaling Ladder Status
+              </h2>
+              <p className="text-[11px] text-terminal-muted">
+                Any live safety incident forces live trading OFF until cleared with fresh MFA step-up; trailing 30-trade negative expectancy auto-demotes strategies to shadow.
+              </p>
+            </div>
+            <Link
+              href="/strategy-lab"
+              className="px-2.5 py-1 rounded border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 font-mono font-semibold"
+            >
+              Manage Scaling Ladder ({ladderSummary.filter((x) => x.current_stage !== "PAPER_SHADOW").length} Live /{" "}
+              {ladderSummary.filter((x) => x.demotion.is_demoted).length} Demoted)
+            </Link>
+          </div>
+          {status?.live_safety_review_required ? (
+            <form onSubmit={clearSafetyReview} className="rounded border border-rose-300 bg-rose-50/70 p-3 space-y-2.5">
+              <div className="font-mono font-semibold text-rose-900">
+                LIVE SAFETY REVIEW REQUIRED: {status.live_safety_incident_reason ?? "SAFETY_INCIDENT"} (
+                {status.live_safety_incident_at ?? ""})
+              </div>
+              <input
+                type="text"
+                aria-label="Safety review resolution notes"
+                value={reviewNotes}
+                onChange={(e) => setReviewNotes(e.target.value)}
+                className="terminal-input w-full font-mono"
+              />
+              <label className="flex items-center gap-2 text-rose-900 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={confirmReview}
+                  onChange={(e) => setConfirmReview(e.target.checked)}
+                />
+                <span>Confirm manual incident review completed (fresh MFA step-up required)</span>
+              </label>
+              <button
+                type="submit"
+                className="px-3 py-1.5 rounded bg-rose-700 hover:bg-rose-800 text-white font-semibold"
+              >
+                Clear Safety Lock (Keep Live OFF)
+              </button>
+            </form>
+          ) : (
+            <div className="text-[11px] font-mono text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-2.5 py-1.5">
+              SAFETY INCIDENT LOCK: CLEAR{" "}
+              {status?.live_safety_reviewed_at ? `(Last reviewed: ${status.live_safety_reviewed_at})` : ""}
+            </div>
+          )}
+        </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div

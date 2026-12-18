@@ -137,6 +137,17 @@ class Settings(BaseSettings):
     agent_advisory_min_hit_rate_pct: float = Field(default=50.0, ge=10.0, le=90.0)
     weekly_cost_ratio_target_pct: float = Field(default=25.0, gt=0.0, le=100.0)
 
+    # Phase 5: Scaling ladder enforcement & safety-incident manual review
+    ladder_enforce_live_gate: bool = False
+    ladder_paper_min_days: int = Field(default=42, ge=1, le=365)
+    ladder_paper_min_trades: int = Field(default=50, ge=1, le=1000)
+    ladder_paper_max_drawdown_pct: float = Field(default=8.0, gt=0.0, le=50.0)
+    ladder_micro_min_trades: int = Field(default=30, ge=1, le=500)
+    ladder_micro_max_divergence_pct: float = Field(default=30.0, ge=1.0, le=100.0)
+    ladder_scale_min_trades: int = Field(default=50, ge=1, le=500)
+    ladder_scale_equity_step_inr: Decimal = Field(default=Decimal("100000.00"), gt=Decimal("0"))
+    ladder_demotion_window_trades: int = Field(default=30, ge=5, le=200)
+
     # Angel One SmartAPI
     angel_api_key: str = ""
     angel_client_id: str = ""

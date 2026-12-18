@@ -37,6 +37,7 @@ from app.risk.profit_gates import (
 from app.risk.state import compute_live_risk_state, compute_stress_loss_per_lot
 from app.strategies.promotion import assert_strategy_live_eligible
 from app.strategies.registry import sync_strategy_catalog
+from app.strategies.scaling_ladder import resolve_live_ladder_lot_cap
 
 
 def _round_to_tick(price: Decimal, tick: Decimal = Decimal("0.05")) -> Decimal:
@@ -129,8 +130,14 @@ class ProposalApprovalService:
         ver: StrategyVersion | None = versions.get(strategy_code)
         if ver is None:
             ver = next(iter(versions.values()))
+        ladder_cap: int | None = None
         if settings.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED:
             await assert_strategy_live_eligible(db, strategy_code=strategy_code)
+            ladder_cap = await resolve_live_ladder_lot_cap(
+                db,
+                strategy_code=strategy_code,
+                user_id=user_id,
+            )
 
         inst = await self.market_svc.get_instrument(db, trading_symbol)
         is_equity = inst.instrument_type == "EQ"
@@ -490,6 +497,9 @@ class ProposalApprovalService:
                 enforce_drawdown_ladder=True,
                 enforce_0dte_cutoff=(eff_dte == 0 and bool(snap_in.get("enforce_0dte_cutoff", False))),
                 enforce_phase4_caps=bool(snap_in.get("enforce_phase4_caps", False)),
+                ladder_max_lots=ladder_cap,
+                live_safety_review_required=bool(getattr(profile, "live_safety_review_required", False)),
+                live_safety_incident_reason=getattr(profile, "live_safety_incident_reason", None),
             ),
         )
         if not risk_out.passed:

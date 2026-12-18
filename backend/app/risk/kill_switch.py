@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
 from app.brokers.base import BrokerAdapter
+from app.core.config import TradingMode, get_settings
 from app.core.exceptions import BrokerError
 from app.core.logging import get_logger
 from app.core.time_utils import IST, utc_now
@@ -194,6 +195,23 @@ async def activate_kill_switch(
             occurred_at=utc_now(),
         )
     )
+    settings_now = get_settings()
+    if (
+        (settings_now.live_execution_enabled or settings_now.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED)
+        and (trigger_source.upper() != "MANUAL" or uncertain_count > 0 or bool(flatten_errors))
+    ):
+        from app.strategies.scaling_ladder import trigger_safety_incident_live_lock
+
+        await trigger_safety_incident_live_lock(
+            db,
+            user_id=user_id,
+            incident_code="KILL_SWITCH_INCIDENT",
+            reason=f"{trigger_source}: {reason}",
+            details={
+                "uncertain_cancellations": uncertain_count,
+                "flatten_errors": flatten_errors,
+            },
+        )
     await record_audit_log(
         db,
         action="KILL_SWITCH_CANCELS_RECORDED",
@@ -394,5 +412,14 @@ async def record_daily_realized_pnl(
             title=f"Weekly Loss Limit Reached ({mode_key})",
             message=f"{mode_key} 7-day realized P&L ₹{weekly_pnl} breached -₹{weekly_limit}.",
             dedup_key=f"{mode_key.lower()}-weekly-lockout-{today_ist.isoformat()}",
+        )
+    if mode_key == "LIVE" and (snap.daily_lockout_triggered or snap.weekly_lockout_triggered):
+        from app.strategies.scaling_ladder import trigger_safety_incident_live_lock
+
+        await trigger_safety_incident_live_lock(
+            db,
+            user_id=user_id,
+            incident_code="LIVE_LOSS_LOCKOUT",
+            reason=f"Live daily/weekly loss lockout triggered (daily={snap.realized_pnl_inr}, weekly={weekly_pnl})",
         )
     return snap

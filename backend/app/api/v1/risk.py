@@ -59,6 +59,11 @@ class KillSwitchActionRequest(BaseModel):
     reason: str = Field(min_length=3, max_length=300)
 
 
+class ClearSafetyReviewRequest(BaseModel):
+    resolution_notes: str = Field(min_length=5, max_length=500)
+    confirmed: bool = False
+
+
 class EvaluateSampleRiskRequest(BaseModel):
     underlying_name: str = "NIFTY"
     trading_symbol: str
@@ -149,6 +154,14 @@ async def get_risk_status(
         "pending_limits_effective_date": (
             profile.pending_limits_effective_date.isoformat() if profile.pending_limits_effective_date else None
         ),
+        "live_safety_review_required": bool(profile.live_safety_review_required),
+        "live_safety_incident_reason": profile.live_safety_incident_reason,
+        "live_safety_incident_at": (
+            profile.live_safety_incident_at.isoformat() if profile.live_safety_incident_at else None
+        ),
+        "live_safety_reviewed_at": (
+            profile.live_safety_reviewed_at.isoformat() if profile.live_safety_reviewed_at else None
+        ),
     }
 
 
@@ -181,6 +194,14 @@ async def get_risk_limits(
         "pending_risk_limits": profile.pending_risk_limits,
         "pending_limits_effective_date": (
             profile.pending_limits_effective_date.isoformat() if profile.pending_limits_effective_date else None
+        ),
+        "live_safety_review_required": bool(profile.live_safety_review_required),
+        "live_safety_incident_reason": profile.live_safety_incident_reason,
+        "live_safety_incident_at": (
+            profile.live_safety_incident_at.isoformat() if profile.live_safety_incident_at else None
+        ),
+        "live_safety_reviewed_at": (
+            profile.live_safety_reviewed_at.isoformat() if profile.live_safety_reviewed_at else None
         ),
     }
 
@@ -419,3 +440,24 @@ async def deactivate_kill_switch_endpoint(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     return await deactivate_kill_switch(db, user_id=current_user.id, reason=payload.reason)
+
+
+@router.post("/safety-review/clear")
+async def clear_safety_review_endpoint(
+    payload: ClearSafetyReviewRequest,
+    current_user: Annotated[User, Depends(require_fresh_mfa(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    if not payload.confirmed:
+        raise SafetyViolationError(
+            "Clearing a live safety-incident lock requires confirmed=true.",
+            code="CONFIRMATION_REQUIRED",
+        )
+    from app.strategies.scaling_ladder import clear_safety_incident_review
+
+    return await clear_safety_incident_review(
+        db,
+        user_id=current_user.id,
+        actor_user_id=current_user.id,
+        resolution_notes=payload.resolution_notes,
+    )

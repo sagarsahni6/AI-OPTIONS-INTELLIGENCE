@@ -8,7 +8,7 @@ from typing import Any
 from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.database.base import Base, JSONBType, MetricNumeric, TimestampMixin, UUIDPrimaryKeyMixin
+from app.database.base import Base, JSONBType, MetricNumeric, MoneyNumeric, TimestampMixin, UUIDPrimaryKeyMixin
 
 
 class StrategyTemplate(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -43,6 +43,12 @@ class StrategyVersion(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     live_eligible: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     promoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     shadow_metrics: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    scaling_stage: Mapped[str] = mapped_column(String(32), default="PAPER_SHADOW", nullable=False)
+    allowed_max_lots: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    stage_baseline_equity_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, default=Decimal("0.00"), nullable=False)
+    stage_entered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    demoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    demotion_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class StrategyCandidate(Base, UUIDPrimaryKeyMixin, TimestampMixin):

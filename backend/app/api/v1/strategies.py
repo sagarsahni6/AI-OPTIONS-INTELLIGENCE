@@ -30,6 +30,11 @@ from app.strategies.promotion import (
     promote_strategy_to_live,
 )
 from app.strategies.registry import sync_strategy_catalog
+from app.strategies.scaling_ladder import (
+    advance_strategy_scaling_stage,
+    evaluate_strategy_scaling_ladder,
+    list_strategy_scaling_ladders,
+)
 
 router = APIRouter(prefix="/strategies", tags=["Strategies"])
 
@@ -53,6 +58,11 @@ class StrategyBacktestRequest(BaseModel):
     dataset_id: uuid.UUID | None = None
 
 
+class ScaleUpStrategyRequest(BaseModel):
+    target_lots: int | None = Field(default=None, ge=1, le=50)
+    confirmed: bool = True
+
+
 @router.get("/attribution")
 async def get_strategy_attribution(
     _user: Annotated[User, Depends(get_current_user)],
@@ -69,6 +79,50 @@ async def get_strategies_shadow_status(
     underlying: str | None = Query(default=None),
 ) -> list[dict[str, Any]]:
     return await list_strategy_shadow_statuses(db, underlying_name=underlying)
+
+
+@router.get("/scaling-ladder")
+async def get_strategies_scaling_ladder(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[dict[str, Any]]:
+    return await list_strategy_scaling_ladders(db, user_id=current_user.id)
+
+
+@router.get("/{strategy_code}/ladder")
+async def get_strategy_scaling_ladder(
+    strategy_code: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    target_lots: int | None = Query(default=None, ge=1, le=50),
+) -> dict[str, Any]:
+    return await evaluate_strategy_scaling_ladder(
+        db,
+        strategy_code=strategy_code,
+        user_id=current_user.id,
+        target_lots=target_lots,
+    )
+
+
+@router.post("/{strategy_code}/scale-up")
+async def scale_up_strategy_route(
+    strategy_code: str,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    payload: ScaleUpStrategyRequest | None = None,
+) -> dict[str, Any]:
+    req = payload or ScaleUpStrategyRequest()
+    if not req.confirmed:
+        from app.core.exceptions import SafetyViolationError
+
+        raise SafetyViolationError("Strategy scale-up requires confirmed=true", code="CONFIRMATION_REQUIRED")
+    return await advance_strategy_scaling_stage(
+        db,
+        strategy_code=strategy_code,
+        user_id=current_user.id,
+        actor_user_id=current_user.id,
+        target_lots=req.target_lots,
+    )
 
 
 @router.post("/{strategy_code}/promote")
@@ -113,6 +167,12 @@ async def list_strategies(
                 "live_eligible": bool(ver.live_eligible) if ver else False,
                 "promoted_at": ver.promoted_at.isoformat() if (ver and ver.promoted_at) else None,
                 "shadow_metrics": ver.shadow_metrics if ver else {},
+                "scaling_stage": ver.scaling_stage if ver else "PAPER_SHADOW",
+                "allowed_max_lots": int(ver.allowed_max_lots) if ver else 0,
+                "stage_baseline_equity_inr": str(ver.stage_baseline_equity_inr) if ver else "0.00",
+                "stage_entered_at": ver.stage_entered_at.isoformat() if (ver and ver.stage_entered_at) else None,
+                "demoted_at": ver.demoted_at.isoformat() if (ver and ver.demoted_at) else None,
+                "demotion_reason": ver.demotion_reason if ver else None,
                 "eligible_regimes": ver.eligible_regimes if ver else [],
                 "max_holding_minutes": ver.max_holding_minutes if ver else 120,
             }

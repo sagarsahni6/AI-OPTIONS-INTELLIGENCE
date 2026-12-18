@@ -50,6 +50,7 @@ from app.risk.profit_gates import (
     is_short_vol_strategy,
 )
 from app.risk.state import compute_live_risk_state, compute_stress_loss_per_lot
+from app.strategies.scaling_ladder import resolve_live_ladder_lot_cap, trigger_safety_incident_live_lock
 
 logger = get_logger(__name__)
 
@@ -391,6 +392,20 @@ class LiveOrderExecutor:
 
         is_multi_leg = bool(proposal.is_multi_leg and len(proposal.legs_payload or []) > 1)
         lots_count = max(1, proposal.quantity // max(1, inst.lot_size))
+        prop_snap_pre = dict(proposal.analysis_snapshot or {})
+        prop_strat_pre = str(prop_snap_pre.get("strategy_code") or "") or None
+        try:
+            ladder_cap = await resolve_live_ladder_lot_cap(
+                db,
+                strategy_code=prop_strat_pre,
+                user_id=user_id,
+                requested_lots=lots_count,
+            )
+        except SafetyViolationError:
+            proposal.status = "INVALIDATED"
+            claim.status = "INVALIDATED"
+            await db.commit()
+            raise
         unit_payoff_specs: list[OptionLegSpec] = []
         leg_inst_by_symbol: dict[str, Any] = {inst.trading_symbol: inst}
 
@@ -674,6 +689,9 @@ class LiveOrderExecutor:
                 enforce_drawdown_ladder=True,
                 enforce_0dte_cutoff=bool(prop_snap.get("enforce_0dte_cutoff", False)),
                 enforce_phase4_caps=bool(prop_snap.get("enforce_phase4_caps", False)),
+                ladder_max_lots=ladder_cap,
+                live_safety_review_required=bool(getattr(profile, "live_safety_review_required", False)),
+                live_safety_incident_reason=getattr(profile, "live_safety_incident_reason", None),
             ),
         )
         if not risk_out.passed:
@@ -920,6 +938,13 @@ class LiveOrderExecutor:
                     message=abort_reason or "Basket leg failure; remaining legs blocked/flattened.",
                     dedup_key=f"live-abort-{proposal.id}",
                     payload={"proposal_id": str(proposal.id), "basket_id": str(basket_id)},
+                )
+                await trigger_safety_incident_live_lock(
+                    db,
+                    user_id=user_id,
+                    incident_code="BASKET_PARTIAL_FLATTEN",
+                    reason=abort_reason or "Partial basket failure forced emergency flatten",
+                    details={"proposal_id": str(proposal.id), "basket_id": str(basket_id)},
                 )
             await record_audit_log(
                 db,

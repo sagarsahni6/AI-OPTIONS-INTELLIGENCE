@@ -37,6 +37,10 @@ class RiskProfile(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     peak_drawdown_halved: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     pending_risk_limits: Mapped[dict[str, Any] | None] = mapped_column(JSONBType, nullable=True)
     pending_limits_effective_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    live_safety_review_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    live_safety_incident_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    live_safety_incident_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    live_safety_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class RiskCheck(Base, UUIDPrimaryKeyMixin, TimestampMixin):
