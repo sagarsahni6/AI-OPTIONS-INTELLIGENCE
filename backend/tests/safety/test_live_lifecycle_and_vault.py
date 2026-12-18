@@ -134,14 +134,14 @@ async def test_live_exit_reconciliation_retry_and_swing_monitor(db_session) -> N
     await db_session.commit()
 
     monitor = LivePositionMonitor(broker)
-    # 15:20 IST day BEFORE expiry -> SWING position MUST NOT auto-exit at 15:15 EOD
+    # 15:32 IST day BEFORE expiry -> SWING position MUST NOT auto-exit at 15:30 EOD
     eod_day = (inst.expiry_date - timedelta(days=1)) if inst.expiry_date else datetime.now(UTC).date()
-    eod_utc = datetime.combine(eod_day, time(9, 50), tzinfo=UTC)  # 15:20 IST
+    eod_utc = datetime.combine(eod_day, time(10, 2), tzinfo=UTC)  # 15:32 IST
     swing_res = await monitor.monitor_user_positions(db_session, user_id=user.id, now_override_utc=eod_utc)
     assert swing_res["checked_positions"] == 1
     assert swing_res["exited"] == []
 
-    # Switching to INTRADAY triggers 15:15 EOD exit cleanly
+    # Switching to INTRADAY triggers 15:30 EOD flatten cleanly via marketable LIMIT exit
     open_pos.holding_mode = "INTRADAY"
     open_pos.product_type = "INTRADAY"
     # First attempt rejected -> EXIT_REJECTED; second attempt accepted -> EXIT_PENDING -> reconciler -> CLOSED

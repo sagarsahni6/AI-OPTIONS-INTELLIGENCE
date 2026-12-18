@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import uuid
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import func, select, update
@@ -12,6 +13,12 @@ from app.brokers.base import BrokerAdapter, BrokerOrderRequest, BrokerOrderResul
 from app.core.config import get_settings
 from app.core.exceptions import BrokerError, ConflictError
 from app.core.locks import acquire_position_lock
+from app.execution.smart_executor import (
+    MarketableLimitExitConfig,
+    compute_arrival_mid,
+    execute_marketable_limit_exit,
+    resolve_protection_band_pct,
+)
 from app.models.market import Instrument
 from app.models.trading import BrokerOrder, BrokerOrderEvent, Position, PositionEvent, TradeApproval
 from app.websocket.hub import publish_ws_event
@@ -25,9 +32,10 @@ async def submit_live_position_exit(
     user_id: uuid.UUID,
     actor_user_id: uuid.UUID | None = None,
     reason: str = "MANUAL_EXIT",
+    step_interval_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """Acquire per-(user, position) lock, CAS OPEN->EXIT_PENDING, commit PENDING_SUBMIT, then exit."""
-    async with acquire_position_lock(user_id, pos.id, ttl_seconds=30) as acquired:
+    """Acquire lock, CAS OPEN->EXIT_PENDING, commit PENDING_SUBMIT, and exit via marketable LIMIT."""
+    async with acquire_position_lock(user_id, pos.id, ttl_seconds=95) as acquired:
         if not acquired:
             raise ConflictError(
                 f"Position '{pos.id}' exit already in progress",
@@ -49,10 +57,9 @@ async def submit_live_position_exit(
 
         settings = get_settings()
         exchange = pos.exchange or "NFO"
-        if exchange == "NFO":
-            inst = await db.scalar(select(Instrument).where(Instrument.token == pos.symbol_token))
-            if inst is not None and inst.exchange:
-                exchange = inst.exchange
+        inst = await db.scalar(select(Instrument).where(Instrument.token == pos.symbol_token))
+        if exchange == "NFO" and inst is not None and inst.exchange:
+            exchange = inst.exchange
 
         # Cancel any resting broker-side stop-loss order before submitting active exit
         if pos.sl_broker_order_id:
@@ -67,6 +74,12 @@ async def submit_live_position_exit(
         exit_side = "SELL" if pos.side.upper() == "BUY" else "BUY"
         quote = await broker.get_quote(exchange, pos.symbol_token, pos.trading_symbol)
         exit_px = (quote.bid_price if exit_side == "SELL" else quote.ask_price) or quote.ltp
+        arrival_mid = compute_arrival_mid(quote, fallback=exit_px)
+        band_pct = resolve_protection_band_pct(
+            instrument_type=inst.instrument_type if inst else None,
+            exchange=exchange,
+            underlying_name=inst.underlying_name if inst else None,
+        )
 
         prior_exits = int(
             (
@@ -102,10 +115,11 @@ async def submit_live_position_exit(
             trading_symbol=pos.trading_symbol,
             symbol_token=pos.symbol_token,
             side=exit_side,
-            order_type="MARKET",
+            order_type="LIMIT",
             product_type=product_type,
             quantity=pos.quantity,
             limit_price=exit_px,
+            arrival_mid_price=arrival_mid,
             status="PENDING_SUBMIT",
             order_purpose="EXIT",
         )
@@ -114,21 +128,40 @@ async def submit_live_position_exit(
         await db.commit()
         await db.refresh(pos)
 
+        interval_override = step_interval_seconds
+        if interval_override is None and settings.environment == "test":
+            interval_override = 0.01
+
+        exit_cfg = MarketableLimitExitConfig(
+            band_pct=band_pct,
+            max_steps=min(3, max(1, int(settings.marketable_limit_max_steps))),
+            max_duration_seconds=min(90.0, float(settings.marketable_limit_max_duration_seconds)),
+            step_interval_seconds=interval_override,
+        )
+        req = BrokerOrderRequest(
+            exchange=exchange,
+            trading_symbol=pos.trading_symbol,
+            symbol_token=pos.symbol_token,
+            side=exit_side,
+            order_type="LIMIT",
+            product_type=product_type,
+            duration="DAY",
+            quantity=pos.quantity,
+            price=exit_px,
+            order_tag=order_tag,
+            idempotency_key=idem_key,
+        )
+
+        exit_meta: dict[str, Any] = {}
         try:
-            res = await broker.place_order(
-                BrokerOrderRequest(
-                    exchange=exchange,
-                    trading_symbol=pos.trading_symbol,
-                    symbol_token=pos.symbol_token,
-                    side=exit_side,
-                    order_type="MARKET",
-                    product_type=product_type,
-                    quantity=pos.quantity,
-                    price=exit_px,
-                    order_tag=order_tag,
-                    idempotency_key=idem_key,
-                )
+            res, exit_meta = await execute_marketable_limit_exit(
+                broker,
+                req,
+                quote=quote,
+                config=exit_cfg,
             )
+            if exit_meta.get("final_price"):
+                exit_order.limit_price = Decimal(str(exit_meta["final_price"]))
         except (BrokerError, Exception) as exc:
             res = BrokerOrderResult(
                 accepted=False,
@@ -137,6 +170,7 @@ async def submit_live_position_exit(
                 status="UNCERTAIN",
                 message=str(exc),
             )
+            exit_meta = {"engine": "MARKETABLE_LIMIT_EXIT", "error": str(exc), "steps": []}
 
         exit_order.broker_order_id = res.broker_order_id
         exit_order.raw_response = res.raw_response
@@ -145,28 +179,47 @@ async def submit_live_position_exit(
             exit_order.status = "UNCERTAIN_RECONCILE"
             pos.status = "UNCERTAIN_RECONCILE"
         elif res.accepted:
-            exit_order.status = res.status or "SUBMITTED"
+            # Leave awaiting reconciliation until reconciler records the Execution row & closes Position
+            exit_order.status = "SUBMITTED"
             pos.status = "EXIT_PENDING"
         else:
             exit_order.status = "REJECTED"
             exit_order.rejection_reason = res.message
             pos.status = "EXIT_REJECTED"
 
+        for step_entry in exit_meta.get("steps", []):
+            db.add(
+                BrokerOrderEvent(
+                    broker_order_id_fk=exit_order.id,
+                    event_type="MARKETABLE_LIMIT_STEP",
+                    status=str(step_entry.get("status") or exit_order.status),
+                    payload=step_entry,
+                )
+            )
+
         db.add(
             BrokerOrderEvent(
                 broker_order_id_fk=exit_order.id,
                 event_type="EXIT_SUBMIT_RESULT",
                 status=exit_order.status,
-                payload={"broker_order_id": res.broker_order_id, "reason": reason, "message": res.message},
+                payload={
+                    "broker_order_id": res.broker_order_id,
+                    "reason": reason,
+                    "message": res.message,
+                    **exit_meta,
+                },
             )
         )
         db.add(
             PositionEvent(
                 position_id=pos.id,
                 event_type="EXIT_ORDER_SUBMITTED",
-                price=exit_px,
+                price=exit_order.limit_price or exit_px,
                 pnl_inr=pos.unrealized_pnl_inr,
-                notes=f"reason={reason}, broker_order_id={res.broker_order_id}, status={pos.status}, msg={res.message}",
+                notes=(
+                    f"reason={reason}, order_type=LIMIT, broker_order_id={res.broker_order_id}, "
+                    f"status={pos.status}, steps={exit_meta.get('steps_executed', 1)}, msg={res.message}"
+                ),
             )
         )
         await record_audit_log(
@@ -179,11 +232,13 @@ async def submit_live_position_exit(
                 "order_id": str(exit_order.id),
                 "trading_symbol": pos.trading_symbol,
                 "exit_side": exit_side,
+                "order_type": "LIMIT",
                 "quantity": pos.quantity,
                 "broker_order_id": res.broker_order_id,
                 "status": pos.status,
                 "uncertain": res.uncertain,
                 "reason": reason,
+                "marketable_limit": exit_meta,
             },
         )
         await db.commit()
@@ -194,6 +249,7 @@ async def submit_live_position_exit(
                 "position_id": str(pos.id),
                 "order_id": str(exit_order.id),
                 "trading_symbol": pos.trading_symbol,
+                "order_type": "LIMIT",
                 "status": pos.status,
                 "reason": reason,
             },
@@ -202,9 +258,11 @@ async def submit_live_position_exit(
             "position_id": str(pos.id),
             "order_id": str(exit_order.id),
             "status": pos.status,
+            "order_type": "LIMIT",
             "broker_order_id": res.broker_order_id,
             "broker_accepted": res.accepted,
             "uncertain": res.uncertain,
             "message": res.message,
             "reason": reason,
+            "marketable_limit": exit_meta,
         }

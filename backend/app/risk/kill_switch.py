@@ -132,6 +132,41 @@ async def activate_kill_switch(
             uncertain_order_ids.append(str(bo.id))
             bo.status = "UNCERTAIN_RECONCILE"
 
+    # Persist order cancellations before flattening open positions
+    await db.commit()
+
+    # 3. Flatten any open live positions using the marketable-limit exit engine
+    flattened_positions: list[dict[str, Any]] = []
+    flatten_errors: list[str] = []
+    if broker is not None:
+        from app.execution.live_exit import submit_live_position_exit
+
+        open_pos_ids = (
+            await db.scalars(
+                select(Position.id).where(
+                    Position.user_id == user_id,
+                    Position.status == "OPEN",
+                )
+            )
+        ).all()
+        for pid in open_pos_ids:
+            pos = await db.get(Position, pid)
+            if pos is None or pos.status != "OPEN":
+                continue
+            try:
+                flat_res = await submit_live_position_exit(
+                    db,
+                    broker=broker,
+                    pos=pos,
+                    user_id=user_id,
+                    actor_user_id=user_id,
+                    reason=f"KILL_SWITCH:{trigger_source}",
+                )
+                flattened_positions.append(flat_res)
+            except Exception as exc:
+                flatten_errors.append(f"{pos.id}:{exc}")
+                logger.warning("kill_switch_flatten_failed", position_id=str(pid), error=str(exc))
+
     db.add(
         KillSwitchEvent(
             user_id=user_id,
@@ -153,6 +188,8 @@ async def activate_kill_switch(
                 "cancelled_orders_count": cancelled_count,
                 "uncertain_cancellations": uncertain_count,
                 "uncertain_order_ids": uncertain_order_ids,
+                "flattened_positions_count": len(flattened_positions),
+                "flatten_errors": flatten_errors,
             },
             occurred_at=utc_now(),
         )
@@ -169,6 +206,9 @@ async def activate_kill_switch(
             "cancelled_orders_count": cancelled_count,
             "uncertain_cancellations": uncertain_count,
             "uncertain_order_ids": uncertain_order_ids,
+            "flattened_positions_count": len(flattened_positions),
+            "flattened_positions": flattened_positions,
+            "flatten_errors": flatten_errors,
         },
     )
     await db.commit()
@@ -177,6 +217,9 @@ async def activate_kill_switch(
         "cancelled_orders_count": cancelled_count,
         "uncertain_cancellations": uncertain_count,
         "uncertain_order_ids": uncertain_order_ids,
+        "flattened_positions_count": len(flattened_positions),
+        "flattened_positions": flattened_positions,
+        "flatten_errors": flatten_errors,
         "reason": reason,
     }
 

@@ -25,6 +25,10 @@ def test_celery_app_registers_all_worker_tasks() -> None:
         "workers.ai.analyze_instrument",
         "workers.ai.performance_review",
         "workers.analytics.refresh_snapshots",
+        "workers.market.sync_scrip_master",
+        "workers.angel.pre_open_login",
+        "workers.angel.post_market_logout",
+        "workers.live.monitor_positions",
         "workers.paper.monitor_positions",
         "workers.scanner.scan_watchlist",
     }

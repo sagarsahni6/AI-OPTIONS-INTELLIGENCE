@@ -171,8 +171,13 @@ def test_nse_market_session_states_holidays_buffer_and_override() -> None:
         assert pre_st.streaming_active is True
         assert pre_st.scanner_active is False
 
-        # Post-close 5m buffer (15:32 IST): monitors/streaming flush active, scanner stopped
-        buf_st = get_nse_market_status(datetime(2026, 12, 8, 15, 32, tzinfo=IST))
+        # 15:32 IST is still OPEN under Dec 2026 F&O hours (09:15-15:45 IST)
+        mid_late_st = get_nse_market_status(datetime(2026, 12, 8, 15, 32, tzinfo=IST))
+        assert mid_late_st.state == "OPEN"
+        assert mid_late_st.is_open is True
+
+        # Post-close 5m buffer (15:47 IST in 15:45-15:50 window): monitors/streaming flush active, scanner stopped
+        buf_st = get_nse_market_status(datetime(2026, 12, 8, 15, 47, tzinfo=IST))
         assert buf_st.state == "CLOSED"
         assert buf_st.is_post_close_buffer is True
         assert buf_st.monitors_active is True

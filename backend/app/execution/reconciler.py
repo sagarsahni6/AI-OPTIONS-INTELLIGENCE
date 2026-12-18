@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.analytics.slippage import compute_fill_slippage
 from app.audit.service import record_audit_log
 from app.backtesting.charges import calculate_option_trade_charges
 from app.brokers.base import BrokerAdapter, BrokerOrderRequest
@@ -19,6 +20,7 @@ from app.journal.service import record_journal_entry
 from app.models.equity_delivery import DeliveryPosition
 from app.models.risk import RiskEvent
 from app.models.trading import BrokerOrder, BrokerOrderEvent, Execution, Position, PositionEvent, TradeProposal
+from app.monitoring.metrics import execution_slippage_bps
 from app.notifications.service import NotificationService, NotificationType
 from app.risk.kill_switch import get_or_create_risk_profile, record_daily_realized_pnl
 from app.websocket.hub import publish_ws_event
@@ -437,6 +439,13 @@ async def reconcile_orders_and_trades(
                     price=trd.fill_price,
                     quantity=trd.quantity,
                 ).total_charges_inr
+            arrival_mid = order.arrival_mid_price
+            slip_inr, slip_bps = compute_fill_slippage(
+                side=trd.side,
+                fill_price=trd.fill_price,
+                quantity=trd.quantity,
+                arrival_mid=arrival_mid,
+            )
             db.add(
                 Execution(
                     broker_order_id_fk=order.id,
@@ -445,10 +454,18 @@ async def reconcile_orders_and_trades(
                     side=trd.side,
                     quantity=trd.quantity,
                     fill_price=trd.fill_price,
+                    arrival_mid_price=arrival_mid,
+                    slippage_vs_mid_inr=slip_inr,
+                    slippage_bps=slip_bps,
                     charges_inr=exec_charges,
                     executed_at=trd.executed_at_utc,
                 )
             )
+            if slip_bps is not None:
+                execution_slippage_bps.labels(
+                    side=trd.side.upper(),
+                    purpose=(getattr(order, "order_purpose", None) or "ENTRY").upper(),
+                ).observe(float(slip_bps))
             fills_recorded += 1
 
             if is_delivery:

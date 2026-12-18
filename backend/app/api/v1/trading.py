@@ -4,11 +4,12 @@ import uuid
 from decimal import Decimal
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.analytics.slippage import build_weekly_slippage_report
 from app.auth.dependencies import get_current_user, require_fresh_mfa, require_roles
 from app.brokers.base import MarginLegRequest
 from app.brokers.factory import get_broker_adapter
@@ -246,3 +247,12 @@ async def trigger_reconciliation(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     return await reconcile_orders_and_trades(db, broker=get_broker_adapter(), user_id=current_user.id)
+
+
+@router.get("/slippage-report")
+async def get_trading_slippage_report(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    days: int = Query(default=7, ge=1, le=90),
+) -> dict[str, Any]:
+    return await build_weekly_slippage_report(db, user_id=current_user.id, days=days)

@@ -134,6 +134,7 @@ class BrokerOrder(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     filled_quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     limit_price: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
     trigger_price: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
+    arrival_mid_price: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
     average_fill_price: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING_SUBMIT")
     order_purpose: Mapped[str] = mapped_column(String(24), nullable=False, default="ENTRY")
@@ -164,6 +165,9 @@ class Execution(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     side: Mapped[str] = mapped_column(String(8), nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
     fill_price: Mapped[Decimal] = mapped_column(PriceNumeric, nullable=False)
+    arrival_mid_price: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
+    slippage_vs_mid_inr: Mapped[Decimal | None] = mapped_column(MoneyNumeric, nullable=True)
+    slippage_bps: Mapped[Decimal | None] = mapped_column(MetricNumeric, nullable=True)
     charges_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
     executed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 

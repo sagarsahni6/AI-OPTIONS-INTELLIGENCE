@@ -93,13 +93,13 @@ async def test_partial_scale_out_and_wing_rolling_paper_positions(db_session) ->
         target_price=(ce_ltp * Decimal("1.40")).quantize(Decimal("0.05")),
         strategy_code="VWAP_CPR_PULLBACK",
     )
-    assert res["filled_quantity"] == 150
+    assert res["filled_quantity"] == 130
 
     pos = await db_session.scalar(select(PaperPosition).where(PaperPosition.trading_symbol == ce_sym))
     assert pos is not None
     scaled = await eng.partial_exit_position(db_session, user_id=user.id, position_id=pos.id)
-    assert scaled["exited_quantity"] == 75
-    assert scaled["remaining_quantity"] == 75
+    assert scaled["exited_quantity"] == 65
+    assert scaled["remaining_quantity"] == 65
     assert scaled["partial_exit_taken"] is True
     await db_session.refresh(pos)
     assert pos.partial_exit_taken is True

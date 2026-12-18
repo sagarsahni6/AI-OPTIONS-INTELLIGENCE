@@ -859,17 +859,17 @@ async def test_submit_basket_long_straddle_honors_basket_stop_loss_and_midday_sp
             (s.get("status"), s.get("reason")) for s in res_1leg["skipped"]
         ]
 
-        # Verify an AI-approved 2-leg spread on FINNIFTY bypasses midday chop while 1-leg NIFTY buy skips
+        # Verify an AI-approved 2-leg spread on FINNIFTY (monthly Tuesday) bypasses midday chop while 1-leg NIFTY skips
         fin_ces = (
             await db_session.scalars(
                 select(Instrument)
                 .where(
                     Instrument.underlying_name == "FINNIFTY",
                     Instrument.option_type == "CE",
-                    Instrument.expiry_date == ce_inst.expiry_date,
+                    Instrument.expiry_date >= ce_inst.expiry_date,
                     Instrument.strike_price >= Decimal("23800"),
                 )
-                .order_by(Instrument.strike_price.asc())
+                .order_by(Instrument.expiry_date.asc(), Instrument.strike_price.asc())
                 .limit(2)
             )
         ).all()

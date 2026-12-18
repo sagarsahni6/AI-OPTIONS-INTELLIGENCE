@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import uuid
-from datetime import time
 from decimal import Decimal
 from typing import Any
 
@@ -12,7 +11,7 @@ from app.brokers.base import BrokerAdapter, BrokerOrderRequest
 from app.core.config import get_settings
 from app.core.exceptions import BrokerError, ConflictError
 from app.core.logging import get_logger
-from app.core.time_utils import to_ist, utc_now
+from app.core.time_utils import NSE_EXPIRY_POSITION_FLATTEN, NSE_INTRADAY_SQUAREOFF, to_ist, utc_now
 from app.execution.live_exit import submit_live_position_exit
 from app.execution.reconciler import reconcile_orders_and_trades
 from app.market_data.ingestion.service import MarketDataService
@@ -265,12 +264,16 @@ class LivePositionMonitor:
                 )
             elif expiry_date is not None and expiry_date < now_ist.date():
                 reason = "LIVE_EXPIRY_SETTLEMENT"
-            elif expiry_date is not None and expiry_date == now_ist.date() and now_ist.time() >= time(15, 15):
+            elif (
+                expiry_date is not None
+                and expiry_date == now_ist.date()
+                and now_ist.time() >= NSE_EXPIRY_POSITION_FLATTEN
+            ):
                 reason = "LIVE_EXPIRY_SQUAREOFF"
             elif (
                 pos.holding_mode.upper() != "SWING"
                 and pos.product_type.upper() == "INTRADAY"
-                and now_ist.time() >= time(15, 15)
+                and now_ist.time() >= NSE_INTRADAY_SQUAREOFF
             ):
                 reason = "LIVE_EOD_INTRADAY_SQUAREOFF"
 

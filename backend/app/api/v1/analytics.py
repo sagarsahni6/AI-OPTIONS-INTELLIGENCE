@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.service import AnalyticsService
+from app.analytics.slippage import build_weekly_slippage_report
 from app.auth.dependencies import get_current_user
 from app.brokers.factory import get_broker_adapter
 from app.database.session import get_db_session
@@ -129,3 +130,12 @@ async def get_liquidity(
     symbol: str = Query(default="NIFTY"),
 ) -> dict[str, Any]:
     return await _svc().get_liquidity(db, symbol)
+
+
+@router.get("/slippage-weekly")
+async def get_weekly_slippage_analytics(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    days: int = Query(default=7, ge=1, le=90),
+) -> dict[str, Any]:
+    return await build_weekly_slippage_report(db, user_id=current_user.id, days=days)

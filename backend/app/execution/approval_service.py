@@ -109,6 +109,12 @@ class ProposalApprovalService:
         trading_style: str = "INTRADAY",
     ) -> TradeProposal:
         settings = get_settings()
+        normalized_order_type = order_type.strip().upper()
+        if settings.trading_mode.value.startswith("LIVE") and normalized_order_type in {"MARKET", "STOPLOSS_MARKET"}:
+            raise SafetyViolationError(
+                f"Algo {normalized_order_type} orders are prohibited in LIVE mode; use marketable LIMIT orders.",
+                code="ALGO_ORDER_TYPE_FORBIDDEN",
+            )
         versions = await sync_strategy_catalog(db)
         ver: StrategyVersion | None = versions.get(strategy_code)
         if ver is None:
@@ -145,6 +151,22 @@ class ProposalApprovalService:
             if normalized_holding == "SWING" and inst.exchange in {"NFO", "BFO"}
             else ("DELIVERY" if normalized_holding == "SWING" else "INTRADAY")
         )
+
+        spot_cache: dict[str, Decimal] = {}
+
+        async def _spot_for_underlying(underlying: str) -> Decimal | None:
+            key = underlying.strip().upper()
+            if key in spot_cache:
+                return spot_cache[key]
+            try:
+                spot_inst = await self.market_svc.get_instrument(db, key)
+                spot_q = await self.broker.get_quote(spot_inst.exchange, spot_inst.token, spot_inst.trading_symbol)
+                if spot_q.ltp > Decimal("0"):
+                    spot_cache[key] = spot_q.ltp
+                    return spot_q.ltp
+            except Exception:
+                return None
+            return None
 
         per_lot_loss_internal: Decimal | None = None
         stress_loss_per_lot: Decimal | None = None
@@ -192,6 +214,7 @@ class ProposalApprovalService:
                         quantity=leg_qty,
                     )
                 )
+                leg_spot = await _spot_for_underlying(leg_inst.underlying_name) if leg_side == "SELL" else None
                 margin_reqs.append(
                     MarginLegRequest(
                         exchange=leg_inst.exchange,
@@ -201,6 +224,11 @@ class ProposalApprovalService:
                         quantity=leg_qty,
                         price=leg_px,
                         product_type=resolved_product,
+                        underlying_name=leg_inst.underlying_name,
+                        option_type=leg_inst.option_type,
+                        expiry_date=leg_inst.expiry_date,
+                        strike_price=leg_inst.strike_price,
+                        spot_price=leg_spot,
                     )
                 )
             estimated_charges_per_lot = Decimal("50.00") * Decimal(len(resolved_legs))
@@ -250,6 +278,7 @@ class ProposalApprovalService:
             margin_per_lot = (entry_px * Decimal(inst.lot_size)).quantize(Decimal("0.01"))
             margin_is_est = True
             try:
+                single_spot = await _spot_for_underlying(inst.underlying_name) if side == "SELL" else None
                 margin_est = await self.broker.get_margin(
                     [
                         MarginLegRequest(
@@ -260,6 +289,11 @@ class ProposalApprovalService:
                             quantity=inst.lot_size,
                             price=entry_px,
                             product_type=resolved_product,
+                            underlying_name=inst.underlying_name,
+                            option_type=inst.option_type,
+                            expiry_date=inst.expiry_date,
+                            strike_price=inst.strike_price,
+                            spot_price=single_spot,
                         )
                     ]
                 )

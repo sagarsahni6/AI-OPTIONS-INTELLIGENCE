@@ -19,7 +19,14 @@ from app.core.exceptions import BrokerError, ConflictError, NotFoundError, Safet
 from app.core.logging import get_logger
 from app.core.time_utils import utc_now
 from app.execution.approval_service import compute_proposal_binding_hash
-from app.execution.smart_executor import SmartLimitChaseConfig, execute_with_smart_limit_chase
+from app.execution.smart_executor import (
+    MarketableLimitExitConfig,
+    SmartLimitChaseConfig,
+    compute_arrival_mid,
+    execute_marketable_limit_exit,
+    execute_with_smart_limit_chase,
+    resolve_protection_band_pct,
+)
 from app.intel.service import is_event_risk_active
 from app.market_data.ingestion.service import MarketDataService
 from app.models.trading import (
@@ -122,15 +129,22 @@ class LiveOrderExecutor:
 
             if filled_qty > 0:
                 close_side = "SELL" if order_row.side.upper() == "BUY" else "BUY"
-                close_px = order_row.limit_price or Decimal("1.00")
+                quote_flatten = await self.broker.get_quote(
+                    order_row.exchange, order_row.symbol_token, order_row.trading_symbol
+                )
+                close_px = (
+                    (quote_flatten.bid_price if close_side == "SELL" else quote_flatten.ask_price)
+                    or quote_flatten.ltp
+                )
+                arrival_mid = compute_arrival_mid(quote_flatten, fallback=close_px)
+                leg_inst = None
                 with contextlib.suppress(Exception):
-                    q = await self.broker.get_quote(
-                        order_row.exchange, order_row.symbol_token, order_row.trading_symbol
-                    )
-                    close_px = (q.bid_price if close_side == "SELL" else q.ask_price) or q.ltp
-                # Marketable limit band to guarantee algo-compliant non-MARKET flatten
-                band = Decimal("0.97") if close_side == "SELL" else Decimal("1.03")
-                flat_px = max(Decimal("0.05"), _round_to_tick(close_px * band))
+                    leg_inst = await self.market_svc.get_instrument(db, order_row.trading_symbol)
+                band_pct = resolve_protection_band_pct(
+                    instrument_type=leg_inst.instrument_type if leg_inst else None,
+                    exchange=order_row.exchange,
+                    underlying_name=leg_inst.underlying_name if leg_inst else None,
+                )
                 flat_idem = f"{server_idem_key}-flatten-{idx}"
                 flat_tag = f"{order_tag_base[:14]}FLT{idx}"[:20]
 
@@ -150,15 +164,25 @@ class LiveOrderExecutor:
                     order_type="LIMIT",
                     product_type=order_row.product_type,
                     quantity=filled_qty,
-                    limit_price=flat_px,
+                    limit_price=close_px,
+                    arrival_mid_price=arrival_mid,
                     status="PENDING_SUBMIT",
                     order_purpose="FLATTEN",
                 )
                 db.add(flat_row)
                 await db.commit()
 
+                settings = get_settings()
+                flat_cfg = MarketableLimitExitConfig(
+                    band_pct=band_pct,
+                    max_steps=min(3, max(1, int(settings.marketable_limit_max_steps))),
+                    max_duration_seconds=min(90.0, float(settings.marketable_limit_max_duration_seconds)),
+                    step_interval_seconds=0.01 if settings.environment == "test" else None,
+                )
+                flat_meta: dict[str, Any] = {}
                 try:
-                    f_res = await self.broker.place_order(
+                    f_res, flat_meta = await execute_marketable_limit_exit(
+                        self.broker,
                         BrokerOrderRequest(
                             exchange=order_row.exchange,
                             trading_symbol=order_row.trading_symbol,
@@ -166,16 +190,22 @@ class LiveOrderExecutor:
                             side=close_side,
                             order_type="LIMIT",
                             product_type=order_row.product_type,
+                            duration="DAY",
                             quantity=filled_qty,
-                            price=flat_px,
+                            price=close_px,
                             order_tag=flat_tag,
                             idempotency_key=flat_idem,
-                        )
+                        ),
+                        quote=quote_flatten,
+                        config=flat_cfg,
                     )
+                    if flat_meta.get("final_price"):
+                        flat_row.limit_price = Decimal(str(flat_meta["final_price"]))
                 except (BrokerError, Exception) as exc:
                     f_res = BrokerOrderResult(
                         accepted=False, uncertain=True, status="UNCERTAIN", message=str(exc)
                     )
+                    flat_meta = {"steps": []}
                 flat_row.broker_order_id = f_res.broker_order_id
                 flat_row.raw_response = f_res.raw_response
                 flat_row.status = (
@@ -185,14 +215,25 @@ class LiveOrderExecutor:
                 )
                 if not f_res.accepted and not f_res.uncertain:
                     flat_row.rejection_reason = f_res.message
+                for step_entry in flat_meta.get("steps", []):
+                    db.add(
+                        BrokerOrderEvent(
+                            broker_order_id_fk=flat_row.id,
+                            event_type="MARKETABLE_LIMIT_STEP",
+                            status=str(step_entry.get("status") or flat_row.status),
+                            payload=step_entry,
+                        )
+                    )
                 cleanup_actions.append(
                     {
                         "leg_index": idx,
                         "action": "FLATTEN",
                         "side": close_side,
+                        "order_type": "LIMIT",
                         "quantity": filled_qty,
                         "status": flat_row.status,
                         "broker_order_id": f_res.broker_order_id,
+                        "marketable_limit": flat_meta,
                     }
                 )
         return cleanup_actions
@@ -328,6 +369,12 @@ class LiveOrderExecutor:
                 details={"blockers": blockers},
             )
 
+        if proposal.order_type.upper() in {"MARKET", "STOPLOSS_MARKET"}:
+            raise SafetyViolationError(
+                f"Algo {proposal.order_type.upper()} orders are prohibited; use marketable LIMIT orders.",
+                code="ALGO_ORDER_TYPE_FORBIDDEN",
+            )
+
         # 4. Re-fetch current quote, margin, live risk state and verify no material drift or sizing mismatch
         inst = await self.market_svc.get_instrument(db, proposal.trading_symbol)
         quote = await self.broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
@@ -336,10 +383,12 @@ class LiveOrderExecutor:
         is_multi_leg = bool(proposal.is_multi_leg and len(proposal.legs_payload or []) > 1)
         lots_count = max(1, proposal.quantity // max(1, inst.lot_size))
         unit_payoff_specs: list[OptionLegSpec] = []
+        leg_inst_by_symbol: dict[str, Any] = {inst.trading_symbol: inst}
 
         if is_multi_leg and proposal.legs_payload:
             for leg in proposal.legs_payload:
                 leg_inst = await self.market_svc.get_instrument(db, str(leg["trading_symbol"]))
+                leg_inst_by_symbol[leg_inst.trading_symbol] = leg_inst
                 leg_q = await self.broker.get_quote(leg_inst.exchange, leg_inst.token, leg_inst.trading_symbol)
                 leg_side = str(leg["side"]).upper()
                 leg_fresh = (leg_q.ask_price if leg_side == "BUY" else leg_q.bid_price) or leg_q.ltp
@@ -383,28 +432,60 @@ class LiveOrderExecutor:
                     code="MATERIAL_PRICE_DRIFT",
                 )
 
-        margin_legs = [
-            MarginLegRequest(
-                exchange=str(leg.get("exchange") or inst.exchange),
-                token=str(leg.get("token") or inst.token),
-                trading_symbol=str(leg.get("trading_symbol") or inst.trading_symbol),
-                side=str(leg.get("side") or proposal.side),
-                quantity=int(leg.get("quantity") or proposal.quantity),
-                price=Decimal(str(leg.get("price") or fresh_px)),
-                product_type=proposal.product_type or "INTRADAY",
+        spot_cache: dict[str, Decimal] = {}
+
+        async def _get_spot(underlying: str) -> Decimal | None:
+            key = underlying.strip().upper()
+            if key in spot_cache:
+                return spot_cache[key]
+            with contextlib.suppress(Exception):
+                s_inst = await self.market_svc.get_instrument(db, key)
+                s_q = await self.broker.get_quote(s_inst.exchange, s_inst.token, s_inst.trading_symbol)
+                if s_q.ltp > Decimal("0"):
+                    spot_cache[key] = s_q.ltp
+                    return s_q.ltp
+            return None
+
+        margin_legs: list[MarginLegRequest] = []
+        for leg in proposal.legs_payload or []:
+            leg_sym_key = str(leg.get("trading_symbol") or inst.trading_symbol)
+            li = leg_inst_by_symbol.get(leg_sym_key, inst)
+            l_side = str(leg.get("side") or proposal.side)
+            l_spot = await _get_spot(li.underlying_name) if l_side.upper() == "SELL" else None
+            margin_legs.append(
+                MarginLegRequest(
+                    exchange=str(leg.get("exchange") or li.exchange),
+                    token=str(leg.get("token") or li.token),
+                    trading_symbol=leg_sym_key,
+                    side=l_side,
+                    quantity=int(leg.get("quantity") or proposal.quantity),
+                    price=Decimal(str(leg.get("price") or fresh_px)),
+                    product_type=proposal.product_type or "INTRADAY",
+                    underlying_name=li.underlying_name,
+                    option_type=li.option_type,
+                    expiry_date=li.expiry_date,
+                    strike_price=li.strike_price,
+                    spot_price=l_spot,
+                )
             )
-            for leg in (proposal.legs_payload or [])
-        ] or [
-            MarginLegRequest(
-                exchange=inst.exchange,
-                token=inst.token,
-                trading_symbol=inst.trading_symbol,
-                side=proposal.side,
-                quantity=proposal.quantity,
-                price=fresh_px,
-                product_type=proposal.product_type or "INTRADAY",
-            )
-        ]
+        if not margin_legs:
+            s_spot = await _get_spot(inst.underlying_name) if proposal.side.upper() == "SELL" else None
+            margin_legs = [
+                MarginLegRequest(
+                    exchange=inst.exchange,
+                    token=inst.token,
+                    trading_symbol=inst.trading_symbol,
+                    side=proposal.side,
+                    quantity=proposal.quantity,
+                    price=fresh_px,
+                    product_type=proposal.product_type or "INTRADAY",
+                    underlying_name=inst.underlying_name,
+                    option_type=inst.option_type,
+                    expiry_date=inst.expiry_date,
+                    strike_price=inst.strike_price,
+                    spot_price=s_spot,
+                )
+            ]
         margin_est = await self.broker.get_margin(margin_legs)
         profile = await get_or_create_risk_profile(db, user_id)
         risk_state = await compute_live_risk_state(
@@ -550,6 +631,18 @@ class LiveOrderExecutor:
             abort_reason = ""
             cleanup_actions: list[dict[str, Any]] = []
 
+            chase_steps = max(1, min(3, int(settings.entry_chase_max_steps)))
+            chase_dur_s = float(settings.entry_chase_max_duration_seconds)
+            chase_interval_ms = 10 if settings.environment == "test" else int(
+                (chase_dur_s / float(max(1, chase_steps - 1))) * 1000
+            )
+            chase_cfg = SmartLimitChaseConfig(
+                enabled=bool(settings.smart_limit_chase_enabled),
+                max_attempts=chase_steps,
+                interval_ms=chase_interval_ms,
+                max_duration_seconds=chase_dur_s,
+            )
+
             async def _submit_leg(
                 idx: int,
                 leg: dict[str, Any],
@@ -560,6 +653,7 @@ class LiveOrderExecutor:
                 leg_quote = await self.broker.get_quote(leg_inst.exchange, leg_inst.token, leg_inst.trading_symbol)
                 leg_side = str(leg["side"]).upper()
                 leg_px = (leg_quote.ask_price if leg_side == "BUY" else leg_quote.bid_price) or leg_quote.ltp
+                leg_arrival_mid = compute_arrival_mid(leg_quote, fallback=leg_px)
                 leg_qty = int(leg["quantity"])
                 leg_idem = f"{server_idem_key}-leg-{idx}" if idx > 0 else server_idem_key
                 leg_tag = f"{order_tag[:16]}L{idx}"[:20]
@@ -583,10 +677,11 @@ class LiveOrderExecutor:
                     trading_symbol=leg_inst.trading_symbol,
                     symbol_token=leg_inst.token,
                     side=leg_side,
-                    order_type=proposal.order_type,
+                    order_type="LIMIT",
                     product_type=leg_product,
                     quantity=leg_qty,
-                    limit_price=leg_px if proposal.order_type == "LIMIT" else None,
+                    limit_price=leg_px,
+                    arrival_mid_price=leg_arrival_mid,
                     status="PENDING_SUBMIT",
                     order_purpose="ENTRY",
                 )
@@ -594,21 +689,29 @@ class LiveOrderExecutor:
                 claim.status = "SUBMITTED"
                 await db.commit()
 
+                leg_req = BrokerOrderRequest(
+                    exchange=leg_inst.exchange,
+                    trading_symbol=leg_inst.trading_symbol,
+                    symbol_token=leg_inst.token,
+                    side=leg_side,
+                    order_type="LIMIT",
+                    product_type=leg_product,
+                    duration="DAY",
+                    quantity=leg_qty,
+                    price=leg_px,
+                    order_tag=leg_tag,
+                    idempotency_key=leg_idem,
+                )
+                leg_chase_meta: dict[str, Any] = {}
                 try:
-                    res = await self.broker.place_order(
-                        BrokerOrderRequest(
-                            exchange=leg_inst.exchange,
-                            trading_symbol=leg_inst.trading_symbol,
-                            symbol_token=leg_inst.token,
-                            side=leg_side,
-                            order_type=proposal.order_type,
-                            product_type=leg_product,
-                            quantity=leg_qty,
-                            price=leg_px,
-                            order_tag=leg_tag,
-                            idempotency_key=leg_idem,
-                        )
+                    res, leg_chase_meta = await execute_with_smart_limit_chase(
+                        self.broker,
+                        leg_req,
+                        quote=leg_quote,
+                        config=chase_cfg,
                     )
+                    if leg_chase_meta.get("final_price"):
+                        leg_row.limit_price = Decimal(str(leg_chase_meta["final_price"]))
                 except (BrokerError, Exception) as exc:
                     res = BrokerOrderResult(
                         accepted=False,
@@ -617,6 +720,7 @@ class LiveOrderExecutor:
                         status="UNCERTAIN",
                         message=str(exc),
                     )
+                    leg_chase_meta = {"smart_chase_used": False, "error": str(exc), "steps": []}
                 leg_row.broker_order_id = res.broker_order_id
                 leg_row.raw_response = res.raw_response
                 leg_row.status = (
@@ -626,12 +730,26 @@ class LiveOrderExecutor:
                 )
                 if not res.accepted and not res.uncertain:
                     leg_row.rejection_reason = res.message
+                for step_entry in leg_chase_meta.get("steps", []):
+                    db.add(
+                        BrokerOrderEvent(
+                            broker_order_id_fk=leg_row.id,
+                            event_type="SMART_ENTRY_STEP",
+                            status=str(step_entry.get("status") or leg_row.status),
+                            payload={**step_entry, "leg_index": idx},
+                        )
+                    )
                 db.add(
                     BrokerOrderEvent(
                         broker_order_id_fk=leg_row.id,
                         event_type="SUBMIT_RESULT",
                         status=leg_row.status,
-                        payload={"broker_order_id": res.broker_order_id, "message": res.message, "leg_index": idx},
+                        payload={
+                            "broker_order_id": res.broker_order_id,
+                            "message": res.message,
+                            "leg_index": idx,
+                            **leg_chase_meta,
+                        },
                     )
                 )
                 await db.commit()
@@ -743,6 +861,7 @@ class LiveOrderExecutor:
         single_product = proposal.product_type or (
             "CARRYFORWARD" if proposal.holding_mode == "SWING" and inst.exchange in {"NFO", "BFO"} else "INTRADAY"
         )
+        arrival_mid = compute_arrival_mid(quote, fallback=fresh_px)
         order_row = BrokerOrder(
             user_id=user_id,
             proposal_id=proposal.id,
@@ -754,10 +873,11 @@ class LiveOrderExecutor:
             trading_symbol=inst.trading_symbol,
             symbol_token=inst.token,
             side=proposal.side,
-            order_type=proposal.order_type,
+            order_type="LIMIT",
             product_type=single_product,
             quantity=proposal.quantity,
-            limit_price=fresh_px if proposal.order_type == "LIMIT" else None,
+            limit_price=fresh_px,
+            arrival_mid_price=arrival_mid,
             status="PENDING_SUBMIT",
             order_purpose="ENTRY",
         )
@@ -771,20 +891,33 @@ class LiveOrderExecutor:
             trading_symbol=inst.trading_symbol,
             symbol_token=inst.token,
             side=proposal.side,
-            order_type=proposal.order_type,
+            order_type="LIMIT",
             product_type=single_product,
+            duration="DAY",
             quantity=proposal.quantity,
             price=fresh_px,
             order_tag=order_tag,
             idempotency_key=server_idem_key,
+        )
+        chase_steps = max(1, min(3, int(settings.entry_chase_max_steps)))
+        chase_dur_s = float(settings.entry_chase_max_duration_seconds)
+        chase_interval_ms = 10 if settings.environment == "test" else int(
+            (chase_dur_s / float(max(1, chase_steps - 1))) * 1000
         )
         try:
             res, chase_meta = await execute_with_smart_limit_chase(
                 self.broker,
                 order_req,
                 quote=quote,
-                config=SmartLimitChaseConfig(enabled=bool(settings.smart_limit_chase_enabled)),
+                config=SmartLimitChaseConfig(
+                    enabled=bool(settings.smart_limit_chase_enabled),
+                    max_attempts=chase_steps,
+                    interval_ms=chase_interval_ms,
+                    max_duration_seconds=chase_dur_s,
+                ),
             )
+            if chase_meta.get("final_price"):
+                order_row.limit_price = Decimal(str(chase_meta["final_price"]))
         except (BrokerError, Exception) as exc:
             res = BrokerOrderResult(
                 accepted=False,
@@ -793,7 +926,7 @@ class LiveOrderExecutor:
                 status="UNCERTAIN",
                 message=str(exc),
             )
-            chase_meta = {"smart_chase_used": False, "error": str(exc)}
+            chase_meta = {"smart_chase_used": False, "error": str(exc), "steps": []}
 
         order_row.broker_order_id = res.broker_order_id
         order_row.raw_response = res.raw_response
@@ -807,6 +940,16 @@ class LiveOrderExecutor:
             order_row.status = "REJECTED"
             order_row.rejection_reason = res.message
             proposal.status = "REJECTED"
+
+        for step_entry in chase_meta.get("steps", []):
+            db.add(
+                BrokerOrderEvent(
+                    broker_order_id_fk=order_row.id,
+                    event_type="SMART_ENTRY_STEP",
+                    status=str(step_entry.get("status") or order_row.status),
+                    payload=step_entry,
+                )
+            )
 
         db.add(
             BrokerOrderEvent(
