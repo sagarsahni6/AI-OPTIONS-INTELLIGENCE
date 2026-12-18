@@ -281,3 +281,274 @@ export interface ScalingLadderItem {
   stage_baseline_equity_inr: string;
   ladder_enforce_live_gate: boolean;
 }
+
+export interface VrpSviDashboardResponse {
+  underlying_name: string;
+  spot_price: string;
+  primary_expiry: string;
+  atm_iv_pct: string | null;
+  hv_20_pct: string | null;
+  atm_vrp_pct: number | null;
+  iv_percentile: string | null;
+  iv_rank: string | null;
+  iv_history_status: string;
+  iv_history_samples: number;
+  short_vol_gating: {
+    short_vol_allowed: boolean;
+    size_multiplier: string;
+    regime_band: string;
+    reason?: string;
+    full_min_ivp?: number;
+    half_min_ivp?: number;
+  };
+  primary_strike_buckets: Array<{
+    bucket: string;
+    contracts: number;
+    mean_iv_pct: number | null;
+    hv_20_pct: number | null;
+    vrp_pct: number | null;
+  }>;
+  primary_svi: {
+    expiry: string;
+    fit_ok: boolean;
+    params?: Record<string, number>;
+    rmse_iv_pct?: number;
+    skew_signal?: string;
+    wing_mispricings?: Array<{
+      strike_price: string;
+      wing: string;
+      market_iv_pct: number;
+      svi_model_iv_pct: number;
+      edge_pts: number;
+      signal: string;
+    }>;
+  };
+  by_expiry: Array<{
+    expiry_date: string;
+    atm_iv_pct: number | null;
+    hv_20_pct: number | null;
+    vrp_pct: number | null;
+  }>;
+}
+
+export interface GexV2ProfileResponse {
+  version: string;
+  underlying_name?: string;
+  expiry_date?: string;
+  spot_price?: string;
+  total_net_gex_cr: number;
+  gamma_flip_level: string | null;
+  dealer_regime: string;
+  intraday_bias_signal: string;
+  may_gate_trades: boolean;
+  validation_status: string;
+  zero_dte_strike_inputs: {
+    iron_fly_center_strike: string | null;
+    recommended_short_call_strike: string | null;
+    recommended_short_put_strike: string | null;
+  };
+  outcome_validation?: {
+    may_gate_trades: boolean;
+    validation_status: string;
+    sample_count: number;
+    min_samples_required: number;
+    gex_aligned_expectancy_inr?: number | null;
+  };
+}
+
+export interface RiskCockpitResponse {
+  execution_mode: string;
+  kill_switch_active: boolean;
+  live_safety_review_required: boolean;
+  live_safety_incident_reason?: string | null;
+  broker_equity_inr: string;
+  available_margin_inr: string;
+  used_margin_inr: string;
+  margin_utilization_pct: number;
+  today_pnl_inr: string;
+  portfolio_greeks: {
+    net_delta: number;
+    net_gamma: number;
+    net_vega: number;
+    net_theta: number;
+    spot_ref_price: number;
+  };
+  portfolio_stress: {
+    worst_stress_loss_inr: string;
+    worst_stress_loss_pct: number;
+    stress_gate_passed: boolean;
+    greek_breaches: string[];
+    scenarios: Array<{
+      scenario: string;
+      spot_shock_pct: number;
+      vol_shock_pts: number;
+      estimated_pnl_inr: string;
+    }>;
+  };
+  drawdown_ladder: {
+    current_tier: string;
+    size_multiplier: string;
+    reason: string;
+    day_drawdown_pct?: number;
+    week_drawdown_pct?: number;
+  };
+  scaling_ladders: ScalingLadderItem[];
+  margin_trajectory: Array<{
+    trade_date: string;
+    open_exposure_inr: string;
+    daily_realized_pnl_inr: string;
+    open_positions_count: number;
+    utilization_pct: number;
+  }>;
+  mfa_controls: Record<string, boolean>;
+}
+
+export interface JournalAnalyticsResponse {
+  window_days: number;
+  execution_mode_filter: string;
+  total_trades: number;
+  win_rate_pct: number;
+  expectancy_inr: string;
+  gross_pnl_inr: string;
+  net_pnl_inr: string;
+  charges_inr: string;
+  slippage_inr: string;
+  total_costs_inr: string;
+  cost_ratio_pct: number;
+  cost_ratio_target_pct: number;
+  within_cost_target: boolean;
+  by_strategy: Array<{
+    strategy_code: string;
+    trades: number;
+    wins: number;
+    win_rate_pct: number;
+    expectancy_inr: string;
+    net_pnl_inr: string;
+    cost_ratio_pct: number;
+  }>;
+  by_regime: Array<{
+    market_regime: string;
+    trades: number;
+    wins: number;
+    win_rate_pct: number;
+    expectancy_inr: string;
+    net_pnl_inr: string;
+  }>;
+  by_ist_hour: Array<{
+    ist_hour: number;
+    window_label: string;
+    trades: number;
+    wins: number;
+    win_rate_pct: number;
+    expectancy_inr: string;
+    net_pnl_inr: string;
+  }>;
+}
+
+export interface FnoTaxExportResponse {
+  financial_year: string;
+  tax_classification: string;
+  turnover_method: string;
+  total_trades: number;
+  icai_fno_turnover_inr: string;
+  gross_pnl_inr: string;
+  total_charges_inr: string;
+  total_slippage_inr: string;
+  net_non_speculative_business_income_inr: string;
+  broker_reconciliation?: {
+    status: string;
+    reconciled: boolean;
+    broker_executions_count: number;
+    journal_live_trades: number;
+    broker_execution_charges_inr: string;
+    journal_live_charges_inr: string;
+    charges_delta_inr: string;
+  } | null;
+}
+
+export interface SimulatedPayoffResponse {
+  underlying_name: string;
+  shocked_spot: number;
+  net_debit_or_credit_inr: string;
+  max_profit_inr: string | null;
+  max_loss_inr: string | null;
+  is_defined_risk: boolean;
+  breakevens: string[];
+  reward_to_risk: string | null;
+  shocked_mtm_pnl_inr: number;
+  portfolio_greeks: {
+    delta: number;
+    gamma: number;
+    theta_per_day_inr: number;
+    vega_per_1pct_inr: number;
+  };
+  payoff_curve: Array<{
+    spot: number;
+    expiry_pnl_inr: number;
+    simulated_pnl_inr: number;
+  }>;
+}
+
+export interface TuesdayZeroDteResponse {
+  underlying_name: string;
+  expiry_date: string;
+  is_tuesday_expiry: boolean;
+  is_0dte_today: boolean;
+  dte_days: number;
+  entry_cutoff_ist: string;
+  flatten_deadline_ist: string;
+  entry_window_open: boolean;
+  structure_mode: string;
+  gex_v2_strike_selection_used: boolean;
+  gex_v2_regime?: string | null;
+  max_loss_per_lot_inr: string;
+  max_profit_per_lot_inr?: string | null;
+  zero_dte_budget_pct: string;
+  zero_dte_budget_inr: string;
+  within_0dte_budget: boolean;
+  elm_margin_inr: string;
+  estimated_total_margin_inr: string;
+  per_trade_greeks: {
+    net_gamma: number;
+    net_theta_per_day_inr: number;
+    theta_to_gamma_ratio: number;
+  };
+  blockers: string[];
+  ready_for_0dte_entry: boolean;
+  legs: Array<{
+    trading_symbol: string;
+    option_type: string;
+    side: string;
+    strike_price: string;
+    quantity: number;
+    price: string;
+  }>;
+}
+
+export interface StockFnoScanResponse {
+  module: string;
+  routed_through_risk_engine: boolean;
+  scanned_symbols: number;
+  candidates_count: number;
+  items: Array<{
+    underlying_name: string;
+    direction: string;
+    strategy_code: string;
+    ai_equity_score: number;
+    quality_score: string;
+    risk_passed: boolean;
+    risk_failed_rules: string[];
+    computed_lots: number;
+    max_loss_inr: string;
+    estimated_margin_inr: string;
+    event_halved: boolean;
+    routed_through_risk_engine: boolean;
+    legs: Array<{
+      trading_symbol: string;
+      option_type: string;
+      side: string;
+      strike_price: string;
+      price: string;
+    }>;
+  }>;
+}

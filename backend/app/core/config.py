@@ -61,7 +61,7 @@ class Settings(BaseSettings):
     trading_mode: TradingMode = TradingMode.PAPER
     live_execution_enabled: bool = False
     equity_delivery_live_enabled: bool = False
-    broker_adapter: Literal["mock", "angel_one"] = "mock"
+    broker_adapter: Literal["mock", "angel_one", "zerodha_kite"] = "mock"
     inprocess_monitors_enabled: bool = True
     inprocess_scanner_enabled: bool = True
     inprocess_ws_streamer_enabled: bool = True
@@ -147,6 +147,20 @@ class Settings(BaseSettings):
     ladder_scale_min_trades: int = Field(default=50, ge=1, le=500)
     ladder_scale_equity_step_inr: Decimal = Field(default=Decimal("100000.00"), gt=Decimal("0"))
     ladder_demotion_window_trades: int = Field(default=30, ge=5, le=200)
+
+    # Phase 6: Edge, Execution, Intelligence & Control settings
+    zerodha_api_key: str = ""
+    zerodha_api_secret: str = ""
+    zerodha_access_token: str = ""
+    zerodha_base_url: str = "https://api.kite.trade"
+    secondary_quote_broker: str = ""
+    quote_crosscheck_max_divergence_pct: float = Field(default=1.5, gt=0.05, le=20.0)
+    gex_v2_enforce_validation_gate: bool = True
+    svi_wing_mispricing_threshold_pts: float = Field(default=1.5, gt=0.1, le=20.0)
+    regime_classifier_version: str = "v1.0.0"
+    classifier_shadow_min_days: int = Field(default=28, ge=1, le=365)
+    classifier_shadow_min_trades: int = Field(default=30, ge=1, le=500)
+    frontend_base_url: str = "http://localhost:3000"
 
     # Angel One SmartAPI
     angel_api_key: str = ""

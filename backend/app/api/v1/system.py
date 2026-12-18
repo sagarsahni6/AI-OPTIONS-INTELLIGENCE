@@ -33,7 +33,7 @@ router = APIRouter(prefix="/system", tags=["System"])
 
 class ModeSwitchRequest(BaseModel):
     trading_mode: TradingMode
-    broker_adapter: Literal["mock", "angel_one"]
+    broker_adapter: Literal["mock", "angel_one", "zerodha_kite"]
     live_execution_enabled: bool = False
     confirmed: bool = False
     reason: str = Field(default="Operator mode switch", min_length=3, max_length=200)
@@ -279,12 +279,13 @@ async def switch_runtime_mode(
                 "Only ADMIN role may enable LIVE_APPROVAL_REQUIRED execution",
                 code="ADMIN_REQUIRED_FOR_LIVE",
             )
-        if payload.broker_adapter != "angel_one":
+        if payload.broker_adapter not in {"angel_one", "zerodha_kite"}:
             raise SafetyViolationError(
-                "LIVE_APPROVAL_REQUIRED mode requires broker_adapter='angel_one'",
+                "LIVE_APPROVAL_REQUIRED mode requires broker_adapter='angel_one' or 'zerodha_kite'",
                 code="MOCK_FORBIDDEN_IN_LIVE",
             )
-        await prime_broker_credentials_from_db(db, user_id=current_user.id)
+        if payload.broker_adapter == "angel_one":
+            await prime_broker_credentials_from_db(db, user_id=current_user.id)
         candidate_cfg = get_settings().model_copy(
             update={
                 "trading_mode": payload.trading_mode,
@@ -299,9 +300,18 @@ async def switch_runtime_mode(
                 code="COMPLIANCE_GATE_BLOCKED",
                 details={"blockers": blockers},
             )
-        if not (candidate_cfg.angel_api_key and candidate_cfg.angel_client_id):
+        if payload.broker_adapter == "angel_one" and not (
+            candidate_cfg.angel_api_key and candidate_cfg.angel_client_id
+        ):
             raise SafetyViolationError(
                 "Angel One API key & Client ID must be configured in Vault or .env before enabling LIVE mode",
+                code="LIVE_BROKER_MISSING",
+            )
+        if payload.broker_adapter == "zerodha_kite" and not (
+            candidate_cfg.zerodha_api_key and candidate_cfg.zerodha_access_token
+        ):
+            raise SafetyViolationError(
+                "Zerodha Kite API key & Access Token must be configured before enabling LIVE mode",
                 code="LIVE_BROKER_MISSING",
             )
     elif payload.broker_adapter == "angel_one":

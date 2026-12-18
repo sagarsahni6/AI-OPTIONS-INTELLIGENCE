@@ -13,6 +13,7 @@ from app.analytics.reporting import (
     compute_or_apply_monthly_equity_resize,
     format_fno_tax_export_csv,
     generate_indian_fno_tax_export,
+    generate_journal_analytics_with_hours,
     generate_weekly_performance_report,
 )
 from app.auth.dependencies import get_current_user, require_roles
@@ -74,12 +75,28 @@ async def apply_monthly_equity_resize(
     )
 
 
+@router.get("/journal-analytics")
+async def get_journal_analytics_breakdown(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    days: int = Query(default=90, ge=7, le=365),
+    execution_mode: str | None = Query(default=None),
+) -> dict[str, Any]:
+    return await generate_journal_analytics_with_hours(
+        db,
+        user_id=current_user.id,
+        days=days,
+        execution_mode=execution_mode,
+    )
+
+
 @router.get("/tax-export")
 async def export_fno_tax_report(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     financial_year: str = Query(default="2026-27"),
     execution_mode: str | None = Query(default=None),
+    reconcile_broker: bool = Query(default=True),
     format: Literal["json", "csv"] = Query(default="json"),
 ) -> Any:
     report = await generate_indian_fno_tax_export(
@@ -87,6 +104,7 @@ async def export_fno_tax_report(
         user_id=current_user.id,
         financial_year=financial_year,
         execution_mode=execution_mode,
+        reconcile_broker=reconcile_broker,
     )
     if format == "csv":
         csv_body = format_fno_tax_export_csv(report)

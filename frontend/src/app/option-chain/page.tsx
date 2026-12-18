@@ -10,7 +10,7 @@ import { useTerminal } from "@/components/common/TerminalProvider";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { ApiError, apiRequest, getStoredAccessToken } from "@/lib/api";
 import type { DataProvenance } from "@/types/trading";
-import type { GammaBlastSignal } from "@/types/v2";
+import type { GammaBlastSignal, GexV2ProfileResponse, VrpSviDashboardResponse } from "@/types/v2";
 
 interface OptionLegCell {
   token: string;
@@ -93,6 +93,8 @@ export default function OptionChainPage() {
   const [underlying, setUnderlying] = useState("NIFTY");
   const [expiry, setExpiry] = useState<string>("");
   const [chain, setChain] = useState<OptionChainData | null>(null);
+  const [vrpDash, setVrpDash] = useState<VrpSviDashboardResponse | null>(null);
+  const [gexV2, setGexV2] = useState<GexV2ProfileResponse | null>(null);
   const [nearAtmOnly, setNearAtmOnly] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const underlyingRef = useRef(underlying);
@@ -169,6 +171,22 @@ export default function OptionChainPage() {
         });
     };
     loadChain();
+    const qVrp = new URLSearchParams({ symbol: underlying });
+    if (expiry) qVrp.set("expiry_date", expiry);
+    void apiRequest<VrpSviDashboardResponse>(`/analytics/vrp-dashboard?${qVrp.toString()}`, {
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!cancelled) setVrpDash(res);
+      })
+      .catch(() => null);
+    void apiRequest<GexV2ProfileResponse>(`/analytics/gex-v2?${qVrp.toString()}`, {
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!cancelled) setGexV2(res);
+      })
+      .catch(() => null);
     const timer = window.setInterval(loadChain, wsConnected ? 15000 : 5000);
     return () => {
       cancelled = true;
@@ -341,6 +359,137 @@ export default function OptionChainPage() {
             )}
 
             <GammaBlastRadarPanel signal={chain.gamma_blast} />
+
+            {(vrpDash || gexV2) && (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+                {vrpDash && (
+                  <div className="terminal-card p-3.5 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono font-semibold text-terminal-text">
+                        VRP (IV − 20D HV) &amp; SVI Vol Surface
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded border font-mono text-[10px] font-semibold ${
+                          vrpDash.short_vol_gating.short_vol_allowed
+                            ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                            : "border-amber-200 bg-amber-50 text-amber-800"
+                        }`}
+                      >
+                        SHORT-VOL GATE: {vrpDash.short_vol_gating.regime_band} (
+                        {vrpDash.short_vol_gating.size_multiplier}x)
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-2 font-mono text-[11px] tabular-nums">
+                      <div className="rounded border border-terminal-border bg-terminal-bg p-2">
+                        <div className="text-[10px] text-terminal-muted">ATM IV</div>
+                        <div className="font-semibold text-terminal-text">
+                          {vrpDash.atm_iv_pct ?? "-"}%
+                        </div>
+                      </div>
+                      <div className="rounded border border-terminal-border bg-terminal-bg p-2">
+                        <div className="text-[10px] text-terminal-muted">20D HV</div>
+                        <div className="font-semibold text-terminal-text">
+                          {vrpDash.hv_20_pct ?? "-"}%
+                        </div>
+                      </div>
+                      <div className="rounded border border-terminal-border bg-terminal-bg p-2">
+                        <div className="text-[10px] text-terminal-muted">VRP PTS</div>
+                        <div
+                          className={`font-semibold ${
+                            (vrpDash.atm_vrp_pct ?? 0) >= 0 ? "text-emerald-700" : "text-rose-700"
+                          }`}
+                        >
+                          {vrpDash.atm_vrp_pct !== null
+                            ? `${vrpDash.atm_vrp_pct >= 0 ? "+" : ""}${vrpDash.atm_vrp_pct}`
+                            : "-"}
+                        </div>
+                      </div>
+                      <div className="rounded border border-terminal-border bg-terminal-bg p-2">
+                        <div className="text-[10px] text-terminal-muted">IVP / IVR</div>
+                        <div className="font-semibold text-sky-700">
+                          {vrpDash.iv_percentile ?? "-"} / {vrpDash.iv_rank ?? "-"}
+                        </div>
+                      </div>
+                    </div>
+                    {vrpDash.primary_strike_buckets.length > 0 && (
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 font-mono text-[10px]">
+                        {vrpDash.primary_strike_buckets.map((b) => (
+                          <div
+                            key={b.bucket}
+                            className="rounded border border-terminal-border bg-terminal-surface px-2 py-1"
+                          >
+                            <div className="text-terminal-muted truncate">{b.bucket}</div>
+                            <div className="text-terminal-text font-semibold">
+                              IV {b.mean_iv_pct ?? "-"}% · VRP{" "}
+                              {b.vrp_pct !== null ? `${b.vrp_pct >= 0 ? "+" : ""}${b.vrp_pct}` : "-"}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {(vrpDash.primary_svi.wing_mispricings || []).length > 0 && (
+                      <div className="text-[11px] font-mono text-amber-900 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+                        SVI Wing Mispricings:{" "}
+                        {(vrpDash.primary_svi.wing_mispricings || [])
+                          .slice(0, 3)
+                          .map((f) => `${f.strike_price} ${f.signal} (${f.edge_pts > 0 ? "+" : ""}${f.edge_pts}v)`)
+                          .join(" · ")}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {gexV2 && (
+                  <div className="terminal-card p-3.5 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono font-semibold text-terminal-text">
+                        GEX v2 Dealer Positioning &amp; Outcome Validation
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded border font-mono text-[10px] font-semibold ${
+                          gexV2.may_gate_trades
+                            ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                            : "border-slate-300 bg-slate-100 text-slate-700"
+                        }`}
+                      >
+                        {gexV2.may_gate_trades ? "VALIDATED_GATE_ACTIVE" : "TELEMETRY_ONLY (PENDING 20+ OUTCOMES)"}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px] tabular-nums">
+                      <div className="rounded border border-terminal-border bg-terminal-bg p-2">
+                        <div className="text-[10px] text-terminal-muted">NET GEX</div>
+                        <div className="font-semibold text-violet-700">{gexV2.total_net_gex_cr} Cr</div>
+                      </div>
+                      <div className="rounded border border-terminal-border bg-terminal-bg p-2">
+                        <div className="text-[10px] text-terminal-muted">GAMMA FLIP</div>
+                        <div className="font-semibold text-terminal-text">{gexV2.gamma_flip_level ?? "-"}</div>
+                      </div>
+                      <div className="rounded border border-terminal-border bg-terminal-bg p-2">
+                        <div className="text-[10px] text-terminal-muted">DEALER REGIME</div>
+                        <div className="font-semibold text-sky-700 truncate">{gexV2.dealer_regime}</div>
+                      </div>
+                      <div className="rounded border border-terminal-border bg-terminal-bg p-2">
+                        <div className="text-[10px] text-terminal-muted">INTRADAY BIAS</div>
+                        <div className="font-semibold text-amber-700">{gexV2.intraday_bias_signal}</div>
+                      </div>
+                    </div>
+                    <div className="text-[11px] font-mono text-terminal-secondary bg-terminal-bg border border-terminal-border rounded px-2.5 py-1.5 flex flex-wrap justify-between gap-2">
+                      <span>
+                        0DTE Inputs: Center {gexV2.zero_dte_strike_inputs.iron_fly_center_strike ?? "-"} · Call Wall{" "}
+                        {gexV2.zero_dte_strike_inputs.recommended_short_call_strike ?? "-"} · Put Wall{" "}
+                        {gexV2.zero_dte_strike_inputs.recommended_short_put_strike ?? "-"}
+                      </span>
+                      {gexV2.outcome_validation && (
+                        <span>
+                          Samples {gexV2.outcome_validation.sample_count}/
+                          {gexV2.outcome_validation.min_samples_required}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 

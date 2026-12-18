@@ -11,14 +11,17 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.learning import compute_learning_scoreboard
+from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
 from app.api.v1.backtests import _resolve_backtest_dataset
+from app.audit.service import record_audit_log
 from app.auth.dependencies import get_current_user, require_roles
 from app.backtesting.simulator import BacktestConfig, EventDrivenBacktester
 from app.brokers.factory import get_broker_adapter
 from app.core.config import UserRole
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import NotFoundError, SafetyViolationError
 from app.core.time_utils import utc_now
 from app.database.session import get_db_session
+from app.greeks.bsm import bsm_price_and_greeks
 from app.models.strategy import StrategyCandidate, StrategyTemplate, StrategyVersion
 from app.models.trading import TradeSignal
 from app.models.user import User
@@ -35,6 +38,8 @@ from app.strategies.scaling_ladder import (
     evaluate_strategy_scaling_ladder,
     list_strategy_scaling_ladders,
 )
+from app.strategies.stock_fno_scanner import scan_stock_fno_momentum
+from app.strategies.zero_dte import build_tuesday_zero_dte_playbook
 
 router = APIRouter(prefix="/strategies", tags=["Strategies"])
 
@@ -102,6 +107,238 @@ async def get_strategy_scaling_ladder(
         user_id=current_user.id,
         target_lots=target_lots,
     )
+
+
+class SimulateLegInput(BaseModel):
+    option_type: str = Field(pattern=r"^(CE|PE)$")
+    side: str = Field(pattern=r"^(BUY|SELL)$")
+    strike: Decimal = Field(gt=Decimal("0"))
+    premium: Decimal = Field(ge=Decimal("0.05"))
+    quantity: int = Field(ge=1, le=50000)
+    iv_pct: float = Field(default=16.0, ge=2.0, le=200.0)
+    dte_days: int = Field(default=7, ge=0, le=365)
+
+
+class SimulatePayoffRequest(BaseModel):
+    underlying: str = Field(default="NIFTY", min_length=1, max_length=64)
+    spot_price: Decimal = Field(gt=Decimal("0"))
+    spot_shock_pct: float = Field(default=0.0, ge=-25.0, le=25.0)
+    iv_shock_pts: float = Field(default=0.0, ge=-50.0, le=50.0)
+    days_forward: int = Field(default=0, ge=0, le=90)
+    estimated_charges_inr: Decimal = Field(default=Decimal("50.00"), ge=Decimal("0"))
+    legs: list[SimulateLegInput] = Field(min_length=1, max_length=8)
+
+
+class SendToShadowRequest(BaseModel):
+    strategy_code: str = Field(default="IRON_CONDOR", min_length=2, max_length=64)
+    underlying: str = Field(default="NIFTY", min_length=1, max_length=64)
+    direction: str = Field(default="NEUTRAL", max_length=16)
+    legs: list[dict[str, Any]] = Field(default_factory=list)
+    notes: str | None = Field(default=None, max_length=500)
+    confirmed: bool = False
+
+
+@router.get("/tuesday-0dte")
+async def get_tuesday_zero_dte_playbook(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    symbol: str = Query(default="NIFTY"),
+    structure: str = Query(default="IRON_FLY"),
+) -> dict[str, Any]:
+    return await build_tuesday_zero_dte_playbook(
+        db,
+        get_broker_adapter(),
+        underlying=symbol,
+        user_id=current_user.id,
+        structure_preference=structure,
+    )
+
+
+@router.get("/stock-fno-scan")
+async def run_stock_fno_momentum_scan(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    symbols: str | None = Query(default=None),
+    limit: int = Query(default=8, ge=1, le=20),
+) -> dict[str, Any]:
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else None
+    return await scan_stock_fno_momentum(
+        db,
+        get_broker_adapter(),
+        user_id=current_user.id,
+        symbols=sym_list,
+        limit=limit,
+    )
+
+
+@router.post("/simulate-payoff")
+async def simulate_strategy_payoff_and_greeks(
+    payload: SimulatePayoffRequest,
+    _user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    specs = [
+        OptionLegSpec(
+            option_type=lg.option_type,
+            side=lg.side,
+            strike=lg.strike,
+            premium=lg.premium,
+            quantity=lg.quantity,
+        )
+        for lg in payload.legs
+    ]
+    summary = analyze_strategy_payoff(specs, estimated_charges_inr=payload.estimated_charges_inr)
+    spot_f = float(payload.spot_price)
+    shocked_spot = max(1.0, spot_f * (1.0 + payload.spot_shock_pct / 100.0))
+
+    total_delta = 0.0
+    total_gamma = 0.0
+    total_theta = 0.0
+    total_vega = 0.0
+    shocked_mtm = -float(payload.estimated_charges_inr)
+    leg_breakdown: list[dict[str, Any]] = []
+
+    for lg in payload.legs:
+        sign = 1.0 if lg.side == "BUY" else -1.0
+        rem_days = max(0.05, float(lg.dte_days - payload.days_forward))
+        t_yrs = rem_days / 365.0
+        eff_vol = max(0.02, (lg.iv_pct + payload.iv_shock_pts) / 100.0)
+        theo, d, g, th, vg, _ = bsm_price_and_greeks(
+            spot=shocked_spot,
+            strike=float(lg.strike),
+            t_years=t_yrs,
+            volatility=eff_vol,
+            option_type=lg.option_type,
+        )
+        q = float(lg.quantity)
+        leg_pnl = (theo - float(lg.premium)) * q * sign
+        shocked_mtm += leg_pnl
+        total_delta += d * q * sign
+        total_gamma += g * q * sign
+        total_theta += th * q * sign
+        total_vega += vg * q * sign
+        leg_breakdown.append(
+            {
+                "option_type": lg.option_type,
+                "side": lg.side,
+                "strike": str(lg.strike),
+                "quantity": lg.quantity,
+                "shocked_theoretical_price": round(theo, 2),
+                "delta": round(d * q * sign, 4),
+                "gamma": round(g * q * sign, 6),
+                "theta_per_day": round(th * q * sign, 2),
+                "vega_per_1pct": round(vg * q * sign, 2),
+            }
+        )
+
+    strikes_f = sorted({float(lg.strike) for lg in payload.legs})
+    center = (sum(strikes_f) / len(strikes_f)) if strikes_f else spot_f
+    lo = max(1.0, min(center, spot_f) * 0.93)
+    hi = max(center, spot_f) * 1.07
+    step = (hi - lo) / 14.0
+    payoff_curve: list[dict[str, Any]] = []
+    for i in range(15):
+        s_pt = round(lo + i * step, 2)
+        exp_pnl = -float(summary.net_debit_or_credit_inr) - float(payload.estimated_charges_inr)
+        sim_pnl = -float(payload.estimated_charges_inr)
+        for lg in payload.legs:
+            sign = 1.0 if lg.side == "BUY" else -1.0
+            k_f = float(lg.strike)
+            intr = max(0.0, s_pt - k_f) if lg.option_type == "CE" else max(0.0, k_f - s_pt)
+            exp_pnl += intr * float(lg.quantity) * sign
+            rem_days = max(0.05, float(lg.dte_days - payload.days_forward))
+            eff_vol = max(0.02, (lg.iv_pct + payload.iv_shock_pts) / 100.0)
+            theo_pt, *_ = bsm_price_and_greeks(
+                spot=s_pt,
+                strike=k_f,
+                t_years=rem_days / 365.0,
+                volatility=eff_vol,
+                option_type=lg.option_type,
+            )
+            sim_pnl += (theo_pt - float(lg.premium)) * float(lg.quantity) * sign
+        payoff_curve.append(
+            {
+                "spot": s_pt,
+                "expiry_pnl_inr": round(exp_pnl, 2),
+                "simulated_pnl_inr": round(sim_pnl, 2),
+            }
+        )
+
+    return {
+        "underlying_name": payload.underlying.strip().upper(),
+        "shocked_spot": round(shocked_spot, 2),
+        "net_debit_or_credit_inr": str(summary.net_debit_or_credit_inr),
+        "max_profit_inr": str(summary.max_profit_inr) if summary.max_profit_inr is not None else None,
+        "max_loss_inr": str(summary.max_loss_inr) if summary.max_loss_inr is not None else None,
+        "is_defined_risk": summary.is_defined_risk,
+        "breakevens": [str(b) for b in summary.breakevens],
+        "reward_to_risk": str(summary.reward_to_risk) if summary.reward_to_risk is not None else None,
+        "shocked_mtm_pnl_inr": round(shocked_mtm, 2),
+        "portfolio_greeks": {
+            "delta": round(total_delta, 4),
+            "gamma": round(total_gamma, 6),
+            "theta_per_day_inr": round(total_theta, 2),
+            "vega_per_1pct_inr": round(total_vega, 2),
+        },
+        "legs": leg_breakdown,
+        "payoff_curve": payoff_curve,
+    }
+
+
+@router.post("/send-to-shadow")
+async def send_strategy_lab_to_shadow(
+    payload: SendToShadowRequest,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Queue a Strategy Lab design into PAPER/SHADOW validation strictly without modifying Phase 3/5 live gates."""
+    if not payload.confirmed:
+        raise SafetyViolationError(
+            "Sending a Strategy Lab build to shadow mode requires confirmed=true",
+            code="CONFIRMATION_REQUIRED",
+        )
+    versions = await sync_strategy_catalog(db)
+    code = payload.strategy_code.strip().upper()
+    ver: StrategyVersion = versions.get(code) or versions.get("IRON_CONDOR") or next(iter(versions.values()))
+    cand = StrategyCandidate(
+        strategy_version_id=ver.id,
+        underlying_name=payload.underlying.strip().upper(),
+        direction=payload.direction.strip().upper()[:16] or "NEUTRAL",
+        quality_score=Decimal("0.00"),
+        status="SHADOW_QUEUED",
+        legs_spec=list(payload.legs),
+        score_breakdown={
+            "source": "STRATEGY_LAB_WHAT_IF",
+            "requested_strategy_code": code,
+            "execution_mode": "SHADOW",
+            "notes": payload.notes,
+        },
+    )
+    db.add(cand)
+    await db.flush()
+    await record_audit_log(
+        db,
+        action="STRATEGY_LAB_SENT_TO_SHADOW",
+        resource_type="strategy_candidate",
+        actor_user_id=current_user.id,
+        resource_id=str(cand.id),
+        details={
+            "strategy_code": code,
+            "strategy_version_id": str(ver.id),
+            "underlying_name": cand.underlying_name,
+            "execution_mode": "SHADOW",
+            "is_live_eligible": bool(ver.live_eligible),
+        },
+    )
+    await db.commit()
+    return {
+        "candidate_id": str(cand.id),
+        "strategy_code": code,
+        "underlying_name": cand.underlying_name,
+        "status": "SHADOW_QUEUED",
+        "execution_mode": "SHADOW",
+        "is_live_eligible": False,
+        "promotion_gates_unchanged": True,
+    }
 
 
 @router.post("/{strategy_code}/scale-up")

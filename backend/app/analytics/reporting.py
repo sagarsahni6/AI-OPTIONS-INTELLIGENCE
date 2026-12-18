@@ -19,7 +19,7 @@ from app.core.config import TradingMode, get_settings
 from app.core.time_utils import IST, to_ist, utc_now
 from app.models.paper import PaperAccount
 from app.models.risk import RiskCheck, RiskEvent, RiskProfile
-from app.models.trading import TradeJournal
+from app.models.trading import BrokerOrder, Execution, TradeJournal
 from app.risk.kill_switch import get_or_create_risk_profile
 from app.risk.profit_gates import group_logical_journal_trades
 
@@ -301,6 +301,7 @@ async def generate_indian_fno_tax_export(
     user_id: uuid.UUID,
     financial_year: str = "2026-27",
     execution_mode: str | None = None,
+    reconcile_broker: bool = True,
 ) -> dict[str, Any]:
     """Build India Income-Tax Sec 43(5) non-speculative F&O business P&L export & ICAI turnover."""
     start_utc, end_utc, fy_label = _parse_indian_fy_range(financial_year)
@@ -364,6 +365,51 @@ async def generate_indian_fno_tax_export(
             }
         )
 
+    broker_reconciliation: dict[str, Any] | None = None
+    if reconcile_broker:
+        exec_rows = list(
+            (
+                await db.scalars(
+                    select(Execution)
+                    .join(BrokerOrder, Execution.broker_order_id_fk == BrokerOrder.id)
+                    .where(
+                        BrokerOrder.user_id == user_id,
+                        Execution.executed_at >= start_utc,
+                        Execution.executed_at <= end_utc,
+                    )
+                )
+            ).all()
+        )
+        exec_charges = sum((e.charges_inr for e in exec_rows), Decimal("0.00")).quantize(Decimal("0.01"))
+        live_logical = [tr for tr in logical if tr["execution_mode"] == "LIVE"]
+        journal_live_charges = sum((tr["charges_inr"] for tr in live_logical), Decimal("0.00")).quantize(
+            Decimal("0.01")
+        )
+        charges_delta = (journal_live_charges - exec_charges).quantize(Decimal("0.01"))
+        exec_count = len(exec_rows)
+        journal_live_trades = len(live_logical)
+        mode_filter = execution_mode.strip().upper() if execution_mode else "ALL"
+        if mode_filter == "PAPER":
+            reconciled = exec_count == 0
+            rec_status = "PAPER_MODE_NO_BROKER_FILLS" if reconciled else "UNEXPECTED_LIVE_FILLS"
+        elif exec_count == 0 and journal_live_trades == 0:
+            reconciled = True
+            rec_status = "NO_LIVE_EXECUTIONS"
+        else:
+            reconciled = (abs(charges_delta) <= Decimal("50.00")) and (
+                (exec_count > 0) == (journal_live_trades > 0)
+            )
+            rec_status = "MATCHED" if reconciled else "MISMATCH_REVIEW_REQUIRED"
+        broker_reconciliation = {
+            "status": rec_status,
+            "reconciled": reconciled,
+            "broker_executions_count": exec_count,
+            "journal_live_trades": journal_live_trades,
+            "broker_execution_charges_inr": str(exec_charges),
+            "journal_live_charges_inr": str(journal_live_charges),
+            "charges_delta_inr": str(charges_delta),
+        }
+
     return {
         "financial_year": fy_label,
         "tax_classification": "NON_SPECULATIVE_BUSINESS_INCOME_SEC_43_5",
@@ -377,7 +423,187 @@ async def generate_indian_fno_tax_export(
         "total_charges_inr": str(total_charges.quantize(Decimal("0.01"))),
         "total_slippage_inr": str(total_slippage.quantize(Decimal("0.01"))),
         "net_non_speculative_business_income_inr": str(total_net.quantize(Decimal("0.01"))),
+        "broker_reconciliation": broker_reconciliation,
         "entries": entries,
+    }
+
+
+async def generate_journal_analytics_with_hours(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    days: int = 90,
+    execution_mode: str | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Compute expectancy by strategy, regime, and IST hour-of-day plus <25% cost-ratio tracking."""
+    lookback = max(7, min(365, int(days)))
+    now = now_utc or utc_now()
+    since = now - timedelta(days=lookback)
+    settings = get_settings()
+
+    stmt = (
+        select(TradeJournal)
+        .where(
+            TradeJournal.user_id == user_id,
+            TradeJournal.outcome_status != "REJECTED",
+            TradeJournal.exit_ts.is_not(None),
+            TradeJournal.exit_ts >= since,
+        )
+        .order_by(desc(TradeJournal.exit_ts))
+    )
+    if execution_mode:
+        stmt = stmt.where(TradeJournal.execution_mode == execution_mode.strip().upper())
+    rows = list((await db.scalars(stmt)).all())
+    logical = group_logical_journal_trades(rows)
+
+    strat_map: dict[str, dict[str, Any]] = {}
+    regime_map: dict[str, dict[str, Any]] = {}
+    hour_map: dict[int, dict[str, Any]] = {}
+
+    total_gross = Decimal("0.00")
+    total_net = Decimal("0.00")
+    total_charges = Decimal("0.00")
+    total_slippage = Decimal("0.00")
+    total_wins = 0
+
+    def _acc(bucket: dict[str, Any], tr: dict[str, Any]) -> None:
+        bucket["trades"] += 1
+        if tr["is_win"]:
+            bucket["wins"] += 1
+        bucket["gross_pnl_inr"] += tr["gross_pnl_inr"]
+        bucket["net_pnl_inr"] += tr["net_pnl_inr"]
+        bucket["charges_inr"] += tr["charges_inr"]
+        bucket["slippage_inr"] += tr["slippage_inr"]
+
+    for tr in logical:
+        total_gross += tr["gross_pnl_inr"]
+        total_net += tr["net_pnl_inr"]
+        total_charges += tr["charges_inr"]
+        total_slippage += tr["slippage_inr"]
+        if tr["is_win"]:
+            total_wins += 1
+
+        s_code = tr["strategy_code"]
+        r_label = tr["market_regime"]
+        ts_ref = tr.get("entry_ts") or tr.get("exit_ts")
+        ist_hour = to_ist(ts_ref).hour if ts_ref else 9
+
+        _acc(
+            strat_map.setdefault(
+                s_code,
+                {
+                    "strategy_code": s_code,
+                    "trades": 0,
+                    "wins": 0,
+                    "gross_pnl_inr": Decimal("0.00"),
+                    "net_pnl_inr": Decimal("0.00"),
+                    "charges_inr": Decimal("0.00"),
+                    "slippage_inr": Decimal("0.00"),
+                },
+            ),
+            tr,
+        )
+        _acc(
+            regime_map.setdefault(
+                r_label,
+                {
+                    "market_regime": r_label,
+                    "trades": 0,
+                    "wins": 0,
+                    "gross_pnl_inr": Decimal("0.00"),
+                    "net_pnl_inr": Decimal("0.00"),
+                    "charges_inr": Decimal("0.00"),
+                    "slippage_inr": Decimal("0.00"),
+                },
+            ),
+            tr,
+        )
+        _acc(
+            hour_map.setdefault(
+                ist_hour,
+                {
+                    "ist_hour": ist_hour,
+                    "window_label": f"{ist_hour:02d}:00-{ist_hour + 1:02d}:00 IST",
+                    "trades": 0,
+                    "wins": 0,
+                    "gross_pnl_inr": Decimal("0.00"),
+                    "net_pnl_inr": Decimal("0.00"),
+                    "charges_inr": Decimal("0.00"),
+                    "slippage_inr": Decimal("0.00"),
+                },
+            ),
+            tr,
+        )
+
+    def _finalize(rows_in: list[dict[str, Any]], key_fields: tuple[str, ...]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for b in rows_in:
+            n = b["trades"]
+            exp = (b["net_pnl_inr"] / Decimal(n)).quantize(Decimal("0.01")) if n > 0 else Decimal("0.00")
+            wr = round((b["wins"] / n) * 100.0, 2) if n > 0 else 0.0
+            costs = b["charges_inr"] + b["slippage_inr"]
+            gbase = abs(b["gross_pnl_inr"])
+            c_ratio = round(float(costs / gbase) * 100.0, 2) if gbase > Decimal("0.00") else 0.0
+            row = {k: b[k] for k in key_fields}
+            row.update(
+                {
+                    "trades": n,
+                    "wins": b["wins"],
+                    "win_rate_pct": wr,
+                    "expectancy_inr": str(exp),
+                    "gross_pnl_inr": str(b["gross_pnl_inr"].quantize(Decimal("0.01"))),
+                    "net_pnl_inr": str(b["net_pnl_inr"].quantize(Decimal("0.01"))),
+                    "charges_inr": str(b["charges_inr"].quantize(Decimal("0.01"))),
+                    "cost_ratio_pct": c_ratio,
+                }
+            )
+            out.append(row)
+        return out
+
+    n_total = len(logical)
+    total_costs = (total_charges + total_slippage).quantize(Decimal("0.01"))
+    gross_base = abs(total_gross)
+    cost_ratio_pct = (
+        round(float(total_costs / gross_base) * 100.0, 2)
+        if gross_base > Decimal("0.00")
+        else (100.0 if total_costs > Decimal("0.00") else 0.0)
+    )
+    target_cost_pct = float(settings.weekly_cost_ratio_target_pct)
+    overall_exp = (total_net / Decimal(n_total)).quantize(Decimal("0.01")) if n_total > 0 else Decimal("0.00")
+
+    by_strategy = sorted(
+        _finalize(list(strat_map.values()), ("strategy_code",)),
+        key=lambda r: float(r["net_pnl_inr"]),
+        reverse=True,
+    )
+    by_regime = sorted(
+        _finalize(list(regime_map.values()), ("market_regime",)),
+        key=lambda r: float(r["net_pnl_inr"]),
+        reverse=True,
+    )
+    by_ist_hour = sorted(
+        _finalize(list(hour_map.values()), ("ist_hour", "window_label")),
+        key=lambda r: int(r["ist_hour"]),
+    )
+
+    return {
+        "window_days": lookback,
+        "execution_mode_filter": execution_mode.strip().upper() if execution_mode else "ALL",
+        "total_trades": n_total,
+        "win_rate_pct": round((total_wins / n_total) * 100.0, 2) if n_total > 0 else 0.0,
+        "expectancy_inr": str(overall_exp),
+        "gross_pnl_inr": str(total_gross.quantize(Decimal("0.01"))),
+        "net_pnl_inr": str(total_net.quantize(Decimal("0.01"))),
+        "charges_inr": str(total_charges.quantize(Decimal("0.01"))),
+        "slippage_inr": str(total_slippage.quantize(Decimal("0.01"))),
+        "total_costs_inr": str(total_costs),
+        "cost_ratio_pct": cost_ratio_pct,
+        "cost_ratio_target_pct": target_cost_pct,
+        "within_cost_target": cost_ratio_pct < target_cost_pct,
+        "by_strategy": by_strategy,
+        "by_regime": by_regime,
+        "by_ist_hour": by_ist_hour,
     }
 
 

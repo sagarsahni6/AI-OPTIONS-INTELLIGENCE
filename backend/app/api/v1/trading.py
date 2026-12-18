@@ -16,6 +16,11 @@ from app.brokers.factory import get_broker_adapter
 from app.core.config import UserRole
 from app.core.exceptions import NotFoundError
 from app.database.session import get_db_session
+from app.execution.adjustment_engine import (
+    backtest_adjustment_rule,
+    scan_adjustment_candidates,
+    stage_adjustment_proposal,
+)
 from app.execution.live_executor import LiveOrderExecutor
 from app.execution.live_exit import submit_live_position_exit
 from app.execution.reconciler import reconcile_orders_and_trades
@@ -256,3 +261,50 @@ async def get_trading_slippage_report(
     days: int = Query(default=7, ge=1, le=90),
 ) -> dict[str, Any]:
     return await build_weekly_slippage_report(db, user_id=current_user.id, days=days)
+
+
+class AdjustmentBacktestRequest(BaseModel):
+    rule_code: str = Field(min_length=3, max_length=64)
+    underlying_name: str = Field(default="NIFTY", min_length=2, max_length=64)
+
+
+class StageAdjustmentRequest(BaseModel):
+    adjustment_rule: str = Field(min_length=3, max_length=64)
+
+
+@router.get("/adjustments/candidates")
+async def get_adjustment_candidates(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[dict[str, Any]]:
+    return await scan_adjustment_candidates(db, get_broker_adapter(), user_id=current_user.id)
+
+
+@router.post("/adjustments/backtest")
+async def run_adjustment_rule_backtest(
+    payload: AdjustmentBacktestRequest,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    return await backtest_adjustment_rule(
+        db,
+        rule_code=payload.rule_code,
+        underlying_name=payload.underlying_name,
+        actor_user_id=current_user.id,
+    )
+
+
+@router.post("/adjustments/{basket_id}/stage-proposal")
+async def stage_adjustment_proposal_route(
+    basket_id: str,
+    payload: StageAdjustmentRequest,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    return await stage_adjustment_proposal(
+        db,
+        get_broker_adapter(),
+        user_id=current_user.id,
+        basket_id=basket_id,
+        adjustment_rule=payload.adjustment_rule,
+    )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,8 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.brokers.angel_one.client import AngelOneAdapter
 from app.brokers.angel_one.mock_adapter import MockBrokerAdapter
 from app.brokers.base import BrokerAdapter
+from app.brokers.zerodha_kite.client import ZerodhaKiteAdapter
 from app.core.config import Settings, TradingMode, apply_runtime_overrides, get_settings
-from app.core.exceptions import BrokerError
+from app.core.exceptions import BrokerError, SafetyViolationError
 from app.core.logging import get_logger
 from app.core.security import CryptoVault
 from app.models.user import EncryptedBrokerCredential
@@ -20,7 +22,7 @@ _adapter_instance: BrokerAdapter | None = None
 
 
 def get_broker_adapter(settings: Settings | None = None) -> BrokerAdapter:
-    """Return configured broker adapter. Never silently falls back from LIVE to mock."""
+    """Return configured single active order-routing broker adapter. Never silently falls back from LIVE to mock."""
     global _adapter_instance
     if _adapter_instance is not None and settings is None:
         return _adapter_instance
@@ -38,6 +40,18 @@ def get_broker_adapter(settings: Settings | None = None) -> BrokerAdapter:
             _adapter_instance = adapter
         return adapter
 
+    if cfg.broker_adapter == "zerodha_kite":
+        if not (cfg.zerodha_api_key and cfg.zerodha_access_token):
+            if cfg.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED:
+                raise BrokerError(
+                    "Live mode requires Zerodha Kite credentials; silent fallback to mock is forbidden",
+                    code="LIVE_BROKER_MISSING",
+                )
+        adapter = ZerodhaKiteAdapter(cfg)
+        if settings is None:
+            _adapter_instance = adapter
+        return adapter
+
     if cfg.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED:
         raise BrokerError(
             "LIVE_APPROVAL_REQUIRED mode cannot run on MockBrokerAdapter",
@@ -48,6 +62,81 @@ def get_broker_adapter(settings: Settings | None = None) -> BrokerAdapter:
     if settings is None:
         _adapter_instance = adapter
     return adapter
+
+
+def get_secondary_quote_adapter(settings: Settings | None = None) -> BrokerAdapter | None:
+    """Return standby secondary broker for quote cross-check/failover only (never dual order-routing)."""
+    cfg = settings or get_settings()
+    sec = (cfg.secondary_quote_broker or "").strip().lower()
+    if not sec or sec == cfg.broker_adapter:
+        return None
+    if sec == "zerodha_kite" and cfg.zerodha_api_key and cfg.zerodha_access_token:
+        return ZerodhaKiteAdapter(cfg)
+    if sec == "angel_one" and cfg.angel_api_key and cfg.angel_client_id:
+        return AngelOneAdapter(cfg)
+    return None
+
+
+async def cross_check_broker_quotes(
+    primary: BrokerAdapter,
+    secondary: BrokerAdapter,
+    *,
+    exchange: str,
+    token: str,
+    trading_symbol: str,
+    max_divergence_pct: float | None = None,
+) -> dict[str, Any]:
+    """Cross-check primary vs secondary broker quote and fail closed on disagreement or error."""
+    limit_pct = float(
+        max_divergence_pct
+        if max_divergence_pct is not None
+        else get_settings().quote_crosscheck_max_divergence_pct
+    )
+    if primary.adapter_name == secondary.adapter_name:
+        raise SafetyViolationError(
+            "Quote cross-check requires two distinct broker adapters.",
+            code="CROSSCHECK_SAME_BROKER",
+        )
+    try:
+        q1 = await primary.get_quote(exchange, token, trading_symbol)
+        q2 = await secondary.get_quote(exchange, token, trading_symbol)
+    except Exception as exc:
+        raise SafetyViolationError(
+            f"Cross-broker quote check failed closed ({primary.adapter_name} vs {secondary.adapter_name}): {exc}",
+            code="BROKER_QUOTE_CROSSCHECK_ERROR",
+        ) from exc
+
+    p1 = float(q1.ltp or 0)
+    p2 = float(q2.ltp or 0)
+    if p1 <= 0.0 or p2 <= 0.0:
+        raise SafetyViolationError(
+            f"Non-positive LTP during cross-broker quote check: {p1} vs {p2}",
+            code="BROKER_QUOTE_DISAGREEMENT",
+        )
+    div_pct = round(abs(p1 - p2) / ((p1 + p2) / 2.0) * 100.0, 4)
+    if div_pct > limit_pct:
+        raise SafetyViolationError(
+            f"Cross-broker quote disagreement {div_pct:.2f}% > {limit_pct:.2f}% "
+            f"({primary.adapter_name}={p1:.2f} vs {secondary.adapter_name}={p2:.2f})",
+            code="BROKER_QUOTE_DISAGREEMENT",
+            details={
+                "primary_broker": primary.adapter_name,
+                "secondary_broker": secondary.adapter_name,
+                "primary_ltp": p1,
+                "secondary_ltp": p2,
+                "divergence_pct": div_pct,
+                "max_divergence_pct": limit_pct,
+            },
+        )
+    return {
+        "agreed": True,
+        "primary_broker": primary.adapter_name,
+        "secondary_broker": secondary.adapter_name,
+        "primary_ltp": str(q1.ltp),
+        "secondary_ltp": str(q2.ltp),
+        "divergence_pct": div_pct,
+        "max_divergence_pct": limit_pct,
+    }
 
 
 async def prime_broker_credentials_from_db(

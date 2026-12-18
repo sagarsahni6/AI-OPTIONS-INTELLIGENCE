@@ -194,4 +194,9 @@ async def telegram_callback_webhook(
         )
         return {"ok": True, "action": "EXIT_BASKET", "result": res}
 
+    if verified_action.startswith(("APPROVE:", "APPROVE_PROPOSAL:", "REJECT_PROPOSAL:")):
+        raise SafetyViolationError(
+            "Trade approvals/rejections require MFA step-up on /approvals, not a chat tap alone.",
+            code="MFA_STEP_UP_REQUIRED",
+        )
     return {"ok": False, "reason": "UNSUPPORTED_ACTION"}

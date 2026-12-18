@@ -5,8 +5,10 @@ from decimal import Decimal
 from typing import Any
 
 from app.greeks.bsm import compute_option_greeks, compute_synthetic_forward, time_to_expiry_years
+from app.option_chain.gex_v2 import compute_gex_v2_profile
 from app.strategies.gamma_blast import evaluate_gamma_blast
 from app.volatility.metrics import compute_expected_move
+from app.volatility.svi import fit_svi_surface
 
 
 def score_contract_liquidity(
@@ -430,6 +432,42 @@ def enrich_option_chain(
         "provenance": provenance,
         "strikes": enriched_strikes,
     }
+    fwd_for_svi = float(synthetic_forward if synthetic_forward is not None else spot)
+    svi_pairs: list[tuple[Decimal, float]] = []
+    for row in enriched_strikes:
+        k_dec = Decimal(str(row["strike_price"]))
+        k_f = float(k_dec)
+        leg_candidates = [
+            row.get(k_side)
+            for k_side in (("PE", "CE") if k_f < fwd_for_svi else ("CE", "PE"))
+        ]
+        chosen_iv: float | None = None
+        for l_c in leg_candidates:
+            if isinstance(l_c, dict) and l_c.get("iv") is not None:
+                v = float(l_c["iv"])
+                if 1.0 <= v <= 250.0:
+                    chosen_iv = v
+                    break
+        if chosen_iv is not None:
+            svi_pairs.append((k_dec, chosen_iv))
+    svi_res = fit_svi_surface(
+        svi_pairs,
+        forward_price=fwd_for_svi,
+        t_years=t_years,
+        expiry_label=expiry_dt.isoformat(),
+    )
+    payload["svi_surface"] = {
+        "fit_ok": svi_res.fit_ok,
+        "params": svi_res.params,
+        "rmse_iv_pct": svi_res.rmse_iv_pct,
+        "skew_signal": svi_res.skew_signal,
+        "wing_mispricings": svi_res.wing_mispricings,
+        "surface_iv_by_strike": {str(k): v for k, v in svi_res.surface_iv_by_strike.items()},
+    }
+    gex_v2 = compute_gex_v2_profile(payload)
+    payload["gex_v2"] = gex_v2
+    if gex_v2.get("gamma_flip_level") is not None:
+        payload["gamma_flip_strike"] = gex_v2["gamma_flip_level"]
     payload["gamma_blast"] = evaluate_gamma_blast(chain=payload)
     return payload
 

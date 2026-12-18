@@ -380,7 +380,17 @@ class TelegramNotificationChannel(NotificationChannel):
         secret = settings.telegram_webhook_secret or settings.jwt_secret_key
 
         buttons: list[dict[str, str]] = []
-        if payload.get("paper_position_id"):
+        extra_html_note = ""
+        if event.event_type == "TRADE_APPROVAL_PENDING" and payload.get("proposal_id"):
+            review_url = (
+                f"{settings.frontend_base_url.rstrip('/')}/approvals"
+                f"?proposal_id={payload['proposal_id']}&action=review"
+            )
+            if review_url.startswith("https://") and "localhost" not in review_url and "127.0.0.1" not in review_url:
+                buttons.append({"text": "🔐 Review & Approve (MFA Required)", "url": review_url})
+            else:
+                extra_html_note = f"\n🔐 Review &amp; Approve (MFA): <code>{_esc(review_url)}</code>"
+        elif payload.get("paper_position_id"):
             cb = sign_telegram_action(f"EXIT_PAPER:{payload['paper_position_id']}", secret)
             buttons.append({"text": "🔴 Exit Paper Position", "callback_data": cb})
         elif payload.get("basket_id"):
@@ -389,9 +399,13 @@ class TelegramNotificationChannel(NotificationChannel):
         if buttons:
             reply_markup = {"inline_keyboard": [buttons]}
 
+        text_body = format_telegram_message(event)
+        if extra_html_note:
+            text_body = f"{text_body}\n{extra_html_note}"
+
         body: dict[str, Any] = {
             "chat_id": chat_id,
-            "text": format_telegram_message(event),
+            "text": text_body,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }

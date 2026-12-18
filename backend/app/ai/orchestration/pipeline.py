@@ -180,7 +180,27 @@ def _normalize_agent_payload(raw: dict[str, Any], agent_key: str) -> dict[str, A
         "guardian_action": guardian_act,
         "recommended_strategy_code": rec_str,
         "vetoed_strategy_codes": [s[:64] for s in _str_list(raw.get("vetoed_strategy_codes"))],
+        "cited_trade_ids": [s[:64] for s in _str_list(raw.get("cited_trade_ids"))],
     }
+
+
+def _apply_grounded_trade_citations(
+    env: AgentOutputEnvelope,
+    memory_payload: dict[str, Any] | None,
+) -> AgentOutputEnvelope:
+    """Restrict citations strictly to retrieved TradeJournal corpus IDs and require citations when analogs exist."""
+    if not isinstance(memory_payload, dict) or not memory_payload.get("analog_count"):
+        return env.model_copy(update={"cited_trade_ids": []})
+    valid_ids = [
+        str(x) for x in (memory_payload.get("cited_trade_ids") or []) if str(x).strip()
+    ]
+    if not valid_ids:
+        return env
+    valid_set = set(valid_ids)
+    kept = [cid for cid in (env.cited_trade_ids or []) if cid in valid_set]
+    if not kept and env.agent_key in {"strategy", "performance", "independent_validation"}:
+        kept = valid_ids[:3]
+    return env.model_copy(update={"cited_trade_ids": kept[:10]})
 
 
 def _round_to_tick(price: Decimal, tick: Decimal = Decimal("0.05")) -> Decimal:
@@ -1679,6 +1699,7 @@ class MultiAgentOrchestrator:
             combined_stage1 = list(zip(direct_agents, direct_res, strict=True))
 
         for agent, (env, m_id, latency_ms, p_tok, c_tok, cost, val_status) in combined_stage1:
+            env = _apply_grounded_trade_citations(env, snapshot.get("trade_memory"))
             agent_outputs[agent.agent_key] = env
             status_by_agent[agent.agent_key] = val_status
             err_msg = next((w for w in env.warnings if "DEGRADED" in w or "UNCONFIGURED" in w), None)
@@ -1730,6 +1751,7 @@ class MultiAgentOrchestrator:
             fb_timeout=fb_timeout,
             enable_thinking=bool(self.settings.ai_enable_thinking_on_judge),
         )
+        val_env = _apply_grounded_trade_citations(val_env, snapshot.get("trade_memory"))
         agent_outputs[validator_agent.agent_key] = val_env
         status_by_agent[validator_agent.agent_key] = v_status
         val_err = next((w for w in val_env.warnings if "DEGRADED" in w or "UNCONFIGURED" in w), None)

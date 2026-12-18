@@ -9,7 +9,12 @@ import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
 import { useTerminal } from "@/components/common/TerminalProvider";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
-import type { ScalingLadderItem } from "@/types/v2";
+import type {
+  ScalingLadderItem,
+  SimulatedPayoffResponse,
+  StockFnoScanResponse,
+  TuesdayZeroDteResponse,
+} from "@/types/v2";
 
 interface StrategyRow {
   id: string;
@@ -79,6 +84,119 @@ export default function StrategyLabPage() {
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [simSpot, setSimSpot] = useState("24500");
+  const [simSpotShockPct, setSimSpotShockPct] = useState("0");
+  const [simIvShockPts, setSimIvShockPts] = useState("0");
+  const [simDaysForward, setSimDaysForward] = useState("0");
+  const [simStrategyCode, setSimStrategyCode] = useState("IRON_CONDOR");
+  const [simLegs, setSimLegs] = useState<
+    Array<{
+      option_type: "CE" | "PE";
+      side: "BUY" | "SELL";
+      strike: string;
+      premium: string;
+      quantity: string;
+      iv_pct: string;
+      dte_days: string;
+    }>
+  >([
+    { option_type: "PE", side: "SELL", strike: "24200", premium: "110", quantity: "65", iv_pct: "15", dte_days: "7" },
+    { option_type: "PE", side: "BUY", strike: "24000", premium: "55", quantity: "65", iv_pct: "16", dte_days: "7" },
+    { option_type: "CE", side: "SELL", strike: "24800", premium: "105", quantity: "65", iv_pct: "14.5", dte_days: "7" },
+    { option_type: "CE", side: "BUY", strike: "25000", premium: "48", quantity: "65", iv_pct: "15.5", dte_days: "7" },
+  ]);
+  const [simResult, setSimResult] = useState<SimulatedPayoffResponse | null>(null);
+  const [simBusy, setSimBusy] = useState(false);
+  const [shadowConfirm, setShadowConfirm] = useState(false);
+  const [zeroDte, setZeroDte] = useState<TuesdayZeroDteResponse | null>(null);
+  const [zeroDteLoading, setZeroDteLoading] = useState(false);
+  const [stockFnoScan, setStockFnoScan] = useState<StockFnoScanResponse | null>(null);
+  const [stockFnoLoading, setStockFnoLoading] = useState(false);
+
+  async function runPayoffSimulation() {
+    setSimBusy(true);
+    setActionNotice(null);
+    try {
+      const res = await apiRequest<SimulatedPayoffResponse>("/strategies/simulate-payoff", {
+        method: "POST",
+        body: JSON.stringify({
+          underlying,
+          spot_price: simSpot,
+          spot_shock_pct: Number(simSpotShockPct || 0),
+          iv_shock_pts: Number(simIvShockPts || 0),
+          days_forward: Number(simDaysForward || 0),
+          legs: simLegs.map((lg) => ({
+            option_type: lg.option_type,
+            side: lg.side,
+            strike: lg.strike,
+            premium: lg.premium,
+            quantity: Math.max(1, Number(lg.quantity || 65)),
+            iv_pct: Number(lg.iv_pct || 15),
+            dte_days: Math.max(0, Number(lg.dte_days || 7)),
+          })),
+        }),
+      });
+      setSimResult(res);
+    } catch (e) {
+      setActionNotice(e instanceof Error ? e.message : "What-if simulation failed");
+    } finally {
+      setSimBusy(false);
+    }
+  }
+
+  async function sendLabToShadow() {
+    setActionNotice(null);
+    try {
+      const res = await apiRequest<{
+        candidate_id: string;
+        strategy_code: string;
+        execution_mode: string;
+      }>("/strategies/send-to-shadow", {
+        method: "POST",
+        body: JSON.stringify({
+          strategy_code: simStrategyCode,
+          underlying,
+          direction: "NEUTRAL",
+          legs: simLegs,
+          confirmed: shadowConfirm,
+        }),
+      });
+      setShadowConfirm(false);
+      setActionNotice(
+        `Queued ${res.strategy_code} build (${res.candidate_id}) into ${res.execution_mode} mode; Phase 3/5 promotion gates remain unchanged.`
+      );
+    } catch (e) {
+      setActionNotice(e instanceof Error ? e.message : "Send to shadow mode failed");
+    }
+  }
+
+  async function loadTuesdayZeroDte() {
+    setZeroDteLoading(true);
+    setActionNotice(null);
+    try {
+      const res = await apiRequest<TuesdayZeroDteResponse>(
+        `/strategies/tuesday-0dte?symbol=${encodeURIComponent(underlying)}&structure=IRON_FLY`
+      );
+      setZeroDte(res);
+    } catch (e) {
+      setActionNotice(e instanceof Error ? e.message : "Tuesday 0DTE playbook failed");
+    } finally {
+      setZeroDteLoading(false);
+    }
+  }
+
+  async function loadStockFnoScanner() {
+    setStockFnoLoading(true);
+    setActionNotice(null);
+    try {
+      const res = await apiRequest<StockFnoScanResponse>("/strategies/stock-fno-scan?limit=6");
+      setStockFnoScan(res);
+    } catch (e) {
+      setActionNotice(e instanceof Error ? e.message : "Stock F&O scan failed");
+    } finally {
+      setStockFnoLoading(false);
+    }
+  }
 
   async function executePaperCandidate(c: GeneratedCandidate) {
     setActionNotice(null);
@@ -333,6 +451,313 @@ export default function StrategyLabPage() {
             </div>
           </div>
         )}
+
+        <div className="terminal-card p-4 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-terminal-text">
+                Interactive Payoff Builder &amp; What-If Greeks Simulator
+              </h2>
+              <p className="text-[11px] text-terminal-muted">
+                Test custom multi-leg payoff scenarios across spot shocks, IV shifts &amp; days-to-expiry decay, then queue directly to SHADOW mode (Phase 3/5 promotion gates unchanged).
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 font-mono">
+              <button
+                type="button"
+                onClick={runPayoffSimulation}
+                disabled={simBusy}
+                className="px-3 py-1.5 rounded-md bg-sky-700 hover:bg-sky-800 disabled:opacity-60 text-white font-semibold"
+              >
+                {simBusy ? "Simulating..." : "Simulate Payoff & Greeks"}
+              </button>
+              <button
+                type="button"
+                onClick={loadTuesdayZeroDte}
+                disabled={zeroDteLoading}
+                className="px-3 py-1.5 rounded-md border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface text-terminal-text font-semibold"
+              >
+                {zeroDteLoading ? "Loading 0DTE..." : "Tuesday 0DTE Playbook"}
+              </button>
+              <button
+                type="button"
+                onClick={loadStockFnoScanner}
+                disabled={stockFnoLoading}
+                className="px-3 py-1.5 rounded-md border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface text-terminal-text font-semibold"
+              >
+                {stockFnoLoading ? "Scanning Stocks..." : "Stock F&O Scanner"}
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 font-mono">
+            <label className="space-y-1">
+              <span className="text-[10px] text-terminal-muted">STRATEGY CODE</span>
+              <input
+                type="text"
+                value={simStrategyCode}
+                onChange={(e) => setSimStrategyCode(e.target.value.toUpperCase())}
+                className="terminal-input w-full"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[10px] text-terminal-muted">SPOT PRICE</span>
+              <input
+                type="number"
+                value={simSpot}
+                onChange={(e) => setSimSpot(e.target.value)}
+                className="terminal-input w-full"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[10px] text-terminal-muted">SPOT SHOCK %</span>
+              <input
+                type="number"
+                step="0.5"
+                value={simSpotShockPct}
+                onChange={(e) => setSimSpotShockPct(e.target.value)}
+                className="terminal-input w-full"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[10px] text-terminal-muted">IV SHOCK (PTS)</span>
+              <input
+                type="number"
+                step="0.5"
+                value={simIvShockPts}
+                onChange={(e) => setSimIvShockPts(e.target.value)}
+                className="terminal-input w-full"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[10px] text-terminal-muted">DAYS FORWARD</span>
+              <input
+                type="number"
+                min={0}
+                max={30}
+                value={simDaysForward}
+                onChange={(e) => setSimDaysForward(e.target.value)}
+                className="terminal-input w-full"
+              />
+            </label>
+          </div>
+
+          <div className="space-y-1.5 font-mono text-[11px]">
+            {simLegs.map((lg, idx) => (
+              <div key={idx} className="grid grid-cols-3 sm:grid-cols-8 gap-1.5 items-center">
+                <select
+                  aria-label={`Leg ${idx + 1} side`}
+                  value={lg.side}
+                  onChange={(e) =>
+                    setSimLegs((prev) =>
+                      prev.map((row, rIdx) => (rIdx === idx ? { ...row, side: e.target.value as "BUY" | "SELL" } : row))
+                    )
+                  }
+                  className="terminal-input"
+                >
+                  <option value="BUY">BUY</option>
+                  <option value="SELL">SELL</option>
+                </select>
+                <select
+                  aria-label={`Leg ${idx + 1} option type`}
+                  value={lg.option_type}
+                  onChange={(e) =>
+                    setSimLegs((prev) =>
+                      prev.map((row, rIdx) => (rIdx === idx ? { ...row, option_type: e.target.value as "CE" | "PE" } : row))
+                    )
+                  }
+                  className="terminal-input"
+                >
+                  <option value="CE">CE</option>
+                  <option value="PE">PE</option>
+                </select>
+                <input
+                  type="number"
+                  aria-label={`Leg ${idx + 1} strike`}
+                  value={lg.strike}
+                  onChange={(e) =>
+                    setSimLegs((prev) => prev.map((row, rIdx) => (rIdx === idx ? { ...row, strike: e.target.value } : row)))
+                  }
+                  placeholder="Strike"
+                  className="terminal-input"
+                />
+                <input
+                  type="number"
+                  aria-label={`Leg ${idx + 1} premium`}
+                  value={lg.premium}
+                  onChange={(e) =>
+                    setSimLegs((prev) => prev.map((row, rIdx) => (rIdx === idx ? { ...row, premium: e.target.value } : row)))
+                  }
+                  placeholder="Prem"
+                  className="terminal-input"
+                />
+                <input
+                  type="number"
+                  aria-label={`Leg ${idx + 1} quantity`}
+                  value={lg.quantity}
+                  onChange={(e) =>
+                    setSimLegs((prev) => prev.map((row, rIdx) => (rIdx === idx ? { ...row, quantity: e.target.value } : row)))
+                  }
+                  placeholder="Qty"
+                  className="terminal-input"
+                />
+                <input
+                  type="number"
+                  step="0.5"
+                  aria-label={`Leg ${idx + 1} IV`}
+                  value={lg.iv_pct}
+                  onChange={(e) =>
+                    setSimLegs((prev) => prev.map((row, rIdx) => (rIdx === idx ? { ...row, iv_pct: e.target.value } : row)))
+                  }
+                  placeholder="IV%"
+                  className="terminal-input"
+                />
+                <input
+                  type="number"
+                  aria-label={`Leg ${idx + 1} DTE`}
+                  value={lg.dte_days}
+                  onChange={(e) =>
+                    setSimLegs((prev) => prev.map((row, rIdx) => (rIdx === idx ? { ...row, dte_days: e.target.value } : row)))
+                  }
+                  placeholder="DTE"
+                  className="terminal-input"
+                />
+                <button
+                  type="button"
+                  onClick={() => setSimLegs((prev) => (prev.length > 1 ? prev.filter((_, rIdx) => rIdx !== idx) : prev))}
+                  className="px-2 py-1 rounded border border-rose-200 bg-rose-50 text-rose-700 font-semibold"
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() =>
+                  setSimLegs((prev) => [
+                    ...prev,
+                    { option_type: "CE", side: "BUY", strike: simSpot, premium: "80", quantity: "65", iv_pct: "15", dte_days: "7" },
+                  ])
+                }
+                className="px-2.5 py-1 rounded border border-terminal-border bg-terminal-bg hover:bg-terminal-surface text-terminal-text font-semibold"
+              >
+                + Add Leg
+              </button>
+              <div className="flex flex-wrap items-center gap-2 font-sans">
+                <label className="flex items-center gap-1.5 text-terminal-secondary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={shadowConfirm}
+                    onChange={(e) => setShadowConfirm(e.target.checked)}
+                  />
+                  <span>Queue into PAPER/SHADOW validation</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={sendLabToShadow}
+                  disabled={!shadowConfirm}
+                  className="px-3 py-1 rounded bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-semibold"
+                >
+                  Send to Shadow Mode
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <PayoffChart
+            spotPrice={Number(simSpot || 24500)}
+            breakevens={simResult?.breakevens || []}
+            legs={simLegs.map((lg) => ({
+              option_type: lg.option_type,
+              side: lg.side,
+              strike_price: lg.strike,
+              entry_price: lg.premium,
+              lot_size: Math.max(1, Number(lg.quantity || 65)),
+            }))}
+            height={130}
+          />
+
+          {simResult && (
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 rounded border border-terminal-border bg-terminal-bg p-2.5 font-mono text-[11px] tabular-nums">
+              <div>
+                <div className="text-[10px] text-terminal-muted">SHOCKED MTM</div>
+                <div className={`font-semibold ${simResult.shocked_mtm_pnl_inr >= 0 ? "text-emerald-700" : "text-rose-700"}`}>
+                  ₹{simResult.shocked_mtm_pnl_inr} (@ {simResult.shocked_spot})
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-terminal-muted">MAX LOSS / PROFIT</div>
+                <div className="text-terminal-text font-semibold">
+                  ₹{simResult.max_loss_inr ?? "Uncapped"} / ₹{simResult.max_profit_inr ?? "Uncapped"}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-terminal-muted">DELTA / GAMMA</div>
+                <div className="text-terminal-text font-semibold">
+                  {simResult.portfolio_greeks.delta} / {simResult.portfolio_greeks.gamma}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-terminal-muted">THETA / VEGA</div>
+                <div className="text-terminal-text font-semibold">
+                  ₹{simResult.portfolio_greeks.theta_per_day_inr}/d · ₹{simResult.portfolio_greeks.vega_per_1pct_inr}/1%
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-terminal-muted">BREAKEVENS</div>
+                <div className="text-sky-700 font-semibold truncate">
+                  {simResult.breakevens.length > 0 ? simResult.breakevens.join(", ") : "-"}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {(zeroDte || stockFnoScan) && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-terminal-border">
+              {zeroDte && (
+                <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1.5 font-mono text-[11px]">
+                  <div className="flex justify-between font-semibold text-terminal-text">
+                    <span>Tuesday 0DTE Playbook ({zeroDte.underlying_name} · {zeroDte.structure_mode})</span>
+                    <span className={zeroDte.ready_for_0dte_entry ? "text-emerald-700" : "text-amber-700"}>
+                      {zeroDte.ready_for_0dte_entry ? "0DTE READY" : `BLOCKED (${zeroDte.dte_days} DTE)`}
+                    </span>
+                  </div>
+                  <div className="text-terminal-secondary">
+                    Cutoff {zeroDte.entry_cutoff_ist} IST · Flatten {zeroDte.flatten_deadline_ist} IST · Budget ≤{zeroDte.zero_dte_budget_pct}% (₹{zeroDte.zero_dte_budget_inr})
+                  </div>
+                  <div className="text-terminal-secondary">
+                    Max Loss ₹{zeroDte.max_loss_per_lot_inr} · ELM Margin ₹{zeroDte.elm_margin_inr} · Net Γ {zeroDte.per_trade_greeks.net_gamma} · Net Θ ₹{zeroDte.per_trade_greeks.net_theta_per_day_inr}
+                  </div>
+                  {zeroDte.blockers.length > 0 && (
+                    <div className="text-amber-800">Blockers: {zeroDte.blockers.join(" · ")}</div>
+                  )}
+                </div>
+              )}
+
+              {stockFnoScan && (
+                <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1.5 font-mono text-[11px]">
+                  <div className="flex justify-between font-semibold text-terminal-text">
+                    <span>Stock F&amp;O Momentum ({stockFnoScan.candidates_count} setups)</span>
+                    <span className="text-emerald-700">
+                      {stockFnoScan.routed_through_risk_engine ? "RISK-ENGINE GATED" : "UNVERIFIED"}
+                    </span>
+                  </div>
+                  {stockFnoScan.items.slice(0, 4).map((it) => (
+                    <div key={it.underlying_name} className="flex justify-between border-t border-terminal-border pt-1">
+                      <span className="text-terminal-text">
+                        {it.underlying_name} ({it.strategy_code}, Score {it.quality_score})
+                      </span>
+                      <span className={it.risk_passed ? "text-emerald-700" : "text-rose-700"}>
+                        {it.risk_passed ? `PASS ${it.computed_lots}L (ML ₹${it.max_loss_inr})` : `BLOCKED: ${it.risk_failed_rules.join(",")}`}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
         {generated.length > 0 && (
           <div className="space-y-2.5">

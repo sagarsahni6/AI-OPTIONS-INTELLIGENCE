@@ -7,7 +7,7 @@ import { AppShell } from "@/components/common/AppShell";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { EmptyState, NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
 import { useTerminal } from "@/components/common/TerminalProvider";
-import { apiRequest, getStoredAccessToken } from "@/lib/api";
+import { apiRequest, getStoredAccessToken, setStoredTokens } from "@/lib/api";
 
 interface ProposalLeg {
   trading_symbol: string;
@@ -40,6 +40,15 @@ interface ProposalRow {
   expires_at: string;
   binding_hash: string;
   status: string;
+  mobile_review?: {
+    max_loss_inr: string;
+    max_profit_inr: string | null;
+    net_expectancy_inr: string;
+    expectancy_to_max_loss_ratio: number;
+    breakevens: string[];
+    payoff_preview: Array<{ spot: number; pnl_inr: number }>;
+    requires_mfa_step_up: boolean;
+  };
   analysis_snapshot: {
     strategy_code?: string;
     holding_mode?: string;
@@ -67,6 +76,9 @@ export default function ApprovalsPage() {
   const { activeProvenance } = useTerminal();
   const [proposals, setProposals] = useState<ProposalRow[]>([]);
   const [riskStatus, setRiskStatus] = useState<RiskStatusSummary | null>(null);
+  const [totpCode, setTotpCode] = useState("");
+  const [mfaValidUntil, setMfaValidUntil] = useState<string | null>(null);
+  const [focusProposalId, setFocusProposalId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
@@ -88,10 +100,39 @@ export default function ApprovalsPage() {
   }
 
   useEffect(() => {
+    if (typeof window !== "undefined") {
+      const pid = new URLSearchParams(window.location.search).get("proposal_id");
+      if (pid) setFocusProposalId(pid);
+    }
     refresh();
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  async function submitMfaStepUp(e: React.FormEvent) {
+    e.preventDefault();
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        verified?: boolean;
+        access_token?: string;
+        mfa_verified_at?: string;
+        expires_in_seconds?: number;
+      }>("/auth/mfa/step-up", {
+        method: "POST",
+        body: JSON.stringify({ code: totpCode.trim() }),
+      });
+      if (res.access_token && typeof window !== "undefined") {
+        const refTok = window.localStorage.getItem("aioi_refresh_token") || "";
+        setStoredTokens(res.access_token, refTok, false);
+      }
+      setMfaValidUntil(res.mfa_verified_at || "5m window active");
+      setTotpCode("");
+      setNotice("MFA step-up verified for 5 minutes. You may approve or reject proposals below.");
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "MFA step-up failed — verify 6-digit TOTP");
+    }
+  }
 
   async function createSampleProposal() {
     setNotice(null);
@@ -224,6 +265,38 @@ export default function ApprovalsPage() {
           />
         )}
 
+        <form
+          onSubmit={submitMfaStepUp}
+          className="terminal-card p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+        >
+          <div className="space-y-0.5">
+            <div className="font-semibold text-terminal-text">
+              Mobile MFA Step-Up Verification Required (Approve &amp; Reject)
+            </div>
+            <div className="text-[11px] text-terminal-muted font-mono">
+              {mfaValidUntil ? `MFA active (${mfaValidUntil})` : "Enter 6-digit TOTP before approving or rejecting any proposal."}
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              inputMode="numeric"
+              aria-label="6-digit TOTP step-up code"
+              value={totpCode}
+              onChange={(e) => setTotpCode(e.target.value)}
+              placeholder="6-digit TOTP"
+              maxLength={8}
+              className="terminal-input font-mono w-32"
+            />
+            <button
+              type="submit"
+              className="px-3 py-1.5 rounded-md bg-slate-800 hover:bg-slate-900 text-white font-semibold whitespace-nowrap"
+            >
+              Verify MFA (5m)
+            </button>
+          </div>
+        </form>
+
         {proposals.length === 0 ? (
           <EmptyState
             icon={CheckSquare}
@@ -237,7 +310,12 @@ export default function ApprovalsPage() {
               const validationStatus =
                 p.analysis_snapshot?.validation_status || "DETERMINISTIC_RISK_VERIFIED";
               return (
-                <div key={p.id} className="terminal-card p-4 space-y-3">
+                <div
+                  key={p.id}
+                  className={`terminal-card p-4 space-y-3 ${
+                    focusProposalId === p.id ? "ring-2 ring-sky-600" : ""
+                  }`}
+                >
                   <div className="flex items-start justify-between gap-2">
                     <div>
                       <div className="text-sm font-mono font-semibold text-terminal-text flex items-center gap-2">
@@ -324,6 +402,41 @@ export default function ApprovalsPage() {
                     <div>Charges: ₹{p.estimated_charges_inr}</div>
                     <div>Validation: {validationStatus}</div>
                   </div>
+
+                  {p.mobile_review && (
+                    <div className="rounded-md border border-terminal-border bg-terminal-bg p-2.5 space-y-1.5 text-[11px] font-mono">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-terminal-muted">MOBILE PAYOFF &amp; EXPECTANCY PREVIEW</span>
+                        <span
+                          className={`font-semibold ${
+                            Number(p.mobile_review.net_expectancy_inr) >= 0 ? "text-emerald-700" : "text-rose-700"
+                          }`}
+                        >
+                          Net Exp ₹{p.mobile_review.net_expectancy_inr} (Exp/MaxLoss {p.mobile_review.expectancy_to_max_loss_ratio}x)
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-3 text-terminal-secondary">
+                        <span>Max Loss: ₹{p.mobile_review.max_loss_inr}</span>
+                        <span>Max Profit: {p.mobile_review.max_profit_inr ? `₹${p.mobile_review.max_profit_inr}` : "Uncapped"}</span>
+                        <span>BE: {p.mobile_review.breakevens.length > 0 ? p.mobile_review.breakevens.join(", ") : "-"}</span>
+                      </div>
+                      {p.mobile_review.payoff_preview.length > 0 && (
+                        <div className="grid grid-cols-4 sm:grid-cols-6 gap-1 pt-1">
+                          {p.mobile_review.payoff_preview.slice(0, 6).map((pt) => (
+                            <div
+                              key={pt.spot}
+                              className="rounded border border-terminal-border bg-terminal-surface px-1.5 py-0.5 text-[10px]"
+                            >
+                              <div className="text-terminal-muted">{pt.spot}</div>
+                              <div className={pt.pnl_inr >= 0 ? "text-emerald-700 font-semibold" : "text-rose-700 font-semibold"}>
+                                ₹{pt.pnl_inr}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {p.legs_payload && p.legs_payload.length > 0 && (
                     <div className="space-y-1 text-[11px] font-mono">

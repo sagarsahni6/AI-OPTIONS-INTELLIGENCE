@@ -409,6 +409,17 @@ class ProposalApprovalService:
             is_explicit_event_structure=bool(snap_in.get("is_explicit_event_structure", False)),
             blackout_days=settings.short_vol_event_blackout_days,
         )
+        from app.intel.event_engine import evaluate_event_engine_decisions
+
+        event_engine_dec = await evaluate_event_engine_decisions(
+            db,
+            underlying_name=inst.underlying_name,
+            strategy_code=strategy_code,
+            is_short_vol=eff_short_vol,
+            is_explicit_event_structure=bool(snap_in.get("is_explicit_event_structure", False)),
+            user_id=user_id,
+            log_decisions=True,
+        )
         corr_matrix = await get_correlation_matrix_safe(db, self.broker)
         measured_stats = await compute_strategy_expectancy_stats(db, strategy_code=strategy_code)
         raw_snap_ev = snap_in.get("expected_value_inr")
@@ -467,7 +478,7 @@ class ProposalApprovalService:
                 daily_lockout=risk_state.daily_lockout,
                 weekly_lockout=risk_state.weekly_lockout,
                 broker_healthy=risk_state.broker_healthy,
-                event_risk_active=event_active,
+                event_risk_active=(event_active or bool(event_engine_dec.get("hard_block"))),
                 compliance_gate_passed=compliance_ok,
                 data_quality_score=dq.overall_score,
                 data_quality_issues=dq.issues,
@@ -475,7 +486,7 @@ class ProposalApprovalService:
                 strategy_code=strategy_code,
                 strategy_sleeve=eff_sleeve,
                 is_short_vol=eff_short_vol,
-                short_vol_event_blackout=sv_blackout,
+                short_vol_event_blackout=(sv_blackout or bool(event_engine_dec.get("short_vol_blackout"))),
                 is_explicit_event_structure=bool(snap_in.get("is_explicit_event_structure", False)),
                 iv_percentile=resolved_ivp,
                 iv_history_status=str(snap_in.get("iv_history_status") or "") or None,
@@ -524,10 +535,22 @@ class ProposalApprovalService:
                     "failed_rules": risk_out.failed_rules,
                     "kill_switch_active": bool(profile.kill_switch_active),
                     "compliance_blockers": compliance_blockers,
+                    "event_engine": event_engine_dec,
                 },
             )
 
         lots_count = max(1, risk_out.computed_lots or (risk_out.computed_quantity // max(1, inst.lot_size)))
+        effective_qty = risk_out.computed_quantity
+        effective_max_loss = risk_out.computed_max_loss_inr
+        effective_margin = risk_out.computed_margin_inr
+        if event_engine_dec.get("halve_size") and lots_count > 1:
+            halved_lots = max(1, lots_count // 2)
+            scale = Decimal(halved_lots) / Decimal(lots_count)
+            lots_count = halved_lots
+            effective_qty = inst.lot_size * lots_count
+            effective_max_loss = (effective_max_loss * scale).quantize(Decimal("0.01"))
+            effective_margin = (effective_margin * scale).quantize(Decimal("0.01"))
+            event_engine_dec["applied_lots_after_halving"] = lots_count
         if is_multi_leg:
             for leg in resolved_legs:
                 leg_ratio = max(1, int(leg.get("ratio") or leg.get("lots") or 1))
@@ -541,7 +564,7 @@ class ProposalApprovalService:
                     "token": inst.token,
                     "trading_symbol": inst.trading_symbol,
                     "side": side,
-                    "quantity": risk_out.computed_quantity,
+                    "quantity": effective_qty,
                     "price": str(entry_px),
                 }
             ]
@@ -574,12 +597,12 @@ class ProposalApprovalService:
             strike_price=effective_strike,
             option_type=effective_option_type,
             side=side,
-            quantity=risk_out.computed_quantity,
+            quantity=effective_qty,
             order_type=order_type,
             proposed_entry_price=entry_px,
             stop_loss_price=sl_px,
             target_price=tgt_px,
-            max_loss_inr=risk_out.computed_max_loss_inr,
+            max_loss_inr=effective_max_loss,
             strategy_version_id=ver.id,
             legs_payload=resolved_legs,
         )
@@ -595,18 +618,22 @@ class ProposalApprovalService:
             strike_price=effective_strike,
             option_type=effective_option_type,
             side=side,
-            quantity=risk_out.computed_quantity,
+            quantity=effective_qty,
             order_type=order_type,
             proposed_entry_price=entry_px,
             stop_loss_price=sl_px,
             target_price=tgt_px,
-            max_loss_inr=risk_out.computed_max_loss_inr,
-            estimated_margin_inr=risk_out.computed_margin_inr,
+            max_loss_inr=effective_max_loss,
+            estimated_margin_inr=effective_margin,
             margin_is_estimated=risk_out.margin_is_estimated,
             estimated_charges_inr=(estimated_charges_per_lot * Decimal(lots_count)).quantize(Decimal("0.01")),
             reward_to_risk=rr,
             legs_payload=resolved_legs,
-            analysis_snapshot={"strategy_code": strategy_code, **(analysis_snapshot or {})},
+            analysis_snapshot={
+                "strategy_code": strategy_code,
+                **(analysis_snapshot or {}),
+                "event_engine": event_engine_dec,
+            },
             data_timestamp=quote.quote_ts_utc,
             expires_at=now + timedelta(seconds=ttl_seconds),
             binding_hash=binding_hash,

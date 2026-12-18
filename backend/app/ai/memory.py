@@ -10,8 +10,10 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.nim.client import NvidiaNIMClient
-from app.core.time_utils import utc_now
+from app.core.time_utils import to_utc, utc_now
+from app.models.market import OptionChainSnapshot
 from app.models.trading import TradeJournal
+from app.risk.profit_gates import classify_strategy_sleeve
 
 # Lightweight in-process embedding cache keyed by (text_signature, model_id)
 _EMBED_CACHE: dict[str, list[float]] = {}
@@ -46,9 +48,9 @@ def _format_query_descriptor(snapshot: dict[str, Any]) -> str:
 
 def _format_journal_descriptor(row: dict[str, Any]) -> str:
     return (
-        f"Instrument:{row['underlying']} Regime:{row['market_regime']} "
-        f"Strategy:{row['strategy_code']} Outcome:{row['outcome_status']} "
-        f"PnL:{row['net_pnl_inr']:.0f} Notes:{row['notes']}"
+        f"Citation:{row['citation_id']} Instrument:{row['underlying']} Regime:{row['market_regime']} "
+        f"Sleeve:{row['structure_sleeve']} IVP:{row.get('ivp_at_entry')} Strategy:{row['strategy_code']} "
+        f"Outcome:{row['outcome_status']} PnL:{row['net_pnl_inr']:.0f} Chain:{row.get('chain_snapshot_ref')}"
     )
 
 
@@ -102,8 +104,27 @@ async def retrieve_similar_trade_analogs(
         grouped.setdefault(gid, []).append(r)
 
     logical: list[dict[str, Any]] = []
+    cur_ivp_raw = (snapshot.get("volatility") or {}).get("iv_percentile")
+    cur_ivp = float(cur_ivp_raw) if cur_ivp_raw is not None else None
+    cur_sleeve = classify_strategy_sleeve(
+        strategy_code=str((snapshot.get("scored_strategy_candidates") or [{}])[0].get("strategy_code") or "") or None
+    )
+
+    # Preload recorded OptionChainSnapshot timestamps per underlying for chain-anchored corpus provenance
+    chain_snaps = list(
+        (
+            await db.scalars(
+                select(OptionChainSnapshot)
+                .where(OptionChainSnapshot.snapshot_ts >= cutoff)
+                .order_by(desc(OptionChainSnapshot.snapshot_ts))
+                .limit(120)
+            )
+        ).all()
+    )
+
     for gid, legs in grouped.items():
         head = legs[0]
+        snap_meta = dict(head.decision_snapshot or {})
         net_pnl = sum(float(x.net_pnl_inr) for x in legs)
         entry_ts = min((x.entry_ts for x in legs if x.entry_ts is not None), default=None)
         exit_ts = max((x.exit_ts for x in legs if x.exit_ts is not None), default=None)
@@ -112,11 +133,31 @@ async def retrieve_similar_trade_analogs(
             if (entry_ts is not None and exit_ts is not None)
             else 0.0
         )
+        u_code = str(head.underlying_name or "").upper()
+        matched_chain_ref = snap_meta.get("chain_snapshot_id") or None
+        if not matched_chain_ref and entry_ts is not None:
+            e_utc = to_utc(entry_ts)
+            closest = min(
+                [cs for cs in chain_snaps if cs.underlying_name.upper() == u_code],
+                key=lambda cs: abs((to_utc(cs.snapshot_ts) - e_utc).total_seconds()),
+                default=None,
+            )
+            if closest is not None:
+                matched_chain_ref = f"OCS-{str(closest.id)[:8]}@{to_utc(closest.snapshot_ts).isoformat()}"
+
+        raw_entry_ivp = snap_meta.get("iv_percentile")
+        ivp_val = float(raw_entry_ivp) if raw_entry_ivp is not None else None
+        strat_up = str(head.strategy_code or "").upper()
         logical.append(
             {
                 "gid": gid,
-                "underlying": str(head.underlying_name or "").upper(),
-                "strategy_code": str(head.strategy_code or "").upper(),
+                "citation_id": f"TJ-{str(head.id)[:8]}",
+                "journal_id": str(head.id),
+                "underlying": u_code,
+                "strategy_code": strat_up,
+                "structure_sleeve": classify_strategy_sleeve(strategy_code=strat_up),
+                "ivp_at_entry": ivp_val,
+                "chain_snapshot_ref": matched_chain_ref,
                 "market_regime": str(head.market_regime or "UNKNOWN").upper(),
                 "outcome_status": "WIN" if net_pnl > 0 else ("LOSS" if net_pnl < 0 else "BREAKEVEN"),
                 "net_pnl_inr": round(net_pnl, 2),
@@ -140,14 +181,19 @@ async def retrieve_similar_trade_analogs(
     for item in logical:
         struct_s = 0.0
         if item["strategy_code"] in cand_codes:
-            struct_s += 0.45
-        if item["market_regime"] == cur_reg:
             struct_s += 0.30
+        elif item["structure_sleeve"] == cur_sleeve:
+            struct_s += 0.18
+        if item["market_regime"] == cur_reg:
+            struct_s += 0.25
+        if cur_ivp is not None and item.get("ivp_at_entry") is not None:
+            ivp_diff = abs(float(item["ivp_at_entry"]) - cur_ivp)
+            struct_s += max(0.0, 0.25 * (1.0 - min(ivp_diff, 50.0) / 50.0))
         if item["underlying"] == cur_sym:
-            struct_s += 0.15
+            struct_s += 0.12
         row_text = _format_journal_descriptor(item)
         r_toks = set(row_text.upper().replace(":", " ").split())
-        pre_scored.append((struct_s + 0.10 * _token_similarity(q_toks, r_toks), item))
+        pre_scored.append((struct_s + 0.08 * _token_similarity(q_toks, r_toks), item))
 
     pre_scored.sort(key=lambda pair: pair[0], reverse=True)
     shortlist = [item for _, item in pre_scored[:20]]
@@ -196,11 +242,17 @@ async def retrieve_similar_trade_analogs(
     win_rate = round((wins / len(ranked)) * 100.0, 1)
     avg_pnl = round(sum(a["net_pnl_inr"] for a in ranked) / len(ranked), 2)
     summary_parts = [
-        f"{a['underlying']} {a['strategy_code']}@{a['market_regime']}->{a['outcome_status']}(₹{a['net_pnl_inr']:+.0f})"
+        (
+            f"[{a['citation_id']}] {a['underlying']} {a['strategy_code']}"
+            f"@{a['market_regime']}->{a['outcome_status']}(₹{a['net_pnl_inr']:+.0f})"
+        )
         for a in ranked
     ]
     return {
+        "corpus": "TRADE_JOURNAL_AND_RECORDED_CHAINS",
+        "external_tips_excluded": True,
         "analog_count": len(ranked),
+        "cited_trade_ids": [str(a["citation_id"]) for a in ranked],
         "analog_win_rate_pct": win_rate,
         "analog_avg_pnl_inr": avg_pnl,
         "analogs": ranked,

@@ -5,14 +5,20 @@ from decimal import Decimal
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.service import AnalyticsService
 from app.analytics.slippage import build_weekly_slippage_report
-from app.auth.dependencies import get_current_user
+from app.auth.dependencies import get_current_user, require_roles
 from app.brokers.factory import get_broker_adapter
+from app.core.config import UserRole, get_settings
+from app.core.exceptions import SafetyViolationError
 from app.database.session import get_db_session
 from app.models.user import User
+from app.option_chain.gex_v2 import evaluate_gex_v2_outcome_validation
+from app.regimes.allocator import compute_sleeve_allocation_for_macro_regime, evaluate_classifier_promotion
+from app.volatility.vrp import build_vrp_and_svi_dashboard
 
 router = APIRouter(prefix="/analytics", tags=["Analytics"])
 
@@ -152,3 +158,101 @@ async def get_weekly_slippage_analytics(
     days: int = Query(default=7, ge=1, le=90),
 ) -> dict[str, Any]:
     return await build_weekly_slippage_report(db, user_id=current_user.id, days=days)
+
+
+class PromoteClassifierRequest(BaseModel):
+    candidate_version: str = Field(default="v2.0.0", min_length=2, max_length=32)
+    confirmed: bool = False
+
+
+@router.get("/vrp-dashboard")
+async def get_vrp_svi_dashboard(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    symbol: str = Query(default="NIFTY"),
+    expiry_date: date | None = Query(default=None),
+) -> dict[str, Any]:
+    return await build_vrp_and_svi_dashboard(
+        db,
+        get_broker_adapter(),
+        underlying=symbol,
+        expiry_date=expiry_date,
+    )
+
+
+@router.get("/gex-v2")
+async def get_gex_v2_profile(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    symbol: str = Query(default="NIFTY"),
+    expiry_date: date | None = Query(default=None),
+) -> dict[str, Any]:
+    chain = await _svc().get_enriched_option_chain(
+        db,
+        symbol,
+        expiry_date=expiry_date,
+        include_term_structure=False,
+    )
+    validation = await evaluate_gex_v2_outcome_validation(db, underlying_name=symbol)
+    gex_v2 = dict(chain.get("gex_v2") or {})
+    gex_v2["may_gate_trades"] = bool(validation.get("may_gate_trades"))
+    gex_v2["validation_status"] = validation.get("validation_status")
+    gex_v2["outcome_validation"] = validation
+    gex_v2["underlying_name"] = chain.get("underlying_name")
+    gex_v2["expiry_date"] = chain.get("expiry_date")
+    gex_v2["spot_price"] = chain.get("spot_price")
+    return gex_v2
+
+
+@router.get("/regime-allocator")
+async def get_adaptive_regime_allocator(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    symbol: str = Query(default="NIFTY"),
+    regime: str | None = Query(default=None),
+    iv_percentile: float | None = Query(default=None),
+) -> dict[str, Any]:
+    settings = get_settings()
+    resolved_regime = regime
+    if not resolved_regime:
+        try:
+            res = await _svc().classify_market_regime(db, symbol)
+            resolved_regime = str(res.get("regime") or "SIDEWAYS")
+        except Exception:
+            resolved_regime = "SIDEWAYS"
+    alloc = compute_sleeve_allocation_for_macro_regime(
+        resolved_regime,
+        iv_percentile=iv_percentile,
+        classifier_version=settings.regime_classifier_version,
+    )
+    shadow = await evaluate_classifier_promotion(
+        db,
+        candidate_version=settings.regime_classifier_version,
+        user_id=current_user.id,
+        promote=False,
+    )
+    return {
+        "underlying_name": symbol.strip().upper(),
+        "allocation": alloc,
+        "shadow_proof": shadow,
+    }
+
+
+@router.post("/regime-allocator/promote")
+async def promote_adaptive_regime_classifier(
+    payload: PromoteClassifierRequest,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    if not payload.confirmed:
+        raise SafetyViolationError(
+            "Promoting regime classifier requires confirmed=true",
+            code="CONFIRMATION_REQUIRED",
+        )
+    return await evaluate_classifier_promotion(
+        db,
+        candidate_version=payload.candidate_version,
+        user_id=current_user.id,
+        promote=True,
+        actor_user_id=current_user.id,
+    )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 from decimal import Decimal
 from typing import Annotated, Any
@@ -9,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
 from app.auth.dependencies import get_current_user, require_fresh_mfa, require_roles
 from app.brokers.factory import get_broker_adapter
 from app.core.config import UserRole
@@ -43,6 +45,104 @@ def _svc() -> ProposalApprovalService:
     return ProposalApprovalService(get_broker_adapter())
 
 
+def _parse_leg_option_spec(leg: dict[str, Any], default_opt: str, default_strike: Decimal) -> OptionLegSpec | None:
+    sym = str(leg.get("trading_symbol") or "").upper()
+    opt = str(leg.get("option_type") or "").upper()
+    if opt not in {"CE", "PE"}:
+        if sym.endswith("CE"):
+            opt = "CE"
+        elif sym.endswith("PE"):
+            opt = "PE"
+        elif default_opt in {"CE", "PE"}:
+            opt = default_opt
+        else:
+            return None
+
+    strike_raw = leg.get("strike_price") or leg.get("strike")
+    if strike_raw is None and sym:
+        m = re.search(r"(\d+(?:\.\d+)?)(CE|PE)$", sym)
+        if m:
+            strike_raw = m.group(1)
+    strike_val = Decimal(str(strike_raw)) if strike_raw is not None else default_strike
+    if strike_val <= Decimal("0"):
+        return None
+    return OptionLegSpec(
+        option_type=opt,
+        side=str(leg.get("side") or "BUY").upper(),
+        strike=strike_val,
+        premium=Decimal(str(leg.get("price") or leg.get("premium") or "0.05")),
+        quantity=max(1, int(leg.get("quantity") or 1)),
+    )
+
+
+def _build_mobile_review_summary(p: TradeProposal) -> dict[str, Any]:
+    snap = dict(p.analysis_snapshot or {})
+    specs: list[OptionLegSpec] = []
+    for raw_leg in p.legs_payload or []:
+        if isinstance(raw_leg, dict):
+            parsed = _parse_leg_option_spec(raw_leg, p.option_type, p.strike_price)
+            if parsed is not None:
+                specs.append(parsed)
+    if not specs and p.option_type in {"CE", "PE"} and p.strike_price > Decimal("0"):
+        specs.append(
+            OptionLegSpec(
+                option_type=p.option_type,
+                side=p.side,
+                strike=p.strike_price,
+                premium=p.proposed_entry_price,
+                quantity=p.quantity,
+            )
+        )
+
+    breakevens: list[str] = []
+    max_profit_str: str | None = None
+    payoff_curve: list[dict[str, Any]] = []
+    if specs:
+        summary = analyze_strategy_payoff(specs, estimated_charges_inr=p.estimated_charges_inr)
+        breakevens = [str(b) for b in summary.breakevens]
+        max_profit_str = str(summary.max_profit_inr) if summary.max_profit_inr is not None else None
+        strikes = sorted({float(s.strike) for s in specs})
+        center = sum(strikes) / len(strikes)
+        span = max(center * 0.05, 100.0)
+        lo, hi = max(1.0, center - span), center + span
+        step = (hi - lo) / 10.0
+        for i in range(11):
+            spot_pt = Decimal(str(round(lo + i * step, 2)))
+            pnl = -summary.net_debit_or_credit_inr - p.estimated_charges_inr
+            for sp in specs:
+                intrinsic = (
+                    max(Decimal("0"), spot_pt - sp.strike)
+                    if sp.option_type == "CE"
+                    else max(Decimal("0"), sp.strike - spot_pt)
+                )
+                pnl += intrinsic * Decimal(sp.quantity) if sp.side == "BUY" else -(intrinsic * Decimal(sp.quantity))
+            payoff_curve.append({"spot": float(spot_pt), "pnl_inr": round(float(pnl), 2)})
+
+    raw_ev = (
+        snap.get("expected_value_inr")
+        if snap.get("expected_value_inr") is not None
+        else snap.get("surface_managed_ev_inr")
+    )
+    if raw_ev is not None:
+        net_exp = Decimal(str(raw_ev)).quantize(Decimal("0.01"))
+    else:
+        win_prob = Decimal("0.55") if p.reward_to_risk <= Decimal("1.50") else Decimal("0.45")
+        expected_win = p.max_loss_inr * p.reward_to_risk * win_prob
+        expected_loss = p.max_loss_inr * (Decimal("1.00") - win_prob)
+        net_exp = (expected_win - expected_loss - p.estimated_charges_inr).quantize(Decimal("0.01"))
+
+    exp_ratio = round(float(net_exp / p.max_loss_inr), 3) if p.max_loss_inr > Decimal("0") else 0.0
+    return {
+        "max_loss_inr": str(p.max_loss_inr),
+        "max_profit_inr": max_profit_str,
+        "net_expectancy_inr": str(net_exp),
+        "expectancy_to_max_loss_ratio": exp_ratio,
+        "breakevens": breakevens,
+        "payoff_preview": payoff_curve,
+        "requires_mfa_step_up": True,
+    }
+
+
 def _serialize_proposal(p: TradeProposal) -> dict[str, Any]:
     return {
         "id": str(p.id),
@@ -65,6 +165,7 @@ def _serialize_proposal(p: TradeProposal) -> dict[str, Any]:
         "reward_to_risk": str(p.reward_to_risk),
         "legs_payload": p.legs_payload,
         "analysis_snapshot": p.analysis_snapshot,
+        "mobile_review": _build_mobile_review_summary(p),
         "data_timestamp": p.data_timestamp.isoformat(),
         "expires_at": p.expires_at.isoformat(),
         "binding_hash": p.binding_hash,
@@ -162,7 +263,7 @@ async def approve_proposal(
 @router.post("/{proposal_id}/reject")
 async def reject_proposal(
     proposal_id: uuid.UUID,
-    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    current_user: Annotated[User, Depends(require_fresh_mfa(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     payload: DecisionRequest | None = None,
 ) -> dict[str, Any]:

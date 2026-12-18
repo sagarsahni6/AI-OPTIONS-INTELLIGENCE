@@ -121,13 +121,14 @@ class AgentOutputEnvelope(BaseModel):
     guardian_action: GuardianAction | None = None
     recommended_strategy_code: str | None = Field(default=None, max_length=64)
     vetoed_strategy_codes: list[str] = Field(default_factory=list, max_length=10)
+    cited_trade_ids: list[str] = Field(default_factory=list, max_length=10)
 
     @field_validator("summary")
     @classmethod
     def _clean_summary(cls, value: str) -> str:
         return _reject_prompt_injection(value)
 
-    @field_validator("observations", "warnings", "invalidating_conditions", "vetoed_strategy_codes")
+    @field_validator("observations", "warnings", "invalidating_conditions", "vetoed_strategy_codes", "cited_trade_ids")
     @classmethod
     def _clean_items(cls, items: list[str]) -> list[str]:
         return [_reject_prompt_injection(item) for item in items]

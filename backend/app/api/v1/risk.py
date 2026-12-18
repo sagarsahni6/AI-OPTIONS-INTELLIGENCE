@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.analytics.phase6_governance import evaluate_phase6_governance_report
 from app.audit.service import record_audit_log
 from app.auth.dependencies import get_current_user, require_fresh_mfa, require_roles, verify_fresh_mfa_step_up
 from app.brokers.factory import get_broker_adapter
@@ -16,6 +17,7 @@ from app.core.config import UserRole, get_settings
 from app.core.exceptions import SafetyViolationError
 from app.core.time_utils import IST, utc_now
 from app.database.session import get_db_session
+from app.intel.event_engine import evaluate_event_engine_decisions
 from app.models.paper import PaperAccount
 from app.models.risk import DailyRiskSnapshot, RiskEvent
 from app.models.user import User
@@ -30,9 +32,11 @@ from app.risk.profit_gates import (
     apply_due_risk_limit_updates,
     compute_drawdown_ladder_state,
     detect_loosened_risk_limits,
+    evaluate_portfolio_stress_panel,
     next_nse_trading_date,
 )
 from app.risk.state import compute_live_risk_state
+from app.strategies.scaling_ladder import list_strategy_scaling_ladders
 
 router = APIRouter(prefix="/risk", tags=["Risk"])
 
@@ -460,4 +464,129 @@ async def clear_safety_review_endpoint(
         user_id=current_user.id,
         actor_user_id=current_user.id,
         resolution_notes=payload.resolution_notes,
+    )
+
+
+@router.get("/cockpit")
+async def get_risk_cockpit(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Single-screen Risk Cockpit: portfolio Greeks, crash stress, margin trajectory, ladders & MFA switches."""
+    settings = get_settings()
+    profile = await get_or_create_risk_profile(db, current_user.id)
+    risk_state = await compute_live_risk_state(
+        db,
+        broker=get_broker_adapter(),
+        user_id=current_user.id,
+        execution_mode=settings.trading_mode.value,
+        profile=profile,
+    )
+    stress = evaluate_portfolio_stress_panel(
+        net_delta=risk_state.net_delta,
+        net_gamma=risk_state.net_gamma,
+        net_vega=risk_state.net_vega,
+        net_theta_per_day=risk_state.net_theta,
+        spot_ref_price=risk_state.spot_ref_price,
+        open_risk_at_sl_inr=float(risk_state.open_remaining_max_loss_inr),
+        broker_equity_inr=risk_state.broker_equity_inr,
+    )
+    dd_raw = compute_drawdown_ladder_state(
+        current_equity_inr=risk_state.broker_equity_inr,
+        peak_equity_inr=profile.peak_equity_inr,
+        peak_drawdown_halved=bool(profile.peak_drawdown_halved),
+        daily_pnl_inr=risk_state.today_realized_pnl_inr + risk_state.today_unrealized_pnl_inr,
+        weekly_pnl_inr=risk_state.weekly_realized_pnl_inr + risk_state.today_unrealized_pnl_inr,
+    )
+    dd_tier = (
+        "HALTED"
+        if dd_raw["trading_halted"]
+        else ("HALF_SIZE_ACTIVE" if dd_raw["size_multiplier"] < Decimal("1.00") else "NORMAL_1X")
+    )
+    drawdown = {
+        "current_tier": dd_tier,
+        "size_multiplier": str(dd_raw["size_multiplier"]),
+        "reason": "; ".join(dd_raw["reasons"]) if dd_raw["reasons"] else "WITHIN_NORMAL_LIMITS",
+        "day_drawdown_pct": float(dd_raw["daily_pnl_pct"]),
+        "week_drawdown_pct": float(dd_raw["weekly_pnl_pct"]),
+        "peak_drawdown_pct": float(dd_raw["peak_drawdown_pct"]),
+    }
+    scaling_ladders = await list_strategy_scaling_ladders(db, user_id=current_user.id)
+    used_margin = risk_state.open_exposure_inr.quantize(Decimal("0.01"))
+    eq_f = max(1.0, float(risk_state.broker_equity_inr))
+    snap_rows = list(
+        (
+            await db.scalars(
+                select(DailyRiskSnapshot)
+                .where(DailyRiskSnapshot.user_id == current_user.id)
+                .order_by(desc(DailyRiskSnapshot.trading_date))
+                .limit(14)
+            )
+        ).all()
+    )
+    margin_trajectory = [
+        {
+            "trade_date": s.trading_date.isoformat(),
+            "open_exposure_inr": str(used_margin),
+            "daily_realized_pnl_inr": str(s.realized_pnl_inr),
+            "open_positions_count": len(risk_state.open_risk_items),
+            "utilization_pct": round((float(used_margin) / eq_f) * 100.0, 2),
+        }
+        for s in reversed(snap_rows)
+    ]
+    return {
+        "execution_mode": settings.trading_mode.value,
+        "kill_switch_active": bool(profile.kill_switch_active),
+        "live_safety_review_required": bool(getattr(profile, "live_safety_review_required", False)),
+        "live_safety_incident_reason": getattr(profile, "live_safety_incident_reason", None),
+        "broker_equity_inr": str(risk_state.broker_equity_inr),
+        "available_margin_inr": str(risk_state.available_funds_inr),
+        "used_margin_inr": str(used_margin),
+        "margin_utilization_pct": round((float(used_margin) / eq_f) * 100.0, 2),
+        "today_pnl_inr": str(
+            (risk_state.today_realized_pnl_inr + risk_state.today_unrealized_pnl_inr).quantize(Decimal("0.01"))
+        ),
+        "portfolio_greeks": {
+            "net_delta": round(risk_state.net_delta, 4),
+            "net_gamma": round(risk_state.net_gamma, 6),
+            "net_vega": round(risk_state.net_vega, 4),
+            "net_theta": round(risk_state.net_theta, 4),
+            "spot_ref_price": round(risk_state.spot_ref_price, 2),
+        },
+        "portfolio_stress": stress,
+        "drawdown_ladder": drawdown,
+        "scaling_ladders": scaling_ladders,
+        "margin_trajectory": margin_trajectory,
+        "mfa_controls": {
+            "kill_switch_deactivate_requires_mfa": True,
+            "safety_review_clear_requires_mfa": True,
+            "proposal_approval_requires_mfa": True,
+            "proposal_rejection_requires_mfa": True,
+        },
+    }
+
+
+@router.get("/phase6-governance")
+async def get_phase6_governance(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    return await evaluate_phase6_governance_report(db, user_id=current_user.id)
+
+
+@router.get("/event-decisions")
+async def get_event_engine_decisions(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    symbol: str = Query(default="NIFTY"),
+    strategy_code: str | None = Query(default=None),
+    is_short_vol: bool = Query(default=False),
+) -> dict[str, Any]:
+    return await evaluate_event_engine_decisions(
+        db,
+        underlying_name=symbol,
+        strategy_code=strategy_code,
+        is_short_vol=is_short_vol,
+        user_id=current_user.id,
+        log_decisions=False,
     )

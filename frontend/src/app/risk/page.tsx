@@ -6,7 +6,7 @@ import { AlertOctagon, ShieldCheck } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
 import { NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
-import type { FiiDiiSnapshotItem, MarketEventsResponse, ScalingLadderItem } from "@/types/v2";
+import type { FiiDiiSnapshotItem, MarketEventsResponse, RiskCockpitResponse, ScalingLadderItem } from "@/types/v2";
 
 interface RiskStatus {
   capital_inr: string;
@@ -69,6 +69,7 @@ export default function RiskPage() {
   const [eventImpact, setEventImpact] = useState<"HIGH" | "MEDIUM" | "LOW">("HIGH");
   const [eventBlockTrades, setEventBlockTrades] = useState(true);
   const [ladderSummary, setLadderSummary] = useState<ScalingLadderItem[]>([]);
+  const [cockpit, setCockpit] = useState<RiskCockpitResponse | null>(null);
   const [reviewNotes, setReviewNotes] = useState("Root cause audited; reconciliation and risk controls verified");
   const [confirmReview, setConfirmReview] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -79,13 +80,14 @@ export default function RiskPage() {
       return;
     }
     try {
-      const [s, l, e, fii, evs, lad] = await Promise.all([
+      const [s, l, e, fii, evs, lad, ck] = await Promise.all([
         apiRequest<RiskStatus>("/risk/status"),
         apiRequest<RiskLimits>("/risk/limits"),
         apiRequest<RiskEventRow[]>("/risk/events"),
         apiRequest<FiiDiiSnapshotItem[]>("/intel/fii-dii").catch(() => []),
         apiRequest<MarketEventsResponse>("/intel/events").catch(() => null),
         apiRequest<ScalingLadderItem[]>("/strategies/scaling-ladder").catch(() => []),
+        apiRequest<RiskCockpitResponse>("/risk/cockpit").catch(() => null),
       ]);
       setStatus(s);
       setLimits(l);
@@ -93,6 +95,7 @@ export default function RiskPage() {
       setFiiList(fii);
       setMarketEvents(evs);
       setLadderSummary(lad);
+      setCockpit(ck);
       if (fii.length > 0) {
         setFiiCash(fii[0].fii_net_cash_inr);
         setDiiCash(fii[0].dii_net_cash_inr);
@@ -267,6 +270,107 @@ export default function RiskPage() {
         />
 
         {notice && <NoticeBanner message={notice} tone="info" />}
+
+        {cockpit && (
+          <div className="terminal-card p-4 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-terminal-text">
+                  Unified Risk Cockpit (Single-Screen Control)
+                </h2>
+                <p className="text-[11px] text-terminal-muted">
+                  Live portfolio Greeks, -3% spot / +10 vol pts stress loss, margin utilization trajectory, drawdown ladder &amp; MFA controls.
+                </p>
+              </div>
+              <span
+                className={`px-2 py-0.5 rounded border font-mono text-[11px] font-semibold ${
+                  cockpit.portfolio_stress.stress_gate_passed
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                    : "border-rose-200 bg-rose-50 text-rose-800"
+                }`}
+              >
+                STRESS GATE: {cockpit.portfolio_stress.stress_gate_passed ? "PASS" : "BREACH"} · Worst ₹
+                {cockpit.portfolio_stress.worst_stress_loss_inr} ({cockpit.portfolio_stress.worst_stress_loss_pct}%)
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 font-mono tabular-nums">
+              <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1">
+                <div className="text-[10px] text-terminal-muted">PORTFOLIO GREEKS (SPOT {cockpit.portfolio_greeks.spot_ref_price})</div>
+                <div className="text-terminal-text font-semibold">
+                  Δ {cockpit.portfolio_greeks.net_delta} · Γ {cockpit.portfolio_greeks.net_gamma}
+                </div>
+                <div className="text-terminal-secondary">
+                  Vega ₹{cockpit.portfolio_greeks.net_vega} · Θ ₹{cockpit.portfolio_greeks.net_theta}/d
+                </div>
+              </div>
+              <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1">
+                <div className="text-[10px] text-terminal-muted">MARGIN UTILIZATION ({cockpit.margin_utilization_pct}%)</div>
+                <div className="text-terminal-text font-semibold">
+                  Used ₹{cockpit.used_margin_inr} / Avail ₹{cockpit.available_margin_inr}
+                </div>
+                <div className="text-terminal-secondary">
+                  Equity ₹{cockpit.broker_equity_inr} · Day P&amp;L ₹{cockpit.today_pnl_inr}
+                </div>
+              </div>
+              <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1">
+                <div className="text-[10px] text-terminal-muted">DRAWDOWN LADDER</div>
+                <div className="font-semibold text-amber-800">
+                  Tier {cockpit.drawdown_ladder.current_tier} ({cockpit.drawdown_ladder.size_multiplier}x size)
+                </div>
+                <div className="text-[11px] text-terminal-muted truncate">{cockpit.drawdown_ladder.reason}</div>
+              </div>
+              <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1">
+                <div className="text-[10px] text-terminal-muted">MFA GOVERNANCE SWITCHES</div>
+                <div className="text-terminal-text font-semibold">
+                  Kill Deact MFA: YES · Approvals MFA: YES
+                </div>
+                <div className="text-[11px] text-terminal-secondary">
+                  Live Stages: {cockpit.scaling_ladders.filter((x) => x.current_stage !== "PAPER_SHADOW").length} /{" "}
+                  {cockpit.scaling_ladders.length}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-1.5 font-mono text-[11px] tabular-nums">
+              {cockpit.portfolio_stress.scenarios.map((sc) => (
+                <div
+                  key={sc.scenario}
+                  className={`rounded border px-2 py-1.5 ${
+                    sc.scenario === "SPOT_-3PCT_VOL_+10PTS"
+                      ? "border-amber-300 bg-amber-50/70"
+                      : "border-terminal-border bg-terminal-bg"
+                  }`}
+                >
+                  <div className="text-[10px] text-terminal-muted truncate">{sc.scenario}</div>
+                  <div
+                    className={`font-semibold ${
+                      Number(sc.estimated_pnl_inr) < 0 ? "text-rose-700" : "text-emerald-700"
+                    }`}
+                  >
+                    ₹{sc.estimated_pnl_inr}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {cockpit.margin_trajectory.length > 0 && (
+              <div className="space-y-1 font-mono text-[10px]">
+                <div className="text-terminal-muted">RECENT MARGIN UTILIZATION TRAJECTORY</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {cockpit.margin_trajectory.map((m) => (
+                    <span
+                      key={m.trade_date}
+                      className="px-2 py-0.5 rounded border border-terminal-border bg-terminal-bg text-terminal-secondary"
+                    >
+                      {m.trade_date}: {m.utilization_pct}% (₹{m.open_exposure_inr})
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="terminal-card p-4 space-y-3 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">

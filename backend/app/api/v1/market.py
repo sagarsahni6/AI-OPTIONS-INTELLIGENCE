@@ -12,9 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.analytics.service import AnalyticsService
 from app.audit.service import record_audit_log
 from app.auth.dependencies import get_current_user, require_roles
-from app.brokers.factory import get_broker_adapter
+from app.brokers.factory import cross_check_broker_quotes, get_broker_adapter, get_secondary_quote_adapter
 from app.core.cache import shared_cache
 from app.core.config import UserRole
+from app.core.exceptions import SafetyViolationError
 from app.core.logging import get_logger
 from app.core.time_utils import IST, utc_now
 from app.database.session import get_db_session
@@ -503,3 +504,27 @@ async def scan_options_and_multi_asset_screener(
     resp_payload = {"count": len(results), "asset_class": asset_class, "timeframe": timeframe, "items": results}
     await shared_cache.set_json(cache_key, resp_payload, ttl_seconds=15)
     return resp_payload
+
+
+@router.get("/quote-crosscheck")
+async def get_broker_quote_crosscheck(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    symbol: str = Query(default="NIFTY"),
+) -> dict[str, Any]:
+    svc = _service()
+    inst = await svc.get_instrument(db, symbol)
+    primary = get_broker_adapter()
+    secondary = get_secondary_quote_adapter()
+    if secondary is None:
+        raise SafetyViolationError(
+            "Secondary quote broker is not configured for dual-feed cross-check.",
+            code="SECONDARY_BROKER_UNCONFIGURED",
+        )
+    return await cross_check_broker_quotes(
+        primary,
+        secondary,
+        exchange=inst.exchange,
+        token=inst.token,
+        trading_symbol=inst.trading_symbol,
+    )

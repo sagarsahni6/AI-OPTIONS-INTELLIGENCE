@@ -1542,6 +1542,19 @@ class StrategyEngine:
                     else chain
                 )
                 iv_surf: dict[Decimal, float] = {}
+                svi_meta = active_chain_meta.get("svi_surface") or {}
+                if (
+                    isinstance(svi_meta, dict)
+                    and svi_meta.get("fit_ok")
+                    and isinstance(svi_meta.get("surface_iv_by_strike"), dict)
+                ):
+                    for k_str, v_iv in svi_meta["surface_iv_by_strike"].items():
+                        try:
+                            k_dec = Decimal(str(k_str))
+                            if k_dec > Decimal("0") and v_iv is not None:
+                                iv_surf[k_dec] = float(v_iv)
+                        except (TypeError, ValueError):
+                            continue
                 for row_s in active_chain_meta.get("strikes") or []:
                     raw_ks = row_s.get("strike_price")
                     if raw_ks is None:
@@ -1550,7 +1563,7 @@ class StrategyEngine:
                         k_s = Decimal(str(raw_ks))
                     except (TypeError, ValueError):
                         k_s = Decimal("0")
-                    if k_s <= Decimal("0"):
+                    if k_s <= Decimal("0") or k_s in iv_surf:
                         continue
                     ivs_here = []
                     for opt_k in ("CE", "PE"):
