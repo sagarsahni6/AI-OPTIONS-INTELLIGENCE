@@ -425,10 +425,12 @@ export default function DashboardPage() {
                   className={`font-semibold ${
                     overview?.ai_service_status === "CONFIGURED"
                       ? "text-emerald-700"
-                      : "text-amber-700"
+                      : !authenticated && !overview
+                        ? "text-terminal-secondary"
+                        : "text-amber-700"
                   }`}
                 >
-                  {overview?.ai_service_status ?? "UNCONFIGURED"}
+                  {overview?.ai_service_status ?? (authenticated ? "UNCONFIGURED" : "SIGN IN")}
                 </span>
               </div>
               <div className="flex justify-between py-1.5 border-b border-terminal-border">

@@ -1066,7 +1066,7 @@ class MultiAgentOrchestrator:
                     for agent in panel_agents:
                         env = self._deterministic_offline_agent_output(
                             agent,
-                            self._slice_snapshot_for_agent(agent.agent_key, snapshot),
+                            snapshot,
                             warning=f"NIM_FALLBACK_DEGRADED:{type(primary_exc).__name__}",
                         )
                         out_degraded.append(
@@ -1078,7 +1078,7 @@ class MultiAgentOrchestrator:
             for agent in panel_agents:
                 env = self._deterministic_offline_agent_output(
                     agent,
-                    self._slice_snapshot_for_agent(agent.agent_key, snapshot),
+                    snapshot,
                     warning="NVIDIA_NIM_UNCONFIGURED_WAIT_MODE",
                 )
                 out_off.append(
@@ -1314,9 +1314,20 @@ class MultiAgentOrchestrator:
             snapshot.get("indicators")
             or snapshot.get("indicators_trend")
             or snapshot.get("indicators_scalp")
+            or snapshot.get("indicators_trap")
+            or snapshot.get("price_levels")
             or {}
         )
-        chain = snapshot.get("option_chain") or snapshot.get("option_chain_core") or {}
+        chain = (
+            snapshot.get("option_chain")
+            or snapshot.get("option_chain_core")
+            or snapshot.get("option_chain_summary")
+            or snapshot.get("option_flow")
+            or {}
+        )
+        close_val = indicators.get("latest_close") or chain.get("spot_price")
+        pcr_val = chain.get("pcr_oi")
+        gex_val = chain.get("total_net_gex") or (snapshot.get("option_greeks") or {}).get("total_net_gex")
         bias_str = str(regime.get("bias") or "NEUTRAL")
         bias = AIBias(bias_str) if bias_str in {"BULLISH", "BEARISH", "NEUTRAL"} else AIBias.NEUTRAL
         regime_name = str(regime.get("regime") or "INSUFFICIENT_DATA")
@@ -1333,7 +1344,7 @@ class MultiAgentOrchestrator:
             agent_key=agent.agent_key,
             summary=(
                 f"{agent.name} offline degraded review for {snapshot.get('instrument')} "
-                f"({regime_name}, close={indicators.get('latest_close')}, PCR={chain.get('pcr_oi')})."
+                f"({regime_name}, close={close_val}, PCR={pcr_val})."
             ),
             bias=AIBias.NEUTRAL,
             confidence=35 if bias != AIBias.NEUTRAL else 25,
@@ -1341,7 +1352,7 @@ class MultiAgentOrchestrator:
                 f"Regime={regime_name}",
                 f"VWAP={indicators.get('vwap')}",
                 f"RSI14={indicators.get('rsi_14')}",
-                f"NetGEX={chain.get('total_net_gex')}",
+                f"NetGEX={gex_val}",
                 f"MTF={(snapshot.get('mtf_confluence') or {}).get('alignment_score')}",
             ],
             warnings=[warning],
