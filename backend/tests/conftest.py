@@ -31,6 +31,18 @@ async def test_session_factory(tmp_path):
     db_file = tmp_path / "test_suite.db"
     db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
     engine = create_async_engine(db_url, future=True)
+
+    # Mirror production SQLite pragmas (app/database/session.py) so concurrent
+    # first-call tests exercise the same locking behaviour as the real app.
+    from sqlalchemy import event
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _configure_sqlite_pragmas(dbapi_connection, _connection_record) -> None:  # type: ignore[no-untyped-def]
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.close()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)

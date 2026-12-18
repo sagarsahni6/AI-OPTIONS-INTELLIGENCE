@@ -42,16 +42,19 @@ async def get_portfolio_heatmap(
 ) -> dict[str, Any]:
     """Aggregate live or paper portfolio Greeks, risk exposure at SL, underlying concentration, and stress scenarios."""
     settings = get_settings()
+    # Capture the id before any DB work: later flushes/commits must never be able
+    # to turn a plain attribute read into a lazy load on an expired instance.
+    user_id = current_user.id
     is_paper = settings.trading_mode != TradingMode.LIVE_APPROVAL_REQUIRED
     mode = "PAPER" if is_paper else "LIVE"
-    profile = await get_or_create_risk_profile(db, current_user.id)
+    profile = await get_or_create_risk_profile(db, user_id)
     broker = get_broker_adapter()
     mkt = MarketDataService(broker)
     today_ist = utc_now().astimezone(IST).date()
 
     rows: list[Any]
     if is_paper:
-        acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == current_user.id))
+        acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == user_id))
         if acc is not None:
             rows = list(
                 (
@@ -74,7 +77,7 @@ async def get_portfolio_heatmap(
             (
                 await db.scalars(
                     select(Position).where(
-                        Position.user_id == current_user.id,
+                        Position.user_id == user_id,
                         Position.status.in_(["OPEN", "EXIT_PENDING"]),
                     )
                 )
@@ -134,7 +137,7 @@ async def get_portfolio_heatmap(
             spot_cache[u_name] = sq.ltp if sq is not None and sq.ltp > Decimal("0") else Decimal("24500.00")
 
     paper_overlay = (
-        await PaperTradingEngine(broker).get_open_positions_live_overlay(db, current_user.id, positions=rows)
+        await PaperTradingEngine(broker).get_open_positions_live_overlay(db, user_id, positions=rows)
         if is_paper and rows
         else {}
     )
@@ -324,7 +327,7 @@ async def get_portfolio_heatmap(
     live_state = await compute_live_risk_state(
         db,
         broker=broker,
-        user_id=current_user.id,
+        user_id=user_id,
         execution_mode=settings.trading_mode.value,
         profile=profile,
     )

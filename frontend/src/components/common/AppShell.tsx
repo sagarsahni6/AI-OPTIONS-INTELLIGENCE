@@ -795,7 +795,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   aria-label="Toggle theme"
                   aria-pressed={theme === "dark"}
                   title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-                  className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-md border border-terminal-border bg-terminal-surface/60 hover:bg-terminal-surface text-terminal-secondary transition-colors"
+                  className="hidden sm:inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-md border border-terminal-border bg-terminal-surface/60 hover:bg-terminal-surface text-terminal-secondary transition-colors"
                 >
                   {theme === "dark" ? (
                     <Sun className="w-4 h-4 text-amber-400" aria-hidden="true" />
@@ -809,7 +809,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   aria-label={soundMuted ? "Unmute alert sound" : "Mute alert sound"}
                   aria-pressed={soundMuted}
                   title={soundMuted ? "Unmute live trade alert sounds" : "Mute live trade alert sounds"}
-                  className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-md border border-terminal-border bg-terminal-surface/60 hover:bg-terminal-surface text-terminal-secondary transition-colors"
+                  className="hidden sm:inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-md border border-terminal-border bg-terminal-surface/60 hover:bg-terminal-surface text-terminal-secondary transition-colors"
                 >
                   {soundMuted ? (
                     <VolumeX className="w-4 h-4 text-terminal-muted" aria-hidden="true" />

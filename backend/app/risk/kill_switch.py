@@ -6,6 +6,8 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
@@ -24,10 +26,20 @@ logger = get_logger(__name__)
 
 async def get_or_create_risk_profile(db: AsyncSession, user_id: uuid.UUID) -> RiskProfile:
     profile = await db.scalar(select(RiskProfile).where(RiskProfile.user_id == user_id))
-    if profile is None:
-        profile = RiskProfile(user_id=user_id)
-        db.add(profile)
-        await db.flush()
+    if profile is not None:
+        return profile
+    # Concurrent first calls (e.g. the dashboard firing heatmap + cockpit together
+    # for a brand-new user) can race to insert the unique-per-user profile. Use
+    # INSERT ... ON CONFLICT DO NOTHING so the loser neither errors nor rolls
+    # back — a rollback would expire every loaded object in the session
+    # (including current_user) and surface later as MissingGreenlet.
+    insert_fn = pg_insert if db.bind is not None and db.bind.dialect.name == "postgresql" else sqlite_insert
+    await db.execute(
+        insert_fn(RiskProfile).values(user_id=user_id).on_conflict_do_nothing(index_elements=["user_id"])
+    )
+    profile = await db.scalar(select(RiskProfile).where(RiskProfile.user_id == user_id))
+    if profile is None:  # pragma: no cover - row must exist after upsert
+        raise RuntimeError("RiskProfile upsert did not produce a row")
     return profile
 
 
