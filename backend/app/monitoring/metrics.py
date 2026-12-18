@@ -43,3 +43,28 @@ order_submissions_total = Counter(
     "Total order submissions by mode and status",
     ["mode", "status"],
 )
+
+broker_exchange_ops_current = Gauge(
+    "broker_exchange_ops_current",
+    "Current aggregate order operations per second for an exchange",
+    ["exchange"],
+)
+
+broker_exchange_ops_ratio = Gauge(
+    "broker_exchange_ops_ratio",
+    "Current aggregate OPS relative to the configured exchange cap (max 10 OPS)",
+    ["exchange"],
+)
+
+broker_ops_threshold_alerts_total = Counter(
+    "broker_ops_threshold_alerts_total",
+    "Total threshold alert events when exchange OPS reaches alert threshold",
+    ["exchange"],
+)
+
+execution_slippage_bps = Histogram(
+    "execution_slippage_bps",
+    "Execution fill slippage vs arrival mid price in basis points",
+    ["side", "purpose"],
+    buckets=(0.0, 2.0, 5.0, 10.0, 20.0, 35.0, 50.0, 75.0, 100.0, 200.0),
+)

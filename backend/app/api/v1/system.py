@@ -9,11 +9,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
 from app.auth.dependencies import get_current_user, require_roles, verify_fresh_mfa_step_up
-from app.brokers.factory import prime_broker_credentials_from_db, reset_broker_adapter
+from app.brokers.angel_one.rate_limiter import get_exchange_ops_snapshot
+from app.brokers.factory import get_broker_adapter, prime_broker_credentials_from_db, reset_broker_adapter
 from app.compliance.service import evaluate_live_compliance_gate
 from app.core.config import TradingMode, UserRole, apply_runtime_overrides, get_settings
 from app.core.exceptions import SafetyViolationError
-from app.core.market_session import get_nse_market_status, parse_custom_holidays
+from app.core.market_session import get_nse_market_status, parse_custom_holidays, reload_holiday_calendar
 from app.core.time_utils import format_ist_iso, utc_now
 from app.database.redis_client import get_redis
 from app.database.session import get_db_session
@@ -407,3 +408,61 @@ async def update_advanced_integration_settings(
     )
     await db.commit()
     return await get_advanced_integration_settings(current_user)
+
+
+@router.get("/broker/session")
+async def get_broker_session_status(
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    s = get_settings()
+    broker = get_broker_adapter()
+    return {
+        "broker_adapter": getattr(broker, "adapter_name", s.broker_adapter),
+        "session": broker.get_session_state(),
+        "ops_limit_per_second": s.angel_ops_limit_per_second,
+        "ops_alert_threshold_pct": s.angel_ops_alert_threshold_pct,
+        "exchange_ops": get_exchange_ops_snapshot(),
+    }
+
+
+@router.post("/broker/session/logout")
+async def logout_broker_session(
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    broker = get_broker_adapter()
+    logged_out = await broker.logout()
+    await record_audit_log(
+        db,
+        action="BROKER_SESSION_LOGOUT",
+        resource_type="broker_session",
+        actor_user_id=current_user.id,
+        details={"broker_adapter": getattr(broker, "adapter_name", "unknown"), "logged_out": logged_out},
+    )
+    await db.commit()
+    return {"status": "logged_out" if logged_out else "error", "session": broker.get_session_state()}
+
+
+@router.post("/market/scrip-master/sync")
+async def sync_market_scrip_master(
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    from app.market_data.ingestion.service import MarketDataService
+
+    reload_holiday_calendar()
+    broker = get_broker_adapter()
+    if get_settings().broker_adapter == "angel_one":
+        await prime_broker_credentials_from_db(db)
+    svc = MarketDataService(broker)
+    synced = await svc.sync_instruments(db)
+    summary = dict(svc.last_sync_summary)
+    await record_audit_log(
+        db,
+        action="SCRIP_MASTER_SYNCED",
+        resource_type="instrument_master",
+        actor_user_id=current_user.id,
+        details=summary,
+    )
+    await db.commit()
+    return {"status": "synced", "synced_count": synced, **summary}

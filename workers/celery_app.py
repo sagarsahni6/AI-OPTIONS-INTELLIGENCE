@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 
 from celery import Celery
+from celery.schedules import crontab
 
 BROKER_URL = os.getenv("CELERY_BROKER_URL", "redis://localhost:6379/1")
 RESULT_BACKEND = os.getenv("CELERY_RESULT_BACKEND", "redis://localhost:6379/2")
@@ -14,6 +15,7 @@ celery_app = Celery(
     include=[
         "workers.ai_worker",
         "workers.analytics_worker",
+        "workers.angel_session_worker",
         "workers.live_monitor_worker",
         "workers.paper_execution_worker",
         "workers.scanner_worker",
@@ -44,6 +46,18 @@ celery_app.conf.update(
         "scan-watchlist-5m": {
             "task": "workers.scanner.scan_watchlist",
             "schedule": 300.0,
+        },
+        "sync-scrip-master-0845-ist": {
+            "task": "workers.market.sync_scrip_master",
+            "schedule": crontab(minute=45, hour=8, day_of_week="mon-fri"),
+        },
+        "angel-pre-open-login-0850-ist": {
+            "task": "workers.angel.pre_open_login",
+            "schedule": crontab(minute=50, hour=8, day_of_week="mon-fri"),
+        },
+        "angel-post-market-logout-1550-ist": {
+            "task": "workers.angel.post_market_logout",
+            "schedule": crontab(minute=50, hour=15, day_of_week="mon-fri"),
         },
     },
 )

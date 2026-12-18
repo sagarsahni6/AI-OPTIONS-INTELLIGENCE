@@ -10,7 +10,12 @@ import httpx
 import pyotp
 
 from app.brokers.angel_one.instruments import parse_scrip_master_records
-from app.brokers.angel_one.rate_limiter import AsyncTokenBucketLimiter
+from app.brokers.angel_one.margin import compute_expiry_day_elm_inr
+from app.brokers.angel_one.rate_limiter import (
+    AsyncTokenBucketLimiter,
+    SharedRedisTokenBucket,
+    record_exchange_ops_and_check_alert,
+)
 from app.brokers.base import (
     BrokerAdapter,
     BrokerCandle,
@@ -31,7 +36,7 @@ from app.brokers.base import (
 from app.core.config import DataProvenance, Settings, get_settings
 from app.core.exceptions import BrokerError
 from app.core.logging import get_logger
-from app.core.time_utils import IST, to_utc, utc_now
+from app.core.time_utils import IST, to_ist, to_utc, utc_now
 
 logger = get_logger(__name__)
 
@@ -62,17 +67,20 @@ class AngelOneAdapter(BrokerAdapter):
         self._jwt_token: str | None = None
         self._refresh_token: str | None = None
         self._feed_token: str | None = None
+        self._session_date_ist: date | None = None
         self._auth_lock = asyncio.Lock()
         self._hist_lock = asyncio.Lock()
         self._quote_lock = asyncio.Lock()
 
-        self._hist_limiter = AsyncTokenBucketLimiter(rate_per_second=0.75, capacity=1)
+        self._hist_limiter = SharedRedisTokenBucket("angel:hist", rate_per_second=0.75, capacity=1)
         # SmartAPI /market/v1/quote/ enforces 1 req/sec; keep strictly below 1 req/s with capacity=1
-        self._quote_limiter = AsyncTokenBucketLimiter(rate_per_second=0.9, capacity=1)
-        self._read_limiter = AsyncTokenBucketLimiter(rate_per_second=2.0, capacity=2)
+        self._quote_limiter = SharedRedisTokenBucket("angel:quote", rate_per_second=0.9, capacity=1)
+        self._read_limiter = SharedRedisTokenBucket("angel:read", rate_per_second=2.0, capacity=2)
         # Pacing across non-order REST endpoints prevents concurrent /quote + getCandleData bursts hitting 403 WAF
-        self._global_read_limiter = AsyncTokenBucketLimiter(rate_per_second=1.25, capacity=1)
-        self._order_limiter = AsyncTokenBucketLimiter(rate_per_second=8.0, capacity=8)
+        self._global_read_limiter = SharedRedisTokenBucket("angel:global_read", rate_per_second=1.25, capacity=1)
+        self._ops_cap = max(1, min(10, int(self.settings.angel_ops_limit_per_second)))
+        self._order_limiters: dict[str, SharedRedisTokenBucket] = {}
+        self._order_limiter = self._get_order_limiter("NFO")
         self._cooldown_until: float = 0.0
         self._hist_cooldown_until: float = 0.0
         self._transport = transport
@@ -96,10 +104,48 @@ class AngelOneAdapter(BrokerAdapter):
         self._http_client = None
         self._http_loop = None
 
+    def _get_order_limiter(self, exchange: str) -> SharedRedisTokenBucket:
+        exch = (exchange or "NFO").strip().upper() or "NFO"
+        limiter = self._order_limiters.get(exch)
+        if limiter is None:
+            limiter = SharedRedisTokenBucket(
+                f"angel:order:{exch}",
+                rate_per_second=float(self._ops_cap),
+                capacity=self._ops_cap,
+            )
+            self._order_limiters[exch] = limiter
+        return limiter
+
+    def get_session_state(self) -> dict[str, Any]:
+        today_ist = to_ist(utc_now()).date()
+        return {
+            "authenticated": bool(self._jwt_token),
+            "session_date_ist": self._session_date_ist.isoformat() if self._session_date_ist else None,
+            "today_ist": today_ist.isoformat(),
+            "valid_for_today": bool(self._jwt_token and self._session_date_ist == today_ist),
+        }
+
     async def _ensure_authenticated(self) -> None:
-        if self._jwt_token:
+        today_ist = to_ist(utc_now()).date()
+        if self._jwt_token and (
+            self._session_date_ist == today_ist
+            or (self._session_date_ist is None and self.settings.environment == "test")
+        ):
             return
         async with self._auth_lock:
+            today_ist = to_ist(utc_now()).date()
+            if self._jwt_token and self._session_date_ist != today_ist:
+                if self._session_date_ist is None and self.settings.environment == "test":
+                    return
+                logger.info(
+                    "angel_session_rollover_reauth",
+                    previous_session_date=self._session_date_ist.isoformat() if self._session_date_ist else None,
+                    today_ist=today_ist.isoformat(),
+                )
+                self._jwt_token = None
+                self._refresh_token = None
+                self._feed_token = None
+                self._session_date_ist = None
             if not self._jwt_token:
                 await self.authenticate()
 
@@ -128,10 +174,12 @@ class AngelOneAdapter(BrokerAdapter):
         method: str,
         path: str,
         *,
-        limiter: AsyncTokenBucketLimiter,
+        limiter: AsyncTokenBucketLimiter | SharedRedisTokenBucket,
         json_body: dict[str, Any] | None = None,
         retry_safe: bool = True,
         requires_auth: bool = True,
+        is_order_op: bool = False,
+        exchange: str | None = None,
     ) -> dict[str, Any]:
         if requires_auth:
             await self._ensure_authenticated()
@@ -148,7 +196,13 @@ class AngelOneAdapter(BrokerAdapter):
                     break
                 await asyncio.sleep(cooldown_rem)
             await limiter.acquire()
-            if limiter is not self._order_limiter:
+            if is_order_op:
+                await record_exchange_ops_and_check_alert(
+                    exchange or "NFO",
+                    ops_limit=self.settings.angel_ops_limit_per_second,
+                    alert_threshold_pct=self.settings.angel_ops_alert_threshold_pct,
+                )
+            else:
                 await self._global_read_limiter.acquire()
             while True:
                 active_cooldown = self._hist_cooldown_until if is_hist_path else self._cooldown_until
@@ -272,10 +326,17 @@ class AngelOneAdapter(BrokerAdapter):
         self._jwt_token = data.get("jwtToken")
         self._refresh_token = data.get("refreshToken")
         self._feed_token = data.get("feedToken")
+        if self._jwt_token:
+            self._session_date_ist = to_ist(utc_now()).date()
         return bool(self._jwt_token)
 
     async def refresh_session(self) -> bool:
-        if not self._refresh_token:
+        today_ist = to_ist(utc_now()).date()
+        if not self._refresh_token or (self._session_date_ist is not None and self._session_date_ist != today_ist):
+            self._jwt_token = None
+            self._refresh_token = None
+            self._feed_token = None
+            self._session_date_ist = None
             return await self.authenticate()
         payload = await self._request(
             "POST",
@@ -289,7 +350,32 @@ class AngelOneAdapter(BrokerAdapter):
         self._jwt_token = data.get("jwtToken")
         self._refresh_token = data.get("refreshToken", self._refresh_token)
         self._feed_token = data.get("feedToken", self._feed_token)
+        if self._jwt_token:
+            self._session_date_ist = to_ist(utc_now()).date()
         return bool(self._jwt_token)
+
+    async def logout(self) -> bool:
+        async with self._auth_lock:
+            had_token = bool(self._jwt_token)
+            client_id = self.settings.angel_client_id.strip()
+            try:
+                if had_token and client_id and self.settings.angel_api_key.strip():
+                    await self._request(
+                        "POST",
+                        "/rest/secure/angelbroking/user/v1/logout",
+                        limiter=self._read_limiter,
+                        json_body={"clientcode": client_id},
+                        retry_safe=False,
+                        requires_auth=False,
+                    )
+            except BrokerError as exc:
+                logger.warning("angel_logout_remote_error", code=exc.code, message=exc.message)
+            finally:
+                self._jwt_token = None
+                self._refresh_token = None
+                self._feed_token = None
+                self._session_date_ist = None
+            return True
 
     async def get_profile(self) -> dict[str, Any]:
         payload = await self._request(
@@ -523,10 +609,13 @@ class AngelOneAdapter(BrokerAdapter):
         )
         data = payload.get("data") or {}
         comps = data.get("marginComponents") or {}
+        elm_addon = compute_expiry_day_elm_inr(legs)
+        total_margin = Decimal(str(data.get("totalMarginRequired", "0"))) + elm_addon
+        exposure_margin = Decimal(str(comps.get("exposureMargin", "0"))) + elm_addon
         return MarginEstimate(
-            total_margin_inr=Decimal(str(data.get("totalMarginRequired", "0"))),
+            total_margin_inr=total_margin,
             span_margin_inr=Decimal(str(comps.get("spanMargin", "0"))),
-            exposure_margin_inr=Decimal(str(comps.get("exposureMargin", "0"))),
+            exposure_margin_inr=exposure_margin,
             is_estimated=False,
             provenance=DataProvenance.LIVE,
         )
@@ -611,6 +700,14 @@ class AngelOneAdapter(BrokerAdapter):
             is_estimated=False,
         )
 
+    @staticmethod
+    def _validate_algo_order(order: BrokerOrderRequest) -> str | None:
+        if order.order_type.upper() in {"MARKET", "STOPLOSS_MARKET"}:
+            return f"Algo {order.order_type.upper()} orders are prohibited; use marketable LIMIT orders."
+        if order.duration.upper() == "IOC":
+            return "IOC duration is prohibited on algo orders; use DAY marketable-limit orders."
+        return None
+
     async def place_order(self, order: BrokerOrderRequest) -> BrokerOrderResult:
         """Submit order ONCE. Never auto-retries on timeout/uncertain outcome."""
         normalized_product = "DELIVERY" if order.product_type.upper() == "CNC" else order.product_type.upper()
@@ -621,6 +718,16 @@ class AngelOneAdapter(BrokerAdapter):
                 broker_order_id=None,
                 status="REJECTED",
                 message="DELIVERY (CNC) orders are only valid for NSE/BSE cash equities",
+            )
+        forbidden_reason = self._validate_algo_order(order)
+        if forbidden_reason is not None:
+            logger.error("forbidden_algo_order_blocked", symbol=order.trading_symbol, reason=forbidden_reason)
+            return BrokerOrderResult(
+                accepted=False,
+                uncertain=False,
+                broker_order_id=None,
+                status="REJECTED",
+                message=forbidden_reason,
             )
         body = {
             "variety": order.variety,
@@ -640,9 +747,11 @@ class AngelOneAdapter(BrokerAdapter):
             payload = await self._request(
                 "POST",
                 "/rest/secure/angelbroking/order/v1/placeOrder",
-                limiter=self._order_limiter,
+                limiter=self._get_order_limiter(order.exchange),
                 json_body=body,
                 retry_safe=False,
+                is_order_op=True,
+                exchange=order.exchange,
             )
             data = payload.get("data") or {}
             return BrokerOrderResult(
@@ -664,10 +773,25 @@ class AngelOneAdapter(BrokerAdapter):
             )
 
     async def modify_order(self, broker_order_id: str, order: BrokerOrderRequest) -> BrokerOrderResult:
+        forbidden_reason = self._validate_algo_order(order)
+        if forbidden_reason is not None:
+            logger.error(
+                "forbidden_algo_modify_blocked",
+                broker_order_id=broker_order_id,
+                symbol=order.trading_symbol,
+                reason=forbidden_reason,
+            )
+            return BrokerOrderResult(
+                accepted=False,
+                uncertain=False,
+                broker_order_id=broker_order_id,
+                status="REJECTED",
+                message=forbidden_reason,
+            )
         payload = await self._request(
             "POST",
             "/rest/secure/angelbroking/order/v1/modifyOrder",
-            limiter=self._order_limiter,
+            limiter=self._get_order_limiter(order.exchange),
             json_body={
                 "variety": order.variety,
                 "orderid": broker_order_id,
@@ -682,6 +806,8 @@ class AngelOneAdapter(BrokerAdapter):
                 "exchange": order.exchange,
             },
             retry_safe=False,
+            is_order_op=True,
+            exchange=order.exchange,
         )
         return BrokerOrderResult(
             accepted=True,
@@ -690,13 +816,21 @@ class AngelOneAdapter(BrokerAdapter):
             raw_response=payload,
         )
 
-    async def cancel_order(self, broker_order_id: str, variety: str = "NORMAL") -> BrokerOrderResult:
+    async def cancel_order(
+        self,
+        broker_order_id: str,
+        variety: str = "NORMAL",
+        *,
+        exchange: str = "NFO",
+    ) -> BrokerOrderResult:
         payload = await self._request(
             "POST",
             "/rest/secure/angelbroking/order/v1/cancelOrder",
-            limiter=self._order_limiter,
+            limiter=self._get_order_limiter(exchange),
             json_body={"variety": variety, "orderid": broker_order_id},
             retry_safe=False,
+            is_order_op=True,
+            exchange=exchange,
         )
         return BrokerOrderResult(
             accepted=True,
