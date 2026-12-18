@@ -833,6 +833,7 @@ function MLMetaTelemetryStrip() {
   >({});
 
   useEffect(() => {
+    if (!getStoredAccessToken()) return;
     apiRequest<
       Record<string, { model_active?: boolean; oos_roc_auc?: number | null; brier_score?: number | null; sample_count?: number | null }>
     >("/ai/ml/status")
