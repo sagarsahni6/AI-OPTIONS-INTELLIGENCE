@@ -17,39 +17,105 @@ export function isUserPositionsChannel(channel: string): boolean {
   return channel.startsWith("user:") && channel.endsWith(":positions");
 }
 
-export function useUserPositionsChannel(): string | null {
-  const [userId, setUserId] = useState<string | null>(
-    () => getCachedUserProfile<UserIdentity>()?.id ?? null
-  );
+export type IdentityStatus = "ready" | "loading" | "signed-out" | "degraded";
+
+export interface UserPositionsChannelState {
+  channel: string | null;
+  /**
+   * "degraded" means identity sync is failing and retrying with backoff —
+   * surfaces must show that live position updates may be missing instead of
+   * silently dropping the channel forever (M41).
+   */
+  status: IdentityStatus;
+}
+
+/**
+ * Resolve the signed-in user's positions channel, retrying identity sync
+ * with exponential backoff on failure (1s → 30s cap) instead of giving up
+ * silently. Retries also fire on auth changes and when the tab regains
+ * visibility.
+ */
+export function useUserPositionsChannelState(): UserPositionsChannelState {
+  const [state, setState] = useState<UserPositionsChannelState>(() => {
+    const cachedId = getCachedUserProfile<UserIdentity>()?.id ?? null;
+    return {
+      channel: cachedId ? `user:${cachedId}:positions` : null,
+      status: cachedId ? "ready" : getStoredAccessToken() ? "loading" : "signed-out",
+    };
+  });
 
   useEffect(() => {
     let active = true;
+    let retryTimer: number | null = null;
+    let backoffMs = 1000;
+
+    const clearRetry = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    const scheduleRetry = () => {
+      clearRetry();
+      const delay = backoffMs;
+      backoffMs = Math.min(30_000, backoffMs * 2);
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (active) syncIdentity();
+      }, delay);
+    };
+
     const syncIdentity = () => {
+      if (!active) return;
       const token = getStoredAccessToken();
       if (!token) {
-        if (active) setUserId(null);
+        backoffMs = 1000;
+        setState({ channel: null, status: "signed-out" });
         return;
       }
       const cached = getCachedUserProfile<UserIdentity>();
       if (cached?.id) {
-        if (active) setUserId(cached.id);
+        backoffMs = 1000;
+        setState({ channel: `user:${cached.id}:positions`, status: "ready" });
         return;
       }
       apiRequest<UserIdentity>("/auth/me")
         .then((me) => {
+          if (!active) return;
           setCachedUserProfile(me);
-          if (active) setUserId(me.id);
+          backoffMs = 1000;
+          setState({ channel: `user:${me.id}:positions`, status: "ready" });
         })
-        .catch(() => {});
+        .catch(() => {
+          if (!active) return;
+          // No silent give-up: mark degraded and keep retrying with backoff.
+          setState((prev) => ({
+            channel: prev.channel,
+            status: getStoredAccessToken() ? "degraded" : "signed-out",
+          }));
+          if (getStoredAccessToken()) scheduleRetry();
+        });
     };
 
     syncIdentity();
     const unsub = subscribeAuthChanges(syncIdentity);
+    const onVisibility = () => {
+      if (!document.hidden) syncIdentity();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       active = false;
+      clearRetry();
       unsub();
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, []);
 
-  return userId ? `user:${userId}:positions` : null;
+  return state;
+}
+
+/** Channel name only (backward-compatible). Prefer the State variant for new UI. */
+export function useUserPositionsChannel(): string | null {
+  return useUserPositionsChannelState().channel;
 }

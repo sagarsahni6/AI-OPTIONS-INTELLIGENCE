@@ -5,7 +5,20 @@ import Link from "next/link";
 import { Activity, Bot, ChevronDown, ChevronUp, Play, RotateCcw, Save, ShieldCheck } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
-import { NoticeBanner, PageHeader, pnlTone } from "@/components/common/TerminalUI";
+import { ConfirmAction } from "@/components/common/ConfirmAction";
+import {
+  Button,
+  NoticeBanner,
+  PageHeader,
+  PanelError,
+  PayoffRiskStrip,
+  SkeletonRows,
+  StaleChip,
+  StatusPill,
+  pnlTone,
+  type NoticeTone,
+} from "@/components/common/TerminalUI";
+import { useKillSwitch } from "@/components/common/TerminalProvider";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { isUserPositionsChannel, useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
 import { ApiError, apiRequest, getStoredAccessToken, subscribeAuthChanges } from "@/lib/api";
@@ -59,6 +72,7 @@ interface PaperPositionRow {
   unrealized_pnl_inr: string;
   status: string;
   exit_reason?: string | null;
+  opened_at?: string;
   closed_at?: string | null;
 }
 
@@ -140,6 +154,66 @@ function parseWatchlistText(raw: string): string[] {
   return out;
 }
 
+function numOrNull(v: string | number | null | undefined): number | null {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Signed P&L with a directional arrow so meaning is never colour-only (M10). */
+function SignedPnl({ value }: { value: string | number | null | undefined }) {
+  const n = numOrNull(value);
+  if (n === null) return <span className="text-terminal-muted">Unavailable</span>;
+  const arrow = n > 0 ? "▲" : n < 0 ? "▼" : "●";
+  return (
+    <span className={`font-semibold tabular-nums ${pnlTone(n)}`}>
+      <span aria-hidden="true">{arrow} </span>
+      {formatInr(n, 2, { signed: true })}
+    </span>
+  );
+}
+
+function distancePct(price: number | null, ref: number | null): string {
+  if (price === null || ref === null || ref === 0) return "—";
+  const pct = ((price - ref) / ref) * 100;
+  return `${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%`;
+}
+
+function formatTsIst(iso?: string | null): string {
+  if (!iso) return "—";
+  const ms = new Date(iso).getTime();
+  if (!Number.isFinite(ms)) return iso;
+  return `${new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    day: "2-digit",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(new Date(ms))} IST`;
+}
+
+function orderStatusTone(status: string): "profit" | "loss" | "warn" | "info" | "neutral" {
+  if (status === "FILLED" || status === "COMPLETE") return "profit";
+  if (status === "REJECTED" || status === "CANCELLED") return "loss";
+  if (status === "PARTIAL") return "warn";
+  if (status === "OPEN" || status === "SUBMITTED" || status === "PENDING") return "info";
+  return "neutral";
+}
+
+interface TicketQuote {
+  ltp: number | null;
+  lotSize: number | null;
+  tickSize: number | null;
+  atMs: number;
+}
+
+type PositionConfirm =
+  | { kind: "exit"; position: PaperPositionRow }
+  | { kind: "basket"; position: PaperPositionRow }
+  | { kind: "scale"; position: PaperPositionRow }
+  | { kind: "roll"; position: PaperPositionRow };
+
 interface AutoTradeDiagnostics {
   open_positions: number;
   max_positions: number;
@@ -218,16 +292,31 @@ export default function PaperTradingPage() {
   const [showAdvancedAuto, setShowAdvancedAuto] = useState(false);
   const [autoBusy, setAutoBusy] = useState(false);
   const [symbol, setSymbol] = useState("");
+  const [orderSide, setOrderSide] = useState<"BUY" | "SELL">("BUY");
+  const [orderType, setOrderType] = useState<"MARKET" | "LIMIT">("MARKET");
+  const [lots, setLots] = useState("1");
+  const [limitPrice, setLimitPrice] = useState("");
   const [holdingMode, setHoldingMode] = useState<"INTRADAY" | "SWING">("INTRADAY");
   const [stopLoss, setStopLoss] = useState("");
   const [target, setTarget] = useState("");
   const [trailingSlPct, setTrailingSlPct] = useState("");
+  const [ticketQuote, setTicketQuote] = useState<TicketQuote | null>(null);
+  const [ticketQuoteError, setTicketQuoteError] = useState<string | null>(null);
+  const [watchlistSymbols, setWatchlistSymbols] = useState<string[]>([]);
+  const [noticeTone, setNoticeTone] = useState<NoticeTone>("info");
+  const [lastSyncedMs, setLastSyncedMs] = useState<number | null>(null);
+  const [resetConfirm, setResetConfirm] = useState(false);
+  const [posConfirm, setPosConfirm] = useState<PositionConfirm | null>(null);
+  const [rowBusyId, setRowBusyId] = useState<string | null>(null);
+  const [posTab, setPosTab] = useState<"open" | "closed">("open");
+  const [autoExpanded, setAutoExpanded] = useState(false);
+  const [autoErrors, setAutoErrors] = useState<string[]>([]);
+  const killSwitch = useKillSwitch();
   const [ready, setReady] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
-  const [lastSyncedIst, setLastSyncedIst] = useState<string | null>(null);
   const autoFormSyncedRef = useRef(false);
   const refreshInFlightRef = useRef(false);
   const pendingRefreshRef = useRef(false);
@@ -320,12 +409,7 @@ export default function PaperTradingPage() {
         }
       } else {
         setSyncError(null);
-        setLastSyncedIst(
-          new Date().toLocaleTimeString("en-IN", {
-            timeZone: "Asia/Kolkata",
-            hour12: false,
-          })
-        );
+        setLastSyncedMs(Date.now());
         setReady(true);
       }
 
@@ -342,17 +426,13 @@ export default function PaperTradingPage() {
             if (atm?.CE?.trading_symbol) {
               symbolSeededRef.current = true;
               setSymbol((prev) => prev || atm.CE!.trading_symbol);
-              const entry = Number(atm.CE.ask_price || atm.CE.ltp);
-              if (entry > 10) {
-                const sl = Math.round((entry - 2.0) * 20) / 20;
-                const tgt = Math.round((entry + 5.0) * 20) / 20;
-                setStopLoss((prev) => prev || sl.toFixed(2));
-                setTarget((prev) => prev || tgt.toFixed(2));
-              }
+              // Seed only the symbol. SL/target are never silently prefilled:
+              // the ticket shows an explicit, editable suggestion from LTP.
             }
           })
           .catch(() => {
-            // Optional order-ticket default prefill should never block ledger sync
+            // Optional ATM symbol seed: surface it on the ticket instead of failing silently.
+            setTicketQuoteError("ATM symbol seed unavailable — type a trading symbol manually.");
           });
       }
     } finally {
@@ -411,9 +491,7 @@ export default function PaperTradingPage() {
                   }
                 : acc
             );
-            setLastSyncedIst(
-              new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false })
-            );
+            setLastSyncedMs(Date.now());
             return next;
           });
           return;
@@ -455,9 +533,7 @@ export default function PaperTradingPage() {
               );
               return next;
             });
-            setLastSyncedIst(
-              new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false })
-            );
+            setLastSyncedMs(Date.now());
           }
           const closedList = Array.isArray(p.paper_closed) ? p.paper_closed : [];
           if (closedList.length > 0) {
@@ -495,99 +571,270 @@ export default function PaperTradingPage() {
     };
   }, [refresh, wsConnected]);
 
+  // Symbol suggestions: watchlist API (underlyings) + open positions + NIFTY 50.
+  useEffect(() => {
+    if (!getStoredAccessToken()) return;
+    let cancelled = false;
+    apiRequest<Array<{ trading_symbol?: string; underlying_name?: string }>>("/market/watchlist")
+      .then((rows) => {
+        if (cancelled) return;
+        const syms = rows
+          .map((r) => r.trading_symbol || r.underlying_name || "")
+          .filter(Boolean);
+        setWatchlistSymbols(Array.from(new Set(syms)));
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setWatchlistSymbols([]);
+          setTicketQuoteError("Watchlist suggestions unavailable — symbol entry still works.");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authRequired]);
+
+  // Reference quote for ticket validation (LTP, lot size, tick).
+  useEffect(() => {
+    const sym = symbol.trim().toUpperCase();
+    if (!sym || sym.length < 2 || !getStoredAccessToken()) {
+      setTicketQuote(null);
+      setTicketQuoteError(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      apiRequest<{ ltp?: number | string; lot_size?: number; tick_size?: number | string }>(
+        `/market/quotes?symbol=${encodeURIComponent(sym)}`
+      )
+        .then((q) => {
+          setTicketQuote({
+            ltp: numOrNull(q.ltp),
+            lotSize: q.lot_size && q.lot_size > 0 ? q.lot_size : null,
+            tickSize: numOrNull(q.tick_size),
+            atMs: Date.now(),
+          });
+          setTicketQuoteError(null);
+        })
+        .catch((err) => {
+          setTicketQuote(null);
+          setTicketQuoteError(
+            err instanceof Error ? err.message : "Quote unavailable for this symbol"
+          );
+        });
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [symbol]);
+
+  const ticketLtp = ticketQuote?.ltp ?? null;
+  const ticketEntryRef =
+    orderType === "LIMIT" ? numOrNull(limitPrice) : ticketLtp;
+  const ticketSl = numOrNull(stopLoss);
+  const ticketTgt = numOrNull(target);
+  const ticketLots = numOrNull(lots);
+  const ticketQty =
+    ticketLots !== null && ticketQuote?.lotSize ? ticketLots * ticketQuote.lotSize : null;
+
+  const ticketErrors: string[] = [];
+  if (!symbol.trim()) ticketErrors.push("Enter a trading symbol.");
+  if (ticketLots === null || !Number.isInteger(ticketLots) || ticketLots < 1 || ticketLots > 20) {
+    ticketErrors.push("Lots must be a whole number between 1 and 20.");
+  }
+  if (orderType === "LIMIT" && (ticketEntryRef === null || ticketEntryRef <= 0)) {
+    ticketErrors.push("Enter a limit price greater than ₹0 for a LIMIT order.");
+  }
+  if (ticketSl !== null && ticketSl <= 0) ticketErrors.push("Stop-loss must be greater than ₹0.");
+  if (ticketTgt !== null && ticketTgt <= 0) ticketErrors.push("Target must be greater than ₹0.");
+  if (ticketEntryRef !== null && ticketEntryRef > 0) {
+    if (orderSide === "BUY") {
+      if (ticketSl !== null && ticketSl >= ticketEntryRef) {
+        ticketErrors.push(
+          `For a BUY, stop-loss must be below the entry reference ${formatInr(ticketEntryRef)} (SL ${formatInr(ticketSl)} would exit immediately).`
+        );
+      }
+      if (ticketTgt !== null && ticketTgt <= ticketEntryRef) {
+        ticketErrors.push(
+          `For a BUY, target must be above the entry reference ${formatInr(ticketEntryRef)}.`
+        );
+      }
+    } else {
+      if (ticketSl !== null && ticketSl <= ticketEntryRef) {
+        ticketErrors.push(
+          `For a SELL, stop-loss must be above the entry reference ${formatInr(ticketEntryRef)} (SL ${formatInr(ticketSl)} would exit immediately).`
+        );
+      }
+      if (ticketTgt !== null && ticketTgt >= ticketEntryRef) {
+        ticketErrors.push(
+          `For a SELL, target must be below the entry reference ${formatInr(ticketEntryRef)}.`
+        );
+      }
+    }
+  } else if (orderType === "MARKET" && symbol.trim()) {
+    ticketErrors.push("LTP unavailable — SL/target ordering cannot be verified for a MARKET order yet.");
+  }
+  const trailNum = numOrNull(trailingSlPct);
+  if (trailingSlPct.trim() && (trailNum === null || trailNum <= 0 || trailNum > 50)) {
+    ticketErrors.push("Trailing SL % must be between 0 and 50.");
+  }
+  const ticketTick = ticketQuote?.tickSize ?? null;
+  const tickWarnings: string[] = [];
+  if (ticketTick && ticketTick > 0) {
+    const offTick = (v: number | null) =>
+      v !== null && Math.abs(v / ticketTick - Math.round(v / ticketTick)) > 0.001;
+    if (offTick(ticketSl)) tickWarnings.push(`Stop-loss is not aligned to the ${ticketTick} tick size.`);
+    if (offTick(ticketTgt)) tickWarnings.push(`Target is not aligned to the ${ticketTick} tick size.`);
+    if (orderType === "LIMIT" && offTick(ticketEntryRef)) {
+      tickWarnings.push(`Limit price is not aligned to the ${ticketTick} tick size.`);
+    }
+  }
+  const ticketMaxLoss =
+    ticketEntryRef !== null && ticketSl !== null && ticketQty !== null
+      ? Math.abs(ticketEntryRef - ticketSl) * ticketQty
+      : null;
+  const ticketMaxGain =
+    ticketEntryRef !== null && ticketTgt !== null && ticketQty !== null
+      ? Math.abs(ticketTgt - ticketEntryRef) * ticketQty
+      : null;
+  const ticketPremium =
+    orderSide === "BUY" && ticketEntryRef !== null && ticketQty !== null
+      ? ticketEntryRef * ticketQty
+      : null;
+  const suggestedSl =
+    ticketLtp !== null
+      ? orderSide === "BUY"
+        ? Math.max(0.05, ticketLtp - Math.max(2, ticketLtp * 0.08))
+        : ticketLtp + Math.max(2, ticketLtp * 0.08)
+      : null;
+  const suggestedTgt =
+    ticketLtp !== null
+      ? orderSide === "BUY"
+        ? ticketLtp + Math.max(5, ticketLtp * 0.2)
+        : Math.max(0.05, ticketLtp - Math.max(5, ticketLtp * 0.2))
+      : null;
+
   async function submitOrder(e: React.FormEvent) {
     e.preventDefault();
+    if (busy || ticketErrors.length > 0) return;
     setNotice(null);
     setBusy(true);
     try {
       const res = await apiRequest<{ status: string; trading_symbol: string }>("/paper/orders", {
         method: "POST",
         body: JSON.stringify({
-          trading_symbol: symbol,
-          side: "BUY",
-          order_type: "MARKET",
-          lots: 1,
+          trading_symbol: symbol.trim().toUpperCase(),
+          side: orderSide,
+          order_type: orderType,
+          lots: ticketLots,
+          limit_price: orderType === "LIMIT" ? limitPrice : null,
           holding_mode: holdingMode,
-          stop_loss_price: stopLoss,
-          target_price: target,
-          trailing_sl_pct: trailingSlPct ? trailingSlPct : null,
+          stop_loss_price: stopLoss.trim() ? stopLoss : null,
+          target_price: target.trim() ? target : null,
+          trailing_sl_pct: trailingSlPct.trim() ? trailingSlPct : null,
         }),
       });
-      setNotice(`Paper order ${res.status} (${holdingMode}) for ${res.trading_symbol}.`);
+      setNoticeTone("success");
+      setNotice(
+        `Paper ${orderSide} order ${res.status} (${holdingMode}, ${ticketLots} lot(s)) for ${res.trading_symbol}. No real order was placed.`
+      );
       await refresh();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : "Paper order blocked");
+      setNoticeTone("error");
+      setNotice(
+        `Paper order NOT placed: ${err instanceof Error ? err.message : "Paper order blocked"}`
+      );
     } finally {
       setBusy(false);
     }
   }
 
-  async function exitBasket(basketId: string) {
-    setBusy(true);
+  async function exitBasket(basketId: string, label: string) {
+    if (rowBusyId) return;
+    setRowBusyId(basketId);
     try {
       await apiRequest(`/paper/baskets/${basketId}/exit`, { method: "POST" });
+      setPosConfirm(null);
+      setNoticeTone("success");
+      setNotice(`Paper basket exited for ${label}. No real order was placed.`);
       await refresh();
     } catch (err) {
+      setNoticeTone("error");
       setNotice(err instanceof Error ? err.message : "Failed to exit basket");
     } finally {
-      setBusy(false);
+      setRowBusyId(null);
     }
   }
 
   async function runMonitorNow() {
+    if (busy) return;
     setBusy(true);
     try {
       const res = await apiRequest<{ closed_count: number }>("/paper/monitor", { method: "POST" });
+      setNoticeTone("success");
       setNotice(`MTM / Trailing-SL check complete (${res.closed_count} position(s) closed).`);
       await refresh();
     } catch (err) {
+      setNoticeTone("error");
       setNotice(err instanceof Error ? err.message : "Monitor check failed");
     } finally {
       setBusy(false);
     }
   }
 
-  async function exitPos(id: string) {
-    setBusy(true);
+  async function exitPos(position: PaperPositionRow) {
+    if (rowBusyId) return;
+    setRowBusyId(position.id);
     try {
-      await apiRequest(`/paper/positions/${id}/exit`, { method: "POST" });
+      await apiRequest(`/paper/positions/${position.id}/exit`, { method: "POST" });
+      setPosConfirm(null);
+      setNoticeTone("success");
+      setNotice(`Paper position exited for ${position.trading_symbol}. No real order was placed.`);
       await refresh();
     } catch (err) {
+      setNoticeTone("error");
       setNotice(err instanceof Error ? err.message : "Failed to exit position");
     } finally {
-      setBusy(false);
+      setRowBusyId(null);
     }
   }
 
-  async function partialExitPos(id: string) {
-    setBusy(true);
+  async function partialExitPos(position: PaperPositionRow) {
+    if (rowBusyId) return;
+    setRowBusyId(position.id);
     try {
       const res = await apiRequest<{ exited_quantity: number; net_pnl_inr: string }>(
-        `/paper/positions/${id}/partial-exit`,
+        `/paper/positions/${position.id}/partial-exit`,
         { method: "POST", body: JSON.stringify({ fraction: "0.50" }) }
       );
-      setNotice(`Scaled out ${res.exited_quantity} qty (Net ₹${res.net_pnl_inr}) & trailed runner to breakeven.`);
+      setPosConfirm(null);
+      setNoticeTone("success");
+      setNotice(
+        `Scaled out ${res.exited_quantity} qty of ${position.trading_symbol} (Net ${formatInr(res.net_pnl_inr, 2, { signed: true })}) & trailed runner to breakeven.`
+      );
       await refresh();
     } catch (err) {
+      setNoticeTone("error");
       setNotice(err instanceof Error ? err.message : "Partial scale-out failed");
     } finally {
-      setBusy(false);
+      setRowBusyId(null);
     }
   }
 
-  async function rollBasketWing(basketId: string) {
-    setBusy(true);
+  async function rollBasketWing(position: PaperPositionRow) {
+    if (!position.basket_id || rowBusyId) return;
+    setRowBusyId(position.id);
     try {
       const res = await apiRequest<{ rolled_side: string; new_short_strike: string }>(
-        `/paper/baskets/${basketId}/roll-wing`,
+        `/paper/baskets/${position.basket_id}/roll-wing`,
         { method: "POST", body: JSON.stringify({ shift_steps: 1 }) }
       );
-      setNotice(`Rolled untested ${res.rolled_side} wing to strike ${res.new_short_strike}.`);
+      setPosConfirm(null);
+      setNoticeTone("success");
+      setNotice(`Rolled untested ${res.rolled_side} wing of ${position.trading_symbol} to strike ${res.new_short_strike}.`);
       await refresh();
     } catch (err) {
+      setNoticeTone("error");
       setNotice(err instanceof Error ? err.message : "Wing roll failed");
     } finally {
-      setBusy(false);
+      setRowBusyId(null);
     }
   }
 
@@ -598,10 +845,17 @@ export default function PaperTradingPage() {
       const res = await apiRequest<{ cash_balance_inr?: string }>("/paper/reset", {
         method: "POST",
       });
-      setNotice(`Paper account reset to ${formatInr(res.cash_balance_inr ?? 50000)}.`);
+      setResetConfirm(false);
+      setNoticeTone("success");
+      setNotice(
+        res.cash_balance_inr
+          ? `Paper account reset. Cash balance is now ${formatInr(res.cash_balance_inr)}.`
+          : "Paper account reset. Reloading the fresh ledger…"
+      );
       await refresh();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : "Failed to reset account");
+      setNoticeTone("error");
+      setNotice(err instanceof Error ? err.message : "Failed to reset account — ledger unchanged");
     } finally {
       setBusy(false);
     }
@@ -609,29 +863,60 @@ export default function PaperTradingPage() {
 
   async function saveAutoConfig(e: React.FormEvent) {
     e.preventDefault();
+    if (autoBusy) return;
+    // Validate explicitly — never silently clamp user input (M16).
+    const ranges: Array<[string, string, number, number]> = [
+      ["Min confidence %", autoMinConf, 50, 99],
+      ["Trades per scan", autoMaxPerScan, 1, 5],
+      ["Min R:R", autoMinRr, 0.5, 5],
+      ["Min liquidity score", autoMinLiq, 0, 95],
+      ["Max lots per trade", autoMaxLots, 1, 10],
+      ["Max daily auto trades", autoMaxDaily, 1, 30],
+      ["Cooldown minutes", autoCooldownMin, 0, 120],
+      ["Drawdown pause %", autoDdPausePct, 10, 100],
+      ["Trailing SL %", autoTrailPct, 3, 50],
+      ["Max correlated positions", autoMaxCorr, 1, 5],
+    ];
+    const errors: string[] = [];
+    const parsed: Record<string, number> = {};
+    for (const [label, raw, lo, hi] of ranges) {
+      const n = Number(raw);
+      if (raw.trim() === "" || !Number.isFinite(n)) {
+        errors.push(`${label} must be a number between ${lo} and ${hi}.`);
+      } else if (n < lo || n > hi) {
+        errors.push(`${label} must be between ${lo} and ${hi} (entered ${raw}).`);
+      } else {
+        parsed[label] = n;
+      }
+    }
+    setAutoErrors(errors);
+    if (errors.length > 0) {
+      setNoticeTone("error");
+      setNotice("Auto-trade settings were NOT saved — fix the highlighted ranges below.");
+      return;
+    }
     setNotice(null);
     setAutoBusy(true);
     try {
-      const threshold = Math.max(50, Math.min(99, Number(autoMinConf) || 80));
       const parsedWatchlist = parseWatchlistText(autoWatchlistText);
       const res = await apiRequest<AutoTradeStatus>("/paper/auto-trade/config", {
         method: "PUT",
         body: JSON.stringify({
           enabled: autoEnabled,
-          min_confidence: threshold,
+          min_confidence: parsed["Min confidence %"],
           allow_ai_signals: autoAi,
           allow_strategy_signals: autoStrat,
           holding_mode: autoHolding,
-          max_trades_per_scan: Math.max(1, Math.min(5, Number(autoMaxPerScan) || 2)),
+          max_trades_per_scan: parsed["Trades per scan"],
           require_ai_alignment: autoRequireAiAlign,
-          min_reward_to_risk: Math.max(0.5, Math.min(5, Number(autoMinRr) || 1.2)),
-          min_liquidity_score: Math.max(0, Math.min(95, Number(autoMinLiq) || 25)),
+          min_reward_to_risk: parsed["Min R:R"],
+          min_liquidity_score: parsed["Min liquidity score"],
           lot_sizing_mode: autoLotMode,
-          max_lots_per_trade: Math.max(1, Math.min(10, Number(autoMaxLots) || 2)),
-          max_daily_auto_trades: Math.max(1, Math.min(30, Number(autoMaxDaily) || 8)),
-          cooldown_minutes: Math.max(0, Math.min(120, Number(autoCooldownMin) || 0)),
-          drawdown_pause_pct: Math.max(10, Math.min(100, Number(autoDdPausePct) || 60)),
-          trailing_sl_pct: Math.max(3, Math.min(50, Number(autoTrailPct) || 15)),
+          max_lots_per_trade: parsed["Max lots per trade"],
+          max_daily_auto_trades: parsed["Max daily auto trades"],
+          cooldown_minutes: parsed["Cooldown minutes"],
+          drawdown_pause_pct: parsed["Drawdown pause %"],
+          trailing_sl_pct: parsed["Trailing SL %"],
           auto_exit_on_time_stop: autoTimeStop,
           auto_exit_on_ai_reversal: autoAiReversal,
           avoid_opening_closing_window: autoSessionGuard,
@@ -639,18 +924,20 @@ export default function PaperTradingPage() {
           auto_roll_untested_wings: autoRollWings,
           avoid_midday_chop_ist: autoMiddayChop,
           enable_vix_kelly_sizing: autoVixKelly,
-          max_correlated_positions: Math.max(1, Math.min(5, Number(autoMaxCorr) || 1)),
+          max_correlated_positions: parsed["Max correlated positions"],
           scan_watchlist: parsedWatchlist.length > 0 ? parsedWatchlist : undefined,
         }),
       });
       setAutoStatus(res);
       syncAutoForm(res.config);
+      setNoticeTone("success");
       setNotice(
         res.config.enabled
           ? `Paper Auto-Trade enabled (>${res.config.min_confidence}% · ${res.config.lot_sizing_mode} · R:R >= ${res.config.min_reward_to_risk}).`
           : "Paper Auto-Trade paused."
       );
     } catch (err) {
+      setNoticeTone("error");
       setNotice(err instanceof Error ? err.message : "Failed to update auto-trade config");
     } finally {
       setAutoBusy(false);
@@ -672,9 +959,11 @@ export default function PaperTradingPage() {
       });
       setAutoStatus(res);
       if (res.market_closed_warning) {
+        setNoticeTone("warning");
         setNotice(res.market_closed_warning);
       } else {
         const count = res.scan_summary?.auto_traded_count ?? 0;
+        setNoticeTone("success");
         setNotice(
           `Auto-trade scan complete (${count} new paper trade(s) placed${res.last_summary ? ` · ${res.last_summary}` : ""
           }).`
@@ -682,6 +971,7 @@ export default function PaperTradingPage() {
       }
       await refresh();
     } catch (err) {
+      setNoticeTone("error");
       setNotice(err instanceof Error ? err.message : "Auto-trade scan failed");
     } finally {
       setAutoBusy(false);
@@ -696,6 +986,7 @@ export default function PaperTradingPage() {
         method: "PUT",
         body: JSON.stringify({ after_hours_testing_override: nextOverride }),
       });
+      setNoticeTone("success");
       setNotice(
         nextOverride
           ? "After-Hours Testing Override enabled — simulated PAPER scanner & streaming resumed."
@@ -703,6 +994,7 @@ export default function PaperTradingPage() {
       );
       await refresh();
     } catch (err) {
+      setNoticeTone("error");
       setNotice(err instanceof Error ? err.message : "Failed to update after-hours override");
     } finally {
       setAutoBusy(false);
@@ -722,10 +1014,15 @@ export default function PaperTradingPage() {
       <div className="space-y-4">
         <PageHeader
           title="Paper Trading Engine"
-          subtitle={`Isolated ${formatInr(account?.initial_capital_inr ?? 50000, 0)} simulated ledger with slippage, statutory Indian charges, and live risk enforcement`}
+          subtitle={
+            account
+              ? `Isolated ${formatInr(account.initial_capital_inr, 0)} simulated ledger with slippage, statutory Indian charges, and live risk enforcement`
+              : "Isolated simulated ledger with slippage, statutory Indian charges, and live risk enforcement"
+          }
           badge={<ProvenanceBadge label="PAPER" />}
           actions={
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <StaleChip updatedAt={lastSyncedMs} staleAfterMs={30000} warnAfterMs={15000} />
               <button
                 type="button"
                 onClick={runMonitorNow}
@@ -735,15 +1032,10 @@ export default function PaperTradingPage() {
                 <Activity className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>Sync MTM &amp; Trailing SL</span>
               </button>
-              <button
-                type="button"
-                onClick={resetAcc}
-                disabled={busy}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface disabled:opacity-50 text-xs font-medium text-terminal-secondary shadow-panel transition-colors"
-              >
+              <Button variant="outline" disabled={busy} onClick={() => setResetConfirm(true)}>
                 <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>Reset Account</span>
-              </button>
+              </Button>
             </div>
           }
         />
@@ -761,8 +1053,20 @@ export default function PaperTradingPage() {
             </Link>
           </div>
         )}
-        {syncError && <NoticeBanner message={syncError} tone="warning" />}
-        {notice && !authRequired && <NoticeBanner message={notice} tone="info" />}
+        {syncError && (
+          <PanelError
+            message={`Paper ledger sync failed — figures below may be stale. ${syncError}`}
+            onRetry={() => void refresh()}
+          />
+        )}
+        {notice && !authRequired && <NoticeBanner message={notice} tone={noticeTone} />}
+        {(killSwitch.active || autoStatus?.diagnostics?.kill_switch_active) && (
+          <NoticeBanner
+            tone="error"
+            message="Kill switch is ACTIVE — auto-trade entries are halted by the risk engine. Manual paper tickets still simulate, but no auto-trade scan will place trades."
+            action={{ label: "Open Risk Center", href: "/risk" }}
+          />
+        )}
 
         {account && (
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 text-xs font-mono tabular-nums">
@@ -786,20 +1090,20 @@ export default function PaperTradingPage() {
             </div>
             <div className="terminal-card p-3">
               <div className="text-[11px] text-terminal-muted">UNREALIZED MTM</div>
-              <div className={`font-semibold mt-0.5 ${pnlTone(displayUnrealizedPnl)}`}>
-                {formatInr(displayUnrealizedPnl, 2, { signed: true })}
+              <div className="font-semibold mt-0.5">
+                <SignedPnl value={displayUnrealizedPnl} />
               </div>
             </div>
             <div className="terminal-card p-3">
               <div className="text-[11px] text-terminal-muted">REALIZED P&amp;L</div>
-              <div className={`font-semibold mt-0.5 ${pnlTone(account.realized_pnl_inr)}`}>
-                {formatInr(account.realized_pnl_inr, 2, { signed: true })}
+              <div className="font-semibold mt-0.5">
+                <SignedPnl value={account.realized_pnl_inr} />
               </div>
             </div>
             <div className="terminal-card p-3">
               <div className="text-[11px] text-terminal-muted">NET P&amp;L</div>
-              <div className={`font-semibold mt-0.5 ${pnlTone(displayNetPnl)}`}>
-                {formatInr(displayNetPnl, 2, { signed: true })}
+              <div className="font-semibold mt-0.5">
+                <SignedPnl value={displayNetPnl} />
               </div>
             </div>
             <div className="terminal-card p-3">
@@ -810,6 +1114,465 @@ export default function PaperTradingPage() {
             </div>
           </div>
         )}
+
+        <form
+          onSubmit={submitOrder}
+          className="terminal-card p-4 space-y-3 text-xs"
+          aria-label="Paper order ticket"
+          noValidate
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-terminal-text">Paper Order Ticket</h2>
+            <StatusPill tone="paper">PAPER — no real order</StatusPill>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-6 gap-3 items-end font-mono">
+            <label className="space-y-1 sm:col-span-2">
+              <span className="text-terminal-muted font-medium block font-sans">Option / Equity / Future</span>
+              <input
+                type="text"
+                value={symbol}
+                onChange={(e) => setSymbol(e.target.value.toUpperCase())}
+                list="paper-symbol-suggestions"
+                aria-label="Trading symbol"
+                placeholder="e.g. NIFTY26DEC24500CE"
+                className="terminal-input w-full min-h-[40px]"
+              />
+              <datalist id="paper-symbol-suggestions">
+                {Array.from(
+                  new Set([
+                    ...watchlistSymbols,
+                    ...positions.map((x) => x.trading_symbol),
+                    ...CORE_DEFAULT_WATCHLIST,
+                    ...NIFTY_50_STOCKS,
+                  ])
+                ).map((sym) => (
+                  <option key={sym} value={sym} />
+                ))}
+              </datalist>
+            </label>
+            <label className="space-y-1">
+              <span className="text-terminal-muted font-medium block font-sans">Side</span>
+              <select
+                aria-label="Order side"
+                value={orderSide}
+                onChange={(e) => setOrderSide(e.target.value as "BUY" | "SELL")}
+                className="terminal-input w-full min-h-[40px]"
+              >
+                <option value="BUY">BUY</option>
+                <option value="SELL">SELL</option>
+              </select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-terminal-muted font-medium block font-sans">Type</span>
+              <select
+                aria-label="Order type"
+                value={orderType}
+                onChange={(e) => setOrderType(e.target.value as "MARKET" | "LIMIT")}
+                className="terminal-input w-full min-h-[40px]"
+              >
+                <option value="MARKET">MARKET</option>
+                <option value="LIMIT">LIMIT</option>
+              </select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-terminal-muted font-medium block font-sans">Lots (1–20)</span>
+              <input
+                type="number"
+                min={1}
+                max={20}
+                step={1}
+                aria-label="Lots"
+                value={lots}
+                onChange={(e) => setLots(e.target.value)}
+                className="terminal-input w-full min-h-[40px] tabular-nums"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-terminal-muted font-medium block font-sans">Holding Style</span>
+              <select
+                aria-label="Holding mode"
+                value={holdingMode}
+                onChange={(e) => setHoldingMode(e.target.value as "INTRADAY" | "SWING")}
+                className="terminal-input w-full min-h-[40px]"
+              >
+                <option value="INTRADAY">INTRADAY (MIS)</option>
+                <option value="SWING">SWING (NRML 1-5d)</option>
+              </select>
+            </label>
+            {orderType === "LIMIT" && (
+              <label className="space-y-1">
+                <span className="text-terminal-muted font-medium block font-sans">Limit Price (₹)</span>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.05"
+                  aria-label="Limit price INR"
+                  value={limitPrice}
+                  onChange={(e) => setLimitPrice(e.target.value)}
+                  className="terminal-input w-full min-h-[40px] tabular-nums"
+                />
+              </label>
+            )}
+            <label className="space-y-1">
+              <span className="text-terminal-muted font-medium block font-sans">Stop-Loss (₹)</span>
+              <input
+                type="number"
+                min={0}
+                step="0.05"
+                aria-label="Stop-loss INR"
+                value={stopLoss}
+                onChange={(e) => setStopLoss(e.target.value)}
+                className="terminal-input w-full min-h-[40px] tabular-nums"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-terminal-muted font-medium block font-sans">Target (₹)</span>
+              <input
+                type="number"
+                min={0}
+                step="0.05"
+                aria-label="Target INR"
+                value={target}
+                onChange={(e) => setTarget(e.target.value)}
+                className="terminal-input w-full min-h-[40px] tabular-nums"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-terminal-muted font-medium block font-sans">Trail SL % (0–50)</span>
+              <input
+                type="number"
+                min={0}
+                max={50}
+                step="0.5"
+                aria-label="Trail SL %"
+                value={trailingSlPct}
+                onChange={(e) => setTrailingSlPct(e.target.value)}
+                placeholder="Optional"
+                className="terminal-input w-full min-h-[40px] tabular-nums"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-terminal-secondary">
+            {ticketLtp !== null ? (
+              <span>
+                LTP <strong className="text-terminal-text">{formatInr(ticketLtp)}</strong>
+                {ticketQuote?.lotSize ? ` · Lot ${ticketQuote.lotSize}` : " · Lot size unavailable"}
+                {ticketTick ? ` · Tick ${ticketTick}` : ""}
+                {ticketQuote ? ` · as of ${formatTsIst(new Date(ticketQuote.atMs).toISOString())}` : ""}
+              </span>
+            ) : (
+              <span className="text-warn font-semibold">
+                LTP unavailable{symbol.trim() ? ` for ${symbol.trim()}` : ""} — enter a valid symbol to verify SL/target ordering.
+              </span>
+            )}
+            {suggestedSl !== null && suggestedTgt !== null && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStopLoss(suggestedSl.toFixed(2));
+                  setTarget(suggestedTgt.toFixed(2));
+                }}
+                className="inline-flex min-h-[40px] items-center rounded border border-terminal-border px-2 font-sans font-semibold text-terminal-secondary hover:bg-terminal-surface"
+              >
+                Apply suggestion: SL {formatInr(suggestedSl)} · Target {formatInr(suggestedTgt)}
+              </button>
+            )}
+          </div>
+          {ticketQuoteError && symbol.trim() && (
+            <p className="text-[11px] text-terminal-muted">Quote lookup: {ticketQuoteError}</p>
+          )}
+
+          {ticketErrors.length > 0 && symbol.trim() && (
+            <div role="alert" className="rounded-md border border-loss-border bg-loss-bg px-3 py-2 space-y-0.5">
+              {ticketErrors.map((err) => (
+                <p key={err} className="text-[11px] font-semibold text-loss">{err}</p>
+              ))}
+            </div>
+          )}
+          {tickWarnings.length > 0 && (
+            <div className="rounded-md border border-warn-border bg-warn-bg px-3 py-2 space-y-0.5">
+              {tickWarnings.map((w) => (
+                <p key={w} className="text-[11px] font-semibold text-warn">{w}</p>
+              ))}
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-medium text-terminal-muted">
+              Pre-trade summary
+              {ticketQty !== null
+                ? ` — ${ticketLots} lot(s) × ${ticketQuote?.lotSize} = ${ticketQty} qty`
+                : " — quantity unavailable until lot size resolves"}
+            </div>
+            <PayoffRiskStrip
+              maxLossInr={ticketMaxLoss}
+              maxGainInr={ticketMaxGain}
+              marginInr={ticketPremium}
+            />
+            <p className="text-[11px] text-terminal-muted">
+              {orderSide === "BUY"
+                ? "Margin shown is the estimated premium payable (entry × qty) for a long option/equity buy."
+                : "Margin for a SELL is computed by the paper engine's margin model and is unavailable pre-trade."}{" "}
+              Charges: unavailable pre-trade — statutory charges are applied on fill and accumulate in Total Charges above.
+              {ticketMaxLoss === null && " Max loss needs both an entry reference and a stop-loss."}
+            </p>
+          </div>
+
+          <Button
+            type="submit"
+            variant="primary"
+            busy={busy}
+            busyLabel="Placing paper order…"
+            disabled={!ready || ticketErrors.length > 0}
+            className="w-full sm:w-auto"
+          >
+            <Activity className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>
+              Place Paper {orderSide} · {ticketLots ?? "—"} Lot(s) · {orderType}
+            </span>
+          </Button>
+        </form>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="terminal-card overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-terminal-border flex flex-wrap items-center justify-between gap-2 text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted bg-terminal-bg/60">
+              <span>Paper Positions</span>
+              <div role="tablist" aria-label="Position status filter" className="flex rounded border border-terminal-border bg-terminal-bg p-0.5 normal-case">
+                {(["open", "closed"] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    role="tab"
+                    aria-selected={posTab === tab}
+                    type="button"
+                    onClick={() => setPosTab(tab)}
+                    className={`min-h-[40px] px-3 rounded text-[11px] font-mono font-semibold transition ${
+                      posTab === tab ? "bg-sky-700 text-white" : "text-terminal-muted hover:text-terminal-text"
+                    }`}
+                  >
+                    {tab === "open"
+                      ? `Open (${positions.filter((x) => x.status === "OPEN").length})`
+                      : `Closed (${positions.filter((x) => x.status !== "OPEN").length})`}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {!ready && !authRequired ? (
+              <div className="p-4">
+                <SkeletonRows rows={3} />
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[760px] text-left text-xs font-mono tabular-nums">
+                  <caption className="sr-only">
+                    Paper positions with stop-loss and target distances, P&L, timestamps and exit actions
+                  </caption>
+                  <thead className="terminal-table-head">
+                    <tr>
+                      <th scope="col" className="sticky left-0 z-10 bg-terminal-surface px-3 py-2.5">Symbol</th>
+                      <th scope="col" className="px-3 py-2.5">Side / Qty</th>
+                      <th scope="col" className="px-3 py-2.5">Entry / LTP</th>
+                      <th scope="col" className="px-3 py-2.5">SL (dist.)</th>
+                      <th scope="col" className="px-3 py-2.5">Target (dist.)</th>
+                      <th scope="col" className="px-3 py-2.5">P&amp;L</th>
+                      <th scope="col" className="px-3 py-2.5">Status / Time</th>
+                      <th scope="col" className="px-3 py-2.5">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-terminal-border">
+                    {positions.filter((x) => (posTab === "open" ? x.status === "OPEN" : x.status !== "OPEN")).length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="px-3 py-6 text-center text-terminal-muted font-sans">
+                          {posTab === "open"
+                            ? "No paper positions open. Place a simulated trade with the ticket above."
+                            : "No closed paper positions yet."}
+                        </td>
+                      </tr>
+                    ) : (
+                      positions
+                        .filter((x) => (posTab === "open" ? x.status === "OPEN" : x.status !== "OPEN"))
+                        .map((p) => {
+                          const ltp = numOrNull(p.current_price);
+                          const sl = numOrNull(p.stop_loss_price);
+                          const tgt = numOrNull(p.target_price);
+                          const rowBusy = rowBusyId === p.id || (p.basket_id ? rowBusyId === p.basket_id : false);
+                          return (
+                            <tr key={p.id} className="hover:bg-terminal-surface/60 transition-colors">
+                              <th scope="row" className="sticky left-0 z-10 bg-terminal-panel px-3 py-2 font-semibold text-terminal-text">
+                                <div>{p.trading_symbol}</div>
+                                {(p.basket_id || p.holding_mode) && (
+                                  <div className="text-[10px] font-normal text-info">
+                                    {p.holding_mode || "INTRADAY"}
+                                    {p.basket_id ? ` · Basket · ${p.strategy_code || "MULTI_LEG"}` : ""}
+                                  </div>
+                                )}
+                              </th>
+                              <td className="px-3 py-2 text-terminal-secondary">
+                                {p.side} × {p.quantity}
+                              </td>
+                              <td className="px-3 py-2 text-terminal-secondary">
+                                <div>{formatInr(p.average_entry_price)}</div>
+                                <div className="text-[10px] text-terminal-muted">LTP {formatInr(p.current_price)}</div>
+                              </td>
+                              <td className="px-3 py-2 text-terminal-secondary">
+                                {sl !== null ? (
+                                  <>
+                                    {formatInr(sl)}{" "}
+                                    <span className="text-terminal-muted">({distancePct(sl, ltp)})</span>
+                                  </>
+                                ) : (
+                                  "Unavailable"
+                                )}
+                              </td>
+                              <td className="px-3 py-2 text-terminal-secondary">
+                                {tgt !== null ? (
+                                  <>
+                                    {formatInr(tgt)}{" "}
+                                    <span className="text-terminal-muted">({distancePct(tgt, ltp)})</span>
+                                  </>
+                                ) : (
+                                  "Unavailable"
+                                )}
+                              </td>
+                              <td className="px-3 py-2">
+                                {p.status === "OPEN" ? (
+                                  <SignedPnl value={p.unrealized_pnl_inr} />
+                                ) : (
+                                  <SignedPnl value={p.realized_pnl_inr ?? "0.00"} />
+                                )}
+                                <span className="block text-[10px] text-terminal-muted">
+                                  {p.status === "OPEN" ? "unrealized" : "realized"}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2">
+                                <div className="flex flex-wrap items-center gap-1">
+                                  <StatusPill tone={p.status === "OPEN" ? "info" : "neutral"}>{p.status}</StatusPill>
+                                  {p.exit_reason && <StatusPill tone="warn">{p.exit_reason}</StatusPill>}
+                                  {p.breakeven_triggered ? (
+                                    <StatusPill tone="profit">BE+Chg Locked</StatusPill>
+                                  ) : (
+                                    p.status === "OPEN" &&
+                                    p.stop_loss_price &&
+                                    p.initial_stop_loss_price &&
+                                    Number(p.stop_loss_price) !== Number(p.initial_stop_loss_price) && (
+                                      <StatusPill tone="info">Half-Risk Cut</StatusPill>
+                                    )
+                                  )}
+                                </div>
+                                <span className="block text-[10px] text-terminal-muted mt-1">
+                                  {p.status === "OPEN"
+                                    ? `Opened ${formatTsIst(p.opened_at)}`
+                                    : `Closed ${formatTsIst(p.closed_at)}`}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2">
+                                {p.status === "OPEN" && (
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {!p.basket_id &&
+                                      !p.partial_exit_taken &&
+                                      p.quantity >= 2 * Math.max(1, p.lot_size ?? 1) && (
+                                        <Button
+                                          variant="primary"
+                                          busy={rowBusy}
+                                          busyLabel="Scaling…"
+                                          disabled={rowBusyId !== null}
+                                          onClick={() => setPosConfirm({ kind: "scale", position: p })}
+                                        >
+                                          Scale 50%
+                                        </Button>
+                                      )}
+                                    {p.basket_id && (p.adjustment_count ?? 0) < 2 && (
+                                      <Button
+                                        variant="outline"
+                                        busy={rowBusy}
+                                        busyLabel="Rolling…"
+                                        disabled={rowBusyId !== null}
+                                        onClick={() => setPosConfirm({ kind: "roll", position: p })}
+                                      >
+                                        Roll Wing
+                                      </Button>
+                                    )}
+                                    <Button
+                                      variant="danger"
+                                      busy={rowBusy}
+                                      busyLabel="Exiting…"
+                                      disabled={rowBusyId !== null}
+                                      onClick={() =>
+                                        setPosConfirm({ kind: p.basket_id ? "basket" : "exit", position: p })
+                                      }
+                                    >
+                                      {p.basket_id ? "Exit Basket" : "Exit"}
+                                    </Button>
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <div className="terminal-card overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-terminal-border text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted bg-terminal-bg/60">
+              Paper Orders
+            </div>
+            {!ready && !authRequired ? (
+              <div className="p-4">
+                <SkeletonRows rows={3} />
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[640px] text-left text-xs font-mono tabular-nums">
+                  <caption className="sr-only">Paper orders with type, fill, price, status and creation time</caption>
+                  <thead className="terminal-table-head">
+                    <tr>
+                      <th scope="col" className="sticky left-0 z-10 bg-terminal-surface px-3 py-2.5">Symbol</th>
+                      <th scope="col" className="px-3 py-2.5">Side</th>
+                      <th scope="col" className="px-3 py-2.5">Type</th>
+                      <th scope="col" className="px-3 py-2.5">Fill</th>
+                      <th scope="col" className="px-3 py-2.5">Avg Price</th>
+                      <th scope="col" className="px-3 py-2.5">Status</th>
+                      <th scope="col" className="px-3 py-2.5">Time</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-terminal-border">
+                    {orders.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="px-3 py-6 text-center text-terminal-muted font-sans">
+                          No paper orders placed.
+                        </td>
+                      </tr>
+                    ) : (
+                      orders.map((o) => (
+                        <tr key={o.id} className="hover:bg-terminal-surface/60 transition-colors">
+                          <th scope="row" className="sticky left-0 z-10 bg-terminal-panel px-3 py-2 font-semibold text-terminal-text">
+                            {o.trading_symbol}
+                          </th>
+                          <td className="px-3 py-2 text-terminal-secondary">{o.side}</td>
+                          <td className="px-3 py-2 text-terminal-secondary">{o.order_type}</td>
+                          <td className="px-3 py-2 text-terminal-secondary">
+                            {o.filled_quantity}/{o.quantity}
+                          </td>
+                          <td className="px-3 py-2 text-terminal-secondary">
+                            {o.average_fill_price ? formatInr(o.average_fill_price) : "—"}
+                          </td>
+                          <td className="px-3 py-2">
+                            <StatusPill tone={orderStatusTone(o.status)}>{o.status}</StatusPill>
+                          </td>
+                          <td className="px-3 py-2 text-terminal-muted">{formatTsIst(o.created_at)}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
 
         {autoStatus && (
           <div className="terminal-card p-4 space-y-3 text-xs">
@@ -845,6 +1608,19 @@ export default function PaperTradingPage() {
                 )}
                 <button
                   type="button"
+                  aria-expanded={autoExpanded}
+                  onClick={() => setAutoExpanded((v) => !v)}
+                  className="inline-flex min-h-[40px] items-center gap-1 px-2.5 rounded-md border border-terminal-border bg-terminal-bg hover:bg-terminal-surface text-terminal-secondary font-medium transition-colors"
+                >
+                  <span>{autoExpanded ? "Collapse" : "Expand"}</span>
+                  {autoExpanded ? (
+                    <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                </button>
+                <button
+                  type="button"
                   onClick={() => setShowAdvancedAuto((v) => !v)}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-terminal-border bg-terminal-bg hover:bg-terminal-surface text-terminal-secondary font-medium transition-colors"
                 >
@@ -859,7 +1635,7 @@ export default function PaperTradingPage() {
                 <button
                   type="button"
                   onClick={() => void runAutoTradeNow()}
-                  disabled={autoBusy || !autoStatus.paper_mode_active}
+                  disabled={autoBusy || !autoStatus.paper_mode_active || killSwitch.active || Boolean(autoStatus.diagnostics?.kill_switch_active)}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-semibold shadow-panel transition-colors"
                 >
                   <Play className="w-3.5 h-3.5" aria-hidden="true" />
@@ -868,6 +1644,8 @@ export default function PaperTradingPage() {
               </div>
             </div>
 
+            {autoExpanded && (
+              <>
             {autoStatus.market_session && !autoStatus.market_session.workers_active && (
               <div className="rounded-md border border-rose-200 bg-rose-50/90 dark:bg-rose-950/40 dark:border-rose-800/60 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <div className="space-y-0.5">
@@ -1028,6 +1806,15 @@ export default function PaperTradingPage() {
                   <span>Save Auto Settings</span>
                 </button>
               </div>
+
+              {autoErrors.length > 0 && (
+                <div role="alert" className="rounded-md border border-loss-border bg-loss-bg px-3 py-2 space-y-0.5">
+                  {autoErrors.map((err) => (
+                    <p key={err} className="text-[11px] font-semibold text-loss">{err}</p>
+                  ))}
+                  <p className="text-[11px] text-loss">Values are kept exactly as typed — correct them and save again.</p>
+                </div>
+              )}
 
               {showAdvancedAuto && (
                 <div className="rounded-md border border-terminal-border bg-terminal-bg/50 p-3 space-y-2.5">
@@ -1257,18 +2044,9 @@ export default function PaperTradingPage() {
                         className="terminal-input w-12 py-0.5 text-center"
                       />
                     </label>
-                    <button
-                      type="button"
-                      disabled={autoBusy || autoStatus.live_execution_enabled}
-                      onClick={() =>
-                        void toggleAfterHoursOverride(!Boolean(autoStatus.market_session?.after_hours_override))
-                      }
-                      className="px-2 py-0.5 rounded border border-terminal-border bg-terminal-panel hover:bg-terminal-surface text-terminal-secondary font-mono text-[10px] disabled:opacity-50"
-                    >
-                      {autoStatus.market_session?.after_hours_override
-                        ? "After-Hours Override: ON"
-                        : "After-Hours Override: OFF"}
-                    </button>
+                    <span className="text-[11px] text-terminal-muted">
+                      After-hours override is controlled from the market-closed banner above (single control).
+                    </span>
                   </div>
                 </div>
               )}
@@ -1324,250 +2102,125 @@ export default function PaperTradingPage() {
                 </div>
               </div>
             )}
+              </>
+            )}
           </div>
         )}
 
-        <form
-          onSubmit={submitOrder}
-          className="terminal-card p-4 grid grid-cols-1 sm:grid-cols-6 gap-3 items-end text-xs font-mono"
-        >
-          <label className="space-y-1 sm:col-span-2">
-            <span className="text-terminal-muted font-medium block">Option / Equity / Future</span>
-            <input
-              type="text"
-              value={symbol}
-              onChange={(e) => setSymbol(e.target.value)}
-              className="terminal-input w-full"
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-terminal-muted font-medium block">Holding Style</span>
-            <select
-              aria-label="Holding mode"
-              value={holdingMode}
-              onChange={(e) => setHoldingMode(e.target.value as "INTRADAY" | "SWING")}
-              className="terminal-input w-full"
-            >
-              <option value="INTRADAY">INTRADAY (MIS)</option>
-              <option value="SWING">SWING (NRML 1-5d)</option>
-            </select>
-          </label>
-          <label className="space-y-1">
-            <span className="text-terminal-muted font-medium block">Stop-Loss (₹)</span>
-            <input
-              type="text"
-              value={stopLoss}
-              onChange={(e) => setStopLoss(e.target.value)}
-              className="terminal-input w-full"
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-terminal-muted font-medium block">Target / Trail%</span>
-            <div className="flex gap-1.5">
-              <input
-                type="text"
-                aria-label="Target INR"
-                value={target}
-                onChange={(e) => setTarget(e.target.value)}
-                className="terminal-input w-1/2"
-              />
-              <input
-                type="text"
-                aria-label="Trail SL %"
-                value={trailingSlPct}
-                onChange={(e) => setTrailingSlPct(e.target.value)}
-                placeholder="Trail%"
-                className="terminal-input w-1/2"
-              />
+        <ConfirmAction
+          open={resetConfirm}
+          tone="danger"
+          title="Reset paper account?"
+          confirmLabel="Reset paper account"
+          cancelLabel="Keep paper ledger"
+          busy={busy}
+          requireCheckboxLabel="I understand this permanently erases the paper ledger described above."
+          onCancel={() => setResetConfirm(false)}
+          onConfirm={() => void resetAcc()}
+          body={
+            <div className="space-y-3">
+              <p>
+                Resetting wipes the simulated ledger used as expectancy evidence for scaling
+                decisions. This cannot be undone.
+              </p>
+              <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono tabular-nums">
+                <dt className="text-terminal-muted">Open positions erased</dt>
+                <dd className="font-semibold text-terminal-text text-right">
+                  {positions.filter((x) => x.status === "OPEN").length}
+                </dd>
+                <dt className="text-terminal-muted">Total positions erased</dt>
+                <dd className="text-right">{positions.length}</dd>
+                <dt className="text-terminal-muted">Orders erased</dt>
+                <dd className="text-right">{orders.length}</dd>
+                <dt className="text-terminal-muted">Realized P&amp;L erased</dt>
+                <dd className="text-right">
+                  {account ? formatInr(account.realized_pnl_inr, 2, { signed: true }) : "Unavailable"}
+                </dd>
+                <dt className="text-terminal-muted">Charges history erased</dt>
+                <dd className="text-right">{account ? formatInr(account.total_charges_inr) : "Unavailable"}</dd>
+              </dl>
+              <p>Cash, margin and P&amp;L history return to the initial simulated capital.</p>
             </div>
-          </label>
-          <button
-            type="submit"
-            disabled={!ready || !symbol || busy}
-            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white font-sans font-semibold shadow-panel transition-colors"
-          >
-            <Activity className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Place 1-Lot Paper Buy</span>
-          </button>
-        </form>
+          }
+        />
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="terminal-card overflow-x-auto">
-            <div className="px-4 py-2.5 border-b border-terminal-border flex items-center justify-between gap-2 text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted bg-terminal-bg/60">
-              <span>Paper Positions</span>
-              {lastSyncedIst && (
-                <span className="text-[10px] font-normal text-sky-700 normal-case inline-flex items-center gap-1.5">
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${wsConnected ? "bg-emerald-500 animate-pulse" : "bg-amber-500"}`}
-                  />
-                  {wsConnected ? "Real-Time WS" : "Polling"} · {lastSyncedIst} IST
-                </span>
-              )}
-            </div>
-            <table className="w-full text-left text-xs font-mono tabular-nums">
-              <thead className="terminal-table-head">
-                <tr>
-                  <th className="px-3 py-2.5">Symbol</th>
-                  <th className="px-3 py-2.5">Side / Qty</th>
-                  <th className="px-3 py-2.5">Entry / LTP / MTM</th>
-                  <th className="px-3 py-2.5">Status</th>
-                  <th className="px-3 py-2.5">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-terminal-border">
-                {positions.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="px-3 py-6 text-center text-terminal-muted font-sans">
-                      No paper positions open.
-                    </td>
-                  </tr>
-                ) : (
-                  positions.map((p) => {
-                    const entryVal = Number(p.average_entry_price) * p.quantity;
-                    const mtmVal = Number(p.unrealized_pnl_inr) || 0;
-                    const mtmPct = entryVal > 0 ? (mtmVal / entryVal) * 100 : null;
-                    return (
-                      <tr key={p.id} className="hover:bg-terminal-surface/60 transition-colors">
-                        <td className="px-3 py-2 font-semibold text-terminal-text">
-                          <div>{p.trading_symbol}</div>
-                          {(p.basket_id || p.holding_mode) && (
-                            <div className="text-[10px] font-normal text-sky-700">
-                              {p.holding_mode || "INTRADAY"}
-                              {p.basket_id ? ` · Basket · ${p.strategy_code || "MULTI_LEG"}` : ""}
-                            </div>
-                          )}
-                        </td>
-                        <td className="px-3 py-2 text-terminal-secondary">
-                          {p.side} × {p.quantity}
-                        </td>
-                        <td className="px-3 py-2 text-terminal-secondary">
-                          <div>
-                            ₹{p.average_entry_price} · LTP ₹{p.current_price}
-                          </div>
-                          <div className={`text-[10px] font-semibold ${pnlTone(p.status === "OPEN" ? p.unrealized_pnl_inr : (p.realized_pnl_inr ?? "0.00"))}`}>
-                            {p.status === "OPEN" ? (
-                              <>
-                                MTM {formatInr(p.unrealized_pnl_inr, 2, { signed: true })}
-                                {mtmPct !== null ? ` (${mtmPct >= 0 ? "+" : ""}${mtmPct.toFixed(2)}%)` : ""}
-                              </>
-                            ) : (
-                              <>Realized {formatInr(p.realized_pnl_inr ?? "0.00", 2, { signed: true })}</>
-                            )}
-                          </div>
-                        </td>
-                        <td className="px-3 py-2 text-sky-700 font-semibold">
-                          <div className="flex flex-wrap items-center gap-1">
-                            <span>{p.status}</span>
-                            {p.exit_reason && (
-                              <span
-                                className={`text-[10px] px-1 rounded border font-normal ${
-                                  p.exit_reason === "THETA_STAGNATION_EXIT"
-                                    ? "bg-amber-50 text-amber-800 border-amber-200"
-                                    : "bg-slate-100 text-slate-700 border-slate-200"
-                                }`}
-                              >
-                                {p.exit_reason}
-                              </span>
-                            )}
-                            {p.breakeven_triggered ? (
-                              <span className="text-[10px] px-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                BE+Chg Locked
-                              </span>
-                            ) : (
-                              p.status === "OPEN" &&
-                              p.stop_loss_price &&
-                              p.initial_stop_loss_price &&
-                              Number(p.stop_loss_price) !== Number(p.initial_stop_loss_price) && (
-                                <span className="text-[10px] px-1 rounded bg-sky-50 text-sky-700 border border-sky-200">
-                                  Half-Risk Cut
-                                </span>
-                              )
-                            )}
-                          </div>
-                        </td>
-                        <td className="px-3 py-2">
-                          {p.status === "OPEN" && (
-                            <div className="flex flex-wrap gap-1">
-                              {!p.basket_id &&
-                                !p.partial_exit_taken &&
-                                p.quantity >= 2 * Math.max(1, p.lot_size ?? 1) && (
-                                  <button
-                                    type="button"
-                                    onClick={() => partialExitPos(p.id)}
-                                    className="px-2 py-0.5 rounded bg-sky-700 hover:bg-sky-800 text-white text-[11px] font-sans font-medium"
-                                  >
-                                    Scale 50%
-                                  </button>
-                                )}
-                              {p.basket_id && (p.adjustment_count ?? 0) < 2 && (
-                                <button
-                                  type="button"
-                                  onClick={() => rollBasketWing(p.basket_id!)}
-                                  className="px-2 py-0.5 rounded bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-sans font-medium"
-                                >
-                                  Roll Wing
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => (p.basket_id ? exitBasket(p.basket_id) : exitPos(p.id))}
-                                className="px-2 py-0.5 rounded bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-sans font-medium"
-                              >
-                                {p.basket_id ? "Exit Basket" : "Exit"}
-                              </button>
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-
-          <div className="terminal-card overflow-x-auto">
-            <div className="px-4 py-2.5 border-b border-terminal-border text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted bg-terminal-bg/60">
-              Paper Orders
-            </div>
-            <table className="w-full text-left text-xs font-mono tabular-nums">
-              <thead className="terminal-table-head">
-                <tr>
-                  <th className="px-3 py-2.5">Symbol</th>
-                  <th className="px-3 py-2.5">Side</th>
-                  <th className="px-3 py-2.5">Fill</th>
-                  <th className="px-3 py-2.5">Price</th>
-                  <th className="px-3 py-2.5">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-terminal-border">
-                {orders.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="px-3 py-6 text-center text-terminal-muted font-sans">
-                      No paper orders placed.
-                    </td>
-                  </tr>
-                ) : (
-                  orders.map((o) => (
-                    <tr key={o.id} className="hover:bg-terminal-surface/60 transition-colors">
-                      <td className="px-3 py-2 font-semibold text-terminal-text">
-                        {o.trading_symbol}
-                      </td>
-                      <td className="px-3 py-2 text-terminal-secondary">{o.side}</td>
-                      <td className="px-3 py-2 text-terminal-secondary">
-                        {o.filled_quantity}/{o.quantity}
-                      </td>
-                      <td className="px-3 py-2 text-terminal-secondary">
-                        {o.average_fill_price ? `₹${o.average_fill_price}` : "-"}
-                      </td>
-                      <td className="px-3 py-2 font-semibold text-emerald-700">{o.status}</td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <ConfirmAction
+          open={posConfirm !== null}
+          tone="danger"
+          title={
+            posConfirm?.kind === "scale"
+              ? "Scale out 50% of this paper position?"
+              : posConfirm?.kind === "roll"
+                ? "Roll the untested wing of this paper basket?"
+                : posConfirm?.kind === "basket"
+                  ? "Exit this entire paper basket?"
+                  : "Exit this paper position?"
+          }
+          confirmLabel={
+            posConfirm?.kind === "scale"
+              ? "Scale out 50%"
+              : posConfirm?.kind === "roll"
+                ? "Roll wing"
+                : posConfirm?.kind === "basket"
+                  ? "Exit basket"
+                  : "Exit position"
+          }
+          cancelLabel="Keep position"
+          busy={rowBusyId !== null}
+          onCancel={() => setPosConfirm(null)}
+          onConfirm={() => {
+            if (!posConfirm) return;
+            if (posConfirm.kind === "scale") void partialExitPos(posConfirm.position);
+            else if (posConfirm.kind === "roll") void rollBasketWing(posConfirm.position);
+            else if (posConfirm.kind === "basket" && posConfirm.position.basket_id)
+              void exitBasket(posConfirm.position.basket_id, posConfirm.position.trading_symbol);
+            else void exitPos(posConfirm.position);
+          }}
+          body={
+            posConfirm ? (
+              <div className="space-y-3">
+                <p>
+                  {posConfirm.kind === "scale"
+                    ? "This books roughly half the quantity at the current simulated price and trails the runner to breakeven."
+                    : posConfirm.kind === "roll"
+                      ? "This rolls the untested short wing one strike step toward spot, changing the basket's risk profile."
+                      : posConfirm.kind === "basket"
+                        ? "This closes every leg of the basket at current simulated prices."
+                        : "This closes the full quantity at the current simulated price."}{" "}
+                  Paper only — no real order is placed.
+                </p>
+                <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono tabular-nums">
+                  <dt className="text-terminal-muted">Symbol</dt>
+                  <dd className="font-semibold text-terminal-text text-right">{posConfirm.position.trading_symbol}</dd>
+                  <dt className="text-terminal-muted">Side / Qty</dt>
+                  <dd className="font-semibold text-terminal-text text-right">
+                    {posConfirm.position.side} {posConfirm.position.quantity}
+                    {posConfirm.kind === "scale" ? ` (exits ~${Math.floor(posConfirm.position.quantity / 2)})` : ""}
+                  </dd>
+                  <dt className="text-terminal-muted">Entry</dt>
+                  <dd className="text-right">{formatInr(posConfirm.position.average_entry_price)}</dd>
+                  <dt className="text-terminal-muted">LTP</dt>
+                  <dd className="text-right">{formatInr(posConfirm.position.current_price)}</dd>
+                  <dt className="text-terminal-muted">Unrealized P&amp;L</dt>
+                  <dd className="text-right">
+                    <SignedPnl value={posConfirm.position.unrealized_pnl_inr} />
+                  </dd>
+                  <dt className="text-terminal-muted">SL / Target</dt>
+                  <dd className="text-right">
+                    {posConfirm.position.stop_loss_price ? formatInr(posConfirm.position.stop_loss_price) : "—"} /{" "}
+                    {posConfirm.position.target_price ? formatInr(posConfirm.position.target_price) : "—"}
+                  </dd>
+                  {posConfirm.kind === "roll" && (
+                    <>
+                      <dt className="text-terminal-muted">Adjustments used</dt>
+                      <dd className="text-right">{posConfirm.position.adjustment_count ?? 0} / 2</dd>
+                    </>
+                  )}
+                </dl>
+              </div>
+            ) : null
+          }
+        />
       </div>
     </AppShell>
   );

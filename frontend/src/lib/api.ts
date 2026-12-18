@@ -92,14 +92,70 @@ export function clearStoredTokens(): void {
   emitAuthChanged();
 }
 
+/**
+ * API failure with user-language copy (M31). `message` is safe to show to
+ * the operator; `details` carries the technical context (URL, status,
+ * server code) for a "Details" disclosure — never the headline.
+ */
 export class ApiError extends Error {
   status: number;
   code: string;
+  /** Technical detail for disclosure UI; may be empty. */
+  details: string;
 
-  constructor(message: string, status: number, code = "API_ERROR") {
+  constructor(message: string, status: number, code = "API_ERROR", details = "") {
     super(message);
     this.status = status;
     this.code = code;
+    this.details = details;
+  }
+}
+
+/** Split any thrown value into display message + optional technical detail. */
+export function describeApiError(err: unknown, fallback = "Something went wrong. Please try again."): {
+  message: string;
+  details?: string;
+} {
+  if (err instanceof ApiError) {
+    return { message: err.message, details: err.details || undefined };
+  }
+  if (err instanceof Error && err.message) {
+    return { message: fallback, details: err.message };
+  }
+  return { message: fallback };
+}
+
+const SESSION_EXPIRED_EVENT = "aioi:session-expired";
+
+/** Subscribe to "the session could not be refreshed and was cleared". */
+export function subscribeSessionExpired(listener: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  window.addEventListener(SESSION_EXPIRED_EVENT, listener);
+  return () => window.removeEventListener(SESSION_EXPIRED_EVENT, listener);
+}
+
+function emitSessionExpired(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+}
+
+/**
+ * Access-token expiry (epoch ms) decoded from the JWT `exp` claim, or null
+ * when there is no token / it cannot be decoded. Client-side decode only —
+ * used to warn before the session lapses (M32), never for authorization.
+ */
+export function getAccessTokenExpiryMs(): number | null {
+  const token = getStoredAccessToken();
+  if (!token) return null;
+  try {
+    const payloadPart = token.split(".")[1];
+    if (!payloadPart) return null;
+    const normalized = payloadPart.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
+    const payload = JSON.parse(window.atob(padded)) as { exp?: unknown };
+    return typeof payload.exp === "number" ? payload.exp * 1000 : null;
+  } catch {
+    return null;
   }
 }
 
@@ -233,16 +289,22 @@ export async function apiRequest<T>(
     });
   } catch (err) {
     if (timedOut) {
-      throw new ApiError(`Request timed out after ${Math.round(timeoutMs / 1000)}s at ${path}`, 0, "TIMEOUT");
+      throw new ApiError(
+        "The server took too long to respond. Check your connection and try again.",
+        0,
+        "TIMEOUT",
+        `Timed out after ${Math.round(timeoutMs / 1000)}s · ${path}`
+      );
     }
     if (externalSignal?.aborted || (err instanceof Error && err.name === "AbortError")) {
       throw new ApiError("Request aborted", 0, "ABORTED");
     }
     const reason = err instanceof Error && err.message ? err.message : "Network error";
     throw new ApiError(
-      `Unable to reach API at ${apiBase}${path} (${reason}). Ensure the backend server is running.`,
+      "Can't reach the server right now. Check your connection and try again — if this persists, the backend may be down.",
       0,
-      "NETWORK_ERROR"
+      "NETWORK_ERROR",
+      `${apiBase}${path} (${reason})`
     );
   } finally {
     if (timeoutId !== null) window.clearTimeout(timeoutId);
@@ -253,6 +315,7 @@ export async function apiRequest<T>(
     if (!retryOnAuth) {
       if (window.localStorage.getItem(ACCESS_KEY) === token) {
         clearStoredTokens();
+        emitSessionExpired();
       }
     } else {
       const latestToken = getStoredAccessToken();
@@ -265,25 +328,37 @@ export async function apiRequest<T>(
       }
       if (!window.localStorage.getItem(REFRESH_KEY) && window.localStorage.getItem(ACCESS_KEY) === token) {
         clearStoredTokens();
+        emitSessionExpired();
       }
     }
   }
 
   if (!res.ok) {
-    let message = `Request failed (${res.status})`;
+    let message = "The server could not complete this request. Please try again.";
     let code = "HTTP_ERROR";
+    let details = `HTTP ${res.status} · ${path}`;
     try {
       const errBody = await res.json();
       if (errBody?.error?.message) {
+        // Server messages are operator-facing (risk rules, validation) — keep them.
         message = errBody.error.message;
         code = errBody.error.code || code;
+        details = `HTTP ${res.status} · ${code} · ${path}`;
       } else if (errBody?.detail) {
-        message = typeof errBody.detail === "string" ? errBody.detail : JSON.stringify(errBody.detail);
+        message = typeof errBody.detail === "string" ? errBody.detail : "The request was not accepted. Check the highlighted fields and try again.";
+        details = `HTTP ${res.status} · ${path} · ${JSON.stringify(errBody.detail)}`;
       }
     } catch {
       // ignore non-json error bodies
     }
-    throw new ApiError(message, res.status, code);
+    if (res.status === 401) {
+      message = "Your session has expired. Sign in again to continue.";
+    } else if (res.status === 403 && code === "HTTP_ERROR") {
+      message = "You don't have permission to do that. If this seems wrong, sign in again or contact an admin.";
+    } else if (res.status >= 500 && code === "HTTP_ERROR") {
+      message = "The server hit an error. Your request was not completed — please try again in a moment.";
+    }
+    throw new ApiError(message, res.status, code, details);
   }
 
   if (res.status === 204) {

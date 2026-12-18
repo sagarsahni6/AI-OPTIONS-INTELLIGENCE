@@ -1,5 +1,20 @@
 export type TradingMode = "OFFLINE" | "BACKTEST" | "PAPER" | "LIVE_APPROVAL_REQUIRED";
-export type DataProvenance = "LIVE" | "PAPER" | "BACKTEST" | "DELAYED" | "ESTIMATED" | "STALE";
+export type DataProvenance =
+  | "LIVE"
+  | "PAPER"
+  | "BACKTEST"
+  | "DELAYED"
+  | "ESTIMATED"
+  | "STALE"
+  /** Shadow-mode output: computed like live but never executed (L10). */
+  | "SHADOW"
+  /** Provenance not established by the payload — render amber, never guess (C14). */
+  | "UNKNOWN";
+
+/** True when a payload provenance string denotes shadow (observation-only) output. */
+export function isShadowProvenance(value: string | null | undefined): boolean {
+  return (value ?? "").toUpperCase() === "SHADOW";
+}
 
 export interface UserProfile {
   id: string;
