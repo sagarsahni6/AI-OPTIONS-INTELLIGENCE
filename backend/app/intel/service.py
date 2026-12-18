@@ -147,10 +147,10 @@ async def sync_nse_expiry_calendar(
 
     targets: list[tuple[str, date]] = sorted({(r.underlying_name, r.expiry_date) for r in exp_rows})
     if not targets:
-        # Derive next 4 Thursdays (NIFTY) safely when InstrumentExpiry hasn't been synced yet
+        # Derive next 4 NSE Tuesdays (NIFTY weekly) only when scrip-master InstrumentExpiry hasn't been synced yet
         for offset in range(28):
             dt = today_ist + timedelta(days=offset)
-            if dt.weekday() == 3:
+            if dt.weekday() == 1:
                 targets.append(("NIFTY", dt))
 
     existing_rows = (

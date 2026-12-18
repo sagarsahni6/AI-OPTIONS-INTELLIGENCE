@@ -6,7 +6,7 @@ from typing import Any
 
 from app.brokers.base import InstrumentSpec
 
-SUPPORTED_INDICES = {"NIFTY", "BANKNIFTY", "FINNIFTY"}
+SUPPORTED_INDICES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"}
 SECTOR_INDICES = {
     "NIFTY_IT",
     "NIFTY_PHARMA",
@@ -22,6 +22,11 @@ INDEX_ALIAS_MAP: dict[str, str] = {
     "NIFTY 50": "NIFTY",
     "NIFTY BANK": "BANKNIFTY",
     "NIFTY FIN SERVICE": "FINNIFTY",
+    "NIFTY MID SELECT": "MIDCPNIFTY",
+    "BSE SENSEX": "SENSEX",
+    "SENSEX 50": "SENSEX",
+    "SENSEX": "SENSEX",
+    "MIDCPNIFTY": "MIDCPNIFTY",
     "FINNIFTY": "FINNIFTY",
     "BANKNIFTY": "BANKNIFTY",
     "NIFTY": "NIFTY",
@@ -40,6 +45,8 @@ DEFAULT_FREEZE_QUANTITIES: dict[str, int] = {
     "NIFTY": 1800,
     "BANKNIFTY": 900,
     "FINNIFTY": 1800,
+    "MIDCPNIFTY": 2400,
+    "SENSEX": 1000,
 }
 
 
@@ -92,7 +99,7 @@ def parse_scrip_master_records(
         discovered_fno = {
             str(r.get("name", "")).strip().upper()
             for r in records
-            if str(r.get("exch_seg", "")).strip().upper() == "NFO"
+            if str(r.get("exch_seg", "")).strip().upper() in {"NFO", "BFO"}
             and str(r.get("instrumenttype", "")).strip().upper() in {"OPTIDX", "OPTSTK", "FUTIDX", "FUTSTK"}
             and str(r.get("name", "")).strip()
         }
@@ -106,7 +113,7 @@ def parse_scrip_master_records(
 
     for row in records:
         exchange = str(row.get("exch_seg", "")).strip().upper()
-        if exchange not in {"NSE", "NFO"}:
+        if exchange not in {"NSE", "NFO", "BSE", "BFO"}:
             continue
 
         token = str(row.get("token", "")).strip()
@@ -119,14 +126,14 @@ def parse_scrip_master_records(
             continue
 
         # Identify cash equities, indices, and F&O contracts (ignore empty-type legacy index duplicates like 26000)
-        if exchange == "NSE" and inst_type == "":
-            if trading_symbol.endswith("-EQ"):
+        if exchange in {"NSE", "BSE"} and inst_type == "":
+            if trading_symbol.endswith("-EQ") or exchange == "BSE":
                 normalized_type = "EQ"
             else:
                 continue
         elif inst_type in {"OPTIDX", "OPTSTK", "FUTIDX", "FUTSTK"}:
             normalized_type = inst_type
-        elif exchange == "NSE" and inst_type in {"AMXIDX", "INDEX"}:
+        elif exchange in {"NSE", "BSE"} and inst_type in {"AMXIDX", "INDEX"}:
             if underlying_name not in (SUPPORTED_INDICES | SECTOR_INDICES):
                 continue
             normalized_type = "INDEX"

@@ -1,47 +1,58 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from app.core.config import get_settings
 from app.core.time_utils import IST, NSE_MARKET_CLOSE, NSE_MARKET_OPEN, to_ist, utc_now
 
 NSE_PRE_OPEN_START = time(9, 0, 0)
-NSE_POST_CLOSE_BUFFER_END = time(15, 35, 0)
+NSE_POST_CLOSE_BUFFER_END = time(15, 50, 0)
+_DEFAULT_HOLIDAY_FILE = Path(__file__).resolve().parent / "data" / "nse_holidays.json"
 
-# Built-in weekday NSE F&O trading holidays (2025-2026)
-DEFAULT_NSE_HOLIDAYS: dict[date, str] = {
-    date(2025, 2, 26): "Mahashivratri",
-    date(2025, 3, 14): "Holi",
-    date(2025, 3, 31): "Id-Ul-Fitr (Ramzan Id)",
-    date(2025, 4, 10): "Shri Mahavir Jayanti",
-    date(2025, 4, 14): "Dr. Baba Saheb Ambedkar Jayanti",
-    date(2025, 4, 18): "Good Friday",
-    date(2025, 5, 1): "Maharashtra Day",
-    date(2025, 8, 15): "Independence Day",
-    date(2025, 8, 27): "Ganesh Chaturthi",
-    date(2025, 10, 2): "Mahatma Gandhi Jayanti / Dussehra",
-    date(2025, 10, 21): "Diwali Laxmi Pujan",
-    date(2025, 10, 22): "Diwali Balipratipada",
-    date(2025, 11, 5): "Prakash Gurpurb Sri Guru Nanak Dev",
-    date(2025, 12, 25): "Christmas",
-    date(2026, 1, 26): "Republic Day",
-    date(2026, 3, 3): "Holi",
-    date(2026, 3, 26): "Shri Ram Navami",
-    date(2026, 3, 31): "Shri Mahavir Jayanti",
-    date(2026, 4, 3): "Good Friday",
-    date(2026, 4, 14): "Dr. Baba Saheb Ambedkar Jayanti",
-    date(2026, 5, 1): "Maharashtra Day",
-    date(2026, 5, 28): "Bakri Id",
-    date(2026, 6, 26): "Muharram",
-    date(2026, 9, 14): "Ganesh Chaturthi",
-    date(2026, 10, 2): "Mahatma Gandhi Jayanti",
-    date(2026, 10, 20): "Dussehra",
-    date(2026, 11, 10): "Diwali Balipratipada",
-    date(2026, 11, 24): "Prakash Gurpurb Sri Guru Nanak Dev",
-    date(2026, 12, 25): "Christmas",
-}
+
+@lru_cache(maxsize=4)
+def _load_holidays_from_file(path_str: str, mtime_ns: int) -> dict[date, str]:
+    del mtime_ns
+    raw = json.loads(Path(path_str).read_text(encoding="utf-8"))
+    years_obj = raw.get("holidays") if isinstance(raw, dict) else {}
+    parsed: dict[date, str] = {}
+    if isinstance(years_obj, dict):
+        for entries in years_obj.values():
+            if not isinstance(entries, dict):
+                continue
+            for iso_str, name in entries.items():
+                try:
+                    parsed[date.fromisoformat(str(iso_str).strip()[:10])] = str(name)
+                except ValueError:
+                    continue
+    return parsed
+
+
+def load_nse_holidays(path: str | None = None) -> dict[date, str]:
+    """Load annual NSE trading holiday calendar from JSON file (never hardcoded in Python)."""
+    target = Path(path).expanduser() if path else _DEFAULT_HOLIDAY_FILE
+    if not target.exists():
+        return {}
+    stat = target.stat()
+    return dict(_load_holidays_from_file(str(target.resolve()), stat.st_mtime_ns))
+
+
+def reload_holiday_calendar() -> None:
+    _load_holidays_from_file.cache_clear()
+
+
+def is_nse_trading_day(target_date: date | None = None, custom_holidays: str | list[str] | None = None) -> bool:
+    """Return True if target_date (default today IST) is a weekday and not an NSE holiday."""
+    d = target_date or to_ist(utc_now()).date()
+    return d.weekday() < 5 and d not in get_holiday_map(custom_holidays)
+
+
+DEFAULT_NSE_HOLIDAYS: dict[date, str] = load_nse_holidays()
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,7 +118,7 @@ def parse_custom_holidays(raw: str | list[str] | None) -> list[str]:
 def get_holiday_map(custom_holidays: str | list[str] | None = None) -> dict[date, str]:
     settings = get_settings()
     raw_custom = custom_holidays if custom_holidays is not None else settings.nse_custom_holidays
-    merged = dict(DEFAULT_NSE_HOLIDAYS)
+    merged = load_nse_holidays(settings.nse_holiday_calendar_path or None)
     for iso_d in parse_custom_holidays(raw_custom):
         merged.setdefault(date.fromisoformat(iso_d), "Custom NSE Holiday")
     return merged
@@ -153,20 +164,20 @@ def get_nse_market_status(
         reason = f"NSE Holiday ({holiday_name})"
     elif NSE_MARKET_OPEN <= t_ist < NSE_MARKET_CLOSE:
         state = "OPEN"
-        reason = "NSE Regular Trading Session (09:15-15:30 IST)"
+        reason = "NSE Regular Trading Session (09:15-15:45 IST)"
     elif NSE_PRE_OPEN_START <= t_ist < NSE_MARKET_OPEN:
         state = "PRE_OPEN"
         reason = "NSE Pre-Open Session (09:00-09:15 IST)"
     elif NSE_MARKET_CLOSE <= t_ist <= NSE_POST_CLOSE_BUFFER_END:
         state = "CLOSED"
         is_post_close_buffer = True
-        reason = "Post-close settlement buffer (15:30-15:35 IST)"
+        reason = "Post-close settlement buffer (15:45-15:50 IST)"
     else:
         state = "CLOSED"
         reason = (
             "Pre-market closed (opens 09:15 IST)"
             if t_ist < NSE_PRE_OPEN_START
-            else "After market close (15:30 IST)"
+            else "After market close (15:45 IST)"
         )
 
     is_open = state == "OPEN"

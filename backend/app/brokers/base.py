@@ -80,6 +80,11 @@ class MarginLegRequest(BaseModel):
     quantity: int = Field(ge=1)
     price: Decimal = Field(ge=Decimal("0"))
     product_type: str = "INTRADAY"
+    underlying_name: str | None = None
+    option_type: str | None = None
+    expiry_date: date | None = None
+    strike_price: Decimal | None = None
+    spot_price: Decimal | None = None
 
 
 class MarginEstimate(BaseModel):
@@ -186,6 +191,18 @@ class BrokerAdapter(ABC):
 
     @abstractmethod
     async def refresh_session(self) -> bool: ...
+
+    async def logout(self) -> bool:
+        """Terminate active broker session if supported."""
+        return True
+
+    def get_session_state(self) -> dict[str, Any]:
+        """Return safe non-secret broker session metadata."""
+        return {
+            "authenticated": False,
+            "session_date_ist": None,
+            "valid_for_today": False,
+        }
 
     @abstractmethod
     async def get_profile(self) -> dict[str, Any]: ...

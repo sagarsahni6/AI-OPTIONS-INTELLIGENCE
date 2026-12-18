@@ -17,7 +17,7 @@ from app.brokers.base import BrokerAdapter, BrokerOrderRequest, MarginLegRequest
 from app.core.cache import shared_cache
 from app.core.config import get_settings
 from app.core.logging import get_logger
-from app.core.time_utils import IST, utc_now
+from app.core.time_utils import IST, NSE_MARKET_CLOSE, utc_now
 from app.intel.market_pulse import get_market_pulse
 from app.intel.service import get_intel_context
 from app.ml.features import extract_options_features_from_context
@@ -992,10 +992,10 @@ class StrategyEngine:
             )
             exp_full = _dec_or_none(vol.get("expected_move_points"))
             base_em = min(one_day_em, exp_full) if (exp_full is not None and exp_full > Decimal("0")) else one_day_em
-            if eff_now_ist.weekday() < 5 and time(9, 15) <= eff_now_ist.time() <= time(15, 30):
-                close_dt = datetime.combine(eff_now_ist.date(), time(15, 30), tzinfo=IST)
+            if eff_now_ist.weekday() < 5 and time(9, 15) <= eff_now_ist.time() <= NSE_MARKET_CLOSE:
+                close_dt = datetime.combine(eff_now_ist.date(), NSE_MARKET_CLOSE, tzinfo=IST)
                 rem_mins = max(15.0, (close_dt - eff_now_ist).total_seconds() / 60.0)
-                rem_frac = max(0.22, min(1.0, rem_mins / 375.0))
+                rem_frac = max(0.22, min(1.0, rem_mins / 390.0))
                 remaining_em_pts = (base_em * Decimal(str(math.sqrt(rem_frac)))).quantize(Decimal("0.01"))
             else:
                 remaining_em_pts = base_em

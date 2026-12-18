@@ -7,8 +7,11 @@ UTC = UTC
 IST = ZoneInfo("Asia/Kolkata")
 
 NSE_MARKET_OPEN = time(9, 15, 0)
-NSE_MARKET_CLOSE = time(15, 30, 0)
-NSE_INTRADAY_SQUAREOFF = time(15, 15, 0)
+NSE_EXPIRY_POSITION_FLATTEN = time(15, 20, 0)  # Flatten expiring contracts by 15:20 before 15:30 cutoff
+NSE_EXPIRY_CONTRACT_CUTOFF = time(15, 30, 0)  # Expiring contracts cease trading at 15:30 IST
+NSE_INTRADAY_SQUAREOFF = time(15, 30, 0)  # EOD intraday flatten starts 15:30, completes by 15:35
+NSE_EOD_FLATTEN_DEADLINE = time(15, 35, 0)
+NSE_MARKET_CLOSE = time(15, 45, 0)  # F&O session open until 15:45 IST
 
 
 def utc_now() -> datetime:

@@ -114,6 +114,16 @@ class Settings(BaseSettings):
     angel_static_ip: str = ""
     angel_order_tag_prefix: str = "AIOI"
     angel_scrip_master_url: str = "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json"
+    angel_ops_limit_per_second: int = Field(default=10, ge=1, le=10)
+    angel_ops_alert_threshold_pct: float = Field(default=80.0, ge=10.0, le=100.0)
+
+    # Marketable-limit & patient-entry execution settings (SEBI algo compliant — never MARKET/IOC)
+    marketable_limit_index_band_pct: Decimal = Field(default=Decimal("0.75"), gt=Decimal("0"), le=Decimal("10"))
+    marketable_limit_stock_band_pct: Decimal = Field(default=Decimal("1.50"), gt=Decimal("0"), le=Decimal("15"))
+    marketable_limit_max_steps: int = Field(default=3, ge=1, le=3)
+    marketable_limit_max_duration_seconds: float = Field(default=90.0, gt=0.0, le=90.0)
+    entry_chase_max_steps: int = Field(default=3, ge=1, le=5)
+    entry_chase_max_duration_seconds: float = Field(default=45.0, gt=0.0, le=60.0)
 
     # Capital & Risk Defaults (INR)
     initial_capital_inr: Decimal = Decimal("50000.00")
@@ -135,6 +145,7 @@ class Settings(BaseSettings):
     adaptive_learning_enabled: bool = True
     after_hours_testing_override: bool = False
     nse_custom_holidays: str = ""
+    nse_holiday_calendar_path: str = ""
 
     @field_validator("cors_origins")
     @classmethod

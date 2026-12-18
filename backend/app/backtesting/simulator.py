@@ -26,7 +26,7 @@ from app.backtesting.validation import (
     run_monte_carlo_resampling,
 )
 from app.core.config import get_settings
-from app.core.time_utils import to_ist, utc_now
+from app.core.time_utils import NSE_INTRADAY_SQUAREOFF, to_ist, utc_now
 from app.indicators.engine import calculate_indicators
 from app.models.backtest import (
     BacktestMetric,
@@ -595,7 +595,9 @@ class EventDrivenBacktester:
                     if exit_reason_l is None:
                         if is_swing_mode and open_pos["bars_held"] >= 120:
                             exit_reason_l = "SWING_TIME_STOP"
-                        elif (not is_swing_mode and sim_ist.time() >= time(15, 15)) or idx == len(bars_subset) - 1:
+                        elif (
+                            not is_swing_mode and sim_ist.time() >= NSE_INTRADAY_SQUAREOFF
+                        ) or idx == len(bars_subset) - 1:
                             exit_reason_l = "EOD_SQUAREOFF"
 
                     if exit_reason_l is not None:
@@ -699,7 +701,7 @@ class EventDrivenBacktester:
                         elif is_swing_mode and open_pos["bars_held"] >= 120:
                             raw_exit_px = opt_bar.bid_price
                             exit_reason = "SWING_TIME_STOP"
-                        elif (not is_swing_mode) and sim_ist.time() >= time(15, 15):
+                        elif (not is_swing_mode) and sim_ist.time() >= NSE_INTRADAY_SQUAREOFF:
                             raw_exit_px = opt_bar.bid_price
                             exit_reason = "EOD_SQUAREOFF"
                         elif is_last_bar:
@@ -798,7 +800,7 @@ class EventDrivenBacktester:
                         exit_reason = "GAMMA_BLAST_TIME_STOP"
                     elif is_swing_mode and open_pos["bars_held"] >= 120:
                         exit_reason = "SWING_TIME_STOP"
-                    elif (not is_swing_mode) and sim_ist.time() >= time(15, 15):
+                    elif (not is_swing_mode) and sim_ist.time() >= NSE_INTRADAY_SQUAREOFF:
                         exit_reason = "EOD_SQUAREOFF"
                     elif is_last_bar:
                         exit_reason = "END_OF_DATASET_SQUAREOFF"
@@ -1276,7 +1278,7 @@ class EventDrivenBacktester:
                 cost_assumptions={"brokerage_per_order_inr": str(self.cost_config.brokerage_per_order_inr)},
                 execution_assumptions={
                     "slippage_bps": str(cfg.slippage_bps),
-                    "intraday_squareoff_ist": "15:15",
+                    "intraday_squareoff_ist": "15:30",
                 },
                 validation_config={"walk_forward_folds": 2, "monte_carlo_iterations": 300},
             )

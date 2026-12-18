@@ -3,7 +3,6 @@ from __future__ import annotations
 import math
 import uuid
 from collections.abc import Sequence
-from datetime import time
 from decimal import Decimal
 from typing import Any
 
@@ -17,7 +16,13 @@ from app.brokers.base import BrokerAdapter, BrokerQuote, MarginLegRequest
 from app.core.config import get_settings
 from app.core.exceptions import NotFoundError, SafetyViolationError
 from app.core.locks import acquire_position_lock
-from app.core.time_utils import IST, to_ist, utc_now
+from app.core.time_utils import (
+    IST,
+    NSE_EXPIRY_POSITION_FLATTEN,
+    NSE_INTRADAY_SQUAREOFF,
+    to_ist,
+    utc_now,
+)
 from app.journal.service import record_journal_entry
 from app.market_data.ingestion.service import MarketDataService
 from app.market_data.quality.validator import validate_quote_quality
@@ -731,9 +736,9 @@ class PaperTradingEngine:
                 basket_legs_map.setdefault(pos.basket_id, []).append(pos)
                 if pos.expiry_date and pos.expiry_date < now_ist.date():
                     baskets_to_exit_reasons.setdefault(pos.basket_id, "BASKET_EXPIRY_SETTLEMENT")
-                elif pos.expiry_date == now_ist.date() and now_ist.time() >= time(15, 15):
+                elif pos.expiry_date == now_ist.date() and now_ist.time() >= NSE_EXPIRY_POSITION_FLATTEN:
                     baskets_to_exit_reasons.setdefault(pos.basket_id, "BASKET_EXPIRY_EOD")
-                elif pos.holding_mode.upper() != "SWING" and now_ist.time() >= time(15, 15):
+                elif pos.holding_mode.upper() != "SWING" and now_ist.time() >= NSE_INTRADAY_SQUAREOFF:
                     baskets_to_exit_reasons.setdefault(pos.basket_id, "BASKET_EOD_SQUAREOFF")
                 continue
 
@@ -859,9 +864,9 @@ class PaperTradingEngine:
                 )
             elif pos.expiry_date and pos.expiry_date < now_ist.date():
                 reason = "EXPIRY_SETTLEMENT"
-            elif pos.expiry_date == now_ist.date() and now_ist.time() >= time(15, 15):
+            elif pos.expiry_date == now_ist.date() and now_ist.time() >= NSE_EXPIRY_POSITION_FLATTEN:
                 reason = "EXPIRY_DAY_SQUAREOFF"
-            elif pos.holding_mode.upper() != "SWING" and now_ist.time() >= time(15, 15):
+            elif pos.holding_mode.upper() != "SWING" and now_ist.time() >= NSE_INTRADAY_SQUAREOFF:
                 reason = "SESSION_EOD_SQUAREOFF"
 
             if reason:

@@ -9,7 +9,8 @@ class IndianCostModelConfig:
     """Parameterized NSE F&O and Equity statutory fee rates (configurable by effective date)."""
 
     brokerage_per_order_inr: Decimal = Decimal("20.00")
-    stt_sell_option_pct: Decimal = Decimal("0.0010")  # 0.10% on option sell premium
+    stt_sell_option_pct: Decimal = Decimal("0.0015")  # 0.15% on option sell premium (from 1 Apr 2026)
+    stt_exercised_option_pct: Decimal = Decimal("0.0015")  # 0.15% of intrinsic value on exercised options
     stt_sell_futures_pct: Decimal = Decimal("0.0002")  # 0.02% on futures sell value
     stt_equity_delivery_pct: Decimal = Decimal("0.0010")  # 0.10% on both sides for CNC delivery
     stt_sell_equity_intraday_pct: Decimal = Decimal("0.00025")  # 0.025% on intraday equity sell
@@ -110,3 +111,16 @@ def calculate_option_trade_charges(
         asset_class="OPTIONS",
         config=config,
     )
+
+
+def calculate_option_exercise_stt(
+    *,
+    intrinsic_value: Decimal,
+    quantity: int,
+    config: IndianCostModelConfig | None = None,
+) -> Decimal:
+    """Compute 0.15% STT on intrinsic value for exercised ITM options (effective 1 Apr 2026)."""
+    cfg = config or IndianCostModelConfig()
+    if intrinsic_value <= Decimal("0") or quantity <= 0:
+        return Decimal("0.00")
+    return (intrinsic_value * Decimal(quantity) * cfg.stt_exercised_option_pct).quantize(Decimal("0.01"))

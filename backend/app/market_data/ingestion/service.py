@@ -9,14 +9,20 @@ from typing import Any, cast
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.audit.service import record_audit_log
 from app.brokers.base import BrokerAdapter, BrokerCandle, BrokerQuote, DepthLevel
 from app.core.cache import shared_cache
 from app.core.config import DataProvenance, get_settings
 from app.core.exceptions import BrokerError, NotFoundError
+from app.core.logging import get_logger
 from app.core.time_utils import IST, to_utc, utc_now
 from app.indicators.engine import compute_order_flow_imbalance
 from app.market_data.quality.validator import validate_quote_quality
 from app.models.market import Instrument, InstrumentExpiry, MarketCandle, MarketQuote
+from app.models.user import User
+from app.notifications.service import NotificationService, NotificationType
+
+logger = get_logger(__name__)
 
 INDEX_SYMBOLS = ("NIFTY", "BANKNIFTY", "FINNIFTY")
 SUPPORTED_TIMEFRAMES = {"1m", "3m", "5m", "15m", "30m", "60m", "1D"}
@@ -59,6 +65,11 @@ class MarketDataService:
 
     def __init__(self, broker: BrokerAdapter) -> None:
         self.broker = broker
+        self.last_sync_summary: dict[str, Any] = {
+            "synced_count": 0,
+            "deactivated_count": 0,
+            "lot_size_changes": [],
+        }
 
     async def ensure_instruments_synced(self, db: AsyncSession) -> int:
         if getattr(self.broker, "adapter_name", "mock") == "angel_one":
@@ -85,12 +96,21 @@ class MarketDataService:
 
     async def sync_instruments(self, db: AsyncSession) -> int:
         specs = await self.broker.get_instruments()
+        today_ist = utc_now().astimezone(IST).date()
         existing_rows = (await db.scalars(select(Instrument))).all()
         by_key = {(r.exchange, r.token): r for r in existing_rows}
 
         expiries_seen: set[tuple[str, str, date]] = set()
+        seen_keys: set[tuple[str, str]] = set()
+        lot_size_changes: list[dict[str, Any]] = []
+        lot_change_notified: set[tuple[str, int, int]] = set()
+        deactivated_count = 0
+
         for spec in specs:
-            row = by_key.get((spec.exchange, spec.token))
+            key = (spec.exchange, spec.token)
+            seen_keys.add(key)
+            is_expired = spec.expiry_date is not None and spec.expiry_date < today_ist
+            row = by_key.get(key)
             if row is None:
                 row = Instrument(
                     exchange=spec.exchange,
@@ -105,11 +125,23 @@ class MarketDataService:
                     tick_size=spec.tick_size,
                     freeze_quantity=spec.freeze_quantity,
                     is_eligible_fno=spec.is_eligible_fno,
-                    is_active=True,
+                    is_active=not is_expired,
                     raw_spec=spec.raw_spec,
                 )
                 db.add(row)
             else:
+                if row.lot_size != spec.lot_size:
+                    chg_key = (spec.underlying_name, row.lot_size, spec.lot_size)
+                    if chg_key not in lot_change_notified:
+                        lot_change_notified.add(chg_key)
+                        lot_size_changes.append(
+                            {
+                                "underlying": spec.underlying_name,
+                                "instrument_type": spec.instrument_type,
+                                "old_lot_size": row.lot_size,
+                                "new_lot_size": spec.lot_size,
+                            }
+                        )
                 row.trading_symbol = spec.trading_symbol
                 row.underlying_name = spec.underlying_name
                 row.instrument_type = spec.instrument_type
@@ -120,14 +152,42 @@ class MarketDataService:
                 row.strike_price = spec.strike_price
                 row.is_eligible_fno = spec.is_eligible_fno
                 row.raw_spec = spec.raw_spec
-                row.is_active = True
+                row.is_active = not is_expired
 
-            if spec.expiry_date is not None:
+            if spec.expiry_date is not None and not is_expired:
                 expiries_seen.add((spec.underlying_name, spec.instrument_type, spec.expiry_date))
+
+        # Deactivate expired contracts and stale F&O instruments omitted from latest scrip master
+        for key, existing in by_key.items():
+            if existing.is_active and (
+                (existing.expiry_date is not None and existing.expiry_date < today_ist)
+                or (
+                    key not in seen_keys
+                    and existing.instrument_type in {"OPTIDX", "OPTSTK", "FUTIDX", "FUTSTK"}
+                )
+            ):
+                existing.is_active = False
+                deactivated_count += 1
+
+        # Classify weekly vs monthly strictly from active scrip-master expiries (last expiry per month = monthly)
+        month_max_expiry: dict[tuple[str, str, int, int], date] = {}
+        underlyings_multi_expiry: set[tuple[str, str, int, int]] = set()
+        month_counts: dict[tuple[str, str, int, int], int] = {}
+        for underlying, inst_type, exp_dt in expiries_seen:
+            ym_key = (underlying, inst_type, exp_dt.year, exp_dt.month)
+            month_counts[ym_key] = month_counts.get(ym_key, 0) + 1
+            if ym_key not in month_max_expiry or exp_dt > month_max_expiry[ym_key]:
+                month_max_expiry[ym_key] = exp_dt
+        for ym_key, cnt in month_counts.items():
+            if cnt > 1:
+                underlyings_multi_expiry.add(ym_key)
 
         existing_exp = (await db.scalars(select(InstrumentExpiry))).all()
         exp_by_key = {(e.underlying_name, e.instrument_type, e.expiry_date): e for e in existing_exp}
         for underlying, inst_type, exp_dt in expiries_seen:
+            ym_key = (underlying, inst_type, exp_dt.year, exp_dt.month)
+            is_monthly = exp_dt == month_max_expiry.get(ym_key)
+            is_weekly = (ym_key in underlyings_multi_expiry) and not is_monthly
             existing_row = exp_by_key.get((underlying, inst_type, exp_dt))
             if existing_row is None:
                 db.add(
@@ -135,14 +195,54 @@ class MarketDataService:
                         underlying_name=underlying,
                         instrument_type=inst_type,
                         expiry_date=exp_dt,
-                        is_weekly=True,
-                        is_monthly=False,
+                        is_weekly=is_weekly,
+                        is_monthly=is_monthly,
                         is_active=True,
                     )
                 )
             else:
+                existing_row.is_weekly = is_weekly
+                existing_row.is_monthly = is_monthly
                 existing_row.is_active = True
 
+        for key, existing_row in exp_by_key.items():
+            if existing_row.is_active and (key[2] < today_ist or key not in expiries_seen):
+                existing_row.is_active = False
+
+        if lot_size_changes:
+            logger.warning("scrip_master_lot_size_changed", changes=lot_size_changes)
+            await record_audit_log(
+                db,
+                action="SCRIP_MASTER_LOT_SIZE_CHANGED",
+                resource_type="instrument_master",
+                actor_user_id=None,
+                details={"changes": lot_size_changes, "deactivated_contracts": deactivated_count},
+            )
+            notifier = NotificationService()
+            active_users = (await db.scalars(select(User).where(User.is_active.is_(True)))).all()
+            summary = ", ".join(
+                f"{c['underlying']}: {c['old_lot_size']}->{c['new_lot_size']}" for c in lot_size_changes[:5]
+            )
+            for u in active_users:
+                await notifier.emit(
+                    db,
+                    user_id=u.id,
+                    event_type=NotificationType.SCRIP_MASTER_UPDATE,
+                    severity="WARNING",
+                    title="F&O Lot Size Changed in Scrip Master",
+                    message=f"Exchange scrip-master lot size update detected: {summary}",
+                    dedup_key=f"lot-chg-{today_ist.isoformat()}-{summary[:40]}",
+                    payload={"changes": lot_size_changes},
+                )
+
+        if deactivated_count > 0:
+            logger.info("scrip_master_deactivated_expired", deactivated=deactivated_count)
+
+        self.last_sync_summary = {
+            "synced_count": len(specs),
+            "deactivated_count": deactivated_count,
+            "lot_size_changes": lot_size_changes,
+        }
         await db.commit()
         return len(specs)
 

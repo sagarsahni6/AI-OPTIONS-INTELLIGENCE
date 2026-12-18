@@ -19,7 +19,7 @@ from app.core.config import TradingMode, get_settings
 from app.core.exceptions import SafetyViolationError
 from app.core.logging import get_logger
 from app.core.market_session import get_nse_market_status
-from app.core.time_utils import IST, format_ist_iso, to_ist, to_utc, utc_now
+from app.core.time_utils import IST, NSE_MARKET_CLOSE, format_ist_iso, to_ist, to_utc, utc_now
 from app.intel.market_pulse import get_market_pulse
 from app.intel.service import is_event_risk_active
 from app.models.ai import AIAgentOutput, AIAnalysis
@@ -1759,7 +1759,7 @@ async def _maybe_auto_trade_for_user_locked(
         t_ist = now_ist.time()
         in_open_spike = time(9, 15) <= t_ist < time(9, 20)
         holding_sel = str(config.get("holding_mode") or "INTRADAY")
-        in_late_cutoff = holding_sel == "INTRADAY" and time(14, 0) <= t_ist <= time(15, 30)
+        in_late_cutoff = holding_sel == "INTRADAY" and time(14, 0) <= t_ist <= NSE_MARKET_CLOSE
         if in_open_spike or in_late_cutoff:
             window_reason = (
                 "Skipped opening spike window (09:15-09:20 IST)"

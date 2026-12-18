@@ -3,10 +3,12 @@ from __future__ import annotations
 import math
 import re
 import uuid
+from calendar import monthrange
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from app.brokers.angel_one.margin import compute_expiry_day_elm_inr
 from app.brokers.base import (
     BrokerAdapter,
     BrokerCandle,
@@ -28,11 +30,33 @@ from app.core.config import DataProvenance
 from app.core.time_utils import IST, to_utc, utc_now
 
 
-def _next_thursday(from_date: date) -> date:
-    days_ahead = (3 - from_date.weekday()) % 7
-    if days_ahead == 0:
-        days_ahead = 7
+def _next_weekday(from_date: date, target_weekday: int, *, min_offset_days: int = 1) -> date:
+    """Return next occurrence of target_weekday (0=Mon, 1=Tue, 3=Thu) on/after min_offset_days."""
+    days_ahead = (target_weekday - from_date.weekday()) % 7
+    if days_ahead < min_offset_days:
+        days_ahead += 7
     return from_date + timedelta(days=days_ahead)
+
+
+def _last_weekday_of_month(year: int, month: int, target_weekday: int) -> date:
+    last_day = date(year, month, monthrange(year, month)[1])
+    back = (last_day.weekday() - target_weekday) % 7
+    return last_day - timedelta(days=back)
+
+
+def _next_monthly_expiries(from_date: date, target_weekday: int, count: int = 2) -> list[date]:
+    out: list[date] = []
+    y, m = from_date.year, from_date.month
+    while len(out) < count:
+        cand = _last_weekday_of_month(y, m, target_weekday)
+        if cand > from_date:
+            out.append(cand)
+        if m == 12:
+            y += 1
+            m = 1
+        else:
+            m += 1
+    return out
 
 
 class MockBrokerAdapter(BrokerAdapter):
@@ -52,25 +76,32 @@ class MockBrokerAdapter(BrokerAdapter):
     @staticmethod
     def _build_default_instruments() -> list[InstrumentSpec]:
         today_ist = utc_now().astimezone(IST).date()
-        exp1 = _next_thursday(today_ist)
-        exp2 = exp1 + timedelta(days=7)
+        # Dec 2026 SEBI rules: NSE weekly/monthly on Tuesday (1); only NIFTY weekly; SENSEX BFO Thursday (3) weekly
+        tue_weekly_1 = _next_weekday(today_ist, 1)
+        tue_weekly_2 = tue_weekly_1 + timedelta(days=7)
+        tue_monthly = _next_monthly_expiries(today_ist, 1, count=2)
+        thu_weekly_1 = _next_weekday(today_ist, 3)
+        thu_weekly_2 = thu_weekly_1 + timedelta(days=7)
 
         specs: list[InstrumentSpec] = []
         underlyings = [
-            ("NIFTY", "99926000", Decimal("24500"), 75, 50, 1800),
-            ("BANKNIFTY", "99926009", Decimal("52200"), 30, 100, 900),
-            ("FINNIFTY", "99926037", Decimal("23800"), 65, 50, 1800),
-            ("RELIANCE", "2885", Decimal("1310"), 500, 20, 10000),
-            ("TCS", "11536", Decimal("4150"), 175, 50, 5000),
+            # (name, spot_exchange, fno_exchange, spot_tok, atm, lot, step, freeze, opt_expiries)
+            ("NIFTY", "NSE", "NFO", "99926000", Decimal("24500"), 65, 50, 1800, [tue_weekly_1, tue_weekly_2]),
+            ("BANKNIFTY", "NSE", "NFO", "99926009", Decimal("52200"), 30, 100, 900, tue_monthly),
+            ("FINNIFTY", "NSE", "NFO", "99926037", Decimal("23800"), 60, 50, 1800, tue_monthly),
+            ("MIDCPNIFTY", "NSE", "NFO", "99926074", Decimal("12800"), 120, 25, 2400, tue_monthly),
+            ("SENSEX", "BSE", "BFO", "99919000", Decimal("81200"), 20, 100, 1000, [thu_weekly_1, thu_weekly_2]),
+            ("RELIANCE", "NSE", "NFO", "2885", Decimal("1310"), 500, 20, 10000, tue_monthly),
+            ("TCS", "NSE", "NFO", "11536", Decimal("4150"), 175, 50, 5000, tue_monthly),
         ]
 
         token_counter = 50000
-        for name, spot_tok, atm, lot, step, freeze in underlyings:
-            inst_type = "INDEX" if name in {"NIFTY", "BANKNIFTY", "FINNIFTY"} else "EQ"
+        for name, spot_ex, fno_ex, spot_tok, atm, lot, step, freeze, exp_list in underlyings:
+            inst_type = "EQ" if spot_ex == "NSE" and name in {"RELIANCE", "TCS"} else "INDEX"
             opt_type_code = "OPTIDX" if inst_type == "INDEX" else "OPTSTK"
             specs.append(
                 InstrumentSpec(
-                    exchange="NSE",
+                    exchange=spot_ex,
                     token=spot_tok,
                     trading_symbol=f"{name}-EQ" if inst_type == "EQ" else name,
                     underlying_name=name,
@@ -81,7 +112,7 @@ class MockBrokerAdapter(BrokerAdapter):
                     is_eligible_fno=True,
                 )
             )
-            for exp in (exp1, exp2):
+            for exp in exp_list:
                 exp_label = exp.strftime("%d%b%y").upper()
                 for offset in range(-5, 6):
                     strike = atm + Decimal(offset * step)
@@ -89,7 +120,7 @@ class MockBrokerAdapter(BrokerAdapter):
                         token_counter += 1
                         specs.append(
                             InstrumentSpec(
-                                exchange="NFO",
+                                exchange=fno_ex,
                                 token=str(token_counter),
                                 trading_symbol=f"{name}{exp_label}{int(strike)}{opt}",
                                 underlying_name=name,
@@ -104,18 +135,19 @@ class MockBrokerAdapter(BrokerAdapter):
                             )
                         )
 
-        fut_label = exp1.strftime("%d%b%y").upper()
-        for name, _spot_tok, _atm, lot, _step, freeze in underlyings:
+        for name, spot_ex, fno_ex, _spot_tok, _atm, lot, _step, freeze, exp_list in underlyings:
             token_counter += 1
-            fut_type = "FUTIDX" if name in {"NIFTY", "BANKNIFTY", "FINNIFTY"} else "FUTSTK"
+            fut_exp = exp_list[0]
+            fut_label = fut_exp.strftime("%d%b%y").upper()
+            fut_type = "FUTSTK" if (spot_ex == "NSE" and name in {"RELIANCE", "TCS"}) else "FUTIDX"
             specs.append(
                 InstrumentSpec(
-                    exchange="NFO",
+                    exchange=fno_ex,
                     token=str(token_counter),
                     trading_symbol=f"{name}{fut_label}FUT",
                     underlying_name=name,
                     instrument_type=fut_type,
-                    expiry_date=exp1,
+                    expiry_date=fut_exp,
                     lot_size=lot,
                     tick_size=Decimal("0.05"),
                     freeze_quantity=freeze,
@@ -300,6 +332,8 @@ class MockBrokerAdapter(BrokerAdapter):
             "NIFTY_PHARMA": Decimal("22410.00"),
             "NIFTY_METAL": Decimal("9180.00"),
             "NIFTY_FMCG": Decimal("57420.00"),
+            "MIDCPNIFTY": Decimal("12800.00"),
+            "SENSEX": Decimal("81200.00"),
             "INDIA_VIX": Decimal("14.25"),
             "INDIAVIX": Decimal("14.25"),
             "INDIA VIX": Decimal("14.25"),
@@ -506,6 +540,8 @@ class MockBrokerAdapter(BrokerAdapter):
         has_sell = any(leg.side.upper() == "SELL" for leg in legs)
         hedged = has_buy and has_sell
         total = Decimal("0.00")
+        today_ist = utc_now().astimezone(IST).date()
+        enriched_legs: list[MarginLegRequest] = []
         for leg in legs:
             notional = leg.price * Decimal(leg.quantity)
             if leg.side.upper() == "BUY":
@@ -515,10 +551,34 @@ class MockBrokerAdapter(BrokerAdapter):
                 total += max(Decimal("5500.00"), notional * Decimal("1.25"))
             else:
                 total += max(Decimal("18000.00"), notional * Decimal("3.5"))
+            inst = next(
+                (i for i in self._instruments if i.token == leg.token or i.trading_symbol == leg.trading_symbol),
+                None,
+            )
+            spot_ref = leg.spot_price
+            if spot_ref is None and inst is not None:
+                spot_ref = self._spot_for_underlying(inst.underlying_name)
+            enriched_legs.append(
+                leg.model_copy(
+                    update={
+                        "underlying_name": leg.underlying_name or (inst.underlying_name if inst else None),
+                        "option_type": leg.option_type or (inst.option_type if inst else None),
+                        "expiry_date": leg.expiry_date or (inst.expiry_date if inst else None),
+                        "strike_price": leg.strike_price or (inst.strike_price if inst else None),
+                        "spot_price": spot_ref,
+                    }
+                )
+            )
+
+        elm_addon = compute_expiry_day_elm_inr(enriched_legs, today_ist=today_ist)
+        base_span = (total * Decimal("0.70")).quantize(Decimal("0.01"))
+        base_exp = (total * Decimal("0.30")).quantize(Decimal("0.01"))
+        final_exp = (base_exp + elm_addon).quantize(Decimal("0.01"))
+        final_total = (base_span + final_exp).quantize(Decimal("0.01"))
         return MarginEstimate(
-            total_margin_inr=total.quantize(Decimal("0.01")),
-            span_margin_inr=(total * Decimal("0.70")).quantize(Decimal("0.01")),
-            exposure_margin_inr=(total * Decimal("0.30")).quantize(Decimal("0.01")),
+            total_margin_inr=final_total,
+            span_margin_inr=base_span,
+            exposure_margin_inr=final_exp,
             is_estimated=True,
             provenance=DataProvenance.ESTIMATED,
         )
@@ -529,7 +589,7 @@ class MockBrokerAdapter(BrokerAdapter):
     async def estimate_charges(self, order: BrokerOrderRequest) -> BrokerChargeEstimate:
         turnover = order.price * Decimal(order.quantity)
         brokerage = Decimal("20.00")
-        stt = (turnover * Decimal("0.001")).quantize(Decimal("0.01")) if order.side == "SELL" else Decimal("0.00")
+        stt = (turnover * Decimal("0.0015")).quantize(Decimal("0.01")) if order.side == "SELL" else Decimal("0.00")
         exch = (turnover * Decimal("0.0003503")).quantize(Decimal("0.01"))
         sebi = (turnover * Decimal("0.000001")).quantize(Decimal("0.01"))
         stamp = (turnover * Decimal("0.00003")).quantize(Decimal("0.01")) if order.side == "BUY" else Decimal("0.00")
@@ -652,7 +712,11 @@ class MockBrokerAdapter(BrokerAdapter):
         return list(self._orders.values())
 
     async def get_order_status(self, broker_order_id: str) -> BrokerOrderStatusItem | None:
-        return self._orders.get(broker_order_id)
+        item = self._orders.get(broker_order_id)
+        if item is not None:
+            return item
+        orders = await self.get_order_book()
+        return next((o for o in orders if o.broker_order_id == broker_order_id), None)
 
     async def get_trade_book(self) -> list[BrokerTradeItem]:
         return list(self._trades)
