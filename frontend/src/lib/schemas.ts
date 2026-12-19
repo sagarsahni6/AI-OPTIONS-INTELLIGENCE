@@ -298,6 +298,19 @@ export const ShadowSummaryRawSchema = z
       })
       .passthrough()
       .optional(),
+    scalp_gate: z
+      .array(
+        z
+          .object({
+            strategy_code: z.string().optional(),
+            settled_samples: nullableNumericValue,
+            required_samples: nullableNumericValue,
+            net_expectancy_per_lot_inr: nullableNumericValue,
+            proven: z.boolean().nullable().optional(),
+          })
+          .passthrough()
+      )
+      .optional(),
   })
   .passthrough();
 

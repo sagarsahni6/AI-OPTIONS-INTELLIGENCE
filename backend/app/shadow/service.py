@@ -712,6 +712,11 @@ def compute_validation_block(settled_rows: list[ShadowCandidate]) -> dict[str, A
 
 async def shadow_summary(db: AsyncSession) -> dict[str, Any]:
     """Ledger overview for the API: counts, expectancy, veto quality, calibration."""
+    from app.risk.profit_gates import (
+        SCALP_SHADOW_REQUIRED_SAMPLES,
+        SMALL_ACCOUNT_SCALP_CODES,
+        ledger_expectancy_from_rows,
+    )
     from app.shadow.calibration import MIN_SETTLED_OUTCOMES, active_calibrator_state
 
     all_rows = list((await db.scalars(select(ShadowCandidate))).all())
@@ -722,12 +727,44 @@ async def shadow_summary(db: AsyncSession) -> dict[str, Any]:
         by_decision[row.decision] = by_decision.get(row.decision, 0) + 1
     settled_n = by_status.get("SETTLED", 0)
     state = active_calibrator_state()
+
+    # Small-account scalp/0DTE unlock progress: settled ledger evidence per
+    # gated strategy (30 settled samples with positive per-lot expectancy).
+    gated_codes = sorted(
+        set(SMALL_ACCOUNT_SCALP_CODES)
+        | {"EXPIRY_ZERO_DTE_DECAY"}
+        | {
+            code
+            for code, spec in STRATEGY_BY_CODE.items()
+            if (getattr(spec, "category", "") or "").upper() == "SCALPING"
+        }
+    )
+    scalp_gate = []
+    for code in gated_codes:
+        stats = ledger_expectancy_from_rows(
+            [r for r in all_rows if r.strategy_code == code], strategy_code=code
+        )
+        scalp_gate.append(
+            {
+                "strategy_code": code,
+                "settled_samples": stats.sample_count,
+                "required_samples": SCALP_SHADOW_REQUIRED_SAMPLES,
+                "net_expectancy_per_lot_inr": (
+                    str(stats.net_expectancy_per_lot_inr)
+                    if stats.net_expectancy_per_lot_inr is not None
+                    else None
+                ),
+                "proven": stats.shadow_proven,
+            }
+        )
+
     return {
         "total_candidates": len(all_rows),
         "by_status": by_status,
         "by_decision": by_decision,
         "expectancy_by_strategy_regime": await expectancy_by_strategy_regime(db),
         "veto_precision": await veto_precision(db),
+        "scalp_gate": scalp_gate,
         "calibration": {
             "settled_outcomes": settled_n,
             "min_required": MIN_SETTLED_OUTCOMES,

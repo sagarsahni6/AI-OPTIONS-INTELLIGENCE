@@ -513,6 +513,61 @@ export default function ShadowEvidencePage() {
               ) : null}
             </section>
 
+            {/* (a2) Scalp / 0DTE unlock progress (small-account gate) */}
+            {summary && summary.scalpGate.length > 0 ? (
+              <section aria-label="Scalp and 0DTE unlock progress" className="space-y-2">
+                <SectionHeader title="Scalp / 0DTE unlock — small-account gate" />
+                <div className="terminal-card p-3.5 space-y-3">
+                  <p className="text-data text-terminal-muted">
+                    On the Small-account tier under ₹1,00,000, scalp and 0DTE candidates are
+                    blocked until a strategy proves itself in shadow:{" "}
+                    {formatNumber(summary.scalpGate[0]?.requiredSamples ?? 30, 0)} settled
+                    shadow samples with positive expectancy after costs. Blocked candidates
+                    still settle in this ledger, so the evidence builds every session — the
+                    gate lifts automatically once a strategy is proven.
+                  </p>
+                  <div className="grid gap-3 md:grid-cols-2">
+                    {summary.scalpGate.map((row) => (
+                      <div key={row.strategyCode} className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-data font-medium text-terminal-text">
+                            {humaniseCode(row.strategyCode)}
+                          </span>
+                          <StatusPill tone={row.proven ? "profit" : "warn"}>
+                            {row.proven ? "Proven — gate lifted" : "Locked"}
+                          </StatusPill>
+                        </div>
+                        <ProgressGateMeter
+                          label="Settled shadow samples"
+                          gate={{
+                            current: row.settledSamples,
+                            required: row.requiredSamples,
+                            met: row.proven,
+                          }}
+                          unit="samples"
+                          compact
+                        />
+                        <p className="text-data text-terminal-muted">
+                          Expectancy:{" "}
+                          {row.netExpectancyPerLotInr !== null ? (
+                            <span
+                              className={
+                                row.netExpectancyPerLotInr > 0 ? "text-profit" : "text-loss"
+                              }
+                            >
+                              {formatInr(row.netExpectancyPerLotInr, 0, { signed: true })} per lot
+                            </span>
+                          ) : (
+                            <span className="text-warn">Unavailable — no settled samples yet</span>
+                          )}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </section>
+            ) : null}
+
             {/* (b) Expectancy by strategy × regime */}
             <section aria-label="Expectancy by strategy and regime" className="space-y-2">
               <SectionHeader title="Expectancy by strategy × regime (settled, after costs)" />

@@ -37,10 +37,12 @@ from app.models.strategy import StrategyCandidate, StrategyEvaluation, StrategyV
 from app.models.trading import TradeJournal, TradeSignal
 from app.option_chain.analyzer import score_contract_liquidity
 from app.risk.profit_gates import (
+    SCALP_SHADOW_GATE_CODE,
     SMALL_ACCOUNT_25K_ALLOWED_CODES,
     SMALL_ACCOUNT_SCALP_CODES,
     classify_strategy_sleeve,
     compute_regime_conditional_expectancy,
+    compute_shadow_ledger_expectancy_stats,
     compute_strategy_expectancy_stats,
     evaluate_calibrated_expectancy_gate,
     evaluate_cost_coverage_gate,
@@ -2027,14 +2029,25 @@ class StrategyEngine:
                     )
                     is_0dte = spec.strategy_code == "EXPIRY_ZERO_DTE_DECAY" or strat_dte == 0
                     if is_scalp or is_0dte:
-                        shadow_proven = (
+                        # Proof can come from executed journal trades OR from
+                        # settled shadow-ledger counterfactuals. Blocked scalp
+                        # candidates never execute, so the ledger is the only
+                        # evidence they can earn; journal-only proof would be
+                        # a dead gate.
+                        journal_proven = (
                             measured_stats.sample_count >= 30
                             and measured_stats.net_expectancy_inr is not None
                             and measured_stats.net_expectancy_inr > Decimal("0")
                             and measured_stats.source in {"SHADOW_JOURNAL", "HYBRID"}
                         )
+                        shadow_proven = journal_proven
                         if not shadow_proven:
-                            phase4_blockers.append("SMALL_ACCOUNT_SCALP_0DTE_SHADOW_REQUIRED")
+                            ledger_stats = await compute_shadow_ledger_expectancy_stats(
+                                db, strategy_code=spec.strategy_code
+                            )
+                            shadow_proven = ledger_stats.shadow_proven
+                        if not shadow_proven:
+                            phase4_blockers.append(SCALP_SHADOW_GATE_CODE)
 
             quant_ctx.phase4_blockers = phase4_blockers
             quant_ctx.rolling_oi_conflict = rolling_conflict
