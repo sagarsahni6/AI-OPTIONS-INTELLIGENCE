@@ -366,9 +366,41 @@ def test_pop_for_iron_butterfly_zero_dte_and_oi_wall_spread() -> None:
         prob_itm=Decimal("0.17"),
     )
 
-    _, fly_pop = StrategyEngine._compute_portfolio_greeks_and_pop([sp, sc, lp, lc], "EXPIRY_ZERO_DTE_DECAY")
-    _, ib_pop = StrategyEngine._compute_portfolio_greeks_and_pop([sp, sc, lp, lc], "IRON_BUTTERFLY")
-    _, oi_pop = StrategyEngine._compute_portfolio_greeks_and_pop([sp, lp], "OI_WALL_CREDIT_SPREAD")
-    assert fly_pop is not None and Decimal("55.00") <= fly_pop <= Decimal("82.00")
+    from app.analytics.payoff import OptionLegSpec
+
+    def _payoff(legs):
+        return [
+            OptionLegSpec(
+                option_type=leg.option_type,
+                side=leg.side,
+                strike=leg.strike_price,
+                premium=leg.entry_price,
+                quantity=leg.lot_size * leg.lots,
+            )
+            for leg in legs
+        ]
+
+    pop_kwargs = {
+        "spot_price": Decimal("24500"),
+        "vol_pct": 14.0,
+        "t_expiry_years": 1.0 / 365.0,
+        "estimated_charges_inr": Decimal("100"),
+    }
+    _, fly_pop = StrategyEngine._compute_portfolio_greeks_and_pop(
+        [sp, sc, lp, lc], "EXPIRY_ZERO_DTE_DECAY", payoff_legs=_payoff([sp, sc, lp, lc]), **pop_kwargs
+    )
+    _, ib_pop = StrategyEngine._compute_portfolio_greeks_and_pop(
+        [sp, sc, lp, lc], "IRON_BUTTERFLY", payoff_legs=_payoff([sp, sc, lp, lc]), **pop_kwargs
+    )
+    _, oi_pop = StrategyEngine._compute_portfolio_greeks_and_pop(
+        [sp, lp], "OI_WALL_CREDIT_SPREAD", payoff_legs=_payoff([sp, lp]), **pop_kwargs
+    )
+    # Breakeven-based POP: ATM fly breakevens are 24500 +/- net credit (207),
+    # so POP is the probability spot expires inside that band.
+    assert fly_pop is not None and Decimal("55.00") <= fly_pop <= Decimal("85.00")
     assert ib_pop == fly_pop
-    assert oi_pop is not None and oi_pop == Decimal("52.00")  # 1 - 0.48 = 0.52
+    # Bull put spread breakeven is 24500 - 105 credit = 24395; POP = P(spot > BE).
+    assert oi_pop is not None and Decimal("60.00") <= oi_pop <= Decimal("85.00")
+    # Without payoff inputs POP is honestly unavailable, never fabricated.
+    _, no_input_pop = StrategyEngine._compute_portfolio_greeks_and_pop([sp, lp], "OI_WALL_CREDIT_SPREAD")
+    assert no_input_pop is None

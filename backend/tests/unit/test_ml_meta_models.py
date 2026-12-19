@@ -121,7 +121,11 @@ def test_purged_walk_forward_train_promotes_and_predicts(tmp_path: Path, monkeyp
     signal = 1.8 * x[:, 0] - 1.2 * x[:, 4] + 0.7 * x[:, 11] + rng.normal(0.0, 0.35, size=n)
     y = (signal > 0.0).astype(np.int32)
     net_r = np.where(y == 1, 1.6, -1.0).astype(np.float32)
-    ts = np.arange(n, dtype=np.int64) * 300
+    # Spread samples across 20 trading days for day-grouped purged CV.
+    day_idx = np.arange(n) // 30
+    ts = 1767225600 + day_idx * 86400 + (np.arange(n) % 30) * 600
+    monkeypatch.setenv("ML_ARTIFACT_HMAC_KEY", "unit-test-hmac-key")
+    get_settings.cache_clear()
 
     res = _purged_walk_forward_train(
         x=x,

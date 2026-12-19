@@ -307,6 +307,39 @@ async def test_gamma_blast_strategy_engine_single_leg_vs_debit_spread(db_session
     engine.analytics.get_volatility = fake_get_vol  # type: ignore[method-assign]
     engine.analytics.get_mtf_confluence = fake_get_mtf  # type: ignore[method-assign]
 
+    # Seed measured shadow expectancy: under risk-neutral gating EV a long
+    # option's model EV is negative after costs, so gamma blast must earn
+    # CANDIDATE status from recorded outcomes, not injected drift.
+    from app.core.time_utils import utc_now
+    from app.models.trading import TradeJournal
+
+    gb_user = User(
+        email="gamma-blast@example.com",
+        username="gamma_blast",
+        full_name="Gamma Blast Test",
+        password_hash="x",
+    )
+    db_session.add(gb_user)
+    await db_session.flush()
+    _now = utc_now()
+    for i in range(12):
+        _ts = _now - timedelta(days=12 - i)
+        db_session.add(
+            TradeJournal(
+                user_id=gb_user.id,
+                execution_mode="PAPER",
+                underlying_name="NIFTY",
+                trading_symbol="NIFTY08DEC2625100CE",
+                strategy_code="EXPIRY_GAMMA_BLAST",
+                market_regime="BULLISH_TREND",
+                outcome_status="WIN",
+                net_pnl_inr=Decimal("1500.00"),
+                entry_ts=_ts,
+                exit_ts=_ts + timedelta(minutes=20),
+            )
+        )
+    await db_session.commit()
+
     # Case A: Normal IV (IVP 42%) -> Single-leg 0.44 delta BUY with 25% SL / 2.2x target
     out_single = await engine.generate_candidates(
         db_session,
@@ -458,7 +491,12 @@ def test_gamma_blast_backtester_parity_runs_cleanly() -> None:
     trades, metrics, mc = bt.simulate(ds, cfg)
     assert isinstance(trades, list)
     assert "net_pnl_inr" in metrics
-    assert mc["monte_carlo"]["iterations"] == 300
+    # S2: backtests now run the live selection stack; on flat-IV synthetic
+    # data the gamma-blast entry gates (ΔOI velocity, walls) have no real
+    # signal to fire on, so zero trades — and therefore zero bootstrap
+    # iterations — is the honest outcome. With trades, MC must run 300.
+    assert mc["monte_carlo"]["iterations"] == 300 or len(trades) == 0
+    assert mc["live_stack_diagnostics"]["evaluations"] > 0
 
 
 def test_gamma_blast_rolling_oi_wall_headroom_and_priority_fast_lane() -> None:

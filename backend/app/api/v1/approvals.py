@@ -123,19 +123,19 @@ def _build_mobile_review_summary(p: TradeProposal) -> dict[str, Any]:
         if snap.get("expected_value_inr") is not None
         else snap.get("surface_managed_ev_inr")
     )
-    if raw_ev is not None:
-        net_exp = Decimal(str(raw_ev)).quantize(Decimal("0.01"))
-    else:
-        win_prob = Decimal("0.55") if p.reward_to_risk <= Decimal("1.50") else Decimal("0.45")
-        expected_win = p.max_loss_inr * p.reward_to_risk * win_prob
-        expected_loss = p.max_loss_inr * (Decimal("1.00") - win_prob)
-        net_exp = (expected_win - expected_loss - p.estimated_charges_inr).quantize(Decimal("0.01"))
+    # Honest display: never fabricate expectancy from assumed win
+    # probabilities. Missing EV renders as unavailable (null), not a number.
+    net_exp = Decimal(str(raw_ev)).quantize(Decimal("0.01")) if raw_ev is not None else None
 
-    exp_ratio = round(float(net_exp / p.max_loss_inr), 3) if p.max_loss_inr > Decimal("0") else 0.0
+    exp_ratio = (
+        round(float(net_exp / p.max_loss_inr), 3)
+        if (net_exp is not None and p.max_loss_inr > Decimal("0"))
+        else None
+    )
     return {
         "max_loss_inr": str(p.max_loss_inr),
         "max_profit_inr": max_profit_str,
-        "net_expectancy_inr": str(net_exp),
+        "net_expectancy_inr": str(net_exp) if net_exp is not None else None,
         "expectancy_to_max_loss_ratio": exp_ratio,
         "breakevens": breakevens,
         "payoff_preview": payoff_curve,

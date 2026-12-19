@@ -26,6 +26,10 @@ REQUIRED_PROMPT_GUARDS: dict[str, tuple[str, ...]] = {
         "INSUFFICIENT_DATA",
         "NEGATIVE EV",
         "AGENTOUTPUTENVELOPE",
+        "BLINDED",
+        "STRONGEST CASE AGAINST",
+        "NO PRIMARY AGENT SUMMARIES",
+        "CANNOT OVERRIDE DETERMINISTIC RISK VETOES",
     ),
     "performance": ("EXPECTANCY", "VETOED_STRATEGY_CODES", "AGENTOUTPUTENVELOPE"),
     "position_guardian": ("HOLD", "TIGHTEN_TRAIL", "PARTIAL_SCALE_OUT", "EXIT_INVALIDATED", "AGENTOUTPUTENVELOPE"),
@@ -61,6 +65,9 @@ def evaluate_agent_prompts_golden_set() -> dict[str, Any]:
         for req_phrase in REQUIRED_PROMPT_GUARDS.get(agent.agent_key, ()):
             if req_phrase not in prompt_up:
                 errors.append(f"{agent.agent_key}: missing mandatory prompt guard '{req_phrase}'")
+        for anchor in ("60 = DIRECTIONAL LEAN", "75 = PRIMARY INPUTS ALIGN", "90 = ALL PRIMARY INPUTS ALIGN"):
+            if anchor not in prompt_up:
+                errors.append(f"{agent.agent_key}: missing confidence anchor '{anchor}'")
 
     for core_k in CORE_LOCKED_AGENT_KEYS:
         if core_k not in seen_keys:
@@ -99,6 +106,129 @@ def evaluate_agent_prompts_golden_set() -> dict[str, Any]:
         reject_case.vetoed_strategy_codes or []
     ):
         errors.append("Golden check failed: REJECT verdict / vetoed_strategy_codes lost during coercion")
+
+    # --- A1 golden scenarios (network-free; no NIM calls) -------------------
+    from app.ai.grounding import ground_agent_output
+    from app.ai.orchestration.pipeline import MultiAgentOrchestrator
+    from app.ai.schemas.analysis import AIBias
+
+    snapshot = {
+        "instrument": "NIFTY",
+        "timeframe": "5m",
+        "regime": {"regime": "BULLISH_TREND", "bias": "BULLISH"},
+        "indicators": {"latest_close": "25000", "vwap": "24980"},
+        "option_chain": {"spot_price": "25000", "atm_strike": "25000", "pcr_oi": "1.10"},
+        "volatility": {"atm_iv_pct": "13.5", "vrp_signal": "NEUTRAL_VRP_BALANCED"},
+        "mtf_confluence": {"alignment_score": 40, "bias": "BULLISH"},
+        "market_intel": {},
+        "account_context": {"capital_inr": "100000"},
+        "portfolio_context": {},
+        "learning_context": {},
+        "scored_strategy_candidates": [
+            {
+                "strategy_code": "BULL_CALL_SPREAD",
+                "direction": "BULLISH",
+                "status": "CANDIDATE",
+                "quality_score": "82.00",
+                "expected_value_inr": "450.00",
+                "capital_feasible": True,
+                "veto_reasons": [],
+                "confidence": 99,
+                "recommended_strategy_code": "BULL_CALL_SPREAD",
+            }
+        ],
+    }
+
+    # 1. Blinded validator receives no summaries / recommendations / confidences.
+    val_slice = MultiAgentOrchestrator._slice_snapshot_for_agent(
+        "independent_validation",
+        snapshot,
+        primary_agent_summaries={"strategy": {"summary": "secret", "confidence": 91}},
+    )
+
+    def _all_keys(node: Any) -> set[str]:
+        keys: set[str] = set()
+        if isinstance(node, dict):
+            for key, value in node.items():
+                keys.add(str(key))
+                keys |= _all_keys(value)
+        elif isinstance(node, list):
+            for item in node:
+                keys |= _all_keys(item)
+        return keys
+
+    val_keys = _all_keys(val_slice)
+    for forbidden in ("primary_agent_summaries", "recommended_strategy_code", "confidence"):
+        if forbidden in val_keys:
+            errors.append(f"Golden check failed: blinded validator slice leaks '{forbidden}'")
+    if not val_slice.get("validator_blinded"):
+        errors.append("Golden check failed: validator slice missing validator_blinded marker")
+
+    # 2. Numeric grounding catches fabricated numbers and strips them.
+    grounded = ground_agent_output(
+        AgentOutputEnvelope(
+            agent_key="technical",
+            summary="Spot 25000 with fabricated target 99999 and PCR 1.10.",
+            bias=AIBias.BULLISH,
+            confidence=90,
+            observations=["VWAP 24980 holds"],
+        ),
+        {"spot_price": "25000", "pcr_oi": "1.10", "vwap": "24980"},
+    )
+    if "99999" in grounded.summary or not grounded.ungrounded_numbers:
+        errors.append("Golden check failed: grounding did not strip fabricated number 99999")
+    if grounded.confidence > 50:
+        errors.append("Golden check failed: grounding did not cap confidence on ungrounded claims")
+
+    # 3. A risk veto survives a validator pick of the same code.
+    risk_env = AgentOutputEnvelope(
+        agent_key="risk",
+        summary="Risk veto on thin liquidity.",
+        bias=AIBias.NEUTRAL,
+        confidence=80,
+        vetoed_strategy_codes=["BULL_CALL_SPREAD"],
+    )
+    val_env = AgentOutputEnvelope(
+        agent_key="independent_validation",
+        summary="Validator prefers the spread.",
+        bias=AIBias.BULLISH,
+        confidence=85,
+        recommended_strategy_code="BULL_CALL_SPREAD",
+    )
+    vetoed, preferred, risk_vetoed = MultiAgentOrchestrator._resolve_agent_vetoes(
+        {"risk": risk_env}, val_env
+    )
+    if "BULL_CALL_SPREAD" not in vetoed or "BULL_CALL_SPREAD" not in risk_vetoed:
+        errors.append("Golden check failed: risk veto lost in veto resolution")
+    if preferred == "BULL_CALL_SPREAD":
+        errors.append("Golden check failed: validator pick cleared a risk veto")
+
+    # 4. Consolidated panel bloc weight cap respected.
+    bloc_keys = set(MultiAgentOrchestrator._FAST_DOMAIN_PANEL_KEYS)
+    outputs = {
+        key: AgentOutputEnvelope(
+            agent_key=key, summary=f"{key} bullish.", bias=AIBias.BULLISH, confidence=80
+        )
+        for key in bloc_keys
+    }
+    outputs["strategy"] = AgentOutputEnvelope(
+        agent_key="strategy", summary="Strategy neutral.", bias=AIBias.NEUTRAL, confidence=60
+    )
+    outputs["risk"] = AgentOutputEnvelope(
+        agent_key="risk", summary="Risk neutral.", bias=AIBias.NEUTRAL, confidence=60
+    )
+    _bias, consensus = MultiAgentOrchestrator._compute_agent_consensus(
+        outputs,
+        snapshot,
+        panel_bloc_keys=bloc_keys,
+        panel_bloc_effective_votes=1.5,
+    )
+    if consensus.get("effective_independent_votes") != 3.5:
+        errors.append(
+            f"Golden check failed: effective_independent_votes={consensus.get('effective_independent_votes')} != 3.5"
+        )
+    if float(consensus.get("panel_bloc_weight_scale") or 1.0) >= 1.0:
+        errors.append("Golden check failed: panel bloc weights were not scaled down")
 
     return {
         "passed": len(errors) == 0,

@@ -19,6 +19,7 @@ from app.ai.agents.definitions import (
     AgentDefinition,
     ModelProfile,
 )
+from app.ai.grounding import ground_agent_output
 from app.ai.learning import compute_learning_scoreboard
 from app.ai.memory import retrieve_similar_trade_analogs
 from app.ai.models.router import (
@@ -68,6 +69,7 @@ from app.models.trading import TradeJournal
 from app.models.user import AIModelConfig, User
 from app.notifications.service import NotificationService, NotificationType
 from app.risk.portfolio_guard import infer_position_direction
+from app.shadow.service import record_generated_candidates as shadow_record_generated
 from app.strategies.engine import StrategyEngine
 
 logger = get_logger(__name__)
@@ -290,6 +292,7 @@ class MultiAgentOrchestrator:
         *,
         capital_inr: Decimal | None = None,
         risk_pct: Decimal | None = None,
+        user_id: uuid.UUID | None = None,
         precomputed_strategy_out: dict[str, Any] | None = None,
         preloaded_context: dict[str, Any] | None = None,
         preloaded_pulse: dict[str, Any] | None = None,
@@ -328,7 +331,12 @@ class MultiAgentOrchestrator:
         except Exception:
             sector_summary = []
 
-        profile = await db.scalar(select(RiskProfile).limit(1))
+        # User-scoped profile lookup (never "first profile in DB"): the
+        # capital/risk defaults must belong to the requesting user.
+        if user_id is not None:
+            profile = await db.scalar(select(RiskProfile).where(RiskProfile.user_id == user_id))
+        else:
+            profile = None
         eff_capital = capital_inr or (profile.capital_inr if profile else Decimal("50000.00"))
         eff_risk_pct = risk_pct or (
             min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct) if profile else Decimal("0.50")
@@ -429,6 +437,8 @@ class MultiAgentOrchestrator:
             "weak_strategies": [],
             "top_strategies": [],
             "adaptive_agent_weights": {},
+            "advisory_only_agents": [],
+            "killed_agents": [],
         }
         if self.settings.adaptive_learning_enabled:
             try:
@@ -451,6 +461,8 @@ class MultiAgentOrchestrator:
                         if int(s.get("trades") or 0) >= 5 and float(s.get("profit_factor") or 0.0) >= 1.25
                     ][:5],
                     "adaptive_agent_weights": dict(sb.get("adaptive_agent_weights") or {}),
+                    "advisory_only_agents": list(sb.get("advisory_only_agents") or []),
+                    "killed_agents": list(sb.get("killed_agents") or []),
                 }
             except Exception:
                 pass
@@ -460,6 +472,7 @@ class MultiAgentOrchestrator:
             if precomputed_strategy_out is not None
             else await self.strategy_engine.generate_candidates(
                 db,
+                user_id=profile.user_id if profile is not None else None,
                 underlying=u_name,
                 timeframe=timeframe,
                 capital_inr=eff_capital,
@@ -471,6 +484,19 @@ class MultiAgentOrchestrator:
                 preloaded_scoreboard=preloaded_scoreboard,
             )
         )
+        # S2 shadow ledger: persist every generated candidate (taken, vetoed,
+        # WAIT, capital-infeasible) for counterfactual settlement. Read-only
+        # analytics — record_generated_candidates never raises into this path.
+        # Skipped for precomputed bundles (the paper auto-trader records those
+        # under its own source; candidate_ref dedup also guards repeats).
+        if precomputed_strategy_out is None:
+            await shadow_record_generated(
+                db,
+                strat_bundle,
+                source="LIVE_GENERATION",
+                capital_inr=eff_capital,
+                risk_pct=eff_risk_pct,
+            )
         raw_cands = sorted(
             strat_bundle.get("candidates") or [],
             key=lambda c: (
@@ -546,10 +572,58 @@ class MultiAgentOrchestrator:
             except Exception:
                 vrp_proxy_str = None
 
+        snapshot_now = utc_now()
+
+        def _freshness_stamp(as_of: Any, *, status: str = "CURRENT") -> dict[str, Any]:
+            as_of_dt: datetime | None = None
+            if isinstance(as_of, datetime):
+                as_of_dt = as_of
+            elif isinstance(as_of, str) and as_of:
+                try:
+                    as_of_dt = datetime.fromisoformat(as_of.replace("Z", "+00:00"))
+                except ValueError:
+                    as_of_dt = None
+            age_seconds = (
+                max(0, int((snapshot_now - as_of_dt).total_seconds())) if as_of_dt is not None else None
+            )
+            return {
+                "as_of_utc": as_of_dt.isoformat() if as_of_dt is not None else snapshot_now.isoformat(),
+                "age_seconds": age_seconds if age_seconds is not None else 0,
+                "status": status,
+            }
+
+        fii_ctx = intel.get("fii_dii") or {}
+        freshness = {
+            "indicators": _freshness_stamp(getattr(ind, "latest_ts_utc", None)),
+            "option_chain": _freshness_stamp(
+                chain.get("snapshot_ts_utc") or chain.get("as_of_utc"),
+                status="STALE" if chain.get("provenance") == "STALE" else "CURRENT",
+            ),
+            "volatility": _freshness_stamp(
+                vol.get("as_of_utc"),
+                status=(
+                    "VALID"
+                    if vol.get("iv_history_status") == "VALID"
+                    else str(vol.get("iv_history_status") or "CURRENT")
+                ),
+            ),
+            "market_intel": _freshness_stamp(intel.get("as_of_utc")),
+            "fii_dii": {
+                "as_of_utc": fii_ctx.get("trade_date"),
+                "age_days": fii_ctx.get("data_age_days"),
+                "status": fii_ctx.get("freshness_status") or "EOD_UNAVAILABLE",
+                "freshness": "EOD",
+                "directional_use_allowed": bool(fii_ctx.get("directional_use_allowed", False)),
+            },
+            "portfolio": _freshness_stamp(None),
+            "strategy_candidates": _freshness_stamp(None),
+        }
+
         return {
             "instrument": u_name,
             "timeframe": timeframe,
-            "snapshot_ts_utc": utc_now().isoformat(),
+            "snapshot_ts_utc": snapshot_now.isoformat(),
+            "freshness": freshness,
             "account_context": {
                 "capital_inr": str(eff_capital),
                 "risk_pct": str(eff_risk_pct),
@@ -671,6 +745,7 @@ class MultiAgentOrchestrator:
             "instrument": snapshot.get("instrument"),
             "timeframe": snapshot.get("timeframe"),
             "regime": snapshot.get("regime") or {},
+            "freshness": snapshot.get("freshness") or {},
             "option_chain_core": {
                 "spot_price": chain.get("spot_price"),
                 "expiry_date": chain.get("expiry_date"),
@@ -871,7 +946,80 @@ class MultiAgentOrchestrator:
                     for c in (snapshot.get("scored_strategy_candidates") or [])
                 ],
             }
-        # Independent validation (or position_guardian): receive complete compact decision view + agent outputs
+        indicator_facts = {
+            k: ind.get(k)
+            for k in (
+                "latest_close",
+                "ema_9",
+                "ema_20",
+                "ema_50",
+                "vwap",
+                "rsi_14",
+                "macd_histogram",
+                "adx_14",
+                "plus_di_14",
+                "minus_di_14",
+                "atr_14",
+                "bb_width_pct",
+                "vwap_cross_count_12",
+                "choppiness_index",
+                "breakout_signal",
+                "supertrend_direction",
+            )
+        }
+        if agent_key == "independent_validation":
+            # Blinded validator: deterministic snapshot + candidate facts only.
+            # No primary agent summaries, recommendations, or confidence values.
+            candidate_fact_keys = (
+                "strategy_code",
+                "strategy_name",
+                "asset_class",
+                "direction",
+                "trading_style",
+                "holding_mode",
+                "status",
+                "quality_score",
+                "proposed_entry_price",
+                "stop_loss_price",
+                "target_price",
+                "max_loss_per_lot_inr",
+                "max_profit_per_lot_inr",
+                "expected_value_inr",
+                "estimated_margin_per_lot_inr",
+                "reward_to_risk",
+                "prob_of_profit_pct",
+                "breakevens",
+                "capital_feasible",
+                "suggested_lots",
+                "sizing_note",
+                "min_liquidity_score",
+                "quant_edge_pts",
+                "gex_regime",
+                "oi_flow_bias",
+                "vrp_pct",
+                "hedge_upgrade_recommended",
+                "hedge_upgrade_reason",
+                "entry_rule_failures",
+                "veto_reasons",
+                "net_greeks",
+                "legs",
+            )
+            return {
+                **base,
+                "validator_blinded": True,
+                "account_context": snapshot.get("account_context") or {},
+                "portfolio_context": snapshot.get("portfolio_context") or {},
+                "mtf_confluence": mtf,
+                "volatility": vol,
+                "option_chain": chain,
+                "market_intel": intel,
+                "indicators": indicator_facts,
+                "candidate_facts": [
+                    {k: c.get(k) for k in candidate_fact_keys}
+                    for c in (snapshot.get("scored_strategy_candidates") or [])
+                ],
+            }
+        # Position guardian (and any future reviewer): compact decision view.
         out = {
             **base,
             "account_context": snapshot.get("account_context") or {},
@@ -882,27 +1030,7 @@ class MultiAgentOrchestrator:
             "volatility": vol,
             "option_chain": chain,
             "market_intel": intel,
-            "indicators": {
-                k: ind.get(k)
-                for k in (
-                    "latest_close",
-                    "ema_9",
-                    "ema_20",
-                    "ema_50",
-                    "vwap",
-                    "rsi_14",
-                    "macd_histogram",
-                    "adx_14",
-                    "plus_di_14",
-                    "minus_di_14",
-                    "atr_14",
-                    "bb_width_pct",
-                    "vwap_cross_count_12",
-                    "choppiness_index",
-                    "breakout_signal",
-                    "supertrend_direction",
-                )
-            },
+            "indicators": indicator_facts,
             "scored_strategy_candidates": snapshot.get("scored_strategy_candidates") or [],
         }
         if primary_agent_summaries is not None:
@@ -928,6 +1056,8 @@ class MultiAgentOrchestrator:
             "instrument": snapshot.get("instrument"),
             "timeframe": snapshot.get("timeframe"),
             "requested_agents": [a.agent_key for a in panel_agents],
+            "agent_role_prompts": {a.agent_key: a.system_prompt for a in panel_agents},
+            "freshness": snapshot.get("freshness") or {},
             "regime": snapshot.get("regime") or {},
             "mtf_confluence": snapshot.get("mtf_confluence") or {},
             "volatility": snapshot.get("volatility") or {},
@@ -1026,8 +1156,12 @@ class MultiAgentOrchestrator:
         sys_prompt = (
             "You are a consolidated institutional quant panel analyzing NSE index/equity derivatives. "
             f"Evaluate ONLY these specialist agent keys: {', '.join(panel_keys)}. "
+            "For each key, follow that key's role prompt in snapshot.agent_role_prompts exactly; do not let one "
+            "specialist's conclusion substitute for another specialist's evidence. "
             "Use exact provided numbers and rules "
             "(never fabricate numbers; respect wall_headroom and negative VRP for debit buyers). "
+            "Confidence anchors: 60 = directional lean with one major conflict; 75 = primary inputs align with "
+            "only minor conflicts; 90 = all primary inputs align, no veto-grade warnings, key inputs present. "
             "Respond ONLY with concise valid JSON: "
             '{"agents": {"<agent_key>": {"agent_key": "<agent_key>", "summary": "...", "confidence": 0-100, '
             '"bias": "BULLISH|BEARISH|NEUTRAL", "observations": ["<=2 short facts"], '
@@ -1140,7 +1274,7 @@ class MultiAgentOrchestrator:
                     missing_agents.append(agent)
                     continue
             norm = _normalize_agent_payload(raw_item, agent.agent_key)
-            env = AgentOutputEnvelope.model_validate(norm)
+            env = ground_agent_output(AgentOutputEnvelope.model_validate(norm), panel_ctx)
             p_share = (res.prompt_tokens - per_p * (n_panel - 1)) if idx == 0 else per_p
             c_share = (res.completion_tokens - per_c * (n_panel - 1)) if idx == 0 else per_c
             matched_rows[agent.agent_key] = (env, res.model_id, res.latency_ms, p_share, c_share, per_cost, val_status)
@@ -1227,7 +1361,10 @@ class MultiAgentOrchestrator:
                     timeout_seconds,
                     c_thinking=enable_thinking,
                 )
-                env = AgentOutputEnvelope.model_validate(_normalize_agent_payload(res.parsed_json, agent.agent_key))
+                env = ground_agent_output(
+                    AgentOutputEnvelope.model_validate(_normalize_agent_payload(res.parsed_json, agent.agent_key)),
+                    context_payload,
+                )
                 return (
                     env,
                     res.model_id,
@@ -1249,8 +1386,11 @@ class MultiAgentOrchestrator:
                             fb_timeout,
                             c_thinking=False,
                         )
-                        env = AgentOutputEnvelope.model_validate(
-                            _normalize_agent_payload(res.parsed_json, agent.agent_key)
+                        env = ground_agent_output(
+                            AgentOutputEnvelope.model_validate(
+                                _normalize_agent_payload(res.parsed_json, agent.agent_key)
+                            ),
+                            context_payload,
                         )
                         return (
                             env,
@@ -1367,6 +1507,8 @@ class MultiAgentOrchestrator:
         snapshot: dict[str, Any],
         *,
         adaptive_multipliers: dict[str, float] | None = None,
+        panel_bloc_keys: set[str] | frozenset[str] | None = None,
+        panel_bloc_effective_votes: float | None = None,
     ) -> tuple[AIBias, dict[str, Any]]:
         base_weights = {
             "strategy": 0.18,
@@ -1381,6 +1523,18 @@ class MultiAgentOrchestrator:
         }
         mults = adaptive_multipliers or {}
         weights = {k: round(v * float(mults.get(k, 1.0)), 4) for k, v in base_weights.items()}
+        bloc_keys = {k for k in (panel_bloc_keys or set()) if k in agent_outputs and k in weights}
+        bloc_cap = 1.5 if panel_bloc_effective_votes is None else max(0.0, float(panel_bloc_effective_votes))
+        bloc_scale = 1.0
+        if bloc_keys and len(bloc_keys) > bloc_cap:
+            bloc_scale = bloc_cap / len(bloc_keys) if bloc_cap > 0 else 0.0
+            for key in bloc_keys:
+                weights[key] = round(weights[key] * bloc_scale, 6)
+        present_keys = [k for k in weights if k in agent_outputs]
+        non_bloc_present = [k for k in present_keys if k not in bloc_keys]
+        effective_independent_votes = round(
+            len(non_bloc_present) + min(float(len(bloc_keys)), bloc_cap), 2
+        )
         weighted_sum = 0.0
         weighted_conf_sum = 0.0
         total_weight = 0.0
@@ -1436,7 +1590,54 @@ class MultiAgentOrchestrator:
             "bearish_weight_pct": round((bear_weight / max(1e-9, total_weight)) * 100, 1),
             "neutral_weight_pct": round((neut_weight / max(1e-9, total_weight)) * 100, 1),
             "disagreements": disagreements,
+            "panel_bloc_keys": sorted(bloc_keys),
+            "panel_bloc_effective_votes": round(min(float(len(bloc_keys)), bloc_cap), 2),
+            "panel_bloc_weight_scale": round(bloc_scale, 4),
+            "effective_independent_votes": effective_independent_votes,
         }
+
+    @staticmethod
+    def _resolve_agent_vetoes(
+        agent_outputs: dict[str, AgentOutputEnvelope],
+        val_env: AgentOutputEnvelope,
+        *,
+        demoted_agents: set[str] | frozenset[str] | None = None,
+    ) -> tuple[set[str], str | None, set[str]]:
+        """Union agent vetoes; risk vetoes stand against any recommendation.
+
+        Returns (agent_vetoed, preferred_strategy_code, risk_vetoed). A
+        validator or strategy recommendation can never clear a risk veto.
+        """
+        demoted = set(demoted_agents or set())
+        val_vetoed = (
+            set() if "independent_validation" in demoted else set(val_env.vetoed_strategy_codes or [])
+        )
+
+        def _vetoes(agent_key: str) -> set[str]:
+            env = agent_outputs.get(agent_key)
+            if env is None or agent_key in demoted:
+                return set()
+            return set(env.vetoed_strategy_codes or [])
+
+        risk_env = agent_outputs.get("risk")
+        risk_vetoed = set(risk_env.vetoed_strategy_codes or []) if risk_env is not None else set()
+        agent_vetoed = (
+            val_vetoed
+            | _vetoes("strategy")
+            | _vetoes("microstructure_trap")
+            | _vetoes("portfolio_exposure")
+            | risk_vetoed
+        )
+        strat_env = agent_outputs.get("strategy")
+        preferred: str | None = None
+        for rec in (
+            val_env.recommended_strategy_code,
+            strat_env.recommended_strategy_code if strat_env is not None else None,
+        ):
+            if rec and rec not in agent_vetoed:
+                preferred = rec
+                break
+        return agent_vetoed, preferred, risk_vetoed
 
     @staticmethod
     def _build_strategy_candidates(
@@ -1534,6 +1735,7 @@ class MultiAgentOrchestrator:
         skip_when_no_candidate: bool = False,
         capital_inr: Decimal | None = None,
         risk_pct: Decimal | None = None,
+        user_id: uuid.UUID | None = None,
         precomputed_strategy_out: dict[str, Any] | None = None,
         preloaded_context: dict[str, Any] | None = None,
         preloaded_pulse: dict[str, Any] | None = None,
@@ -1548,6 +1750,7 @@ class MultiAgentOrchestrator:
             timeframe=timeframe,
             capital_inr=capital_inr,
             risk_pct=risk_pct,
+            user_id=user_id,
             precomputed_strategy_out=precomputed_strategy_out,
             preloaded_context=preloaded_context,
             preloaded_pulse=preloaded_pulse,
@@ -1577,10 +1780,20 @@ class MultiAgentOrchestrator:
             for k, v in (snapshot.get("volatility") or {}).items()
             if k != "expected_move_points"
         }
-        hashable_snapshot = {
-            **{k: v for k, v in snapshot.items() if k != "snapshot_ts_utc"},
-            "volatility": hashable_vol,
-        }
+        def _strip_volatile(node: Any) -> Any:
+            if isinstance(node, dict):
+                return {
+                    k: _strip_volatile(v)
+                    for k, v in node.items()
+                    if k not in {"snapshot_ts_utc", "freshness", "as_of_utc", "age_seconds"}
+                }
+            if isinstance(node, list):
+                return [_strip_volatile(item) for item in node]
+            return node
+
+        hashable_snapshot = _strip_volatile(
+            {**snapshot, "volatility": hashable_vol}
+        )
         snapshot_hash = hashlib.sha256(
             json.dumps(hashable_snapshot, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
@@ -1656,9 +1869,10 @@ class MultiAgentOrchestrator:
         status_by_agent: dict[str, str] = {}
         pending_db_records: list[Any] = []
 
-        use_panel = bool(self.settings.ai_two_tier_fast_mode)
+        use_panel = bool(self.settings.ai_two_tier_fast_mode and not self.settings.ai_panel_separate_calls)
         panel_set = set(self._FAST_DOMAIN_PANEL_KEYS)
         panel_agents = [a for a in primary_agents if a.agent_key in panel_set] if use_panel else []
+        panel_bloc_keys = {a.agent_key for a in panel_agents} if use_panel else set()
         direct_agents = [a for a in primary_agents if a.agent_key not in panel_set] if use_panel else primary_agents
 
         direct_tasks = [
@@ -1740,11 +1954,11 @@ class MultiAgentOrchestrator:
                     )
                 )
 
-        # Agent 8: Independent Trade Validation challenges all outputs
+        # Agent 8: Independent Trade Validation challenges the setup blinded —
+        # candidate facts + snapshot only, no primary agent summaries.
         val_context = self._slice_snapshot_for_agent(
             validator_agent.agent_key,
             snapshot,
-            primary_agent_summaries={k: v.model_dump(mode="json") for k, v in agent_outputs.items()},
         )
         val_prov, val_m_id, val_temp, val_max_tok, val_timeout = val_model_cfg
         val_env, v_model, v_lat, vp_tok, vc_tok, v_cost, v_status = await self._invoke_agent_resolved(
@@ -1763,6 +1977,15 @@ class MultiAgentOrchestrator:
             enable_thinking=bool(self.settings.ai_enable_thinking_on_judge),
         )
         val_env = _apply_grounded_trade_citations(val_env, snapshot.get("trade_memory"))
+        killed_agents_early: set[str] = set((snapshot.get("learning_context") or {}).get("killed_agents") or [])
+        if validator_agent.agent_key in killed_agents_early:
+            # Killed validator (Brier skill <= 0 over rolling 200): fail closed.
+            val_env = val_env.model_copy(
+                update={
+                    "validation_verdict": ValidationVerdict.INSUFFICIENT_DATA,
+                    "warnings": [*val_env.warnings, "VALIDATOR_KILLED_BRIER_SKILL"][:10],
+                }
+            )
         agent_outputs[validator_agent.agent_key] = val_env
         status_by_agent[validator_agent.agent_key] = v_status
         val_err = next((w for w in val_env.warnings if "DEGRADED" in w or "UNCONFIGURED" in w), None)
@@ -1807,6 +2030,8 @@ class MultiAgentOrchestrator:
             agent_outputs,
             snapshot,
             adaptive_multipliers=adaptive_mults,
+            panel_bloc_keys=panel_bloc_keys,
+            panel_bloc_effective_votes=float(self.settings.ai_panel_bloc_effective_votes),
         )
         is_stale = snapshot["option_chain"].get("provenance") == "STALE"
         data_quality = (
@@ -1818,43 +2043,12 @@ class MultiAgentOrchestrator:
         )
 
         advisory_agents: set[str] = set(learn_ctx.get("advisory_only_agents") or [])
-        val_vetoed = set() if "independent_validation" in advisory_agents else set(val_env.vetoed_strategy_codes or [])
-        strat_vetoed = (
-            set(agent_outputs["strategy"].vetoed_strategy_codes)
-            if ("strategy" in agent_outputs and "strategy" not in advisory_agents)
-            else set()
-        )
-        risk_vetoed = (
-            set(agent_outputs["risk"].vetoed_strategy_codes)
-            if ("risk" in agent_outputs and "risk" not in advisory_agents)
-            else set()
-        )
-        trap_vetoed = (
-            set(agent_outputs["microstructure_trap"].vetoed_strategy_codes)
-            if ("microstructure_trap" in agent_outputs and "microstructure_trap" not in advisory_agents)
-            else set()
-        )
-        port_vetoed = (
-            set(agent_outputs["portfolio_exposure"].vetoed_strategy_codes)
-            if ("portfolio_exposure" in agent_outputs and "portfolio_exposure" not in advisory_agents)
-            else set()
-        )
-        val_rec = val_env.recommended_strategy_code
-        preferred_strat: str | None
-        if val_rec and val_rec not in val_vetoed:
-            preferred_strat = val_rec
-        else:
-            preferred_strat = (
-                agent_outputs["strategy"].recommended_strategy_code
-                if "strategy" in agent_outputs
-                else None
-            )
-        agent_vetoed = (
-            val_vetoed
-            | strat_vetoed
-            | trap_vetoed
-            | port_vetoed
-            | (risk_vetoed - ({val_rec} if val_rec else set()))
+        killed_agents: set[str] = set(learn_ctx.get("killed_agents") or [])
+        demoted_agents = advisory_agents | killed_agents
+        agent_vetoed, preferred_strat, risk_vetoed = self._resolve_agent_vetoes(
+            agent_outputs,
+            val_env,
+            demoted_agents=demoted_agents,
         )
         candidates = self._build_strategy_candidates(
             snapshot,
@@ -1892,6 +2086,9 @@ class MultiAgentOrchestrator:
             risk_flags.append("ACTIVE_BLOCKING_MARKET_EVENT")
 
         verdict = val_env.validation_verdict or ValidationVerdict.INSUFFICIENT_DATA
+        if "independent_validation" in killed_agents:
+            verdict = ValidationVerdict.INSUFFICIENT_DATA
+            risk_flags.append("VALIDATOR_KILLED_BRIER_SKILL")
         agreement_pct = float(consensus_summary.get("agreement_pct") or 0.0)
         weighted_score_val = float(consensus_summary.get("weighted_score") or 0.0)
         top_cand_dir = candidates[0].direction.value if candidates else bias_enum.value
@@ -1986,7 +2183,11 @@ class MultiAgentOrchestrator:
             "disagreements": list(consensus_summary.get("disagreements") or []),
             "hard_blockers": hard_blockers,
             "agent_vetoed_codes": sorted(agent_vetoed),
+            "risk_vetoed_codes": sorted(risk_vetoed),
             "preferred_strategy_code": preferred_strat,
+            "advisory_only_agents": sorted(advisory_agents),
+            "killed_agents": sorted(killed_agents),
+            "effective_independent_votes": consensus_summary.get("effective_independent_votes"),
             "portfolio_context": snapshot.get("portfolio_context") or {},
         }
         analysis = AIAnalysisResponse(
@@ -2038,6 +2239,13 @@ class MultiAgentOrchestrator:
                 **analysis.model_dump(mode="json"),
                 "gate_diagnostics": gate_diagnostics,
                 "trade_memory": snapshot.get("trade_memory") or {},
+                "scorecard_reference": {
+                    "instrument": snapshot["instrument"],
+                    "timeframe": snapshot.get("timeframe"),
+                    "input_data_ts_utc": snapshot["snapshot_ts_utc"],
+                    "spot_price": snapshot["option_chain"].get("spot_price"),
+                    "latest_close": snapshot["indicators"].get("latest_close"),
+                },
                 **({"ml_prediction": top_ml_pred} if top_ml_pred is not None else {}),
             },
             input_data_ts=datetime.fromisoformat(snapshot["snapshot_ts_utc"]),

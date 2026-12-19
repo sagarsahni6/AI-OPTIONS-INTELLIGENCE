@@ -325,6 +325,9 @@ async def _execute_scan_with_session(
     effective_targets = rank_symbols_by_expiry_dte(effective_targets, min_exp_map, today_ist=today_ist)
 
     profile = await get_or_create_risk_profile(db, user_ids[0]) if user_ids else None
+    # Capture now: per-symbol tasks run in fresh sessions after commits that
+    # expire ORM instances; touching profile.user_id there lazy-loads.
+    profile_user_id = profile.user_id if profile is not None else None
     eff_cap = profile.capital_inr if profile is not None else None
     eff_risk_pct = min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct) if profile is not None else None
 
@@ -375,6 +378,7 @@ async def _execute_scan_with_session(
         try:
             strat_out = await strat_engine.generate_candidates(
                 db,
+                user_id=user_ids[0] if user_ids else None,
                 underlying=sym,
                 timeframe=timeframe,
                 capital_inr=eff_cap,
@@ -478,6 +482,7 @@ async def _execute_scan_with_session(
             deep_mode=True,
             capital_inr=eff_cap,
             risk_pct=eff_risk_pct,
+            user_id=profile_user_id,
             precomputed_strategy_out=strategy_out_by_sym.get(sym.upper()),
             preloaded_context=preloaded_contexts.get(sym.upper()),
             preloaded_pulse=shared_pulse,

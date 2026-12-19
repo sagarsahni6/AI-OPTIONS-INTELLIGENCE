@@ -147,7 +147,7 @@ async def record_market_history_snapshot(
         try:
             spot_inst = await analytics.market_svc.get_instrument(db, u_name)
             chain = await analytics.get_enriched_option_chain(db, u_name, include_term_structure=True)
-            await analytics.get_volatility(db, u_name, preloaded_chain=chain)
+            vol_ctx = await analytics.get_volatility(db, u_name, preloaded_chain=chain)
             spot_px = Decimal(str(chain["spot_price"]))
             exp_dt = datetime.fromisoformat(f"{chain['expiry_date']}T00:00:00").date()
             prov = str(chain.get("provenance") or "LIVE")
@@ -201,6 +201,22 @@ async def record_market_history_snapshot(
                             "next_expiry_atm_iv": chain.get("next_expiry_atm_iv"),
                             "iv_term_spread": chain.get("iv_term_spread"),
                             "iv_skew_25d": chain.get("iv_skew_25d"),
+                            "pcr_oi": chain.get("pcr_oi"),
+                            "pcr_volume": chain.get("pcr_volume"),
+                            "total_net_gex": chain.get("total_net_gex"),
+                            "gamma_flip_strike": chain.get("gamma_flip_strike"),
+                            "oi_resistance_strike": chain.get("oi_resistance_strike"),
+                            "oi_support_strike": chain.get("oi_support_strike"),
+                            "oi_resistance_walls": chain.get("oi_resistance_walls"),
+                            "oi_support_walls": chain.get("oi_support_walls"),
+                            "wall_headroom": chain.get("wall_headroom"),
+                            "expected_move_points": chain.get("expected_move_points"),
+                            "iv_percentile": vol_ctx.get("iv_percentile"),
+                            "iv_rank": vol_ctx.get("iv_rank"),
+                            "hv_20_pct": vol_ctx.get("hv_20_pct"),
+                            "parkinson_hv_pct": vol_ctx.get("parkinson_hv_pct"),
+                            "vrp_pct": vol_ctx.get("iv_hv_spread"),
+                            "iv_history_status": vol_ctx.get("iv_history_status"),
                             "strikes": strikes,
                         },
                         provenance=prov,

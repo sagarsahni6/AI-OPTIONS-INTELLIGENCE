@@ -27,6 +27,9 @@ from app.models.trading import TradeSignal
 from app.models.user import User
 from app.notifications.scanner import notify_from_strategy_candidates
 from app.risk.kill_switch import get_or_create_risk_profile
+from app.shadow.calibration import train_and_persist_calibrator
+from app.shadow.service import record_generated_candidates as shadow_record_candidates
+from app.shadow.service import shadow_summary
 from app.strategies.engine import StrategyEngine, evaluate_budget_fit
 from app.strategies.promotion import (
     list_strategy_shadow_statuses,
@@ -424,7 +427,12 @@ async def generate_strategies(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     engine = StrategyEngine(get_broker_adapter())
-    out = await engine.generate_candidates(db, underlying=payload.underlying, timeframe=payload.timeframe)
+    out = await engine.generate_candidates(
+        db, underlying=payload.underlying, timeframe=payload.timeframe, user_id=current_user.id
+    )
+    # Shadow ledger: record every generated candidate for counterfactual
+    # settlement (read-only analytics; never blocks generation).
+    await shadow_record_candidates(db, out, source="LIVE_GENERATION", user_id=current_user.id)
     await notify_from_strategy_candidates(
         db,
         underlying=payload.underlying,
@@ -436,6 +444,44 @@ async def generate_strategies(
     )
     await db.commit()
     return out
+
+
+@router.get("/shadow/summary")
+async def get_shadow_ledger_summary(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Counterfactual shadow-ledger analytics: expectancy, veto quality, calibration."""
+    return await shadow_summary(db)
+
+
+@router.post("/shadow/calibrate")
+async def train_shadow_calibrator(
+    _user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Train the probability calibrator on settled ledger outcomes.
+
+    Activates only with >= 200 settled outcomes and positive held-out Brier
+    skill; otherwise the persisted state stays inactive and
+    ``calibrated_probability`` keeps returning None.
+    """
+    state = await train_and_persist_calibrator(db)
+    await db.commit()
+    if state is None:
+        return {"trained": False, "reason": "INSUFFICIENT_SETTLED_OUTCOMES"}
+    return {
+        "trained": True,
+        "method": state["method"],
+        "active": state["active"],
+        "n_train": state["n_train"],
+        "n_holdout": state["n_holdout"],
+        "brier": state["brier"],
+        "base_rate_brier": state["base_rate_brier"],
+        "brier_skill": state["brier_skill"],
+        "gate_notes": state["gate_notes"],
+        "trained_at": state["trained_at"],
+    }
 
 
 @router.get("/candidates")
@@ -484,9 +530,7 @@ async def list_candidates(
         matched_sig = sig_by_cand.get(r.id)
         sig_payload = dict(matched_sig.signal_payload or {}) if matched_sig is not None else {}
         trading_style = str(sig_payload.get("trading_style") or (tpl.trading_style if tpl is not None else "INTRADAY"))
-        max_loss_raw = sig_payload.get("max_loss_per_lot_inr") or (r.score_breakdown or {}).get(
-            "max_loss_per_lot_inr"
-        )
+        max_loss_raw = sig_payload.get("max_loss_per_lot_inr") or (r.score_breakdown or {}).get("max_loss_per_lot_inr")
         margin_raw = sig_payload.get("estimated_margin_per_lot_inr") or (r.score_breakdown or {}).get(
             "estimated_margin_per_lot_inr"
         )

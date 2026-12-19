@@ -47,7 +47,7 @@ def parse_nse_option_csv(
     csv_text: str,
     *,
     underlying_name: str,
-    lot_size: int = 75,
+    lot_size: int = 65,  # NIFTY lot size since Jan 2026 revision
 ) -> list[HistoricalOptionBar]:
     """Parse standardized historical option OHLCV/Bhavcopy CSV rows cleanly."""
     reader = csv.DictReader(io.StringIO(csv_text))
@@ -89,7 +89,7 @@ def load_dataset_from_csv(
     *,
     underlying_name: str,
     dataset_version: str = "nse-csv-v1.0",
-    lot_size: int = 75,
+    lot_size: int = 65,  # NIFTY lot size since Jan 2026 revision
     data_source: str = "NSE_CSV_UPLOAD",
 ) -> HistoricalDataset:
     """Build a point-in-time HistoricalDataset from uploaded NSE option OHLCV CSV data."""
@@ -144,7 +144,7 @@ def build_dataset_from_underlying_candles(
     *,
     underlying_name: str,
     candles: list[BrokerCandle],
-    lot_size: int = 75,
+    lot_size: int = 65,  # NIFTY lot size since Jan 2026 revision
     volatility: float = 0.16,
     data_source: str = "REAL_UNDERLYING_CANDLES",
 ) -> HistoricalDataset:
@@ -212,7 +212,7 @@ def generate_synthetic_historical_dataset(
     underlying_name: str = "NIFTY",
     start_date: date,
     end_date: date,
-    lot_size: int = 75,
+    lot_size: int = 65,  # NIFTY lot size since Jan 2026 revision
     base_spot: Decimal = Decimal("24400.00"),
 ) -> HistoricalDataset:
     """Deterministic multi-regime BSM-priced historical dataset for backtest verification.

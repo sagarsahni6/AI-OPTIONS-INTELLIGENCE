@@ -100,13 +100,20 @@ class Settings(BaseSettings):
     anthropic_api_key: str = ""
     openrouter_api_key: str = ""
     ai_two_tier_fast_mode: bool = True
+    ai_panel_bloc_effective_votes: float = Field(default=1.5, ge=0.0, le=7.0)
+    ai_panel_separate_calls: bool = False
     ai_max_deep_candidates_per_scan: int = Field(default=4, ge=1, le=15)
     ai_enable_thinking_on_judge: bool = False
     ml_meta_filter_enabled: bool = True
     ml_min_win_prob_pct: float = Field(default=34.0, ge=20.0, le=90.0)
     ml_model_dir: str = "./ml_artifacts"
+    ml_artifact_hmac_key: str = ""
+    # Counterfactual shadow ledger: records every generated candidate for
+    # settlement-based expectancy/veto-precision/calibration analytics.
+    shadow_ledger_enabled: bool = True
     ml_enforce_promotion_gate: bool = True
     ml_min_shadow_days: int = Field(default=28, ge=1, le=365)
+    ml_min_evaluated_predictions: int = Field(default=30, ge=1, le=10000)
     ml_min_oos_auc: float = Field(default=0.55, ge=0.50, le=0.99)
     backtest_allow_synthetic_default: bool = False
     strategy_shadow_min_days: int = Field(default=28, ge=1, le=365)
@@ -133,9 +140,31 @@ class Settings(BaseSettings):
     portfolio_min_theta_per_day: float = Field(default=-6000.0)
     portfolio_max_stress_loss_pct: Decimal = Field(default=Decimal("12.00"), gt=Decimal("0"), le=Decimal("50.00"))
     risk_loosening_next_session_only: bool = True
-    agent_advisory_min_calls: int = Field(default=15, ge=5, le=200)
+    agent_advisory_min_calls: int = Field(default=100, ge=100, le=1000)
     agent_advisory_min_hit_rate_pct: float = Field(default=50.0, ge=10.0, le=90.0)
     weekly_cost_ratio_target_pct: float = Field(default=25.0, gt=0.0, le=100.0)
+
+    # Accuracy/profit upgrades (S1): honest EV, cost coverage, small-account
+    # selectivity, regime expectancy, broker SL, condor adjustments.
+    cost_coverage_max_ratio: Decimal = Field(default=Decimal("0.15"), gt=Decimal("0"), le=Decimal("1.00"))
+    short_vol_exit_spread_widening_factor: Decimal = Field(
+        default=Decimal("1.50"), ge=Decimal("1.00"), le=Decimal("5.00")
+    )
+    small_account_expectancy_ratio: Decimal = Field(default=Decimal("0.20"), ge=Decimal("0"), le=Decimal("2.00"))
+    small_account_capital_threshold_inr: Decimal = Field(default=Decimal("100000"), gt=Decimal("0"))
+    small_account_tier25k_threshold_inr: Decimal = Field(default=Decimal("30000"), gt=Decimal("0"))
+    small_account_max_wing_pts: Decimal = Field(default=Decimal("100"), gt=Decimal("0"))
+    small_account_min_credit_2leg_inr: Decimal = Field(default=Decimal("20.00"), ge=Decimal("0"))
+    small_account_min_credit_4leg_inr: Decimal = Field(default=Decimal("35.00"), ge=Decimal("0"))
+    regime_expectancy_min_cell_n: int = Field(default=50, ge=1, le=10000)
+    regime_expectancy_shrinkage_k: int = Field(default=50, ge=1, le=10000)
+    broker_sl_order_type: str = "STOPLOSS_LIMIT"
+    broker_sl_limit_buffer_pct: Decimal = Field(default=Decimal("2.00"), ge=Decimal("0"), le=Decimal("50.00"))
+    condor_adjustment_enabled: bool = False
+    condor_adjustment_trigger_delta: Decimal = Field(default=Decimal("0.25"), gt=Decimal("0"), lt=Decimal("1.00"))
+    condor_adjustment_min_roll_credit_pct: Decimal = Field(
+        default=Decimal("25.00"), ge=Decimal("0"), le=Decimal("100.00")
+    )
 
     # Phase 5: Scaling ladder enforcement & safety-incident manual review
     ladder_enforce_live_gate: bool = False

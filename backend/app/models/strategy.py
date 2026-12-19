@@ -76,5 +76,7 @@ class StrategyEvaluation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
     validation_status: Mapped[str] = mapped_column(String(32), nullable=False)
     reward_to_risk: Mapped[Decimal] = mapped_column(MetricNumeric, nullable=False)
-    expected_value: Mapped[Decimal] = mapped_column(MetricNumeric, nullable=False)
+    # Nullable: honest unavailable expectancy (no surface/POP/measured source)
+    # persists as NULL instead of a fabricated neutral default.
+    expected_value: Mapped[Decimal | None] = mapped_column(MetricNumeric, nullable=True)
     evaluation_notes: Mapped[dict[str, Any]] = mapped_column(nullable=False, default=dict)

@@ -80,6 +80,12 @@
     "LABELS_NOT_FROM_OPTION_CHAIN",
     "SHADOW_WINDOW_UNDER_28_DAYS",
     "NO_SHADOW_EXPECTANCY_IMPROVEMENT",
-    "MARKED_SHADOW_ONLY"
-  ]
+    "MARKED_SHADOW_ONLY",
+    "SUPERSEDED_ARTIFACT",
+    "ARTIFACT_SIGNATURE_MISSING_OR_INVALID"
+  ],
+  "superseded": true,
+  "superseded_reason": "Superseded by A1 ML rebuild: trained on underlying-candle proxy labels with train/serve feature skew (fabricated GEX/PCR/VRP/IVP/wall features) and selection-artefact metrics (calibrator/threshold fit on the reporting set). Retrain from recorded-chain strategy-leg outcomes before any promotion.",
+  "signature_status": "UNSIGNED_LEGACY",
+  "artifact_signature": null
 }

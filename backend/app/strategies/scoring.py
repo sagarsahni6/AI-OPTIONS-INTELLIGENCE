@@ -69,6 +69,15 @@ class QuantEdgeContext:
     max_loss_per_lot_inr: Decimal | None = None
     min_expectancy_ratio: Decimal = Decimal("0.15")
     phase4_blockers: list[str] = field(default_factory=list)
+    round_trip_cost_inr: Decimal | None = None
+    target_profit_inr: Decimal | None = None
+    cost_coverage_ratio: Decimal | None = None
+    cost_coverage_max_ratio: Decimal = Decimal("0.15")
+    calibration_status: str = "UNAVAILABLE"
+    calibrated_probability: float | None = None
+    calibrated_ev_inr: Decimal | None = None
+    trend_edge_k: float | None = None
+    trend_conditional_drift_annual: float | None = None
 
 
 @dataclass(slots=True)
@@ -547,6 +556,27 @@ def score_strategy_candidate(
         struct_pts = _evaluate_structure_fit(spec=spec, direction=direction, ctx=quant_context)
         ev_pts = 0.0
         ev_vetoes: list[str] = []
+        if quant_context.expected_value_inr is None and historical_expectancy_inr is None:
+            # No honest expectancy estimate from any source (model EV missing
+            # and no measured historical expectancy): veto rather than
+            # substituting a neutral default.
+            ev_pts -= 6.0
+            ev_vetoes.append("EXPECTANCY_UNAVAILABLE")
+        if (
+            quant_context.cost_coverage_ratio is not None
+            and quant_context.cost_coverage_ratio > quant_context.cost_coverage_max_ratio
+        ):
+            ev_pts -= 4.0
+            ev_vetoes.append("COST_COVERAGE_TOO_LOW")
+        if quant_context.calibration_status == "AVAILABLE" and quant_context.calibrated_ev_inr is not None:
+            if (
+                quant_context.max_loss_per_lot_inr is not None
+                and quant_context.max_loss_per_lot_inr > Decimal("0")
+                and quant_context.calibrated_ev_inr
+                < quant_context.max_loss_per_lot_inr * quant_context.min_expectancy_ratio
+            ):
+                ev_pts -= 4.0
+                ev_vetoes.append("CALIBRATED_EV_BELOW_HURDLE")
         if quant_context.expected_value_inr is not None:
             slip_deduct = float(quant_context.estimated_slippage_inr or Decimal("0.00"))
             ev_val = float(quant_context.expected_value_inr) - slip_deduct
@@ -652,6 +682,37 @@ def score_strategy_candidate(
             "ml_model_active": bool(quant_context.ml_model_active) if quant_context else False,
             "ml_top_drivers": quant_context.ml_top_drivers if quant_context else [],
             "veto_reasons": veto_reasons,
+            "cost_coverage_ratio": (
+                str(quant_context.cost_coverage_ratio)
+                if (quant_context and quant_context.cost_coverage_ratio is not None)
+                else None
+            ),
+            "round_trip_cost_inr": (
+                str(quant_context.round_trip_cost_inr)
+                if (quant_context and quant_context.round_trip_cost_inr is not None)
+                else None
+            ),
+            "target_profit_inr": (
+                str(quant_context.target_profit_inr)
+                if (quant_context and quant_context.target_profit_inr is not None)
+                else None
+            ),
+            "calibration_status": quant_context.calibration_status if quant_context else "UNAVAILABLE",
+            "calibrated_probability": (
+                round(float(quant_context.calibrated_probability), 4)
+                if (quant_context and quant_context.calibrated_probability is not None)
+                else None
+            ),
+            "calibrated_ev_inr": (
+                str(quant_context.calibrated_ev_inr)
+                if (quant_context and quant_context.calibrated_ev_inr is not None)
+                else None
+            ),
+            "trend_edge_k_non_gating": (
+                round(float(quant_context.trend_edge_k), 4)
+                if (quant_context and quant_context.trend_edge_k is not None)
+                else None
+            ),
             "historical_source": hist_note,
             "min_leg_liquidity_score": round(min_liq, 2),
             "hedge_upgrade_recommended": (

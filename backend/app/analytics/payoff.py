@@ -130,6 +130,73 @@ def analyze_strategy_payoff(
     )
 
 
+def _expiry_pnl_at(legs: list[OptionLegSpec], spot_at_expiry: Decimal) -> Decimal:
+    pnl = Decimal("0.00")
+    for leg in legs:
+        qty = Decimal(leg.quantity)
+        if leg.option_type.upper() == "CE":
+            intrinsic = max(Decimal("0"), spot_at_expiry - leg.strike)
+        else:
+            intrinsic = max(Decimal("0"), leg.strike - spot_at_expiry)
+        if leg.side.upper() == "BUY":
+            pnl += (intrinsic - leg.premium) * qty
+        else:
+            pnl += (leg.premium - intrinsic) * qty
+    return pnl
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def compute_breakeven_pop_pct(
+    *,
+    legs: list[OptionLegSpec],
+    spot_price: Decimal,
+    vol_pct: float | None,
+    t_expiry_years: float,
+    rate: float = 0.068,
+    estimated_charges_inr: Decimal = Decimal("0.00"),
+) -> Decimal | None:
+    """Breakeven-based P(profit) under a risk-neutral lognormal terminal distribution.
+
+    Integrates the terminal density over the spot regions where expiry PnL
+    (net of charges) is positive, using the exact payoff breakevens. Returns
+    None when inputs needed for an honest estimate are missing (no vol, no
+    spot, non-positive horizon) instead of fabricating a default.
+    """
+    if not legs or spot_price <= Decimal("0") or vol_pct is None or vol_pct <= 0 or t_expiry_years <= 0:
+        return None
+    if any(leg.option_type.upper() not in {"CE", "PE"} for leg in legs):
+        return None
+    summary = analyze_strategy_payoff(legs, estimated_charges_inr=estimated_charges_inr)
+    charges = float(estimated_charges_inr)
+    s0 = float(spot_price)
+    sigma = max(0.01, min(1.50, float(vol_pct) / 100.0))
+    t = max(1e-6, float(t_expiry_years))
+    drift = (rate - 0.5 * sigma * sigma) * t
+    vol_t = sigma * math.sqrt(t)
+
+    def cdf_at(level: float) -> float:
+        if level <= 0:
+            return 0.0
+        return _norm_cdf((math.log(level / s0) - drift) / vol_t)
+
+    # Profit regions are delimited by breakevens; sample each region's sign.
+    bounds = [0.0] + [float(be) for be in summary.breakevens if be > Decimal("0")]
+    prob_profit = 0.0
+    for idx, lo in enumerate(bounds):
+        hi = bounds[idx + 1] if idx + 1 < len(bounds) else None
+        if hi is not None and hi <= lo:
+            continue
+        probe = (lo + hi) / 2.0 if hi is not None else lo * 1.05 + 1.0
+        pnl = float(_expiry_pnl_at(legs, Decimal(str(probe)))) - charges
+        if pnl > 0:
+            prob_profit += (cdf_at(hi) if hi is not None else 1.0) - cdf_at(lo)
+    prob_profit = max(0.0, min(1.0, prob_profit))
+    return Decimal(str(round(prob_profit * 100.0, 2))).quantize(Decimal("0.01"))
+
+
 @dataclass(slots=True)
 class SurfacePopEvResult:
     surface_pop_pct: Decimal

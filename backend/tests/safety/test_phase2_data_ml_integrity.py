@@ -42,6 +42,7 @@ from app.ml.models import (
     get_delivery_meta_model,
     get_options_meta_model,
     log_ml_shadow_prediction,
+    sign_artifact_metadata,
 )
 from app.ml.trainer import (
     _purged_walk_forward_train,
@@ -578,7 +579,9 @@ async def test_ml_sha256_shadow_mode_and_promotion_gate(
     sig = 1.9 * x[:, 0] - 1.1 * x[:, 4] + 0.6 * x[:, 11] + rng.normal(0.0, 0.3, size=n)
     y = (sig > 0.0).astype(np.int32)
     net_r = np.where(y == 1, 1.5, -1.0).astype(np.float32)
-    ts = np.arange(n, dtype=np.int64) * 600
+    # Spread samples across trading days for day-grouped purged CV.
+    day_idx = np.arange(n) // 24
+    ts = 1767225600 + day_idx * 86400 + (np.arange(n) % 24) * 600
 
     # Candle proxy labels MUST stay shadow_only=True, promoted=False
     proxy_res = _purged_walk_forward_train(
@@ -786,25 +789,48 @@ async def test_ml_sha256_shadow_mode_and_promotion_gate(
     assert float(dr[0]) > 0.0
     assert dmeta["label_source"] == "option_chain_snapshots"
 
-    # Promotion gate strict boundary assertions
-    base_meta = {
-        "label_source": "option_chain_snapshots",
-        "provenance": {"source": "option_chain_snapshots", "date_range": "2026-11..2026-12", "label_definition": "30m"},
-        "oos_roc_auc": 0.549,
-        "oos_profit_factor": 1.35,
-        "shadow_eval": {"shadow_days": 30, "expectancy_delta_inr": 150.0},
-        "shadow_only": False,
-    }
+    # Promotion gate strict boundary assertions (A1: Brier skill + evaluated
+    # floor + HMAC signature are also required).
+    monkeypatch.setenv("ML_ARTIFACT_HMAC_KEY", "phase2-test-hmac-key")
+    get_settings.cache_clear()
+    base_meta = sign_artifact_metadata(
+        {
+            "label_source": "option_chain_snapshots",
+            "provenance": {
+                "source": "option_chain_snapshots",
+                "date_range": "2026-11..2026-12",
+                "label_definition": "30m",
+            },
+            "oos_roc_auc": 0.549,
+            "oos_brier_score": 0.20,
+            "baseline_win_rate_pct": 30.0,
+            "oos_profit_factor": 1.35,
+            "shadow_eval": {"shadow_days": 30, "evaluated_predictions": 40, "expectancy_delta_inr": 150.0},
+            "shadow_only": False,
+        }
+    )
     ok_low_auc, b_low_auc = evaluate_promotion_gate(base_meta)
     assert ok_low_auc is False and any("OOS_AUC_BELOW" in b for b in b_low_auc)
 
     ok_short_win, b_short_win = evaluate_promotion_gate(
-        {**base_meta, "oos_roc_auc": 0.62, "shadow_eval": {"shadow_days": 20, "expectancy_delta_inr": 150.0}}
+        sign_artifact_metadata(
+            {
+                **base_meta,
+                "oos_roc_auc": 0.62,
+                "shadow_eval": {"shadow_days": 20, "evaluated_predictions": 40, "expectancy_delta_inr": 150.0},
+            }
+        )
     )
     assert ok_short_win is False and "SHADOW_WINDOW_UNDER_28_DAYS" in b_short_win
 
-    ok_full, b_full = evaluate_promotion_gate({**base_meta, "oos_roc_auc": 0.62})
+    ok_full, b_full = evaluate_promotion_gate(sign_artifact_metadata({**base_meta, "oos_roc_auc": 0.62}))
     assert ok_full is True and b_full == []
+
+    # Unsigned metadata can never promote under A1.
+    unsigned = {**base_meta, "oos_roc_auc": 0.62}
+    unsigned.pop("artifact_signature", None)
+    ok_unsigned, b_unsigned = evaluate_promotion_gate(unsigned)
+    assert ok_unsigned is False and "ARTIFACT_SIGNATURE_MISSING_OR_INVALID" in b_unsigned
 
     # Tamper .joblib bytes -> SHA-256 verification MUST fail closed before unpickling
     jpath = tmp_path / "options_meta_lgbm.joblib"

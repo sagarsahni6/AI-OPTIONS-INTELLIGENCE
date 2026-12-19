@@ -10,6 +10,7 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.nim.client import NvidiaNIMClient
+from app.core.text_safety import fence_untrusted_text, untrusted_text_block
 from app.core.time_utils import to_utc, utc_now
 from app.models.market import OptionChainSnapshot
 from app.models.trading import TradeJournal
@@ -162,7 +163,10 @@ async def retrieve_similar_trade_analogs(
                 "outcome_status": "WIN" if net_pnl > 0 else ("LOSS" if net_pnl < 0 else "BREAKEVEN"),
                 "net_pnl_inr": round(net_pnl, 2),
                 "hold_minutes": hold_m,
-                "notes": str(head.notes or "")[:90],
+                "notes": fence_untrusted_text(head.notes, label="JOURNAL_NOTE", max_length=90),
+                "notes_untrusted_data": untrusted_text_block(
+                    head.notes, label="JOURNAL_NOTE", max_length=90
+                ),
                 "exit_ts": exit_ts.isoformat() if exit_ts else None,
             }
         )

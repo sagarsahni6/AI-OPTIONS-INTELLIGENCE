@@ -267,7 +267,22 @@ class AnalyticsService:
                     atm_strike=Decimal(enriched["atm_strike"]),
                     pcr_oi=Decimal(enriched["pcr_oi"]) if enriched.get("pcr_oi") else None,
                     pcr_volume=Decimal(enriched["pcr_volume"]) if enriched.get("pcr_volume") else None,
-                    chain_payload={"strikes": json.loads(json.dumps(enriched["strikes"], default=str))},
+                    chain_payload={
+                        "atm_iv": enriched.get("atm_iv"),
+                        "iv_skew_25d": enriched.get("iv_skew_25d"),
+                        "iv_term_spread": enriched.get("iv_term_spread"),
+                        "pcr_oi": enriched.get("pcr_oi"),
+                        "pcr_volume": enriched.get("pcr_volume"),
+                        "total_net_gex": enriched.get("total_net_gex"),
+                        "gamma_flip_strike": enriched.get("gamma_flip_strike"),
+                        "oi_resistance_strike": enriched.get("oi_resistance_strike"),
+                        "oi_support_strike": enriched.get("oi_support_strike"),
+                        "oi_resistance_walls": enriched.get("oi_resistance_walls"),
+                        "oi_support_walls": enriched.get("oi_support_walls"),
+                        "wall_headroom": enriched.get("wall_headroom"),
+                        "expected_move_points": enriched.get("expected_move_points"),
+                        "strikes": json.loads(json.dumps(enriched["strikes"], default=str)),
+                    },
                     provenance=enriched["provenance"],
                 )
             )

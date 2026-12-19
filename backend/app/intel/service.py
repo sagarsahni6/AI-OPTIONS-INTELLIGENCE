@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
+from app.core.text_safety import fence_untrusted_text, untrusted_text_block
 from app.core.time_utils import IST, to_ist, utc_now
 from app.models.market import InstrumentExpiry
 from app.models.market_intel import FiiDiiSnapshot, MarketEventEntry
@@ -195,25 +196,42 @@ async def get_intel_context(
     if latest_fii is None:
         fii_summary: dict[str, Any] = {
             "status": "NO_DATA",
+            "freshness": "EOD",
+            "freshness_status": "EOD_UNAVAILABLE",
+            "data_age_days": None,
+            "directional_use_allowed": False,
             "net_bias": "NEUTRAL",
+            "reported_net_bias": "NEUTRAL",
             "fii_net_cash_inr": "0.00",
             "dii_net_cash_inr": "0.00",
+            "notes": fence_untrusted_text(None, label="FII_DII_NOTE"),
+            "notes_untrusted_data": untrusted_text_block(None, label="FII_DII_NOTE"),
         }
     else:
         combined = latest_fii.fii_net_cash_inr + latest_fii.dii_net_cash_inr
         age_days = max(0, (now_ist.date() - latest_fii.trade_date).days)
-        is_stale_fii = age_days > 3
+        # FII/DII is EOD data: directional use is allowed only through T+1.
+        directional_use_allowed = age_days <= 1
+        is_stale_fii = not directional_use_allowed
         fii_summary = {
             "status": "STALE" if is_stale_fii else "AVAILABLE",
+            "freshness": "EOD",
+            "freshness_status": "EOD_AVAILABLE" if directional_use_allowed else "EOD_STALE",
             "age_days": age_days,
+            "data_age_days": age_days,
+            "directional_use_allowed": directional_use_allowed,
             "trade_date": latest_fii.trade_date.isoformat(),
             "fii_net_cash_inr": str(latest_fii.fii_net_cash_inr),
             "dii_net_cash_inr": str(latest_fii.dii_net_cash_inr),
             "fii_index_fut_net_inr": str(latest_fii.fii_index_fut_net_inr),
             "fii_index_opt_net_inr": str(latest_fii.fii_index_opt_net_inr),
             "combined_net_inr": str(combined.quantize(Decimal("0.01"))),
-            "net_bias": "NEUTRAL" if is_stale_fii else latest_fii.net_bias,
-            "notes": latest_fii.notes,
+            "net_bias": latest_fii.net_bias if directional_use_allowed else "NEUTRAL",
+            "reported_net_bias": latest_fii.net_bias,
+            "notes": fence_untrusted_text(latest_fii.notes, label="FII_DII_NOTE", max_length=500),
+            "notes_untrusted_data": untrusted_text_block(
+                latest_fii.notes, label="FII_DII_NOTE", max_length=500
+            ),
         }
     upcoming = (
         await db.scalars(
@@ -223,10 +241,21 @@ async def get_intel_context(
             .limit(10)
         )
     ).all()
+    fenced_blocking = [
+        {
+            **event,
+            "title": fence_untrusted_text(str(event.get("title") or ""), label="EVENT_TITLE", max_length=160),
+            "title_untrusted_data": untrusted_text_block(
+                str(event.get("title") or ""), label="EVENT_TITLE", max_length=160
+            ),
+        }
+        for event in blocking
+    ]
     return {
+        "as_of_utc": (now_utc or utc_now()).isoformat(),
         "fii_dii": fii_summary,
         "event_risk_active": event_active,
-        "blocking_events": blocking,
+        "blocking_events": fenced_blocking,
         "upcoming_events_count": len(upcoming),
     }
 

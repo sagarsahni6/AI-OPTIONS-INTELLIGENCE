@@ -66,6 +66,61 @@ def current_ml_library_versions() -> dict[str, str]:
     return versions
 
 
+_SIGNATURE_EXCLUDED_KEYS = frozenset(
+    {"artifact_signature", "signature_status", "promoted", "shadow_only", "promotion_blockers"}
+)
+
+
+def _canonical_signature_payload(meta: dict[str, Any]) -> bytes:
+    payload = {k: v for k, v in meta.items() if k not in _SIGNATURE_EXCLUDED_KEYS}
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+
+
+def sign_artifact_metadata(meta: dict[str, Any], *, key: str | None = None) -> dict[str, Any]:
+    """Return a copy of metadata with an HMAC-SHA256 manifest signature."""
+    signed = dict(meta)
+    signing_key = key if key is not None else get_settings().ml_artifact_hmac_key
+    if not signing_key:
+        signed["artifact_signature"] = None
+        signed["signature_status"] = "UNSIGNED_NO_KEY"
+        return signed
+    digest = hmac.new(
+        signing_key.encode("utf-8"), _canonical_signature_payload(signed), hashlib.sha256
+    ).hexdigest()
+    signed["artifact_signature"] = digest
+    signed["signature_status"] = "SIGNED"
+    return signed
+
+
+def verify_artifact_signature(meta: dict[str, Any], *, key: str | None = None) -> str:
+    """Verify the HMAC manifest signature; returns VALID/MISSING/INVALID/UNSIGNED_NO_KEY."""
+    signature = str(meta.get("artifact_signature") or "").strip().lower()
+    signing_key = key if key is not None else get_settings().ml_artifact_hmac_key
+    if not signature:
+        return "UNSIGNED_NO_KEY" if not signing_key else "MISSING"
+    if not signing_key:
+        return "MISSING"
+    expected = hmac.new(
+        signing_key.encode("utf-8"), _canonical_signature_payload(meta), hashlib.sha256
+    ).hexdigest()
+    return "VALID" if hmac.compare_digest(signature, expected) else "INVALID"
+
+
+def brier_skill_from_metadata(meta: dict[str, Any]) -> float | None:
+    brier = meta.get("oos_brier_score")
+    base_wr = meta.get("baseline_win_rate_pct")
+    if brier is None or base_wr is None:
+        return None
+    try:
+        p0 = float(base_wr) / 100.0
+        base_brier = p0 * (1.0 - p0)
+        if base_brier <= 0:
+            return None
+        return round(1.0 - float(brier) / base_brier, 4)
+    except (TypeError, ValueError):
+        return None
+
+
 def check_library_version_compatibility(meta: dict[str, Any]) -> tuple[bool, list[str]]:
     """Verify recorded build library versions against current runtime pins."""
     expected = meta.get("library_versions") or (meta.get("provenance") or {}).get("library_versions") or {}
@@ -89,13 +144,23 @@ def evaluate_promotion_gate(
     min_roc_auc: float | None = None,
     min_shadow_days: int | None = None,
     min_profit_factor: float = 1.10,
+    min_evaluated_predictions: int | None = None,
 ) -> tuple[bool, list[str]]:
-    """Strictly enforce OOS AUC >= 0.55, option-chain labels, provenance, and >=4w shadow lift."""
+    """Strictly enforce OOS AUC, Brier skill, chain labels, shadow lift, and HMAC signature."""
     s = get_settings()
     auc_floor = float(min_roc_auc if min_roc_auc is not None else s.ml_min_oos_auc)
     shadow_days_floor = int(min_shadow_days if min_shadow_days is not None else s.ml_min_shadow_days)
+    evaluated_floor = int(
+        min_evaluated_predictions
+        if min_evaluated_predictions is not None
+        else s.ml_min_evaluated_predictions
+    )
 
     blockers: list[str] = []
+    if bool(meta.get("superseded", False)):
+        blockers.append("SUPERSEDED_ARTIFACT")
+    if verify_artifact_signature(meta) != "VALID":
+        blockers.append("ARTIFACT_SIGNATURE_MISSING_OR_INVALID")
     label_source = str(meta.get("label_source") or "").strip()
     if label_source not in _PROMOTION_VALID_LABEL_SOURCES:
         blockers.append("LABELS_NOT_FROM_OPTION_CHAIN")
@@ -114,14 +179,21 @@ def evaluate_promotion_gate(
     if pf_val is None or float(pf_val) < min_profit_factor:
         blockers.append(f"OOS_PF_BELOW_{min_profit_factor:.2f}")
 
+    skill = brier_skill_from_metadata(meta)
+    if skill is None or skill <= 0.0:
+        blockers.append("BRIER_SKILL_NOT_POSITIVE")
+
     shadow_eval = meta.get("shadow_eval")
     if not isinstance(shadow_eval, dict):
         blockers.append("SHADOW_EVAL_MISSING")
     else:
         s_days = int(shadow_eval.get("shadow_days") or 0)
         exp_delta = float(shadow_eval.get("expectancy_delta_inr") or 0.0)
+        evaluated = int(shadow_eval.get("evaluated_predictions") or 0)
         if s_days < shadow_days_floor:
             blockers.append(f"SHADOW_WINDOW_UNDER_{shadow_days_floor}_DAYS")
+        if evaluated < evaluated_floor:
+            blockers.append(f"SHADOW_EVALUATED_UNDER_{evaluated_floor}")
         if exp_delta <= 0.0:
             blockers.append("NO_SHADOW_EXPECTANCY_IMPROVEMENT")
 
@@ -200,6 +272,22 @@ class _BaseCalibratedMetaModel:
                 )
                 return None
 
+            signature_status = verify_artifact_signature(file_meta)
+            if signature_status == "INVALID":
+                self.invalidate()
+                self._file_meta = file_meta
+                self._promotion_blockers = ["ARTIFACT_SIGNATURE_INVALID"]
+                logger.error("ml_artifact_signature_invalid", artifact=self.artifact_name)
+                return None
+            if signature_status != "VALID":
+                # Unsigned legacy artifacts may load in shadow only; the
+                # promotion gate fails closed on the missing signature.
+                logger.warning(
+                    "ml_artifact_unsigned_shadow_only",
+                    artifact=self.artifact_name,
+                    signature_status=signature_status,
+                )
+
             lib_ok, lib_issues = check_library_version_compatibility(file_meta)
             if not lib_ok:
                 logger.warning(
@@ -260,6 +348,8 @@ class _BaseCalibratedMetaModel:
         return {
             **meta,
             "checksum_verified": self._integrity_ok,
+            "signature_status": verify_artifact_signature(meta),
+            "brier_skill": brier_skill_from_metadata(meta),
             "promotion_gate_passed": self._promotion_passed and gate_ok,
             "shadow_only": not self._promotion_passed,
             "promotion_blockers": self._promotion_blockers or blockers,

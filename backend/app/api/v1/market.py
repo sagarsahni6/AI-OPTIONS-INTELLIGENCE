@@ -455,6 +455,7 @@ async def scan_options_and_multi_asset_screener(
                 underlying=sym,
                 timeframe=timeframe,
                 capital_inr=profile.capital_inr,
+                user_id=current_user.id,
                 risk_pct=min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct),
                 asset_filter=asset_class,
                 use_fast_cost_estimate=True,
