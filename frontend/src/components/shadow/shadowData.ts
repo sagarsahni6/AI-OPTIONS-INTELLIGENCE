@@ -89,6 +89,16 @@ export interface ShadowSummary {
   veto: VetoQuality;
   calibration: CalibrationState;
   validation: ValidationState;
+  scalpGate: ScalpGateRow[];
+}
+
+/** Small-account scalp/0DTE unlock progress for one gated strategy. */
+export interface ScalpGateRow {
+  strategyCode: string;
+  settledSamples: number | null;
+  requiredSamples: number;
+  netExpectancyPerLotInr: number | null;
+  proven: boolean | null;
 }
 
 export interface ShadowCandidate {
@@ -444,6 +454,20 @@ export function normalizeSummary(value: unknown): ShadowSummary {
     trainedAt: str(pick(calRaw, ["trained_at", "trainedAt"])) || null,
   };
 
+  const scalpGateRaw = Array.isArray(raw.scalp_gate) ? raw.scalp_gate : [];
+  const scalpGate: ScalpGateRow[] = scalpGateRaw.map((entry) => {
+    const row = asRecord(entry);
+    return {
+      strategyCode: str(pick(row, ["strategy_code", "strategy"]), "—"),
+      settledSamples: num(pick(row, ["settled_samples", "n_settled", "samples"])),
+      requiredSamples: num(pick(row, ["required_samples", "required"])) ?? 30,
+      netExpectancyPerLotInr: num(
+        pick(row, ["net_expectancy_per_lot_inr", "net_expectancy_inr"])
+      ),
+      proven: boolOrNull(pick(row, ["proven", "shadow_proven"])),
+    };
+  });
+
   return {
     totalCandidates: num(pick(raw, ["total_candidates", "total"])),
     byStatus,
@@ -452,6 +476,7 @@ export function normalizeSummary(value: unknown): ShadowSummary {
     veto,
     calibration,
     validation: deriveValidation(raw, expectancy, byStatus, calibration.settledOutcomes),
+    scalpGate,
   };
 }
 

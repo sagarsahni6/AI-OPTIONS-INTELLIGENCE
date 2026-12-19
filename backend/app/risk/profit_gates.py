@@ -17,6 +17,7 @@ from app.core.time_utils import IST, to_ist, utc_now
 from app.models.backtest import BacktestMetric, BacktestParameter, BacktestRun
 from app.models.market_intel import MarketEventEntry
 from app.models.risk import RiskEvent, RiskProfile
+from app.models.shadow import ShadowCandidate
 from app.models.trading import TradeJournal
 from app.risk.portfolio_guard import lookup_correlation
 
@@ -97,6 +98,102 @@ SMALL_ACCOUNT_25K_ALLOWED_CODES: frozenset[str] = frozenset(
     }
 )
 SMALL_ACCOUNT_SCALP_CODES: frozenset[str] = frozenset({"VWAP_BREAKOUT_SCALP", "ORB_GAMMA_SCALP"})
+
+# Veto code emitted when a scalp/0DTE candidate is blocked on the small-account
+# tier for lack of shadow proof, and the settled-sample bar that lifts it.
+SCALP_SHADOW_GATE_CODE = "SMALL_ACCOUNT_SCALP_0DTE_SHADOW_REQUIRED"
+SCALP_SHADOW_REQUIRED_SAMPLES = 30
+
+
+@dataclass(frozen=True)
+class ShadowLedgerExpectancyStats:
+    """Counterfactual expectancy from settled shadow-ledger candidates."""
+
+    strategy_code: str
+    sample_count: int
+    net_expectancy_per_lot_inr: Decimal | None
+
+    @property
+    def shadow_proven(self) -> bool:
+        return (
+            self.sample_count >= SCALP_SHADOW_REQUIRED_SAMPLES
+            and self.net_expectancy_per_lot_inr is not None
+            and self.net_expectancy_per_lot_inr > Decimal("0")
+        )
+
+
+def _ledger_row_eligible(row: ShadowCandidate) -> bool:
+    """A settled ledger row counts as scalp-gate evidence when the candidate
+    was taken, or was vetoed *only* by the scalp shadow gate itself.
+
+    Candidates vetoed for any other reason (cost coverage, EV hurdle, entry
+    rules, ...) would not have traded even without the gate, so their
+    counterfactual outcomes must not unlock it.
+    """
+    if row.decision == "TAKEN":
+        return True
+    if row.decision != "VETOED":
+        return False
+    vetoes = {str(v) for v in (row.veto_reasons or [])}
+    return bool(vetoes) and vetoes <= {SCALP_SHADOW_GATE_CODE}
+
+
+def ledger_expectancy_from_rows(
+    rows: list[ShadowCandidate], *, strategy_code: str
+) -> ShadowLedgerExpectancyStats:
+    """Per-lot net expectancy over eligible settled ledger rows (pure)."""
+    per_lot: list[Decimal] = []
+    for row in rows:
+        if row.status != "SETTLED" or row.net_pnl_inr is None or not _ledger_row_eligible(row):
+            continue
+        marks = row.settlement_marks or {}
+        try:
+            lots = int(marks.get("lots_settled") or 0)
+        except (TypeError, ValueError):
+            lots = 0
+        lots = lots if lots > 0 else max(1, int(row.suggested_lots or 1))
+        per_lot.append((row.net_pnl_inr / Decimal(lots)).quantize(Decimal("0.01")))
+    expectancy = (
+        (sum(per_lot, Decimal("0.00")) / Decimal(len(per_lot))).quantize(Decimal("0.01")) if per_lot else None
+    )
+    return ShadowLedgerExpectancyStats(
+        strategy_code=strategy_code.strip().upper(),
+        sample_count=len(per_lot),
+        net_expectancy_per_lot_inr=expectancy,
+    )
+
+
+async def compute_shadow_ledger_expectancy_stats(
+    db: AsyncSession,
+    *,
+    strategy_code: str,
+    lookback_days: int = 90,
+) -> ShadowLedgerExpectancyStats:
+    """Settled counterfactual expectancy for one strategy from the shadow ledger.
+
+    This is the evidence source for the small-account scalp/0DTE gate: blocked
+    scalp candidates never execute, so they never produce TradeJournal rows —
+    the ledger's settled counterfactuals are the only proof they can earn.
+    """
+    code = strategy_code.strip().upper()
+    cutoff = utc_now() - timedelta(days=max(7, lookback_days))
+    rows = list(
+        (
+            await db.scalars(
+                select(ShadowCandidate)
+                .where(
+                    ShadowCandidate.strategy_code == code,
+                    ShadowCandidate.status == "SETTLED",
+                    ShadowCandidate.net_pnl_inr.is_not(None),
+                    ShadowCandidate.exit_ts.is_not(None),
+                    ShadowCandidate.exit_ts >= cutoff,
+                )
+                .order_by(desc(ShadowCandidate.exit_ts))
+                .limit(500)
+            )
+        ).all()
+    )
+    return ledger_expectancy_from_rows(rows, strategy_code=code)
 
 
 def is_small_account_profile(profile: RiskProfile | None) -> bool:
