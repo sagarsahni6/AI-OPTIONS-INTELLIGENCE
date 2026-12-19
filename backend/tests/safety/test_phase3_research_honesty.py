@@ -356,17 +356,34 @@ def test_purged_walk_forward_dsr_block_bootstrap_and_mtm_curve() -> None:
     )
     trades, metrics, reports = EventDrivenBacktester().simulate(ds, cfg)
     wf = reports["walk_forward"]
-    assert wf["method"] == "PURGED_EMBARGO_WALK_FORWARD"
+    # S2: sequential non-overlapping folds replace the old expanding-fit
+    # purged WF, whose fold-2 fit window contained fold-1 test bars.
+    assert wf["method"] == "SEQUENTIAL_NON_OVERLAPPING_EMBARGO_WF"
     assert len(wf["rolling_folds"]) >= 1
     for fold in wf["rolling_folds"]:
         assert fold["embargo_bars"] >= 12
         fit_end_iso = fold["fit_range"].split("..")[1]
         test_start_iso = fold["test_range"].split("..")[0]
         assert to_utc(datetime.fromisoformat(test_start_iso)) > to_utc(datetime.fromisoformat(fit_end_iso))
+    # S2: no test window may overlap any fit window (stitched OOS is fully OOS).
+    fold_ranges = [
+        (
+            to_utc(datetime.fromisoformat(f["fit_range"].split("..")[0])),
+            to_utc(datetime.fromisoformat(f["fit_range"].split("..")[1])),
+            to_utc(datetime.fromisoformat(f["test_range"].split("..")[0])),
+            to_utc(datetime.fromisoformat(f["test_range"].split("..")[1])),
+        )
+        for f in wf["rolling_folds"]
+    ]
+    for fit_start, fit_end, _, _ in fold_ranges:
+        for _, _, test_start, test_end in fold_ranges:
+            assert fit_end < test_start or fit_start > test_end
 
     mc = reports["monte_carlo"]
     assert mc["method"] == "BLOCK_BOOTSTRAP"
-    assert mc["block_size"] >= 1
+    # S2: the live selection stack may honestly produce zero trades on
+    # synthetic data; block bootstrap then has nothing to resample.
+    assert mc["block_size"] >= 1 or len(trades) == 0
     assert "deflated_sharpe_ratio" in metrics
 
     # Deflated Sharpe penalizes multiple-testing trials strictly vs N=1

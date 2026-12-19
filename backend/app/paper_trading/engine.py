@@ -67,6 +67,33 @@ def round_to_tick(price: Decimal, tick: Decimal = Decimal("0.05")) -> Decimal:
     return ((price / tick).quantize(Decimal("1")) * tick).quantize(Decimal("0.01"))
 
 
+def simulate_broker_sl_fill(
+    *,
+    side: str,
+    stop_price: Decimal,
+    bid_price: Decimal | None,
+    ask_price: Decimal | None,
+    ltp: Decimal,
+    slippage_bps: Decimal = Decimal("10.0"),
+) -> Decimal:
+    """Simulate a broker-side SL-M fill for paper parity with live gap risk.
+
+    A resting SL-M fills at the first available executable price after the
+    trigger, not at the stop: when the market gaps through the stop the fill
+    is the gapped bid/ask (worse than the stop), plus slippage.
+    """
+    is_buy = side.upper() == "BUY"
+    if is_buy:
+        executable = bid_price if (bid_price is not None and bid_price > Decimal("0")) else ltp
+        base = min(stop_price, executable)
+        slip = round_to_tick(base * (slippage_bps / Decimal("10000")))
+        return max(Decimal("0.05"), base - slip)
+    executable = ask_price if (ask_price is not None and ask_price > Decimal("0")) else ltp
+    base = max(stop_price, executable)
+    slip = round_to_tick(base * (slippage_bps / Decimal("10000")))
+    return base + slip
+
+
 async def _resolve_latest_regime(db: AsyncSession, underlying: str) -> str:
     reg_row = await db.scalar(
         select(RegimeSnapshot)
@@ -984,7 +1011,28 @@ class PaperTradingEngine:
 
             if reason:
                 try:
-                    closed = await self.exit_position(db, user_id=user_id, position_id=pos.id, exit_reason=reason)
+                    exit_override: Decimal | None = None
+                    if reason == "STOP_LOSS_TRIGGERED" and pos.stop_loss_price is not None:
+                        # Broker SL-M parity: fill at the gapped executable price,
+                        # never better than the stop.
+                        _q = await self.broker.get_quote(
+                            pos.exchange or "NFO", pos.symbol_token, pos.trading_symbol
+                        )
+                        exit_override = simulate_broker_sl_fill(
+                            side=pos.side,
+                            stop_price=pos.stop_loss_price,
+                            bid_price=_q.bid_price,
+                            ask_price=_q.ask_price,
+                            ltp=ltp,
+                            slippage_bps=self.slippage_bps,
+                        )
+                    closed = await self.exit_position(
+                        db,
+                        user_id=user_id,
+                        position_id=pos.id,
+                        exit_price_override=exit_override,
+                        exit_reason=reason,
+                    )
                     actions.append(closed)
                 except SafetyViolationError as exc:
                     if exc.code != "POSITION_CLOSED":
@@ -1114,7 +1162,17 @@ class PaperTradingEngine:
                 if b_roll is not None:
                     baskets_to_exit_reasons[b_id] = b_roll
                 elif b_prem_exit is not None:
-                    baskets_to_exit_reasons[b_id] = b_prem_exit
+                    rolled = False
+                    if (
+                        get_settings().condor_adjustment_enabled
+                        and b_prem_exit in {"SHORT_STRIKE_TOUCH_EXIT", "SHORT_LEG_DELTA_BREACH_EXIT"}
+                        and len(legs) == 4
+                    ):
+                        rolled = await self._try_condor_adjustment(
+                            db, user_id=user_id, basket_id=b_id, legs=legs, legs_meta=b_legs_meta, spot=b_spot
+                        )
+                    if not rolled:
+                        baskets_to_exit_reasons[b_id] = b_prem_exit
 
         for b_id, b_reason in baskets_to_exit_reasons.items():
             actions.append(await self.exit_basket(db, user_id=user_id, basket_id=b_id, exit_reason=b_reason))
@@ -1634,6 +1692,73 @@ class PaperTradingEngine:
             "new_stop_loss_price": str(pos.stop_loss_price),
             "partial_exit_taken": True,
         }
+
+    async def _try_condor_adjustment(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        basket_id: uuid.UUID,
+        legs: list[PaperPosition],
+        legs_meta: list[dict[str, Any]],
+        spot: Decimal | None,
+    ) -> bool:
+        """Evaluate + execute a condor untested-side roll as an alternative to plain exit."""
+        from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
+        from app.strategies.adjustment import build_untested_roll_candidate, evaluate_condor_adjustment
+
+        if spot is None or len(legs) != 4:
+            return False
+        basket_orders = (
+            await db.scalars(select(PaperOrder).where(PaperOrder.basket_id == basket_id))
+        ).all()
+        prior_rolls = [o for o in basket_orders if bool((o.metadata_payload or {}).get("roll"))]
+        original_credit = compute_basket_net_credit_inr(legs_meta)
+        payoff_legs = [
+            OptionLegSpec(
+                option_type=str(m.get("option_type") or ""),
+                side=str(m.get("side") or ""),
+                strike=Decimal(str(m.get("strike_price") or "0")),
+                premium=Decimal(str(m.get("entry_price") or "0")),
+                quantity=int(m.get("quantity") or 0),
+            )
+            for m in legs_meta
+        ]
+        summary = analyze_strategy_payoff(payoff_legs)
+        if summary.max_loss_inr is None:
+            return False
+        shorts = {str(m.get("option_type")): m for m in legs_meta if str(m.get("side")).upper() == "SELL"}
+        longs = {str(m.get("option_type")): m for m in legs_meta if str(m.get("side")).upper() == "BUY"}
+        if set(shorts) != {"CE", "PE"} or set(longs) != {"CE", "PE"}:
+            return False
+        ce_k = Decimal(str(shorts["CE"].get("strike_price") or "0"))
+        pe_k = Decimal(str(shorts["PE"].get("strike_price") or "0"))
+        untested = "PE" if abs(spot - ce_k) <= abs(spot - pe_k) else "CE"
+        head = legs[0]
+        candidate = await build_untested_roll_candidate(
+            db,
+            self.broker,
+            underlying_name=(head.underlying_name or "NIFTY"),
+            expiry_date=head.expiry_date,
+            untested_side=untested,
+            old_short_strike=Decimal(str(shorts[untested].get("strike_price") or "0")),
+            old_long_strike=Decimal(str(longs[untested].get("strike_price") or "0")),
+        )
+        decision = evaluate_condor_adjustment(
+            legs_meta=legs_meta,
+            spot_price=spot,
+            original_credit_inr=original_credit,
+            original_max_loss_inr=summary.max_loss_inr,
+            roll_candidate=candidate,
+            already_rolled=len(prior_rolls) > 0,
+        )
+        if not decision.should_roll:
+            return False
+        try:
+            await self.roll_untested_wing(db, user_id=user_id, basket_id=basket_id)
+        except SafetyViolationError:
+            return False
+        return True
 
     async def roll_untested_wing(
         self,

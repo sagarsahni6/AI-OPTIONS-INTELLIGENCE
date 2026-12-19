@@ -84,6 +84,57 @@ _CORE_PREMIUM_CODES: frozenset[str] = frozenset(
 
 _MACRO_BLACKOUT_KEYWORDS: tuple[str, ...] = ("RBI", "MPC", "FOMC", "FED", "BUDGET", "ELECTION", "MONETARY POLICY")
 
+PROFILE_TIER_STANDARD = "STANDARD"
+PROFILE_TIER_SMALL_ACCOUNT = "SMALL_ACCOUNT"
+
+# Structures capital-feasible at the ~₹25k tier under the small-account preset.
+SMALL_ACCOUNT_25K_ALLOWED_CODES: frozenset[str] = frozenset(
+    {
+        "CALENDAR_IV_TERM_SPREAD",
+        "IRON_BUTTERFLY",
+        "MAX_PAIN_IRON_FLY",
+        "EXPIRY_GAMMA_BLAST",
+    }
+)
+SMALL_ACCOUNT_SCALP_CODES: frozenset[str] = frozenset({"VWAP_BREAKOUT_SCALP", "ORB_GAMMA_SCALP"})
+
+
+def is_small_account_profile(profile: RiskProfile | None) -> bool:
+    return profile is not None and (getattr(profile, "profile_tier", "") or "").upper() == PROFILE_TIER_SMALL_ACCOUNT
+
+
+def apply_small_account_preset(profile: RiskProfile) -> RiskProfile:
+    """Apply the SMALL_ACCOUNT preset: 2%/trade cap, -4% daily hard stop, max 2 positions.
+
+    Structure-level selectivity (100-pt width cap, credit floors, raised
+    expectancy hurdle, 25k routing, scalp/0DTE shadow requirement) is enforced
+    at candidate generation from the tier flag + capital.
+    """
+    profile.profile_tier = PROFILE_TIER_SMALL_ACCOUNT
+    profile.risk_per_trade_pct = Decimal("2.00")
+    profile.max_risk_per_trade_pct = Decimal("2.00")
+    profile.scalping_risk_pct = Decimal("2.00")
+    profile.intraday_risk_pct = Decimal("2.00")
+    profile.swing_risk_pct = Decimal("2.00")
+    profile.daily_loss_limit_pct = Decimal("4.00")
+    profile.weekly_loss_limit_pct = Decimal("8.00")
+    profile.max_simultaneous_positions = 2
+    return profile
+
+
+def apply_standard_preset(profile: RiskProfile) -> RiskProfile:
+    """Restore STANDARD defaults (0.50%/trade, -2% daily limit)."""
+    profile.profile_tier = PROFILE_TIER_STANDARD
+    profile.risk_per_trade_pct = Decimal("0.50")
+    profile.max_risk_per_trade_pct = Decimal("1.00")
+    profile.scalping_risk_pct = Decimal("0.50")
+    profile.intraday_risk_pct = Decimal("0.50")
+    profile.swing_risk_pct = Decimal("0.50")
+    profile.daily_loss_limit_pct = Decimal("2.00")
+    profile.weekly_loss_limit_pct = Decimal("4.00")
+    profile.max_simultaneous_positions = 2
+    return profile
+
 
 @dataclass(slots=True)
 class StrategyExpectancyStats:
@@ -322,6 +373,192 @@ def evaluate_net_expectancy_hurdle(
         f"ratio={actual_ratio}"
     )
     return passed, hurdle, actual_ratio, detail
+
+
+def evaluate_cost_coverage_gate(
+    *,
+    round_trip_charges_inr: Decimal,
+    slippage_estimate_inr: Decimal,
+    target_profit_inr: Decimal | None,
+    max_cost_ratio: Decimal | None = None,
+) -> tuple[bool, Decimal | None, str]:
+    """Reject candidates whose friction eats too much of the target profit.
+
+    ``slippage_estimate_inr`` is the one-way (entry) slippage estimate; the
+    gate charges it twice (entry + exit). It fails when round-trip charges +
+    2x slippage exceed ``max_cost_ratio`` (default 15%) of the managed
+    target profit — at small capital these trades are structurally
+    negative-expectancy regardless of direction.
+    """
+    ratio_cap = max_cost_ratio if max_cost_ratio is not None else get_settings().cost_coverage_max_ratio
+    total_cost = (round_trip_charges_inr + (slippage_estimate_inr * Decimal("2"))).quantize(Decimal("0.01"))
+    if target_profit_inr is None or target_profit_inr <= Decimal("0"):
+        return False, None, f"COST_COVERAGE_TOO_LOW target_profit_unavailable costs={total_cost}"
+    ratio = (total_cost / target_profit_inr).quantize(Decimal("0.0001"))
+    passed = ratio <= ratio_cap
+    detail = (
+        f"COST_COVERAGE_TOO_LOW costs={total_cost} (charges={round_trip_charges_inr} "
+        f"+ 2x_slippage={slippage_estimate_inr * Decimal('2')}) target_profit={target_profit_inr} "
+        f"ratio={ratio} cap={ratio_cap}"
+    )
+    return passed, ratio, detail
+
+
+def _load_calibrated_probability_fn() -> Any | None:
+    """Return S2's calibrated_probability callable when available, else None."""
+    try:
+        from app.shadow.calibration import calibrated_probability
+    except Exception:
+        return None
+    return calibrated_probability
+
+
+def evaluate_calibrated_expectancy_gate(
+    *,
+    features: dict[str, Any],
+    win_inr: Decimal,
+    loss_inr: Decimal,
+    round_trip_cost_inr: Decimal,
+    max_loss_inr: Decimal,
+    min_ratio: Decimal | None = None,
+) -> dict[str, Any]:
+    """Gate on calibrated EV after costs when a calibration model is available.
+
+    Returns calibration_status UNAVAILABLE (and no veto) when the calibration
+    module is absent or declines to score; the caller then applies the
+    existing model-EV hurdle and records the unavailable status.
+    """
+    result: dict[str, Any] = {
+        "calibration_status": "UNAVAILABLE",
+        "calibrated_probability": None,
+        "calibrated_ev_inr": None,
+        "passed": True,
+        "detail": "calibration unavailable; model-EV hurdle applies",
+    }
+    fn = _load_calibrated_probability_fn()
+    if fn is None:
+        return result
+    try:
+        raw = fn(features)
+    except Exception:
+        return result
+    prob: float | None = None
+    if isinstance(raw, dict):
+        raw_prob = raw.get("probability", raw.get("calibrated_probability"))
+        prob = float(raw_prob) if raw_prob is not None else None
+    elif raw is not None:
+        prob = float(raw)
+    if prob is None or not (0.0 <= prob <= 1.0):
+        return result
+    p = Decimal(str(prob))
+    calibrated_ev = (p * win_inr - (Decimal("1") - p) * loss_inr - round_trip_cost_inr).quantize(Decimal("0.01"))
+    passed, _hurdle, _ratio, detail = evaluate_net_expectancy_hurdle(
+        expected_value_inr=calibrated_ev,
+        max_loss_inr=max_loss_inr,
+        min_ratio=min_ratio,
+    )
+    result.update(
+        {
+            "calibration_status": "AVAILABLE",
+            "calibrated_probability": prob,
+            "calibrated_ev_inr": calibrated_ev,
+            "passed": passed,
+            "detail": f"calibrated_p={prob:.4f} calibrated_ev={calibrated_ev} {detail}",
+        }
+    )
+    return result
+
+
+@dataclass(slots=True)
+class RegimeExpectancyStats:
+    strategy_code: str
+    market_regime: str
+    cell_sample_count: int
+    cell_expectancy_inr: Decimal | None
+    strategy_expectancy_inr: Decimal | None
+    shrunk_expectancy_inr: Decimal | None
+    trusted: bool
+    source: str  # REGIME_SHRUNK | STRATEGY_LEVEL | NONE
+
+
+async def compute_regime_conditional_expectancy(
+    db: AsyncSession,
+    *,
+    strategy_code: str,
+    market_regime: str,
+    strategy_stats: StrategyExpectancyStats | None = None,
+    lookback_days: int = 180,
+    min_cell_n: int | None = None,
+    shrinkage_k: int | None = None,
+) -> RegimeExpectancyStats:
+    """Per-(strategy x regime) expectancy with hierarchical shrinkage.
+
+    The regime cell estimate is shrunk toward the strategy-level expectancy
+    with weight n/(n+k). Cells below ``min_cell_n`` (default 50) are not
+    trusted: the strategy-level expectancy is returned instead, and when that
+    is also unavailable the caller falls back to model EV.
+    """
+    settings = get_settings()
+    min_n = min_cell_n if min_cell_n is not None else settings.regime_expectancy_min_cell_n
+    k = shrinkage_k if shrinkage_k is not None else settings.regime_expectancy_shrinkage_k
+    code = strategy_code.strip().upper()
+    regime_key = market_regime.strip().upper()
+    cutoff = utc_now() - timedelta(days=max(7, lookback_days))
+    j_rows = list(
+        (
+            await db.scalars(
+                select(TradeJournal)
+                .where(
+                    TradeJournal.strategy_code == code,
+                    TradeJournal.outcome_status != "REJECTED",
+                    TradeJournal.exit_ts.is_not(None),
+                    TradeJournal.exit_ts >= cutoff,
+                )
+                .order_by(desc(TradeJournal.exit_ts))
+                .limit(1000)
+            )
+        ).all()
+    )
+    logical = group_logical_journal_trades(j_rows)
+    cell = [tr for tr in logical if tr["market_regime"] == regime_key]
+    cell_n = len(cell)
+    cell_ev: Decimal | None = None
+    if cell_n > 0:
+        cell_ev = (sum((tr["net_pnl_inr"] for tr in cell), Decimal("0.00")) / Decimal(cell_n)).quantize(
+            Decimal("0.01")
+        )
+    strategy_ev = strategy_stats.net_expectancy_inr if strategy_stats is not None else None
+    if strategy_ev is None and logical:
+        strategy_ev = (sum((tr["net_pnl_inr"] for tr in logical), Decimal("0.00")) / Decimal(len(logical))).quantize(
+            Decimal("0.01")
+        )
+
+    if cell_ev is not None and cell_n >= min_n:
+        if strategy_ev is not None:
+            weight = Decimal(cell_n) / Decimal(cell_n + max(1, k))
+            shrunk = (weight * cell_ev + (Decimal("1") - weight) * strategy_ev).quantize(Decimal("0.01"))
+        else:
+            shrunk = cell_ev
+        return RegimeExpectancyStats(
+            strategy_code=code,
+            market_regime=regime_key,
+            cell_sample_count=cell_n,
+            cell_expectancy_inr=cell_ev,
+            strategy_expectancy_inr=strategy_ev,
+            shrunk_expectancy_inr=shrunk,
+            trusted=True,
+            source="REGIME_SHRUNK",
+        )
+    return RegimeExpectancyStats(
+        strategy_code=code,
+        market_regime=regime_key,
+        cell_sample_count=cell_n,
+        cell_expectancy_inr=cell_ev,
+        strategy_expectancy_inr=strategy_ev,
+        shrunk_expectancy_inr=strategy_ev,
+        trusted=False,
+        source="STRATEGY_LEVEL" if strategy_ev is not None else "NONE",
+    )
 
 
 def evaluate_iv_regime_gate(

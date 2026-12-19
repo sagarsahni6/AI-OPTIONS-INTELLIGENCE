@@ -1,3 +1,34 @@
+"""Event-driven backtest simulator.
+
+Runs strategies over historical 5-minute bars with realistic fills (next-bar
+execution, slippage, Indian charges, participation caps, expiry settlement)
+and produces metrics, a walk-forward OOS estimate, Monte Carlo paths and
+parameter-sensitivity reports. Persisted ``BacktestMetric.expectancy_inr``
+feeds the Phase 3 promotion gate's strategy-expectancy stats.
+
+BACKTEST_FIDELITY (Workstream S2)
+---------------------------------
+By default (``BacktestConfig.use_live_stack=True``) candidate selection runs
+through the *live* selection stack — leg assembly, scoring, vetoes, EV hurdle,
+IV-regime gate and FLOOR sizing — via ``app.backtesting.live_stack``; see that
+module's BACKTEST_FIDELITY note for the deterministic equivalents used where
+live services are unavailable point-in-time. ``enable_quant_filters=False``
+selects the legacy parallel selector (kept for A/B comparison and unit tests
+of fill mechanics).
+
+Headline expectancy is reported from *stitched out-of-sample* walk-forward
+folds (sequential, non-overlapping, embargo >= trade horizon); full-sample
+numbers are labelled in-sample and are never the values fed to promotion
+gates. Short-vol exits are evaluated intrabar against the underlying bar
+high/low and modelled delta at the adverse extreme, mirroring live exit
+discipline (strike-touch / delta-0.30 / 50%-credit / 2x-credit rules);
+intrabar fills use adverse marks (buybacks at the bar high, sales at the bar
+low), and when stop and target both trigger inside one bar the stop wins
+(conservative). The delta path inside a bar is approximated by evaluating
+BSM delta at the bar's adverse extreme — the exact intrabar path is unknown
+from 5-minute bars.
+"""
+
 from __future__ import annotations
 
 import math
@@ -21,6 +52,7 @@ from app.backtesting.data_loader import (
     PointInTimeWindow,
     generate_synthetic_historical_dataset,
 )
+from app.backtesting.live_stack import atm_iv_at_bar, evaluate_live_candidate, resolve_lot_size
 from app.backtesting.validation import (
     SimulatedBacktestTrade,
     compute_backtest_metrics,
@@ -31,6 +63,7 @@ from app.brokers.angel_one.margin import compute_expiry_day_elm_inr
 from app.brokers.base import MarginLegRequest
 from app.core.config import get_settings
 from app.core.time_utils import NSE_INTRADAY_SQUAREOFF, to_ist, utc_now
+from app.greeks.bsm import compute_option_greeks
 from app.indicators.engine import calculate_indicators
 from app.models.backtest import (
     BacktestMetric,
@@ -40,6 +73,9 @@ from app.models.backtest import (
     BacktestTrade,
 )
 from app.regimes.classifier import classify_market_regime
+from app.risk.exit_discipline import evaluate_premium_exit_discipline
+from app.risk.profit_gates import is_short_vol_strategy
+from app.strategies.registry import STRATEGY_BY_CODE
 
 
 @dataclass(slots=True)
@@ -58,10 +94,206 @@ class BacktestConfig:
     asset_class: str = "OPTIONS"
     enable_quant_filters: bool = True
     use_config_stops: bool = False
+    # S2: run candidate selection through the live stack (see live_stack.py).
+    # Effective only when enable_quant_filters is True; False keeps the legacy
+    # parallel selector for A/B comparison.
+    use_live_stack: bool = True
+    # Risk policy equivalents of the live RiskProfile. Defaults mirror the
+    # live default profile exactly (0.50% risk, 40% exposure); raise risk_pct
+    # to research small-account profiles (live sleeve caps still apply).
+    risk_pct: Decimal = Decimal("0.50")
+    max_exposure_pct: Decimal = Decimal("40.00")
 
 
 def _round_to_tick(price: Decimal, tick: Decimal = Decimal("0.05")) -> Decimal:
     return ((price / tick).quantize(Decimal("1")) * tick).quantize(Decimal("0.01"))
+
+
+def _clone_cfg(cfg: BacktestConfig, *, stop_loss_pct: Decimal, target_pct: Decimal) -> BacktestConfig:
+    return BacktestConfig(
+        strategy_code=cfg.strategy_code,
+        underlying_name=cfg.underlying_name,
+        start_date=cfg.start_date,
+        end_date=cfg.end_date,
+        initial_capital_inr=cfg.initial_capital_inr,
+        stop_loss_pct=stop_loss_pct,
+        target_pct=target_pct,
+        slippage_bps=cfg.slippage_bps,
+        max_participation_pct=cfg.max_participation_pct,
+        trailing_sl_pct=cfg.trailing_sl_pct,
+        holding_mode=cfg.holding_mode,
+        asset_class=cfg.asset_class,
+        enable_quant_filters=cfg.enable_quant_filters,
+        use_config_stops=cfg.use_config_stops,
+        use_live_stack=cfg.use_live_stack,
+        risk_pct=cfg.risk_pct,
+        max_exposure_pct=cfg.max_exposure_pct,
+    )
+
+
+def _embargo_bars_for(cfg: BacktestConfig) -> int:
+    """Embargo >= trade horizon: max holding minutes in 5m bars + exit buffer.
+
+    Swing horizons are capped at 375 bars (5 trading days) so folds remain
+    feasible on realistic dataset sizes.
+    """
+    spec = STRATEGY_BY_CODE.get(cfg.strategy_code.strip().upper())
+    hold_mins = int(spec.max_holding_minutes) if (spec is not None and spec.max_holding_minutes) else 270
+    embargo = max(12, math.ceil(hold_mins / 5) + 12)
+    if cfg.holding_mode.upper() == "SWING" or cfg.strategy_code.startswith("SWING_"):
+        return min(375, max(embargo, 75))
+    return embargo
+
+
+def _walk_forward_splits(
+    n_bars: int,
+    embargo_bars: int,
+    *,
+    max_folds: int = 3,
+    min_fit_bars: int = 40,
+    min_test_bars: int = 30,
+) -> list[tuple[tuple[int, int], tuple[int, int]]]:
+    """Sequential non-overlapping walk-forward splits: [fit][embargo][test] repeated.
+
+    Each fold's fit window starts after the previous fold's test window ends,
+    so no test bar ever appears in any fit window (stitched OOS is fully
+    out-of-sample). Fit and test windows have equal length.
+    """
+    for n_folds in range(max_folds, 0, -1):
+        block = (n_bars - n_folds * embargo_bars) // (2 * n_folds)
+        if block < min_fit_bars or block < min_test_bars:
+            continue
+        splits: list[tuple[tuple[int, int], tuple[int, int]]] = []
+        for fold_idx in range(n_folds):
+            fit_start = fold_idx * (2 * block + embargo_bars)
+            fit_end = fit_start + block
+            test_start = fit_end + embargo_bars
+            test_end = test_start + block
+            if test_end > n_bars:
+                break
+            splits.append(((fit_start, fit_end), (test_start, test_end)))
+        if splits:
+            return splits
+    return []
+
+
+def _intrabar_short_vol_exit(
+    *,
+    legs: list[dict[str, Any]],
+    opt_by_symbol: dict[str, HistoricalOptionBar],
+    current_bar: Any,
+    sim_ts: Any,
+    entry_charges: Decimal,
+    active_sl_floor: Decimal,
+    target_inr: Decimal,
+    strategy_code: str,
+) -> tuple[str, list[Decimal]] | None:
+    """Intrabar short-vol exit check mirroring live premium exit discipline.
+
+    Evaluates the 2x-credit stop, strike-touch and delta-0.30 rules at the
+    bar's adverse extreme (underlying high/low + adverse option marks) and
+    the 50%-credit target at the favourable extreme. Stop-side triggers win
+    over target triggers inside the same bar (conservative). Delta is
+    modelled with BSM at the adverse extreme using the bar's timestamp —
+    the exact intrabar delta path is unknowable from 5-minute bars.
+    Returns (exit_reason, leg_exit_prices) or None.
+    """
+    adverse_prices: list[Decimal] = []
+    favourable_prices: list[Decimal] = []
+    adverse_mtm = Decimal("0.00")
+    favourable_mtm = Decimal("0.00")
+    net_credit = Decimal("0.00")
+    for leg in legs:
+        opt_bar = opt_by_symbol.get(leg["trading_symbol"])
+        if opt_bar is None:
+            return None
+        qty = Decimal(leg["quantity"])
+        if leg["side"] == "SELL":
+            adverse = max(opt_bar.high_price, opt_bar.ask_price)
+            favourable = min(opt_bar.low_price, opt_bar.bid_price)
+            net_credit += leg["entry_price"] * qty
+        else:
+            adverse = min(opt_bar.low_price, opt_bar.bid_price)
+            favourable = max(opt_bar.high_price, opt_bar.ask_price)
+            net_credit -= leg["entry_price"] * qty
+        adverse_prices.append(adverse)
+        favourable_prices.append(favourable)
+        adverse_mtm += (
+            (adverse - leg["entry_price"]) if leg["side"] == "BUY" else (leg["entry_price"] - adverse)
+        ) * qty
+        favourable_mtm += (
+            (favourable - leg["entry_price"]) if leg["side"] == "BUY" else (leg["entry_price"] - favourable)
+        ) * qty
+
+    if net_credit <= Decimal("0") and not is_short_vol_strategy(strategy_code=strategy_code):
+        return None
+
+    legs_meta = [
+        {
+            "side": leg["side"],
+            "option_type": leg["option_type"],
+            "strike_price": leg["strike_price"],
+            "expiry_date": None,  # delta handled below with point-in-time TTE
+            "quantity": leg["quantity"],
+            "entry_price": leg["entry_price"],
+            "current_price": adverse_prices[idx],
+        }
+        for idx, leg in enumerate(legs)
+    ]
+    now_ist = to_ist(sim_ts)
+    adverse_net = (adverse_mtm - entry_charges).quantize(Decimal("0.01"))
+
+    # Stop-side discipline at both underlying extremes (2x-credit stop, strike touch).
+    touch_hit = False
+    for extreme_spot in (current_bar.high_price, current_bar.low_price):
+        reason = evaluate_premium_exit_discipline(
+            strategy_code=strategy_code,
+            legs_meta=legs_meta,
+            spot_price=extreme_spot,
+            net_pnl_inr=adverse_net,
+            now_ist=now_ist,
+            is_short_vol_override=True,
+        )
+        if reason == "2X_CREDIT_LOSS_EXIT":
+            return "2X_CREDIT_LOSS_EXIT", adverse_prices
+        if reason == "SHORT_STRIKE_TOUCH_EXIT":
+            touch_hit = True
+    if adverse_mtm <= active_sl_floor:
+        return ("TRAILING_SL" if active_sl_floor >= Decimal("0.00") else "STOP_LOSS"), adverse_prices
+    if touch_hit:
+        return "SHORT_STRIKE_TOUCH_EXIT", adverse_prices
+
+    # Modelled delta breach at the adverse extreme (point-in-time TTE).
+    for idx, leg in enumerate(legs):
+        if leg["side"] != "SELL" or leg["option_type"] not in {"CE", "PE"}:
+            continue
+        extreme_spot = current_bar.high_price if leg["option_type"] == "CE" else current_bar.low_price
+        greeks = compute_option_greeks(
+            spot_price=extreme_spot,
+            strike_price=leg["strike_price"],
+            expiry_date=leg["expiry_date"],
+            option_type=leg["option_type"],
+            market_price=max(Decimal("0.05"), adverse_prices[idx]),
+            as_of_utc=sim_ts,
+        )
+        if abs(greeks.delta) > Decimal("0.30"):
+            return "SHORT_LEG_DELTA_BREACH_EXIT", adverse_prices
+
+    # Target-side discipline at the favourable extreme.
+    favourable_net = (favourable_mtm - entry_charges).quantize(Decimal("0.01"))
+    reason = evaluate_premium_exit_discipline(
+        strategy_code=strategy_code,
+        legs_meta=legs_meta,
+        spot_price=current_bar.close_price,
+        net_pnl_inr=favourable_net,
+        now_ist=now_ist,
+        is_short_vol_override=True,
+    )
+    if reason == "CREDIT_50PCT_PROFIT_EXIT":
+        return "CREDIT_50PCT_PROFIT_EXIT", favourable_prices
+    if favourable_mtm >= target_inr:
+        return "TARGET_HIT", favourable_prices
+    return None
 
 
 def _max_oi_strike_idx(
@@ -537,6 +769,11 @@ class EventDrivenBacktester:
         signals_cache: dict[Any, tuple[Any, Any]] | None = None,
         cache_prefix_bars: bool = False,
         mtm_points_out: list[dict[str, Any]] | None = None,
+        live_diag_out: dict[str, Any] | None = None,
+        strikes_cache: dict[Any, Any] | None = None,
+        context_cache: dict[Any, Any] | None = None,
+        surface_cache: dict[Any, Any] | None = None,
+        iv_cache: dict[Any, Any] | None = None,
     ) -> list[SimulatedBacktestTrade]:
         pit = pit or PointInTimeWindow(dataset)
         if len(bars_subset) < 25:
@@ -565,6 +802,10 @@ class EventDrivenBacktester:
         is_linear_asset = cfg.strategy_code in {"FUTURES_MOMENTUM", "EQUITY_MOMENTUM"} or (
             cfg.asset_class.upper() in {"FUTURES", "EQUITY"}
         )
+        # S2: live selection stack for options strategies (legacy selector kept
+        # behind use_live_stack=False / enable_quant_filters=False).
+        live_mode = cfg.use_live_stack and cfg.enable_quant_filters and not is_linear_asset
+        iv_history: list[tuple[int, Decimal]] = []
         entry_cutoff_ist = time(15, 5) if is_swing_mode else time(14, 0)
 
         def _compute_unrealized(bar_ref: Any, opts_map: dict[str, HistoricalOptionBar]) -> Decimal:
@@ -614,6 +855,15 @@ class EventDrivenBacktester:
             visible_opts = pit.visible_option_contracts(sim_ts)
             opt_by_symbol = {o.trading_symbol: o for o in visible_opts}
             opt_by_key = {(o.option_type, o.strike_price, o.expiry_date): o for o in visible_opts}
+            if live_mode and visible_opts:
+                if iv_cache is not None and sim_ts in iv_cache:
+                    iv_now = iv_cache[sim_ts]
+                else:
+                    iv_now = atm_iv_at_bar(visible_opts, spot=current_bar.close_price, as_of_utc=sim_ts)
+                    if iv_cache is not None:
+                        iv_cache[sim_ts] = iv_now
+                if iv_now is not None:
+                    iv_history.append((idx, iv_now))
 
             # 0. Next-bar fill execution (signal emitted at bar t close fills at bar t+1 open/quote)
             if pending_entry is not None and open_pos is None:
@@ -698,28 +948,33 @@ class EventDrivenBacktester:
                                 open_ask = max(open_bid, _round_to_tick(open_mid + half_sp))
                                 leg_open_quotes.append((side_r, opt_r, open_bid, open_ask))
 
-                            if len(leg_open_quotes) == 1:
-                                _, opt0, _, ask0 = leg_open_quotes[0]
-                                per_lot_risk_est = max(
-                                    Decimal("250.00"),
-                                    ask0 * cfg.stop_loss_pct * Decimal(lot_sz),
-                                )
+                            if pend.get("live_lots"):
+                                # Live FLOOR sizing already decided lots at signal time;
+                                # execution keeps only participation + margin caps.
+                                exec_lots = min(int(pend["live_lots"]), min_part_lots)
                             else:
-                                ce_strikes = [
-                                    opt.strike_price for _, opt, _, _ in leg_open_quotes if opt.option_type == "CE"
-                                ]
-                                pe_strikes = [
-                                    opt.strike_price for _, opt, _, _ in leg_open_quotes if opt.option_type == "PE"
-                                ]
-                                max_width = max(
-                                    (max(ce_strikes) - min(ce_strikes)) if len(ce_strikes) >= 2 else Decimal("0"),
-                                    (max(pe_strikes) - min(pe_strikes)) if len(pe_strikes) >= 2 else Decimal("0"),
-                                )
-                                per_lot_risk_est = max(Decimal("1200.00"), max_width * Decimal(lot_sz))
+                                if len(leg_open_quotes) == 1:
+                                    _, opt0, _, ask0 = leg_open_quotes[0]
+                                    per_lot_risk_est = max(
+                                        Decimal("250.00"),
+                                        ask0 * cfg.stop_loss_pct * Decimal(lot_sz),
+                                    )
+                                else:
+                                    ce_strikes = [
+                                        opt.strike_price for _, opt, _, _ in leg_open_quotes if opt.option_type == "CE"
+                                    ]
+                                    pe_strikes = [
+                                        opt.strike_price for _, opt, _, _ in leg_open_quotes if opt.option_type == "PE"
+                                    ]
+                                    max_width = max(
+                                        (max(ce_strikes) - min(ce_strikes)) if len(ce_strikes) >= 2 else Decimal("0"),
+                                        (max(pe_strikes) - min(pe_strikes)) if len(pe_strikes) >= 2 else Decimal("0"),
+                                    )
+                                    per_lot_risk_est = max(Decimal("1200.00"), max_width * Decimal(lot_sz))
 
-                            risk_budget = cfg.initial_capital_inr * Decimal("0.015")
-                            budget_lots = max(1, math.floor(float(risk_budget) / max(1.0, float(per_lot_risk_est))))
-                            exec_lots = max(1, min(4, budget_lots, min_part_lots))
+                                risk_budget = cfg.initial_capital_inr * Decimal("0.015")
+                                budget_lots = max(1, math.floor(float(risk_budget) / max(1.0, float(per_lot_risk_est))))
+                                exec_lots = max(1, min(4, budget_lots, min_part_lots))
 
                             # Apply SEBI/NSE expiry-day +2% ELM margin constraint for short index options
                             one_lot_margin_legs = [
@@ -807,7 +1062,13 @@ class EventDrivenBacktester:
                             if valid_fill and len(leg_records) >= 2 and net_cost_inr < Decimal("0"):
                                 credit_per_share = abs(net_cost_inr) / Decimal(max(1, qty))
                                 min_credit_req = Decimal("14.00") if len(leg_records) >= 4 else Decimal("8.00")
-                                if cfg.enable_quant_filters and credit_per_share < min_credit_req:
+                                # Live-stack mode: the EV hurdle already enforces cost
+                                # coverage; the legacy min-credit floor is redundant.
+                                if (
+                                    cfg.enable_quant_filters
+                                    and not pend.get("live_lots")
+                                    and credit_per_share < min_credit_req
+                                ):
                                     valid_fill = False
 
                             if valid_fill and leg_records:
@@ -829,6 +1090,16 @@ class EventDrivenBacktester:
                                         Decimal("0.05"),
                                         _round_to_tick(first["entry_price"] * (Decimal("1") - eff_sl_pct)),
                                     )
+                                    init_tgt = _round_to_tick(first["entry_price"] * (Decimal("1") + eff_tgt_pct))
+                                    if pend.get("live_lots") and not cfg.use_config_stops:
+                                        # Live vol-stop pricing from signal time (absolute
+                                        # prices, as live paper execution applies them).
+                                        live_sl = pend.get("live_sl_price")
+                                        live_tgt = pend.get("live_target_price")
+                                        if live_sl is not None and Decimal("0.05") <= live_sl < first["entry_price"]:
+                                            init_sl = _round_to_tick(live_sl)
+                                        if live_tgt is not None and live_tgt > first["entry_price"]:
+                                            init_tgt = _round_to_tick(live_tgt)
                                     open_pos = {
                                         "label": first["trading_symbol"],
                                         "legs": leg_records,
@@ -838,9 +1109,7 @@ class EventDrivenBacktester:
                                         "peak_px": first["entry_price"],
                                         "init_sl_price": init_sl,
                                         "sl_price": init_sl,
-                                        "target_price": _round_to_tick(
-                                            first["entry_price"] * (Decimal("1") + eff_tgt_pct)
-                                        ),
+                                        "target_price": init_tgt,
                                         "entry_charges": entry_charges,
                                         "entry_slippage": entry_slip,
                                         "elm_margin_inr": elm_total,
@@ -849,7 +1118,37 @@ class EventDrivenBacktester:
                                         "be_triggered": False,
                                     }
                                 else:
-                                    if net_cost_inr < Decimal("0"):
+                                    if pend.get("live_lots") and not cfg.use_config_stops:
+                                        # Live exit discipline thresholds: credit baskets
+                                        # take profit at 50% of credit and stop at 1x
+                                        # credit adverse; debit baskets use the live
+                                        # basket SL/target prices from signal time.
+                                        if net_cost_inr < Decimal("0"):
+                                            credit_inr = abs(net_cost_inr)
+                                            sl_inr = credit_inr.quantize(Decimal("0.01"))
+                                            target_inr = (credit_inr * Decimal("0.50")).quantize(Decimal("0.01"))
+                                        else:
+                                            debit_inr = max(Decimal("500.00"), net_cost_inr)
+                                            live_sl_px = pend.get("live_sl_price")
+                                            live_tgt_px = pend.get("live_target_price")
+                                            live_net_px = pend.get("live_net_entry_price")
+                                            if live_sl_px is not None and live_tgt_px is not None and live_net_px:
+                                                sl_inr = max(
+                                                    Decimal("1.00"),
+                                                    (
+                                                        (live_net_px - live_sl_px) * Decimal(qty)
+                                                    ).quantize(Decimal("0.01")),
+                                                )
+                                                target_inr = max(
+                                                    Decimal("1.00"),
+                                                    (
+                                                        (live_tgt_px - live_net_px) * Decimal(qty)
+                                                    ).quantize(Decimal("0.01")),
+                                                )
+                                            else:
+                                                sl_inr = (debit_inr * cfg.stop_loss_pct).quantize(Decimal("0.01"))
+                                                target_inr = (debit_inr * cfg.target_pct).quantize(Decimal("0.01"))
+                                    elif net_cost_inr < Decimal("0"):
                                         credit_inr = abs(net_cost_inr)
                                         ce_k = [
                                             leg["strike_price"]
@@ -891,6 +1190,8 @@ class EventDrivenBacktester:
                                     open_pos = {
                                         "label": lbl,
                                         "legs": leg_records,
+                                        "live_stack": bool(pend.get("live_lots")),
+                                        "strategy_code": cfg.strategy_code,
                                         "signal_ts": pend["signal_ts"],
                                         "entry_ts": sim_ts,
                                         "entry_display_px": _round_to_tick(
@@ -1133,8 +1434,23 @@ class EventDrivenBacktester:
 
                     active_sl_floor = open_pos.get("active_sl_floor", -open_pos["sl_inr"])
 
+                    intrabar_exit: tuple[str, list[Decimal]] | None = None
+                    if open_pos.get("live_stack") and not expired_leg:
+                        intrabar_exit = _intrabar_short_vol_exit(
+                            legs=legs,
+                            opt_by_symbol=opt_by_symbol,
+                            current_bar=current_bar,
+                            sim_ts=sim_ts,
+                            entry_charges=open_pos["entry_charges"],
+                            active_sl_floor=active_sl_floor,
+                            target_inr=open_pos["target_inr"],
+                            strategy_code=str(open_pos.get("strategy_code") or cfg.strategy_code),
+                        )
+
                     if expired_leg:
                         exit_reason = "EXPIRY_SETTLEMENT"
+                    elif intrabar_exit is not None:
+                        exit_reason, leg_exit_prices = intrabar_exit
                     elif mtm_pnl <= active_sl_floor:
                         exit_reason = "TRAILING_SL" if active_sl_floor >= Decimal("0.00") else "STOP_LOSS"
                     elif mtm_pnl >= open_pos["target_inr"]:
@@ -1179,7 +1495,7 @@ class EventDrivenBacktester:
                                 floor_val = active_sl_floor
                             if floor_val > active_sl_floor:
                                 open_pos["active_sl_floor"] = floor_val
-                    if exit_reason is not None:
+                    if exit_reason is not None and not leg_exit_prices:
                         leg_exit_prices = cur_prices
 
                 if exit_reason is not None and leg_exit_prices:
@@ -1284,7 +1600,11 @@ class EventDrivenBacktester:
                 ):
                     side_l = "BUY" if regime.regime == "BULLISH_TREND" else "SELL"
                     atr = ind.atr_14 or (current_bar.close_price * Decimal("0.004"))
-                    lot_sz = 1 if (cfg.strategy_code == "EQUITY_MOMENTUM" or cfg.asset_class == "EQUITY") else 75
+                    lot_sz = (
+                        1
+                        if (cfg.strategy_code == "EQUITY_MOMENTUM" or cfg.asset_class == "EQUITY")
+                        else resolve_lot_size(cfg.underlying_name, visible_opts)
+                    )
                     asset_tag = (
                         "EQUITY"
                         if (cfg.strategy_code == "EQUITY_MOMENTUM" or cfg.asset_class == "EQUITY")
@@ -1311,23 +1631,62 @@ class EventDrivenBacktester:
                 and visible_opts
             ):
                 ind, regime = _get_signal(idx, sim_ts, hist_slice)
-                picked_legs = _select_legs_for_strategy(
-                    strategy_code=cfg.strategy_code,
-                    regime_name=regime.regime,
-                    spot=current_bar.close_price,
-                    visible_opts=visible_opts,
-                    indicators=ind,
-                    enable_quant_filters=cfg.enable_quant_filters,
-                    sim_ist=sim_ist,
-                )
-                if picked_legs:
-                    pending_entry = {
-                        "linear_asset": False,
-                        "picked_legs": picked_legs,
-                        "signal_ts": sim_ts,
-                        "signal_bar_idx": idx,
-                        "market_regime": regime.regime,
-                    }
+                if live_mode:
+                    decision = evaluate_live_candidate(
+                        strategy_code=cfg.strategy_code,
+                        regime=regime,
+                        indicators=ind,
+                        spot=current_bar.close_price,
+                        visible_opts=visible_opts,
+                        hist_bars=hist_slice,
+                        sim_ts_utc=sim_ts,
+                        capital_inr=cfg.initial_capital_inr,
+                        risk_pct=cfg.risk_pct,
+                        max_exposure_pct=cfg.max_exposure_pct,
+                        iv_history=[iv for j, iv in iv_history if j < idx],
+                        prior_trade_pnls=[t.net_pnl_inr for t in trades],
+                        underlying_name=cfg.underlying_name,
+                        strikes_cache=strikes_cache,
+                        context_cache=context_cache,
+                        surface_cache=surface_cache,
+                    )
+                    if live_diag_out is not None:
+                        live_diag_out["evaluations"] = int(live_diag_out.get("evaluations") or 0) + 1
+                        decisions = live_diag_out.setdefault("decisions", {})
+                        decisions[decision.decision] = int(decisions.get(decision.decision) or 0) + 1
+                        vetoes = live_diag_out.setdefault("vetoes", {})
+                        for v_reason in decision.veto_reasons:
+                            vetoes[v_reason] = int(vetoes.get(v_reason) or 0) + 1
+                    if decision.accepted and decision.picked_legs:
+                        pending_entry = {
+                            "linear_asset": False,
+                            "picked_legs": decision.picked_legs,
+                            "signal_ts": sim_ts,
+                            "signal_bar_idx": idx,
+                            "market_regime": regime.regime,
+                            "live_lots": decision.lots,
+                            "live_sl_price": decision.stop_loss_price,
+                            "live_target_price": decision.target_price,
+                            "live_net_entry_price": decision.net_entry_price,
+                        }
+                else:
+                    picked_legs = _select_legs_for_strategy(
+                        strategy_code=cfg.strategy_code,
+                        regime_name=regime.regime,
+                        spot=current_bar.close_price,
+                        visible_opts=visible_opts,
+                        indicators=ind,
+                        enable_quant_filters=cfg.enable_quant_filters,
+                        sim_ist=sim_ist,
+                    )
+                    if picked_legs:
+                        pending_entry = {
+                            "linear_asset": False,
+                            "picked_legs": picked_legs,
+                            "signal_ts": sim_ts,
+                            "signal_bar_idx": idx,
+                            "market_regime": regime.regime,
+                        }
 
             _record_mtm(current_bar, sim_ts, opt_by_symbol)
         return trades
@@ -1344,11 +1703,23 @@ class EventDrivenBacktester:
                 initial_capital_inr=cfg.initial_capital_inr,
                 is_synthetic=dataset.is_synthetic,
             )
-            return [], metrics, {"walk_forward": {}, "monte_carlo": {}, "sensitivity": []}
+            metrics["expectancy_basis"] = "IN_SAMPLE_INSUFFICIENT_DATA_FOR_WF"
+            return [], metrics, {
+                "walk_forward": {},
+                "monte_carlo": {},
+                "sensitivity": [],
+                "expectancy_basis": "IN_SAMPLE_INSUFFICIENT_DATA_FOR_WF",
+                "live_stack_diagnostics": {"evaluations": 0, "decisions": {}, "vetoes": {}},
+            }
 
         pit = PointInTimeWindow(dataset)
         all_signals_cache: dict[Any, tuple[Any, Any]] = {}
+        strikes_cache: dict[Any, Any] = {}
+        context_cache: dict[Any, Any] = {}
+        surface_cache: dict[Any, Any] = {}
+        iv_cache: dict[Any, Any] = {}
         mtm_points: list[dict[str, Any]] = []
+        live_diag: dict[str, Any] = {"evaluations": 0, "decisions": {}, "vetoes": {}}
         trades = self._simulate_bars(
             dataset,
             cfg,
@@ -1357,6 +1728,11 @@ class EventDrivenBacktester:
             signals_cache=all_signals_cache,
             cache_prefix_bars=True,
             mtm_points_out=mtm_points,
+            live_diag_out=live_diag,
+            strikes_cache=strikes_cache,
+            context_cache=context_cache,
+            surface_cache=surface_cache,
+            iv_cache=iv_cache,
         )
 
         first_spot = all_bars[0].close_price
@@ -1367,14 +1743,20 @@ class EventDrivenBacktester:
             else Decimal("0.00")
         )
 
-        # Purged Walk-Forward Validation (fit -> embargo -> test) + multiple-testing DSR trial accounting
+        # Sequential non-overlapping walk-forward validation: [fit][embargo][test]
+        # repeated, embargo >= trade horizon. Stitched OOS trades are fully
+        # out-of-sample and carry the headline expectancy (see below).
         folds: list[dict[str, Any]] = []
         trial_sharpes: list[float] = []
         oos_stitched_trades: list[SimulatedBacktestTrade] = []
-        purge_gap_bars = max(12, min(28, len(all_bars) // 20))
+        embargo_bars = _embargo_bars_for(cfg)
+        live_mode = cfg.use_live_stack and cfg.enable_quant_filters
+        # Live-stack pricing derives stops/targets from the live formulas, so
+        # there is no (SL, TP) parameter to select over; walk-forward then
+        # validates pure out-of-sample expectancy of the live stack itself.
         param_grid: list[tuple[Decimal, Decimal]] = (
             [(cfg.stop_loss_pct, cfg.target_pct)]
-            if cfg.use_config_stops
+            if (cfg.use_config_stops or live_mode)
             else [
                 (cfg.stop_loss_pct, cfg.target_pct),
                 (Decimal("0.20"), Decimal("0.45")),
@@ -1382,110 +1764,79 @@ class EventDrivenBacktester:
             ]
         )
 
-        if len(all_bars) >= 150:
-            n_folds = 2
-            block = max(50, (len(all_bars) - (n_folds * purge_gap_bars)) // (n_folds + 1))
-            for fold_idx in range(n_folds):
-                fit_start = 0
-                fit_end = min(len(all_bars) - purge_gap_bars - 30, (fold_idx + 1) * block)
-                oos_start = fit_end + purge_gap_bars
-                oos_end = min(len(all_bars), oos_start + block)
-                if fit_end - fit_start < 40 or oos_end - oos_start < 30:
-                    continue
-                fit_bars = all_bars[fit_start:fit_end]
-                oos_bars = all_bars[oos_start:oos_end]
+        wf_splits = _walk_forward_splits(len(all_bars), embargo_bars)
+        for fold_idx, ((fit_start, fit_end), (oos_start, oos_end)) in enumerate(wf_splits):
+            fit_bars = all_bars[fit_start:fit_end]
+            oos_bars = all_bars[oos_start:oos_end]
 
-                best_fit_score = -1e18
-                best_pair = param_grid[0]
-                best_fit_m: dict[str, Any] = {"total_trades": 0, "net_pnl_inr": "0.00", "expectancy_inr": "0.00"}
-                for sl_cand, tgt_cand in param_grid:
-                    cand_cfg = BacktestConfig(
-                        strategy_code=cfg.strategy_code,
-                        underlying_name=cfg.underlying_name,
-                        start_date=cfg.start_date,
-                        end_date=cfg.end_date,
-                        initial_capital_inr=cfg.initial_capital_inr,
-                        stop_loss_pct=sl_cand,
-                        target_pct=tgt_cand,
-                        slippage_bps=cfg.slippage_bps,
-                        trailing_sl_pct=cfg.trailing_sl_pct,
-                        holding_mode=cfg.holding_mode,
-                        asset_class=cfg.asset_class,
-                        enable_quant_filters=cfg.enable_quant_filters,
-                        use_config_stops=cfg.use_config_stops,
-                    )
-                    fit_trades = self._simulate_bars(
-                        dataset, cand_cfg, fit_bars, pit=pit, signals_cache=all_signals_cache
-                    )
-                    fit_m = compute_backtest_metrics(
-                        trades=fit_trades,
-                        initial_capital_inr=cfg.initial_capital_inr,
-                    )
-                    dsr_trial = compute_deflated_sharpe_ratio(
-                        [float(t.net_pnl_inr / cfg.initial_capital_inr) for t in fit_trades]
-                    )
-                    trial_sharpes.append(float(dsr_trial["observed_period_sharpe"]))
-                    score_val = float(fit_m["net_pnl_inr"]) + float(fit_m["expectancy_inr"]) * 2.0
-                    if score_val > best_fit_score:
-                        best_fit_score = score_val
-                        best_pair = (sl_cand, tgt_cand)
-                        best_fit_m = fit_m
-
-                oos_cfg = BacktestConfig(
-                    strategy_code=cfg.strategy_code,
-                    underlying_name=cfg.underlying_name,
-                    start_date=cfg.start_date,
-                    end_date=cfg.end_date,
+            best_fit_score = -1e18
+            best_pair = param_grid[0]
+            best_fit_m: dict[str, Any] = {"total_trades": 0, "net_pnl_inr": "0.00", "expectancy_inr": "0.00"}
+            for sl_cand, tgt_cand in param_grid:
+                cand_cfg = _clone_cfg(cfg, stop_loss_pct=sl_cand, target_pct=tgt_cand)
+                fit_trades = self._simulate_bars(
+                    dataset, cand_cfg, fit_bars, pit=pit, signals_cache=all_signals_cache, strikes_cache=strikes_cache,
+                    context_cache=context_cache, surface_cache=surface_cache, iv_cache=iv_cache
+                )
+                fit_m = compute_backtest_metrics(
+                    trades=fit_trades,
                     initial_capital_inr=cfg.initial_capital_inr,
-                    stop_loss_pct=best_pair[0],
-                    target_pct=best_pair[1],
-                    slippage_bps=cfg.slippage_bps,
-                    trailing_sl_pct=cfg.trailing_sl_pct,
-                    holding_mode=cfg.holding_mode,
-                    asset_class=cfg.asset_class,
-                    enable_quant_filters=cfg.enable_quant_filters,
-                    use_config_stops=cfg.use_config_stops,
                 )
-                oos_mtm: list[dict[str, Any]] = []
-                oos_trades = self._simulate_bars(
-                    dataset,
-                    oos_cfg,
-                    oos_bars,
-                    pit=pit,
-                    signals_cache=all_signals_cache,
-                    mtm_points_out=oos_mtm,
+                dsr_trial = compute_deflated_sharpe_ratio(
+                    [float(t.net_pnl_inr / cfg.initial_capital_inr) for t in fit_trades]
                 )
-                oos_stitched_trades.extend(oos_trades)
-                oos_m = compute_backtest_metrics(
-                    trades=oos_trades,
-                    initial_capital_inr=cfg.initial_capital_inr,
-                    mtm_equity_points=oos_mtm,
-                    num_trials=max(1, len(param_grid)),
-                )
-                folds.append(
-                    {
-                        "fold": fold_idx + 1,
-                        "embargo_bars": purge_gap_bars,
-                        "fit_range": (
-                            f"{fit_bars[0].candle_ts_utc.isoformat()}..{fit_bars[-1].candle_ts_utc.isoformat()}"
-                        ),
-                        "test_range": (
-                            f"{oos_bars[0].candle_ts_utc.isoformat()}..{oos_bars[-1].candle_ts_utc.isoformat()}"
-                        ),
-                        "selected_params": {"stop_loss_pct": str(best_pair[0]), "target_pct": str(best_pair[1])},
-                        "in_sample": {
-                            "trades": best_fit_m["total_trades"],
-                            "net_pnl_inr": best_fit_m["net_pnl_inr"],
-                        },
-                        "out_of_sample": {
-                            "trades": oos_m["total_trades"],
-                            "net_pnl_inr": oos_m["net_pnl_inr"],
-                            "sharpe_ratio": oos_m["sharpe_ratio"],
-                        },
-                    }
-                )
+                trial_sharpes.append(float(dsr_trial["observed_period_sharpe"]))
+                score_val = float(fit_m["net_pnl_inr"]) + float(fit_m["expectancy_inr"]) * 2.0
+                if score_val > best_fit_score:
+                    best_fit_score = score_val
+                    best_pair = (sl_cand, tgt_cand)
+                    best_fit_m = fit_m
 
-        metrics = compute_backtest_metrics(
+            oos_cfg = _clone_cfg(cfg, stop_loss_pct=best_pair[0], target_pct=best_pair[1])
+            oos_mtm: list[dict[str, Any]] = []
+            oos_trades = self._simulate_bars(
+                dataset,
+                oos_cfg,
+                oos_bars,
+                pit=pit,
+                signals_cache=all_signals_cache,
+                mtm_points_out=oos_mtm,
+                strikes_cache=strikes_cache,
+                context_cache=context_cache,
+                surface_cache=surface_cache,
+                iv_cache=iv_cache,
+            )
+            oos_stitched_trades.extend(oos_trades)
+            oos_m = compute_backtest_metrics(
+                trades=oos_trades,
+                initial_capital_inr=cfg.initial_capital_inr,
+                mtm_equity_points=oos_mtm,
+                num_trials=max(1, len(param_grid)),
+            )
+            folds.append(
+                {
+                    "fold": fold_idx + 1,
+                    "embargo_bars": embargo_bars,
+                    "fit_range": (
+                        f"{fit_bars[0].candle_ts_utc.isoformat()}..{fit_bars[-1].candle_ts_utc.isoformat()}"
+                    ),
+                    "test_range": (
+                        f"{oos_bars[0].candle_ts_utc.isoformat()}..{oos_bars[-1].candle_ts_utc.isoformat()}"
+                    ),
+                    "selected_params": {"stop_loss_pct": str(best_pair[0]), "target_pct": str(best_pair[1])},
+                    "in_sample": {
+                        "trades": best_fit_m["total_trades"],
+                        "net_pnl_inr": best_fit_m["net_pnl_inr"],
+                    },
+                    "out_of_sample": {
+                        "trades": oos_m["total_trades"],
+                        "net_pnl_inr": oos_m["net_pnl_inr"],
+                        "sharpe_ratio": oos_m["sharpe_ratio"],
+                    },
+                }
+            )
+
+        full_metrics = compute_backtest_metrics(
             trades=trades,
             initial_capital_inr=cfg.initial_capital_inr,
             benchmark_return_pct=bench_ret,
@@ -1495,38 +1846,54 @@ class EventDrivenBacktester:
             is_synthetic=dataset.is_synthetic,
         )
 
-        mid_idx = len(trades) // 2
-        is_metrics = compute_backtest_metrics(trades=trades[:mid_idx], initial_capital_inr=cfg.initial_capital_inr)
-        oos_metrics = (
-            compute_backtest_metrics(
+        # Headline expectancy comes from stitched OOS folds only. Full-sample
+        # numbers are labelled in-sample and never fed to promotion gates.
+        if oos_stitched_trades:
+            metrics = compute_backtest_metrics(
                 trades=oos_stitched_trades,
                 initial_capital_inr=cfg.initial_capital_inr,
+                benchmark_return_pct=bench_ret,
                 num_trials=max(1, len(trial_sharpes)),
                 trial_sharpes=trial_sharpes or None,
+                is_synthetic=dataset.is_synthetic,
             )
-            if oos_stitched_trades
-            else compute_backtest_metrics(trades=trades[mid_idx:], initial_capital_inr=cfg.initial_capital_inr)
+            expectancy_basis = "OOS_STITCHED"
+        elif folds:
+            metrics = full_metrics
+            expectancy_basis = "IN_SAMPLE_NO_OOS_TRADES"
+        else:
+            metrics = full_metrics
+            expectancy_basis = "IN_SAMPLE_INSUFFICIENT_DATA_FOR_WF"
+        metrics["expectancy_basis"] = expectancy_basis
+        oos_metrics = compute_backtest_metrics(
+            trades=oos_stitched_trades,
+            initial_capital_inr=cfg.initial_capital_inr,
+            num_trials=max(1, len(trial_sharpes)),
+            trial_sharpes=trial_sharpes or None,
         )
         monte_carlo = run_monte_carlo_resampling(trades, cfg.initial_capital_inr, iterations=300)
+        monte_carlo["basis"] = "IN_SAMPLE_FULL"
 
         sensitivity: list[dict[str, Any]] = []
-        for sl_alt in (Decimal("0.20"), Decimal("0.30")):
-            if sl_alt == cfg.stop_loss_pct:
+        if live_mode:
+            sens_variants = [
+                ("risk_pct", Decimal("1.00")),
+                ("risk_pct", Decimal("3.00")),
+            ]
+        else:
+            sens_variants = [("stop_loss_pct", Decimal("0.20")), ("stop_loss_pct", Decimal("0.30"))]
+        for sens_kind, sens_val in sens_variants:
+            if sens_kind == "stop_loss_pct" and sens_val == cfg.stop_loss_pct:
                 continue
-            alt_cfg = BacktestConfig(
-                strategy_code=cfg.strategy_code,
-                underlying_name=cfg.underlying_name,
-                start_date=cfg.start_date,
-                end_date=cfg.end_date,
-                initial_capital_inr=cfg.initial_capital_inr,
-                stop_loss_pct=sl_alt,
+            if sens_kind == "risk_pct" and sens_val == cfg.risk_pct:
+                continue
+            alt_cfg = _clone_cfg(
+                cfg,
+                stop_loss_pct=sens_val if sens_kind == "stop_loss_pct" else cfg.stop_loss_pct,
                 target_pct=cfg.target_pct,
-                slippage_bps=cfg.slippage_bps,
-                trailing_sl_pct=cfg.trailing_sl_pct,
-                holding_mode=cfg.holding_mode,
-                asset_class=cfg.asset_class,
-                enable_quant_filters=cfg.enable_quant_filters,
             )
+            if sens_kind == "risk_pct":
+                alt_cfg.risk_pct = sens_val
             alt_trades = self._simulate_bars(
                 dataset,
                 alt_cfg,
@@ -1534,11 +1901,15 @@ class EventDrivenBacktester:
                 pit=pit,
                 signals_cache=all_signals_cache,
                 cache_prefix_bars=True,
+                strikes_cache=strikes_cache,
+                context_cache=context_cache,
+                surface_cache=surface_cache,
+                iv_cache=iv_cache,
             )
             alt_metrics = compute_backtest_metrics(trades=alt_trades, initial_capital_inr=cfg.initial_capital_inr)
             sensitivity.append(
                 {
-                    "stop_loss_pct": str(sl_alt),
+                    sens_kind: str(sens_val),
                     "trades": len(alt_trades),
                     "net_pnl_inr": alt_metrics["net_pnl_inr"],
                     "profit_factor": alt_metrics["profit_factor"],
@@ -1546,17 +1917,38 @@ class EventDrivenBacktester:
             )
 
         reports = {
+            "expectancy_basis": expectancy_basis,
+            "in_sample_full": {
+                "basis": "IN_SAMPLE_FULL",
+                "trades": full_metrics["total_trades"],
+                "net_pnl_inr": full_metrics["net_pnl_inr"],
+                "expectancy_inr": full_metrics["expectancy_inr"],
+                "profit_factor": full_metrics["profit_factor"],
+            },
+            "oos_stitched": {
+                "basis": "OOS_STITCHED",
+                "trades": oos_metrics["total_trades"],
+                "net_pnl_inr": oos_metrics["net_pnl_inr"],
+                "expectancy_inr": oos_metrics["expectancy_inr"],
+                "profit_factor": oos_metrics["profit_factor"],
+                "metrics": oos_metrics,
+            },
+            "live_stack_diagnostics": live_diag,
             "walk_forward": {
-                "method": "PURGED_EMBARGO_WALK_FORWARD",
-                "embargo_bars": purge_gap_bars if folds else 0,
+                "method": "SEQUENTIAL_NON_OVERLAPPING_EMBARGO_WF",
+                "embargo_bars": embargo_bars if folds else 0,
                 "num_trials_evaluated": max(1, len(trial_sharpes)),
-                "in_sample": {"trades": is_metrics["total_trades"], "net_pnl_inr": is_metrics["net_pnl_inr"]},
+                "in_sample": {
+                    "trades": full_metrics["total_trades"],
+                    "net_pnl_inr": full_metrics["net_pnl_inr"],
+                },
                 "out_of_sample": {"trades": oos_metrics["total_trades"], "net_pnl_inr": oos_metrics["net_pnl_inr"]},
                 "rolling_folds": folds,
             },
             "deflated_sharpe": metrics.get("deflated_sharpe_details"),
             "monte_carlo": monte_carlo,
             "sensitivity": sensitivity,
+            "sensitivity_basis": "IN_SAMPLE_FULL",
             "is_synthetic": dataset.is_synthetic,
             "benchmark_comparison": {
                 "underlying_buy_hold_pct": str(bench_ret),
@@ -1617,6 +2009,9 @@ class EventDrivenBacktester:
                     "strategy_code": cfg.strategy_code,
                     "stop_loss_pct": str(cfg.stop_loss_pct),
                     "target_pct": str(cfg.target_pct),
+                    "use_live_stack": cfg.use_live_stack,
+                    "risk_pct": str(cfg.risk_pct),
+                    "max_exposure_pct": str(cfg.max_exposure_pct),
                 },
                 cost_assumptions={
                     "brokerage_per_order_inr": str(self.cost_config.brokerage_per_order_inr),
@@ -1631,8 +2026,16 @@ class EventDrivenBacktester:
                     "is_synthetic": is_syn,
                 },
                 validation_config={
-                    "walk_forward_method": "PURGED_EMBARGO_WALK_FORWARD",
+                    "walk_forward_method": "SEQUENTIAL_NON_OVERLAPPING_EMBARGO_WF",
                     "walk_forward_folds": len(reports["walk_forward"].get("rolling_folds") or []),
+                    "expectancy_basis": reports.get("expectancy_basis"),
+                    "headline_is_oos": reports.get("expectancy_basis") == "OOS_STITCHED",
+                    "oos_trades": (reports.get("oos_stitched") or {}).get("trades"),
+                    "full_sample_trades": (reports.get("in_sample_full") or {}).get("trades"),
+                    "full_sample_expectancy_inr": (reports.get("in_sample_full") or {}).get(
+                        "expectancy_inr"
+                    ),
+                    "full_sample_net_pnl_inr": (reports.get("in_sample_full") or {}).get("net_pnl_inr"),
                     "monte_carlo_method": reports["monte_carlo"].get("method", "BLOCK_BOOTSTRAP"),
                     "monte_carlo_iterations": 300,
                 },
@@ -1657,16 +2060,21 @@ class EventDrivenBacktester:
                     exit_reason=t.exit_reason,
                 )
             )
+        # Gate safety (S2): BacktestMetric feeds the promotion gate's
+        # backtest-EV stats, so it must carry OOS-stitched numbers only.
+        # Full-sample figures stay visible in validation_config/reports and
+        # are never persisted where gates can consume them as validated EV.
+        gate_metrics = (reports.get("oos_stitched") or {}).get("metrics") or metrics
         db.add(
             BacktestMetric(
                 backtest_run_id=run.id,
-                total_trades=metrics["total_trades"],
-                net_pnl_inr=Decimal(metrics["net_pnl_inr"]),
-                win_rate_pct=Decimal(metrics["win_rate_pct"]),
-                profit_factor=Decimal(metrics["profit_factor"]),
-                expectancy_inr=Decimal(metrics["expectancy_inr"]),
-                max_drawdown_pct=Decimal(metrics["max_drawdown_pct"]),
-                sharpe_ratio=Decimal(metrics["sharpe_ratio"]),
+                total_trades=gate_metrics["total_trades"],
+                net_pnl_inr=Decimal(gate_metrics["net_pnl_inr"]),
+                win_rate_pct=Decimal(gate_metrics["win_rate_pct"]),
+                profit_factor=Decimal(gate_metrics["profit_factor"]),
+                expectancy_inr=Decimal(gate_metrics["expectancy_inr"]),
+                max_drawdown_pct=Decimal(gate_metrics["max_drawdown_pct"]),
+                sharpe_ratio=Decimal(gate_metrics["sharpe_ratio"]),
                 deflated_sharpe_ratio=Decimal(metrics["deflated_sharpe_ratio"]),
                 sortino_ratio=Decimal(metrics["sortino_ratio"]),
                 avg_winner_inr=Decimal(metrics["avg_winner_inr"]),

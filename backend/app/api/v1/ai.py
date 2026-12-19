@@ -106,6 +106,7 @@ async def analyze_instrument(
         timeframe=payload.timeframe,
         capital_inr=profile.capital_inr,
         risk_pct=eff_risk_pct,
+        user_id=current_user.id,
     )
     res = await MultiAgentOrchestrator(broker=broker).analyze_instrument(
         db,
@@ -114,6 +115,7 @@ async def analyze_instrument(
         force=payload.force,
         capital_inr=profile.capital_inr,
         risk_pct=eff_risk_pct,
+        user_id=current_user.id,
         precomputed_strategy_out=strat_res,
     )
     await notify_from_analysis(
@@ -163,6 +165,7 @@ async def scan_instruments(
             timeframe=payload.timeframe,
             capital_inr=profile.capital_inr,
             risk_pct=eff_risk_pct,
+            user_id=current_user.id,
             versions_by_code=versions_by_code,
             preloaded_pulse=shared_pulse,
             preloaded_intel=shared_intel,
@@ -180,6 +183,7 @@ async def scan_instruments(
             skip_when_no_candidate=False,
             capital_inr=profile.capital_inr,
             risk_pct=eff_risk_pct,
+            user_id=current_user.id,
             precomputed_strategy_out=strat_map.get(inst.upper()),
             preloaded_pulse=shared_pulse,
             preloaded_intel=shared_intel,
@@ -484,14 +488,20 @@ async def list_agents(
                 "is_enabled": a.is_enabled,
                 "is_core_locked": a.agent_key in CORE_LOCKED_AGENT_KEYS,
                 "prompt_version": active_prompts.get(a.agent_key, "v1"),
-                "hit_rate_pct": stats.get("hit_rate_pct", 0.0),
+                "hit_rate_pct": stats.get("hit_rate_pct"),
                 "directional_calls": stats.get("directional_calls", 0),
                 "winning_calls": stats.get("winning_calls", 0),
+                "settled_observations": stats.get("settled_observations", 0),
+                "brier_score": stats.get("brier_score"),
+                "brier_skill": stats.get("brier_skill"),
+                "grounding_failure_rate": stats.get("grounding_failure_rate", 0.0),
                 "vetoes_issued": stats.get("vetoes_issued", 0),
                 "veto_saves": stats.get("veto_saves", 0),
-                "veto_precision_pct": stats.get("veto_precision_pct", 0.0),
+                "veto_precision_pct": stats.get("veto_precision_pct"),
+                "veto_precision_status": stats.get("veto_precision_status", "UNAVAILABLE"),
                 "adaptive_weight_multiplier": stats.get("adaptive_weight_multiplier", 1.0),
                 "advisory_only": bool(stats.get("advisory_only", False)),
+                "killed": bool(stats.get("killed", False)),
                 "status_tier": stats.get("status_tier", "CALIBRATING"),
                 "latest_status": latest.status if latest else "IDLE",
                 "latest_model_id": latest.model_id if latest else None,
@@ -525,6 +535,8 @@ async def get_agent_scorecards(
         "sample_trades": scoreboard["sample_trades"],
         "agents": scoreboard["agents"],
         "advisory_only_agents": scoreboard.get("advisory_only_agents", []),
+        "killed_agents": scoreboard.get("killed_agents", []),
+        "adaptive_ready": scoreboard.get("adaptive_ready", False),
         "prompt_manifest": get_prompt_version_manifest(),
     }
 
@@ -1066,6 +1078,7 @@ async def stage_proposal_from_ai_analysis(
         underlying=analysis.instrument,
         timeframe="5m",
         capital_inr=profile.capital_inr,
+        user_id=current_user.id,
         risk_pct=eff_risk_pct,
     )
     candidates = strat_res.get("candidates") or []

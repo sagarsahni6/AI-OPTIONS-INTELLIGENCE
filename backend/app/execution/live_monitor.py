@@ -103,9 +103,7 @@ class LivePositionMonitor:
             # Progressive 4-stage profit lock: +0.55R half-risk, +0.90R BE+charges, >=60%/85% target ratchets
             if not sl_hit and not tgt_hit:
                 init_sl = (
-                    pos.initial_stop_loss_price
-                    if pos.initial_stop_loss_price is not None
-                    else pos.stop_loss_price
+                    pos.initial_stop_loss_price if pos.initial_stop_loss_price is not None else pos.stop_loss_price
                 )
                 charge_pad = max(Decimal("0.05"), _round_to_tick(pos.average_entry_price * Decimal("0.0025")))
                 if is_buy:
@@ -120,9 +118,8 @@ class LivePositionMonitor:
                             )
                             if pos.stop_loss_price is None or half_sl > pos.stop_loss_price:
                                 pos.stop_loss_price = half_sl
-                        if (
-                            not pos.breakeven_triggered
-                            and ltp >= pos.average_entry_price + (init_risk * Decimal("0.90"))
+                        if not pos.breakeven_triggered and ltp >= pos.average_entry_price + (
+                            init_risk * Decimal("0.90")
                         ):
                             be_px = _round_to_tick(pos.average_entry_price + charge_pad)
                             if pos.stop_loss_price is None or be_px > pos.stop_loss_price:
@@ -163,9 +160,8 @@ class LivePositionMonitor:
                             half_sl = _round_to_tick(pos.average_entry_price + (init_risk * Decimal("0.45")))
                             if pos.stop_loss_price is None or half_sl < pos.stop_loss_price:
                                 pos.stop_loss_price = half_sl
-                        if (
-                            not pos.breakeven_triggered
-                            and ltp <= pos.average_entry_price - (init_risk * Decimal("0.90"))
+                        if not pos.breakeven_triggered and ltp <= pos.average_entry_price - (
+                            init_risk * Decimal("0.90")
                         ):
                             be_px = max(Decimal("0.05"), _round_to_tick(pos.average_entry_price - charge_pad))
                             if pos.stop_loss_price is None or be_px < pos.stop_loss_price:
@@ -223,11 +219,18 @@ class LivePositionMonitor:
                     and sl_order.trigger_price != new_trig
                 ):
                     sl_side = "SELL" if pos.side.upper() == "BUY" else "BUY"
+                    _sl_settings = get_settings()
+                    sl_order_type = (_sl_settings.broker_sl_order_type or "STOPLOSS_LIMIT").strip().upper()
+                    if sl_order_type not in {"STOPLOSS_LIMIT", "STOPLOSS_MARKET"}:
+                        sl_order_type = "STOPLOSS_LIMIT"
+                    _buffer = _sl_settings.broker_sl_limit_buffer_pct / Decimal("100")
                     new_limit = (
-                        max(Decimal("0.05"), _round_to_tick(new_trig * Decimal("0.98")))
+                        max(Decimal("0.05"), _round_to_tick(new_trig * (Decimal("1") - _buffer)))
                         if sl_side == "SELL"
-                        else _round_to_tick(new_trig * Decimal("1.02"))
+                        else _round_to_tick(new_trig * (Decimal("1") + _buffer))
                     )
+                    if sl_order_type == "STOPLOSS_MARKET":
+                        new_limit = Decimal("0.00")
                     try:
                         mod_res = await self.broker.modify_order(
                             pos.sl_broker_order_id,
@@ -236,7 +239,7 @@ class LivePositionMonitor:
                                 trading_symbol=pos.trading_symbol,
                                 symbol_token=pos.symbol_token,
                                 side=sl_side,
-                                order_type="STOPLOSS_LIMIT",
+                                order_type=sl_order_type,
                                 product_type=pos.product_type,
                                 variety="STOPLOSS",
                                 duration="DAY",
@@ -355,6 +358,21 @@ class LivePositionMonitor:
                 net_pnl_inr=net_basket_pnl,
                 now_ist=now_ist,
             )
+            if (
+                b_reason in {"SHORT_STRIKE_TOUCH_EXIT", "SHORT_LEG_DELTA_BREACH_EXIT"}
+                and get_settings().condor_adjustment_enabled
+                and len(leg_pairs) == 4
+            ):
+                staged = await self._try_stage_condor_adjustment(
+                    db,
+                    user_id=user_id,
+                    basket_id=_bid,
+                    leg_pairs=leg_pairs,
+                    legs_meta=legs_meta,
+                    spot=spot_by_u.get(u_k),
+                )
+                if staged:
+                    b_reason = None
             if b_reason is not None:
                 for p_r, _ in leg_pairs:
                     if p_r.status != "OPEN":
@@ -383,3 +401,82 @@ class LivePositionMonitor:
             "checked_positions": len(positions),
             "exited": exited,
         }
+
+    async def _try_stage_condor_adjustment(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        basket_id: uuid.UUID,
+        leg_pairs: list[tuple[Position, Instrument | None]],
+        legs_meta: list[dict[str, Any]],
+        spot: Decimal | None,
+    ) -> bool:
+        """Stage a hash-bound adjustment proposal instead of a plain exit when the roll guards pass."""
+        from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
+        from app.execution.adjustment_engine import stage_adjustment_proposal
+        from app.strategies.adjustment import build_untested_roll_candidate, evaluate_condor_adjustment
+
+        if spot is None or len(leg_pairs) != 4:
+            return False
+        prior = (
+            await db.scalars(
+                select(BrokerOrder).where(
+                    BrokerOrder.basket_id == basket_id,
+                    BrokerOrder.order_purpose == "ADJUSTMENT",
+                )
+            )
+        ).all()
+        original_credit = compute_basket_net_credit_inr(legs_meta)
+        payoff_legs = [
+            OptionLegSpec(
+                option_type=str(m.get("option_type") or ""),
+                side=str(m.get("side") or ""),
+                strike=Decimal(str(m.get("strike_price") or "0")),
+                premium=Decimal(str(m.get("entry_price") or "0")),
+                quantity=int(m.get("quantity") or 0),
+            )
+            for m in legs_meta
+        ]
+        summary = analyze_strategy_payoff(payoff_legs)
+        if summary.max_loss_inr is None:
+            return False
+        shorts = {str(m.get("option_type")): m for m in legs_meta if str(m.get("side")).upper() == "SELL"}
+        longs = {str(m.get("option_type")): m for m in legs_meta if str(m.get("side")).upper() == "BUY"}
+        if set(shorts) != {"CE", "PE"} or set(longs) != {"CE", "PE"}:
+            return False
+        ce_k = Decimal(str(shorts["CE"].get("strike_price") or "0"))
+        pe_k = Decimal(str(shorts["PE"].get("strike_price") or "0"))
+        untested = "PE" if abs(spot - ce_k) <= abs(spot - pe_k) else "CE"
+        head_pos, head_inst = leg_pairs[0]
+        candidate = await build_untested_roll_candidate(
+            db,
+            self.broker,
+            underlying_name=(head_pos.underlying_name or (head_inst.underlying_name if head_inst else "NIFTY")),
+            expiry_date=head_inst.expiry_date if head_inst else None,
+            untested_side=untested,
+            old_short_strike=Decimal(str(shorts[untested].get("strike_price") or "0")),
+            old_long_strike=Decimal(str(longs[untested].get("strike_price") or "0")),
+        )
+        decision = evaluate_condor_adjustment(
+            legs_meta=legs_meta,
+            spot_price=spot,
+            original_credit_inr=original_credit,
+            original_max_loss_inr=summary.max_loss_inr,
+            roll_candidate=candidate,
+            already_rolled=len(prior) > 0,
+        )
+        if not decision.should_roll:
+            return False
+        try:
+            await stage_adjustment_proposal(
+                db,
+                self.broker,
+                user_id=user_id,
+                basket_id=str(basket_id),
+                adjustment_rule="ROLL_TESTED_SIDE",
+            )
+        except Exception as exc:
+            logger.warning("condor_adjustment_stage_failed", basket_id=str(basket_id), error=str(exc))
+            return False
+        return True

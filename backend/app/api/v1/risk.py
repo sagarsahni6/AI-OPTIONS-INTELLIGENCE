@@ -19,7 +19,7 @@ from app.core.time_utils import IST, utc_now
 from app.database.session import get_db_session
 from app.intel.event_engine import evaluate_event_engine_decisions
 from app.models.paper import PaperAccount
-from app.models.risk import DailyRiskSnapshot, RiskEvent
+from app.models.risk import DailyRiskSnapshot, RiskEvent, RiskProfile
 from app.models.user import User
 from app.risk.engine import DeterministicRiskEngine, RiskEvaluationInput
 from app.risk.kill_switch import (
@@ -29,7 +29,10 @@ from app.risk.kill_switch import (
     get_or_create_risk_profile,
 )
 from app.risk.profit_gates import (
+    PROFILE_TIER_SMALL_ACCOUNT,
     apply_due_risk_limit_updates,
+    apply_small_account_preset,
+    apply_standard_preset,
     compute_drawdown_ladder_state,
     detect_loosened_risk_limits,
     evaluate_portfolio_stress_panel,
@@ -57,6 +60,25 @@ class UpdateRiskLimitsRequest(BaseModel):
     allow_naked_short: bool = False
     allow_averaging_losers: bool = False
     confirmed: bool = False
+    # Optional preset tier. When it differs from the stored tier, the server
+    # loads that tier's preset values for the preset-controlled fields below
+    # (client-sent numbers for those fields are ignored) and runs them
+    # through the same confirmation / MFA / next-session loosening rules.
+    profile_tier: str | None = Field(default=None, pattern="^(STANDARD|SMALL_ACCOUNT)$")
+
+
+# Fields a tier preset controls. A tier switch replaces any queued
+# next-session values for these fields with the new preset's values.
+_TIER_PRESET_FIELDS = (
+    "risk_per_trade_pct",
+    "max_risk_per_trade_pct",
+    "scalping_risk_pct",
+    "intraday_risk_pct",
+    "swing_risk_pct",
+    "daily_loss_limit_pct",
+    "weekly_loss_limit_pct",
+    "max_simultaneous_positions",
+)
 
 
 class KillSwitchActionRequest(BaseModel):
@@ -127,6 +149,7 @@ async def get_risk_status(
     await db.commit()
     return {
         "capital_inr": str(profile.capital_inr.quantize(Decimal("0.01"))),
+        "profile_tier": profile.profile_tier,
         "kill_switch_active": profile.kill_switch_active,
         "open_positions": open_positions,
         "max_simultaneous_positions": profile.max_simultaneous_positions,
@@ -179,6 +202,7 @@ async def get_risk_limits(
     await db.commit()
     return {
         "capital_inr": str(profile.capital_inr.quantize(Decimal("0.01"))),
+        "profile_tier": profile.profile_tier,
         "risk_per_trade_pct": str(profile.risk_per_trade_pct),
         "max_risk_per_trade_pct": str(profile.max_risk_per_trade_pct),
         "scalping_risk_pct": str(profile.scalping_risk_pct),
@@ -222,11 +246,42 @@ async def update_risk_limits(
             "Modifying risk limits requires explicit confirmation (confirmed=true)",
             code="CONFIRMATION_REQUIRED",
         )
-    if payload.risk_per_trade_pct > payload.max_risk_per_trade_pct:
-        raise SafetyViolationError("risk_per_trade_pct cannot exceed max_risk_per_trade_pct")
 
     profile = await get_or_create_risk_profile(db, current_user.id)
     await apply_due_risk_limit_updates(db, profile)
+
+    # Tier switch: load the target tier's preset values server-side so the
+    # preset is authoritative, then let the raise/loosening machinery below
+    # treat them like any other edit (MFA step-up on a raise, loosened
+    # values deferred to the next session). The tier flag itself applies
+    # immediately: it only adds selectivity (width cap, credit floors,
+    # routing), while any looser numeric limit still waits for its
+    # effective session. Queued next-session values for preset fields are
+    # superseded by the new preset.
+    tier_change: dict[str, str] | None = None
+    if payload.profile_tier is not None and payload.profile_tier != profile.profile_tier:
+        preset = RiskProfile(user_id=current_user.id)
+        if payload.profile_tier == PROFILE_TIER_SMALL_ACCOUNT:
+            apply_small_account_preset(preset)
+        else:
+            apply_standard_preset(preset)
+        for field_name in _TIER_PRESET_FIELDS:
+            setattr(payload, field_name, getattr(preset, field_name))
+        tier_change = {"from": profile.profile_tier, "to": payload.profile_tier}
+        profile.profile_tier = payload.profile_tier
+        if profile.pending_risk_limits:
+            remaining_pending = {
+                k: v for k, v in profile.pending_risk_limits.items() if k not in _TIER_PRESET_FIELDS
+            }
+            profile.pending_risk_limits = remaining_pending or None
+            if not remaining_pending:
+                profile.pending_limits_effective_date = None
+
+    # Cross-field check runs after any tier preset has been loaded, so a
+    # tier switch is judged on the preset values it will actually apply.
+    if payload.risk_per_trade_pct > payload.max_risk_per_trade_pct:
+        raise SafetyViolationError("risk_per_trade_pct cannot exceed max_risk_per_trade_pct")
+
     is_raise = any(
         [
             payload.capital_inr > profile.capital_inr,
@@ -317,12 +372,23 @@ async def update_risk_limits(
             event_type="RISK_LIMIT_LOOSENING_DEFERRED" if defer_loosening else "RISK_LIMITS_UPDATED",
             severity="WARNING" if defer_loosening else "INFO",
             message=(
-                f"Risk-limit loosening deferred to next session ({profile.pending_limits_effective_date}); "
-                "tightenings applied immediately"
-                if defer_loosening
-                else "User updated risk profile limits with confirmation"
+                (
+                    f"Risk tier switched {tier_change['from']} -> {tier_change['to']}; "
+                    if tier_change
+                    else ""
+                )
+                + (
+                    f"loosened preset limits deferred to next session ({profile.pending_limits_effective_date}); "
+                    "tier selectivity and tightenings applied immediately"
+                    if defer_loosening
+                    else "risk profile limits updated with confirmation"
+                )
             ),
-            metadata_payload={**payload.model_dump(mode="json"), "deferred_fields": loosened_fields},
+            metadata_payload={
+                **payload.model_dump(mode="json"),
+                "deferred_fields": loosened_fields,
+                "tier_change": tier_change,
+            },
             occurred_at=utc_now(),
         )
     )
@@ -332,7 +398,7 @@ async def update_risk_limits(
         resource_type="risk_profile",
         actor_user_id=current_user.id,
         resource_id=str(profile.id),
-        details={**payload.model_dump(mode="json"), "deferred_fields": loosened_fields},
+        details={**payload.model_dump(mode="json"), "deferred_fields": loosened_fields, "tier_change": tier_change},
     )
     await db.commit()
     out = await get_risk_limits(current_user, db)
@@ -340,6 +406,7 @@ async def update_risk_limits(
         **out,
         "loosening_deferred": defer_loosening,
         "deferred_fields": loosened_fields,
+        "tier_change": tier_change,
     }
 
 

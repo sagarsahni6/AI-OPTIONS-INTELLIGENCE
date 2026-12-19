@@ -19,6 +19,9 @@ class RiskProfile(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False
     )
     capital_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("50000.00"))
+    # Selectable risk preset: STANDARD (defaults unchanged) or SMALL_ACCOUNT
+    # (2%/trade cap, -4% daily stop, structure-width/credit-floor selectivity).
+    profile_tier: Mapped[str] = mapped_column(String(32), nullable=False, default="STANDARD", server_default="STANDARD")
     risk_per_trade_pct: Mapped[Decimal] = mapped_column(MetricNumeric, nullable=False, default=Decimal("0.50"))
     max_risk_per_trade_pct: Mapped[Decimal] = mapped_column(MetricNumeric, nullable=False, default=Decimal("1.00"))
     scalping_risk_pct: Mapped[Decimal] = mapped_column(MetricNumeric, nullable=False, default=Decimal("0.50"))

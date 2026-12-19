@@ -267,9 +267,18 @@ async def test_degraded_nim_fail_closed_and_snapshot_cache_and_learning(db_sessi
         q["strategy_code"] == "LONG_CALL_MOMENTUM" and q["market_regime"] == "SIDEWAYS_RANGE"
         for q in sb["quarantined_pairs"]
     )
-    # Technical agent predicted BULLISH before a losing CE trade -> wrong call (0 winning_calls); degraded excluded
+    # A1 scorecards settle against the realized 30-minute underlying move, not
+    # trade P&L: the seeded BULLISH call settles only if candle/reference
+    # prices exist (the earlier analyze run may persist a reference price);
+    # an opposing proceeded trade never earns credit. Degraded excluded.
     tech_row = next((a for a in sb["agents"] if a["agent_key"] == "technical"), None)
-    assert tech_row is not None and tech_row["directional_calls"] == 1 and tech_row["winning_calls"] == 0
+    assert tech_row is not None and tech_row["calls"] == 1
+    assert tech_row["settled_observations"] in (0, 1)
+    # A zero realized move settles without a directional hit/miss.
+    assert tech_row["directional_calls"] <= tech_row["settled_observations"]
+    assert tech_row["winning_calls"] <= tech_row["directional_calls"]
+    if tech_row["settled_observations"] == 0:
+        assert tech_row["hit_rate_pct"] is None
     assert all(a["agent_key"] != "options_chain" for a in sb["agents"])
 
 
@@ -281,8 +290,16 @@ async def test_ai_snapshot_exposes_vrp_signal_wall_headroom_and_unambiguous_prom
     greeks_prompt = AGENT_BY_KEY["greeks_volatility"].system_prompt
     val_prompt = AGENT_BY_KEY["independent_validation"].system_prompt
     assert "negative VRP (IV < HV)" in greeks_prompt
-    assert "NEVER reject a debit trade for lacking credit spreads when VRP < 0" in val_prompt
+    # A1 blinded/adversarial validator: no primary summaries, strongest case
+    # against approval, negative VRP still favours debit structures.
+    assert "BLINDED" in val_prompt
+    assert "STRONGEST CASE AGAINST" in val_prompt
+    assert "no primary agent summaries" in val_prompt
+    assert "negative VRP (IV < HV) favors" in val_prompt
+    assert "debit/long-volatility structures" in val_prompt
+    assert "cannot override deterministic risk vetoes" in val_prompt
     assert "wall_headroom" in val_prompt
+    assert "90 = all primary inputs align" in val_prompt
 
     broker = MockBrokerAdapter()
     await MarketDataService(broker).sync_instruments(db_session)

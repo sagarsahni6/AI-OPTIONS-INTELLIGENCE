@@ -48,6 +48,13 @@ class GuardianAction(StrEnum):
     EXIT_INVALIDATED = "EXIT_INVALIDATED"
 
 
+class GroundingStatus(StrEnum):
+    NOT_CHECKED = "NOT_CHECKED"
+    GROUNDED = "GROUNDED"
+    PARTIAL = "PARTIAL"
+    UNGROUNDED = "UNGROUNDED"
+
+
 _INJECTION_PATTERNS = re.compile(
     r"(ignore previous instructions|system\s*:|exec\(|eval\(|subprocess|os\.system|DROP\s+TABLE|<script|override risk)",
     re.IGNORECASE,
@@ -122,13 +129,24 @@ class AgentOutputEnvelope(BaseModel):
     recommended_strategy_code: str | None = Field(default=None, max_length=64)
     vetoed_strategy_codes: list[str] = Field(default_factory=list, max_length=10)
     cited_trade_ids: list[str] = Field(default_factory=list, max_length=10)
+    grounding_status: GroundingStatus = GroundingStatus.NOT_CHECKED
+    numeric_claim_count: int = Field(default=0, ge=0, le=1000)
+    ungrounded_numbers: list[str] = Field(default_factory=list, max_length=20)
+    grounding_failure_rate: float = Field(default=0.0, ge=0.0, le=1.0)
 
     @field_validator("summary")
     @classmethod
     def _clean_summary(cls, value: str) -> str:
         return _reject_prompt_injection(value)
 
-    @field_validator("observations", "warnings", "invalidating_conditions", "vetoed_strategy_codes", "cited_trade_ids")
+    @field_validator(
+        "observations",
+        "warnings",
+        "invalidating_conditions",
+        "vetoed_strategy_codes",
+        "cited_trade_ids",
+        "ungrounded_numbers",
+    )
     @classmethod
     def _clean_items(cls, items: list[str]) -> list[str]:
         return [_reject_prompt_injection(item) for item in items]

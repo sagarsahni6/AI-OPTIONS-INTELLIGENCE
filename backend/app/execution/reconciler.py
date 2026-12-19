@@ -74,7 +74,12 @@ async def _place_broker_stop_loss(
     order: BrokerOrder,
     pos: Position,
 ) -> str | None:
-    """Place a resting broker-side STOPLOSS_LIMIT order immediately after a live entry fill."""
+    """Place a resting broker-side stop order immediately after a live entry fill.
+
+    Order type follows settings.broker_sl_order_type: STOPLOSS_LIMIT (default,
+    limit buffered by broker_sl_limit_buffer_pct beyond the trigger) or
+    STOPLOSS_MARKET (SL-M: fills at market on trigger, bounding gap-through
+    loss to the first available price instead of risking a non-fill)."""
     if getattr(order, "order_purpose", "ENTRY") != "ENTRY":
         return None
     if pos.status != "OPEN" or pos.quantity <= 0 or pos.stop_loss_price <= Decimal("0"):
@@ -84,10 +89,17 @@ async def _place_broker_stop_loss(
 
     sl_side = "SELL" if pos.side.upper() == "BUY" else "BUY"
     trigger_px = _round_to_tick(pos.stop_loss_price)
+    _sl_settings = get_settings()
+    sl_order_type = (_sl_settings.broker_sl_order_type or "STOPLOSS_LIMIT").strip().upper()
+    if sl_order_type not in {"STOPLOSS_LIMIT", "STOPLOSS_MARKET"}:
+        sl_order_type = "STOPLOSS_LIMIT"
+    _buffer = _sl_settings.broker_sl_limit_buffer_pct / Decimal("100")
     if sl_side == "SELL":
-        limit_px = max(Decimal("0.05"), _round_to_tick(trigger_px * Decimal("0.98")))
+        limit_px = max(Decimal("0.05"), _round_to_tick(trigger_px * (Decimal("1") - _buffer)))
     else:
-        limit_px = _round_to_tick(trigger_px * Decimal("1.02"))
+        limit_px = _round_to_tick(trigger_px * (Decimal("1") + _buffer))
+    if sl_order_type == "STOPLOSS_MARKET":
+        limit_px = Decimal("0.00")
 
     idemp_key = f"sl-{pos.id}-{pos.quantity}"
     order_tag = f"SL_{pos.id.hex[:8]}"[:20]
@@ -104,7 +116,7 @@ async def _place_broker_stop_loss(
         trading_symbol=pos.trading_symbol,
         symbol_token=pos.symbol_token,
         side=sl_side,
-        order_type="STOPLOSS_LIMIT",
+        order_type=sl_order_type,
         product_type=pos.product_type,
         limit_price=limit_px,
         trigger_price=trigger_px,
@@ -121,7 +133,7 @@ async def _place_broker_stop_loss(
         trading_symbol=pos.trading_symbol,
         symbol_token=pos.symbol_token,
         side=sl_side,
-        order_type="STOPLOSS_LIMIT",
+        order_type=sl_order_type,
         product_type=pos.product_type,
         variety="STOPLOSS",
         duration="DAY",

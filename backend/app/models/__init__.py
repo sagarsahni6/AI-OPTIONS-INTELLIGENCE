@@ -52,6 +52,7 @@ from app.models.risk import (
     RiskEvent,
     RiskProfile,
 )
+from app.models.shadow import ShadowCalibratorState, ShadowCandidate
 from app.models.strategy import (
     StrategyCandidate,
     StrategyEvaluation,
@@ -141,6 +142,8 @@ __all__ = [
     "RiskCheck",
     "RiskEvent",
     "RiskProfile",
+    "ShadowCalibratorState",
+    "ShadowCandidate",
     "StrategyCandidate",
     "StrategyEvaluation",
     "StrategyTemplate",

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import math
-from datetime import timedelta
+import re
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -9,9 +10,157 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.core.time_utils import utc_now
+from app.core.time_utils import to_utc, utc_now
 from app.models.ai import AIAgentOutput, AIAnalysis
+from app.models.market import Instrument, MarketCandle
 from app.models.trading import TradeJournal
+
+MIN_AGENT_OBSERVATIONS = 100
+KILL_WINDOW_OBSERVATIONS = 200
+SCORECARD_HORIZON_MINUTES = 30
+_GROUNDING_WARNING_RE = re.compile(r"UNGROUNDED_NUMERIC_CLAIMS:(\d+)")
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return to_utc(value) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _float_or_none(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _reference_price(analysis: AIAnalysis) -> float | None:
+    payload = analysis.structured_payload or {}
+    ref = payload.get("scorecard_reference") if isinstance(payload, dict) else None
+    if isinstance(ref, dict):
+        for key in ("spot_price", "latest_close", "close_price"):
+            price = _float_or_none(ref.get(key))
+            if price is not None and price > 0:
+                return price
+    for key in ("spot_price", "latest_close", "close_price"):
+        price = _float_or_none(payload.get(key)) if isinstance(payload, dict) else None
+        if price is not None and price > 0:
+            return price
+    return None
+
+
+def _brier_skill(observations: list[dict[str, Any]]) -> tuple[float | None, float | None, float | None]:
+    if not observations:
+        return None, None, None
+    ys = [float(o["y_up"]) for o in observations]
+    ps = [float(o["p_up"]) for o in observations]
+    brier = sum((p - y) ** 2 for p, y in zip(ps, ys, strict=True)) / len(ys)
+    base_rate = sum(ys) / len(ys)
+    base_brier = sum((base_rate - y) ** 2 for y in ys) / len(ys)
+    skill = (1.0 - brier / base_brier) if base_brier > 0 else None
+    return round(brier, 4), round(base_rate * 100.0, 1), (round(skill, 4) if skill is not None else None)
+
+
+def _reliability_bins(observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    bins: list[dict[str, Any]] = []
+    edges = [(0, 49), (50, 59), (60, 69), (70, 79), (80, 89), (90, 100)]
+    for lo, hi in edges:
+        rows = [
+            o
+            for o in observations
+            if o.get("hit") is not None and lo <= int(o.get("confidence") or 50) <= hi
+        ]
+        if not rows:
+            bins.append(
+                {
+                    "bin": f"{lo}-{hi}",
+                    "count": 0,
+                    "avg_confidence_pct": None,
+                    "hit_rate_pct": None,
+                    "brier_score": None,
+                }
+            )
+            continue
+        hits = sum(1 for o in rows if o.get("hit"))
+        brier, _base, _skill = _brier_skill(rows)
+        bins.append(
+            {
+                "bin": f"{lo}-{hi}",
+                "count": len(rows),
+                "avg_confidence_pct": round(sum(float(o["confidence"]) for o in rows) / len(rows), 1),
+                "hit_rate_pct": round((hits / len(rows)) * 100.0, 1),
+                "brier_score": brier,
+            }
+        )
+    return bins
+
+
+async def _shadow_veto_precision(
+    db: AsyncSession,
+    *,
+    agent_key: str,
+    veto_events: list[dict[str, Any]],
+    lookback_days: int,
+) -> tuple[str, float | None, int, int]:
+    """Veto precision from shadow counterfactuals only (never proceeded trades)."""
+    if not veto_events:
+        return "NO_VETOES", None, 0, 0
+    try:
+        from app import shadow as shadow_module  # type: ignore[attr-defined]
+    except Exception:
+        return "UNAVAILABLE", None, 0, 0
+
+    result: Any = None
+    for fn_name in ("compute_veto_precision", "veto_precision_for_agent", "get_veto_counterfactuals"):
+        fn = getattr(shadow_module, fn_name, None)
+        if fn is None:
+            continue
+        try:
+            result = fn(
+                db,
+                agent_key=agent_key,
+                veto_events=veto_events,
+                lookback_days=lookback_days,
+            )
+            if hasattr(result, "__await__"):
+                result = await result
+            break
+        except TypeError:
+            try:
+                result = fn(db, agent_key, veto_events)
+                if hasattr(result, "__await__"):
+                    result = await result
+                break
+            except Exception:
+                result = None
+        except Exception:
+            result = None
+    if result is None:
+        return "UNAVAILABLE", None, 0, 0
+    if isinstance(result, dict):
+        evaluated = int(result.get("evaluated") or result.get("evaluated_predictions") or 0)
+        saves = int(result.get("veto_saves") or result.get("saves") or 0)
+        precision = _float_or_none(result.get("veto_precision_pct") or result.get("precision_pct"))
+        if precision is None and evaluated > 0:
+            precision = round((saves / evaluated) * 100.0, 1)
+        return ("AVAILABLE" if evaluated > 0 else "UNAVAILABLE"), precision, saves, evaluated
+    if isinstance(result, (list, tuple)):
+        evaluated = len(result)
+        saves = 0
+        for item in result:
+            if not isinstance(item, dict):
+                continue
+            net_r = _float_or_none(item.get("net_r") or item.get("realized_r"))
+            pnl = _float_or_none(item.get("net_pnl_inr") or item.get("pnl_inr"))
+            lost = item.get("would_have_lost") is True or (net_r is not None and net_r < 0)
+            if lost or (pnl is not None and pnl < 0):
+                saves += 1
+        precision = round((saves / evaluated) * 100.0, 1) if evaluated > 0 else None
+        return ("AVAILABLE" if evaluated > 0 else "UNAVAILABLE"), precision, saves, evaluated
+    return "UNAVAILABLE", None, 0, 0
 
 
 async def compute_learning_scoreboard(
@@ -19,7 +168,7 @@ async def compute_learning_scoreboard(
     *,
     lookback_days: int = 45,
 ) -> dict[str, Any]:
-    """Build closed-loop attribution across resolved trades & AI agent directional calls."""
+    """Build closed-loop attribution across resolved trades & calibrated agent scorecards."""
     cutoff = utc_now() - timedelta(days=max(1, lookback_days))
     journals = list(
         (
@@ -46,7 +195,6 @@ async def compute_learning_scoreboard(
             tag in (j.strategy_code or "").upper()
             for tag in ("SPREAD", "CONDOR", "BUTTERFLY", "STRANGLE", "STRADDLE", "IRON_FLY", "DECAY")
         ):
-            # Legacy multi-leg rows without basket_id share (user, underlying, strategy, 5s entry bucket)
             bucket_ts = int(j.entry_ts.timestamp() // 5)
             group_id = f"legacy:{j.user_id}:{j.underlying_name}:{(j.strategy_code or '').upper()}:{bucket_ts}"
         else:
@@ -125,7 +273,6 @@ async def compute_learning_scoreboard(
         exp = round(b["net_pnl"] / n, 2) if n > 0 else 0.0
         avg_hold = round(b["hold_mins_sum"] / n, 1) if n > 0 else 0.0
 
-        # Empirical-Bayes Beta-Binomial shrinkage (alpha_0=4, beta_0=4 prior)
         post_wr = (b["wins"] + 4.0) / (n + 8.0)
         post_std = math.sqrt((post_wr * (1.0 - post_wr)) / (n + 9.0))
         lcb_wr = max(0.0, post_wr - 1.28 * post_std)
@@ -165,6 +312,8 @@ async def compute_learning_scoreboard(
             if b["gross_loss"] > 0
             else (2.0 if b["gross_profit"] > 0 else 0.0)
         )
+        # Strategy-regime quarantine is a deterministic safety brake on realized
+        # losses; agent adaptive weights below are gated separately at n>=100.
         is_quarantined = (n >= 10 and (pf < 0.85 or b["net_pnl"] < 0)) or (
             n >= 5 and pf < 0.65 and b["net_pnl"] < -1000.0
         )
@@ -184,143 +333,306 @@ async def compute_learning_scoreboard(
             quarantined_pairs.append(row_obj)
     pair_rows.sort(key=lambda r: (r["trades"], float(r["net_pnl_inr"])), reverse=True)
 
-    # Evaluate agent directional alignment + veto precision causally across logical trades
+    # --- Calibrated agent scorecards -------------------------------------
+    # Directional quality is scored against the realized 30-minute underlying
+    # move (Brier score + reliability), never against proceeded-trade P&L, so
+    # an agent gets no credit for opposing a trade that happened to lose.
     analyses = list(
-        (await db.scalars(select(AIAnalysis).where(AIAnalysis.created_at >= cutoff).limit(200))).all()
+        (
+            await db.scalars(
+                select(AIAnalysis)
+                .where(AIAnalysis.created_at >= cutoff)
+                .order_by(AIAnalysis.created_at.asc())
+                .limit(5000)
+            )
+        ).all()
     )
+    analysis_by_run = {a.run_id: a for a in analyses}
     run_ids = [a.run_id for a in analyses]
     agent_outs = (
         list(
             (
                 await db.scalars(
-                    select(AIAgentOutput).where(
+                    select(AIAgentOutput)
+                    .where(
                         AIAgentOutput.run_id.in_(run_ids),
                         AIAgentOutput.status != "DEGRADED",
                     )
+                    .order_by(AIAgentOutput.created_at.asc())
                 )
             ).all()
         )
         if run_ids
         else []
     )
-    trades_by_sym: dict[str, list[dict[str, Any]]] = {}
-    for tr in logical_trades:
-        trades_by_sym.setdefault(tr["underlying"], []).append(tr)
 
-    def _infer_trade_direction(tr: dict[str, Any]) -> str:
-        legs: list[TradeJournal] = tr["legs"]
-        head = legs[0]
-        snap = head.decision_snapshot or {}
-        d_snap = str(snap.get("direction") or "").upper()
-        if d_snap in {"BULLISH", "BEARISH", "NEUTRAL"}:
-            return d_snap
-        code_u = tr["strategy_code"]
-        if any(tag in code_u for tag in ("CONDOR", "BUTTERFLY", "STRANGLE", "STRADDLE", "IRON_FLY", "DECAY")):
-            return "NEUTRAL"
-        if "BULL" in code_u or "LONG_CALL" in code_u:
-            return "BULLISH"
-        if "BEAR" in code_u or "LONG_PUT" in code_u:
-            return "BEARISH"
-        sym_u = head.trading_symbol.upper()
-        side_u = str(snap.get("side") or "BUY").upper()
-        if sym_u.endswith("CE"):
-            return "BULLISH" if side_u == "BUY" else "BEARISH"
-        if sym_u.endswith("PE"):
-            return "BEARISH" if side_u == "BUY" else "BULLISH"
-        return "NEUTRAL"
+    instruments = sorted({a.instrument.upper() for a in analyses if a.instrument})
+    candle_series: dict[str, list[tuple[datetime, float]]] = {}
+    if instruments:
+        candle_rows = (
+            await db.execute(
+                select(Instrument.underlying_name, MarketCandle.candle_ts, MarketCandle.close_price)
+                .join(Instrument, MarketCandle.instrument_id == Instrument.id)
+                .where(
+                    Instrument.underlying_name.in_(instruments),
+                    MarketCandle.timeframe.in_(["1m", "3m", "5m", "15m", "30m"]),
+                    MarketCandle.candle_ts >= cutoff - timedelta(hours=2),
+                )
+                .order_by(MarketCandle.candle_ts.asc())
+                .limit(50000)
+            )
+        ).all()
+        for underlying, candle_ts, close_price in candle_rows:
+            ts_utc = _as_utc(candle_ts)
+            price = _float_or_none(close_price)
+            if ts_utc is not None and price is not None and price > 0:
+                candle_series.setdefault(str(underlying).upper(), []).append((ts_utc, price))
 
-    analysis_by_run = {a.run_id: a for a in analyses}
-    agent_stats: dict[str, dict[str, int]] = {}
+    reference_series: dict[str, list[tuple[datetime, float]]] = {}
+    for analysis in analyses:
+        ts_utc = _as_utc(analysis.input_data_ts or analysis.created_at)
+        price = _reference_price(analysis)
+        if ts_utc is not None and price is not None:
+            reference_series.setdefault(analysis.instrument.upper(), []).append((ts_utc, price))
+    for series in reference_series.values():
+        series.sort(key=lambda item: item[0])
+
+    def _price_at_or_before(series: list[tuple[datetime, float]], target: datetime, max_age_min: float) -> float | None:
+        best: float | None = None
+        for ts_utc, price in series:
+            if ts_utc <= target:
+                best = price
+            else:
+                break
+        if best is None:
+            return None
+        # Age check against the last point at or before target.
+        last_ts = max(ts for ts, _p in series if ts <= target)
+        if (target - last_ts).total_seconds() > max_age_min * 60.0:
+            return None
+        return best
+
+    def _price_near(series: list[tuple[datetime, float]], target: datetime, window_min: float) -> float | None:
+        candidates = [
+            (abs((ts_utc - target).total_seconds()), price)
+            for ts_utc, price in series
+            if abs((ts_utc - target).total_seconds()) <= window_min * 60.0
+        ]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        return candidates[0][1]
+
+    def _realized_30m_return_pct(analysis: AIAnalysis) -> float | None:
+        start_ts = _as_utc(analysis.input_data_ts or analysis.created_at)
+        if start_ts is None:
+            return None
+        target_ts = start_ts + timedelta(minutes=SCORECARD_HORIZON_MINUTES)
+        symbol = analysis.instrument.upper()
+        for series in (candle_series.get(symbol) or [], reference_series.get(symbol) or []):
+            if not series:
+                continue
+            baseline = _reference_price(analysis) or _price_at_or_before(series, start_ts, 15.0)
+            future = _price_near(series, target_ts, 10.0)
+            if baseline is not None and baseline > 0 and future is not None and future > 0:
+                return ((future - baseline) / baseline) * 100.0
+        return None
+
+    settings = get_settings()
+    min_observations = max(MIN_AGENT_OBSERVATIONS, int(settings.agent_advisory_min_calls))
+    min_hit_rate = float(settings.agent_advisory_min_hit_rate_pct)
+
+    per_agent: dict[str, dict[str, Any]] = {}
+    seen_outputs: set[tuple[str, str]] = set()
+    seen_minute: set[tuple[str, str, str]] = set()
     for ao in agent_outs:
         if ao.validation_status in {"DEGRADED_WAIT", "UNCONFIGURED_PLACEHOLDER"}:
             continue
-        an = analysis_by_run.get(ao.run_id)
-        if an is None:
+        analysis = analysis_by_run.get(ao.run_id)
+        if analysis is None:
             continue
-        payload = ao.output_payload or {}
-        bias = str(payload.get("bias") or "NEUTRAL").upper()
-        matched_tr = next(
-            (
-                tr
-                for tr in trades_by_sym.get(an.instrument.upper(), [])
-                if tr["entry_ts"] is not None
-                and 0.0 <= (tr["entry_ts"] - an.created_at).total_seconds() <= 3600.0
-            ),
-            None,
+        run_key = (ao.agent_key, str(ao.run_id))
+        if run_key in seen_outputs:
+            continue
+        start_ts = _as_utc(analysis.input_data_ts or analysis.created_at)
+        minute_key = (
+            ao.agent_key,
+            analysis.instrument.upper(),
+            start_ts.strftime("%Y-%m-%dT%H:%M") if start_ts is not None else "",
         )
-        if matched_tr is None:
+        if minute_key in seen_minute:
             continue
-        trade_dir = _infer_trade_direction(matched_tr)
-        pnl_val = float(matched_tr["net_pnl"])
-        if pnl_val == 0.0:
-            continue
+        seen_outputs.add(run_key)
+        seen_minute.add(minute_key)
 
-        bucket = agent_stats.setdefault(ao.agent_key, {"calls": 0, "hits": 0, "vetoes": 0, "veto_saves": 0})
-        vetoed_codes = {str(c).upper() for c in (payload.get("vetoed_strategy_codes") or []) if c}
+        payload = ao.output_payload or {}
+        bucket = per_agent.setdefault(
+            ao.agent_key,
+            {
+                "calls": 0,
+                "observations": [],
+                "veto_events": [],
+                "numeric_claims": 0,
+                "ungrounded_numbers": 0,
+            },
+        )
+        bucket["calls"] += 1
+
+        claims = int(payload.get("numeric_claim_count") or 0)
+        ungrounded_list = payload.get("ungrounded_numbers") or []
+        ungrounded = len(ungrounded_list) if isinstance(ungrounded_list, list) else 0
+        if ungrounded == 0:
+            for warning in payload.get("warnings") or []:
+                match = _GROUNDING_WARNING_RE.search(str(warning))
+                if match:
+                    ungrounded += int(match.group(1))
+        bucket["numeric_claims"] += max(claims, ungrounded)
+        bucket["ungrounded_numbers"] += ungrounded
+
+        vetoed_codes = sorted({str(c).upper() for c in (payload.get("vetoed_strategy_codes") or []) if c})
         verdict = str(payload.get("validation_verdict") or "").upper()
-        if matched_tr["strategy_code"] in vetoed_codes or verdict == "REJECT":
-            bucket["vetoes"] += 1
-            if pnl_val < 0.0:
-                bucket["veto_saves"] += 1
+        if vetoed_codes or verdict == "REJECT":
+            bucket["veto_events"].append(
+                {
+                    "run_id": str(ao.run_id),
+                    "instrument": analysis.instrument.upper(),
+                    "input_data_ts_utc": start_ts.isoformat() if start_ts is not None else None,
+                    "vetoed_strategy_codes": vetoed_codes,
+                    "validation_verdict": verdict or None,
+                }
+            )
 
-        if bias in {"BULLISH", "BEARISH"} and trade_dir in {"BULLISH", "BEARISH"}:
-            is_hit = (bias == trade_dir and pnl_val > 0.0) or (bias != trade_dir and pnl_val < 0.0)
-            bucket["calls"] += 1
-            if is_hit:
-                bucket["hits"] += 1
-        elif bias == "NEUTRAL" and trade_dir == "NEUTRAL":
-            bucket["calls"] += 1
-            if pnl_val > 0.0:
-                bucket["hits"] += 1
+        realized = _realized_30m_return_pct(analysis)
+        if realized is None or start_ts is None:
+            continue
+        bias = str(payload.get("bias") or "NEUTRAL").upper()
+        confidence = int(_float_or_none(payload.get("confidence")) or 50)
+        confidence = max(0, min(100, confidence))
+        if bias == "BULLISH":
+            p_up = confidence / 100.0
+        elif bias == "BEARISH":
+            p_up = 1.0 - confidence / 100.0
+        else:
+            p_up = 0.5
+        y_up = 1.0 if realized > 0 else (0.0 if realized < 0 else 0.5)
+        hit: bool | None = None
+        if bias == "BULLISH":
+            hit = realized > 0
+        elif bias == "BEARISH":
+            hit = realized < 0
+        bucket["observations"].append(
+            {
+                "ts": start_ts,
+                "run_id": str(ao.run_id),
+                "bias": bias,
+                "confidence": confidence,
+                "p_up": round(max(0.01, min(0.99, p_up)), 4),
+                "y_up": y_up,
+                "hit": hit,
+                "realized_return_pct": round(realized, 4),
+            }
+        )
 
-    settings = get_settings()
-    min_calls = max(5, int(settings.agent_advisory_min_calls))
-    min_hit_rate = float(settings.agent_advisory_min_hit_rate_pct)
     agent_rows: list[dict[str, Any]] = []
     adaptive_agent_weights: dict[str, float] = {}
     advisory_only_agents: list[str] = []
-    for agent_key, st in sorted(agent_stats.items()):
-        calls = st["calls"]
-        hit_rate = round((st["hits"] / calls) * 100.0, 1) if calls > 0 else 50.0
-        veto_prec = round((st["veto_saves"] / st["vetoes"]) * 100.0, 1) if st["vetoes"] > 0 else None
-        below_hit_baseline = calls >= min_calls and hit_rate < min_hit_rate
-        below_veto_baseline = (
-            st["vetoes"] >= max(6, min_calls // 2) and veto_prec is not None and veto_prec < 45.0
+    killed_agents: list[str] = []
+    # Strategy-side adaptation (pair quarantine / strategy weights) is ready
+    # once enough logical trades exist; agent adaptation additionally requires
+    # >=100 settled observations per agent (enforced per row below).
+    adaptive_ready = len(logical_trades) >= 8
+    for agent_key, bucket in sorted(per_agent.items()):
+        observations = sorted(bucket["observations"], key=lambda o: o["ts"])
+        settled = len(observations)
+        directional = [o for o in observations if o.get("hit") is not None]
+        hits = sum(1 for o in directional if o.get("hit"))
+        hit_rate = round((hits / len(directional)) * 100.0, 1) if directional else None
+        brier, base_rate_pct, skill = _brier_skill(observations)
+        rolling = observations[-KILL_WINDOW_OBSERVATIONS:]
+        if len(rolling) >= KILL_WINDOW_OBSERVATIONS:
+            _rb, _rbase, rolling_skill = _brier_skill(rolling)
+        else:
+            rolling_skill = None
+        killed = bool(
+            len(rolling) >= KILL_WINDOW_OBSERVATIONS and rolling_skill is not None and rolling_skill <= 0.0
         )
-        advisory_only = bool(below_hit_baseline or below_veto_baseline)
-        status_tier = "ADVISORY_ONLY" if advisory_only else ("ACTIVE" if calls >= min_calls else "CALIBRATING")
-        mult = 1.0
+        grounding_rate = (
+            round(bucket["ungrounded_numbers"] / bucket["numeric_claims"], 4)
+            if bucket["numeric_claims"] > 0
+            else 0.0
+        )
+        veto_status, veto_prec, veto_saves, veto_evaluated = await _shadow_veto_precision(
+            db,
+            agent_key=agent_key,
+            veto_events=bucket["veto_events"],
+            lookback_days=lookback_days,
+        )
+
+        if settled >= min_observations:
+            adaptive_ready = True
+        advisory_only = False
+        if killed:
+            mult = 0.0
+            advisory_only = True
+            status_tier = "KILLED"
+            killed_agents.append(agent_key)
+        elif settled >= min_observations:
+            below_skill = skill is not None and skill <= 0.0
+            below_hit = hit_rate is not None and hit_rate < min_hit_rate
+            poor_grounding = grounding_rate > 0.25
+            advisory_only = bool(below_skill or below_hit or poor_grounding)
+            if advisory_only:
+                mult = 0.25
+                status_tier = "ADVISORY_ONLY"
+            else:
+                mult = round(max(0.60, min(1.40, 1.0 + float(skill or 0.0))), 2)
+                status_tier = "ACTIVE"
+        else:
+            mult = 1.0
+            status_tier = "INSUFFICIENT_SAMPLE" if settled > 0 else "CALIBRATING"
         if advisory_only:
-            mult = 0.25
             advisory_only_agents.append(agent_key)
-        elif calls >= min_calls:
-            mult = round(max(0.60, min(1.40, 1.0 + ((hit_rate - min_hit_rate) / 100.0))), 2)
         adaptive_agent_weights[agent_key] = mult
         agent_rows.append(
             {
                 "agent_key": agent_key,
-                "directional_calls": calls,
-                "winning_calls": st["hits"],
+                "calls": bucket["calls"],
+                "settled_observations": settled,
+                "directional_calls": len(directional),
+                "winning_calls": hits,
                 "hit_rate_pct": hit_rate,
-                "vetoes_issued": st["vetoes"],
-                "veto_saves": st["veto_saves"],
+                "brier_score": brier,
+                "base_rate_pct": base_rate_pct,
+                "brier_skill": skill,
+                "rolling_200_brier_skill": rolling_skill,
+                "reliability_bins": _reliability_bins(observations),
+                "vetoes_issued": len(bucket["veto_events"]),
+                "veto_saves": veto_saves,
+                "veto_evaluated": veto_evaluated,
                 "veto_precision_pct": veto_prec,
+                "veto_precision_status": veto_status,
+                "numeric_claims": bucket["numeric_claims"],
+                "ungrounded_numbers": bucket["ungrounded_numbers"],
+                "grounding_failure_rate": grounding_rate,
                 "adaptive_weight_multiplier": mult,
                 "advisory_only": advisory_only,
+                "killed": killed,
                 "status_tier": status_tier,
                 "baseline_hit_rate_pct": min_hit_rate,
+                "min_observations_required": min_observations,
             }
         )
 
     return {
         "lookback_days": lookback_days,
         "sample_trades": len(logical_trades),
-        "adaptive_ready": len(logical_trades) >= 8,
+        "adaptive_ready": adaptive_ready,
         "strategies": strategy_rows,
         "by_strategy_regime": pair_rows[:25],
         "quarantined_pairs": quarantined_pairs,
         "agents": agent_rows,
         "advisory_only_agents": advisory_only_agents,
+        "killed_agents": killed_agents,
         "calibration_by_strategy": calibration_by_strategy,
         "adaptive_agent_weights": adaptive_agent_weights,
     }

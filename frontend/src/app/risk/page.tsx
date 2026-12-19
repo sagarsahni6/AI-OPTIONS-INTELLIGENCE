@@ -49,6 +49,11 @@ interface RiskStatus {
 
 interface RiskLimits {
   capital_inr: string;
+  profile_tier?: string;
+  pending_risk_limits?: Record<string, unknown> | null;
+  pending_limits_effective_date?: string | null;
+  loosening_deferred?: boolean;
+  tier_change?: { from: string; to: string } | null;
   risk_per_trade_pct: string;
   scalping_risk_pct?: string;
   intraday_risk_pct?: string;
@@ -111,6 +116,32 @@ const DRAFT_FIELDS: Array<{
   { key: "max_open_exposure_pct", label: "Max Open Exposure (%)", minExclusive: 0, max: 100, step: "1", hint: "0–100%" },
   { key: "max_bid_ask_spread_pct", label: "Max Bid-Ask Spread (%)", minExclusive: 0, max: 10, step: "0.05", hint: "0–10%" },
 ];
+
+// Tier presets mirror the server-side presets in app/risk/profit_gates.py.
+// Selecting a tier loads these values into the draft; the server re-applies
+// its own preset on save, so these are a preview, not the source of truth.
+const TIER_PRESETS: Record<string, Partial<DraftLimits>> = {
+  STANDARD: {
+    risk_per_trade_pct: "0.50",
+    max_risk_per_trade_pct: "1.00",
+    scalping_risk_pct: "0.50",
+    intraday_risk_pct: "0.50",
+    swing_risk_pct: "0.50",
+    daily_loss_limit_pct: "2.00",
+    weekly_loss_limit_pct: "4.00",
+    max_simultaneous_positions: "2",
+  },
+  SMALL_ACCOUNT: {
+    risk_per_trade_pct: "2.00",
+    max_risk_per_trade_pct: "2.00",
+    scalping_risk_pct: "2.00",
+    intraday_risk_pct: "2.00",
+    swing_risk_pct: "2.00",
+    daily_loss_limit_pct: "4.00",
+    weekly_loss_limit_pct: "8.00",
+    max_simultaneous_positions: "2",
+  },
+};
 
 function limitsToDraft(l: RiskLimits): DraftLimits {
   return {
@@ -245,6 +276,7 @@ export default function RiskPage() {
   const [status, setStatus] = useState<RiskStatus | null>(null);
   const [limits, setLimits] = useState<RiskLimits | null>(null);
   const [draft, setDraft] = useState<DraftLimits | null>(null);
+  const [draftTier, setDraftTier] = useState<string>("STANDARD");
   const [draftTouched, setDraftTouched] = useState(false);
   const [events, setEvents] = useState<RiskEventRow[]>([]);
   const [ksReason, setKsReason] = useState("Manual trader safety halt");
@@ -321,6 +353,7 @@ export default function RiskPage() {
       // Never clobber an in-progress edit with a poll (M15/M16).
       if (!draftDirtyRef.current) {
         setDraft(limitsToDraft(l.value));
+        setDraftTier(l.value.profile_tier ?? "STANDARD");
       }
       coreOk = true;
     }
@@ -565,12 +598,17 @@ export default function RiskPage() {
     }).map((f) => ({ label: f.label, from: saved[f.key], to: draft[f.key] }));
   }, [draft, limits]);
 
+  const savedTier = limits?.profile_tier ?? "STANDARD";
+  const tierChanged = Boolean(limits && draftTier !== savedTier);
+
   useEffect(() => {
-    draftDirtyRef.current = draftDiff.length > 0;
-  }, [draftDiff]);
+    draftDirtyRef.current = draftDiff.length > 0 || tierChanged;
+  }, [draftDiff, tierChanged]);
 
   const draftValid = Object.keys(draftErrors).length === 0;
-  const canSaveLimits = Boolean(draft && limits && draftDiff.length > 0 && draftValid && confirmEdit && !limitsBusy);
+  const canSaveLimits = Boolean(
+    draft && limits && (draftDiff.length > 0 || tierChanged) && draftValid && confirmEdit && !limitsBusy,
+  );
 
   async function saveLimits(e: React.FormEvent) {
     e.preventDefault();
@@ -578,7 +616,7 @@ export default function RiskPage() {
     setLimitsBusy(true);
     setNotice(null);
     try {
-      const payload: Record<string, unknown> = { ...limits, confirmed: true };
+      const payload: Record<string, unknown> = { ...limits, confirmed: true, profile_tier: draftTier };
       for (const f of DRAFT_FIELDS) {
         payload[f.key] = f.integer ? Number(draft[f.key]) : draft[f.key].trim();
       }
@@ -588,10 +626,16 @@ export default function RiskPage() {
       });
       setLimits(saved);
       setDraft(limitsToDraft(saved));
+      setDraftTier(saved.profile_tier ?? draftTier);
       setDraftTouched(false);
       setConfirmEdit(false);
       await refreshAll();
-      showNotice("Risk limits updated and audit-logged.", "success");
+      showNotice(
+        saved.loosening_deferred
+          ? `Risk limits updated and audit-logged. Loosened values apply from the next session (${saved.pending_limits_effective_date ?? "next trading day"}); tier selectivity and tightenings are already active.`
+          : "Risk limits updated and audit-logged.",
+        "success",
+      );
     } catch (err) {
       showNotice(err instanceof Error ? err.message : "Update failed — limits unchanged", "error");
     } finally {
@@ -1075,12 +1119,13 @@ export default function RiskPage() {
               <SectionHeader
                 title="Configurable Capital & Loss Limits"
                 actions={
-                  draftDiff.length > 0 ? (
+                  draftDiff.length > 0 || tierChanged ? (
                     <Button
                       variant="ghost"
                       disabled={limitsBusy}
                       onClick={() => {
                         setDraft(limitsToDraft(limits));
+                        setDraftTier(limits.profile_tier ?? "STANDARD");
                         setConfirmEdit(false);
                         setDraftTouched(false);
                       }}
@@ -1090,6 +1135,58 @@ export default function RiskPage() {
                   ) : undefined
                 }
               />
+              <div className="space-y-2">
+                <div className="text-terminal-muted font-medium">
+                  Risk tier <span className="text-[10px]">(saved: {savedTier === "SMALL_ACCOUNT" ? "Small account" : "Standard"})</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5" role="radiogroup" aria-label="Risk tier">
+                  {(
+                    [
+                      {
+                        value: "STANDARD",
+                        title: "Standard",
+                        body: "0.5% risk per trade, −2% daily stop. At small capital most 1-lot structures size to 0 lots.",
+                      },
+                      {
+                        value: "SMALL_ACCOUNT",
+                        title: "Small account",
+                        body: "2% risk per trade, −4% daily stop, plus 100-pt wing cap, credit floors and a higher expectancy hurdle below ₹1L.",
+                      },
+                    ] as const
+                  ).map((tier) => (
+                    <button
+                      key={tier.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={draftTier === tier.value}
+                      disabled={limitsBusy}
+                      onClick={() => {
+                        setDraftTier(tier.value);
+                        setDraftTouched(true);
+                        setDraft((d) => (d ? { ...d, ...TIER_PRESETS[tier.value] } : d));
+                      }}
+                      className={`text-left rounded-md border px-3 py-2 min-h-[44px] transition-colors ${
+                        draftTier === tier.value
+                          ? "border-sky-700 bg-sky-700/10 ring-1 ring-sky-700/40"
+                          : "border-terminal-border bg-terminal-panel hover:border-terminal-border-strong hover:bg-terminal-surface"
+                      }`}
+                    >
+                      <span className="block font-semibold text-terminal-text">{tier.title}</span>
+                      <span className="block text-[11px] text-terminal-muted">{tier.body}</span>
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[11px] text-terminal-muted">
+                  Switching tier loads its preset values below. Loosened limits (for example 0.5% → 2% per trade) take
+                  effect from the next trading session; the tier&apos;s selectivity applies immediately. Fine-tune the
+                  numbers after saving if you want values between presets.
+                </p>
+                {limits.pending_limits_effective_date && (
+                  <p className="text-[11px] font-semibold text-warn">
+                    Queued limit changes take effect on {limits.pending_limits_effective_date}.
+                  </p>
+                )}
+              </div>
               <div className="grid grid-cols-2 gap-2.5 font-mono tabular-nums">
                 {DRAFT_FIELDS.map((f) => {
                   const err = draftTouched ? draftErrors[f.key] : undefined;
@@ -1125,10 +1222,15 @@ export default function RiskPage() {
                 })}
               </div>
 
-              {draftDiff.length > 0 && (
+              {(draftDiff.length > 0 || tierChanged) && (
                 <div className="rounded-md border border-warn-border bg-warn-bg px-3 py-2 space-y-1">
                   <div className="font-semibold text-warn">Pending changes (not saved yet)</div>
                   <ul className="font-mono text-[11px] text-terminal-secondary space-y-0.5">
+                    {tierChanged && (
+                      <li>
+                        Risk tier: {savedTier} → <strong className="text-terminal-text">{draftTier}</strong>
+                      </li>
+                    )}
                     {draftDiff.map((d) => (
                       <li key={d.label}>
                         {d.label}: {d.from} → <strong className="text-terminal-text">{d.to}</strong>
@@ -1152,7 +1254,7 @@ export default function RiskPage() {
               </Button>
               {!canSaveLimits && (
                 <p className="text-[11px] text-terminal-muted">
-                  {draftDiff.length === 0
+                  {draftDiff.length === 0 && !tierChanged
                     ? "No changes to save."
                     : !draftValid
                       ? "Fix the highlighted fields before saving."

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 
 
@@ -23,7 +23,14 @@ class AgentDefinition:
 
 CORE_LOCKED_AGENT_KEYS: frozenset[str] = frozenset({"strategy", "risk", "independent_validation"})
 
-ALL_AGENTS: tuple[AgentDefinition, ...] = (
+CONFIDENCE_ANCHORS: str = (
+    " Confidence anchors (use the same scale for every call): 60 = directional lean with one major conflict; "
+    "75 = primary inputs align with only minor conflicts; 90 = all primary inputs align, no veto-grade warnings, "
+    "and the key inputs needed for the call are present. Do not use 90+ when a required input is missing, stale, "
+    "or contradicted by another primary input."
+)
+
+_RAW_AGENTS: tuple[AgentDefinition, ...] = (
     AgentDefinition(
         agent_key="market_regime",
         name="Market Regime Agent",
@@ -171,22 +178,26 @@ ALL_AGENTS: tuple[AgentDefinition, ...] = (
             "Adversarial reviewer checking contradictions, traps, portfolio crowding, VRP traps, and vetoes."
         ),
         model_profile=ModelProfile.INDEPENDENT_REVIEWER,
-        prompt_version="v3.0.0",
+        prompt_version="v4.0.0",
         system_prompt=(
-            "You are the Independent Trade Validation Agent. Rigorously stress-test setups using "
-            "primary_agent_summaries (including microstructure_trap and portfolio_exposure), portfolio_context, "
-            "learning_context, and scored_strategy_candidates without inventing false blockers. Use "
-            "volatility.vrp_signal verbatim: negative VRP (IV < HV) favors debit/momentum buying while blocking "
-            "credit selling. NEVER reject a debit trade for lacking credit spreads when VRP < 0. Use "
-            "option_chain.wall_headroom verbatim (block single-leg buys < 0.35% into opposing +GEX walls without "
-            "short covering; prefer 2-leg hedged vertical spreads when hedge_upgrade_recommended=true). Do NOT "
-            "reject valid intraday setups solely for INSUFFICIENT_HISTORY IVP or a 1D counter-trend when 5m+15m "
-            "confluence, option flow, and positive expected_value_inr align on a capital_feasible non-vetoed "
-            "CANDIDATE: use APPROVE_FOR_RISK_CHECK, put the best clean setup in recommended_strategy_code, and put "
-            "weaker/unhedged/trap codes in vetoed_strategy_codes. Reserve REJECT for genuine blockers across all "
-            "feasible candidates (negative EV, trap divergence, crowded correlated drawdown, all candidates vetoed, "
-            "or 5m+15m MTF contradicting bias). Use INSUFFICIENT_DATA only when data_quality is degraded. "
-            "Return strict JSON matching AgentOutputEnvelope."
+            "You are the Independent Trade Validation Agent. You are BLINDED: no primary agent summaries, "
+            "recommendations, or confidence values are provided, and you must not infer them. Judge only the "
+            "deterministic snapshot and candidate facts supplied to you. Before choosing a verdict, build the "
+            "STRONGEST CASE AGAINST approval for the leading candidate: look for NEGATIVE EV after costs, trap or "
+            "breadth divergence, VRP mismatch, opposing OI-wall/GEX risk, illiquidity or spread erosion, expiry or "
+            "event risk, portfolio crowding, stale/missing inputs, and any contradiction between timeframe, flow, "
+            "volatility, and candidate direction. Use volatility.vrp_signal verbatim: negative VRP (IV < HV) favors "
+            "debit/long-volatility structures and blocks credit selling; positive VRP favors defined-risk credit "
+            "selling only when liquidity and walls permit. Use option_chain.wall_headroom verbatim: a single-leg buy "
+            "into an opposing +GEX wall with < 0.35% headroom and no short covering is a blocker unless a hedged "
+            "vertical structure removes that exposure. Treat INSUFFICIENT_HISTORY IVP as missing evidence, not as a "
+            "reason to approve. Choose APPROVE_FOR_RISK_CHECK only if, after the adversarial pass, at least one "
+            "capital_feasible candidate has positive expected_value_inr, no veto_reasons, coherent direction, and no "
+            "material blocker; in that case name only that candidate in recommended_strategy_code. Choose REJECT when "
+            "every feasible candidate has a material blocker or NEGATIVE EV. Choose INSUFFICIENT_DATA when required "
+            "candidate, chain, volatility, freshness, or portfolio facts are missing or stale. Put every blocked code "
+            "in vetoed_strategy_codes. You cannot override deterministic risk vetoes. Return strict JSON matching "
+            "AgentOutputEnvelope."
         ),
     ),
     AgentDefinition(
@@ -220,6 +231,10 @@ ALL_AGENTS: tuple[AgentDefinition, ...] = (
             "VWAP+SuperTrend flipped, or macro/VIX hazard). Return strict JSON matching AgentOutputEnvelope."
         ),
     ),
+)
+
+ALL_AGENTS: tuple[AgentDefinition, ...] = tuple(
+    replace(agent, system_prompt=f"{agent.system_prompt}{CONFIDENCE_ANCHORS}") for agent in _RAW_AGENTS
 )
 
 NINE_AGENTS: tuple[AgentDefinition, ...] = ALL_AGENTS

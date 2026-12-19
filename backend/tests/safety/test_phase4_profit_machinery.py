@@ -606,7 +606,8 @@ async def test_phase4_agent_scorecards_advisory_demotion_and_reports_tax_export(
     headers, user = await _auth_headers(client, db_session, "p4_rep@aioptions.in", "p4_rep")
     now = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
 
-    # Seed 16 losing agent calls for microstructure_trap -> advisory-only demotion (<50% hit rate)
+    # Seed 16 agent calls for microstructure_trap. Under A1, adaptive demotion
+    # requires >=100 settled observations, so 16 unsettled calls must NOT demote.
     for i in range(16):
         t_ts = now - timedelta(hours=2 * (i + 1))
         run = AIModelRun(
@@ -667,14 +668,18 @@ async def test_phase4_agent_scorecards_advisory_demotion_and_reports_tax_export(
     await db_session.commit()
 
     sb = await compute_learning_scoreboard(db_session, lookback_days=45)
-    assert "microstructure_trap" in sb["advisory_only_agents"]
+    assert "microstructure_trap" not in sb["advisory_only_agents"]
     trap_row = next(a for a in sb["agents"] if a["agent_key"] == "microstructure_trap")
-    assert trap_row["advisory_only"] is True
-    assert trap_row["status_tier"] == "ADVISORY_ONLY"
+    assert trap_row["calls"] == 16
+    assert trap_row["settled_observations"] == 0
+    assert trap_row["advisory_only"] is False
+    assert trap_row["adaptive_weight_multiplier"] == 1.0
+    assert trap_row["status_tier"] in {"CALIBRATING", "INSUFFICIENT_SAMPLE"}
+    assert trap_row["veto_precision_status"] == "UNAVAILABLE"
 
     sc_res = await client.get("/api/v1/ai/agents/scorecards", headers=headers)
     assert sc_res.status_code == 200
-    assert "microstructure_trap" in sc_res.json()["advisory_only_agents"]
+    assert "microstructure_trap" not in sc_res.json()["advisory_only_agents"]
 
     # Weekly report: gross=1100*16=17600, costs=(80+20)*16=1600 -> cost ratio ~9.09% < 25%
     wk_res = await client.get("/api/v1/reports/weekly?days=7", headers=headers)

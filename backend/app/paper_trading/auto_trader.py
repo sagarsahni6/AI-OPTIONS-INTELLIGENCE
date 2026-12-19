@@ -57,6 +57,15 @@ from app.risk.profit_gates import (
 )
 from app.risk.sizing import calculate_kelly_and_vix_adjusted_lots
 from app.risk.state import compute_live_risk_state
+from app.shadow.service import (
+    mark_executed as shadow_mark_executed,
+)
+from app.shadow.service import (
+    record_generated_candidates as shadow_record_candidates,
+)
+from app.shadow.service import (
+    settle_due_candidates as shadow_settle_due,
+)
 from app.strategies.registry import STRATEGY_BY_CODE
 from app.websocket.hub import publish_ws_event
 
@@ -349,7 +358,8 @@ def _extract_ai_strategy_preferences(
     val_vetoed = {str(c).strip() for c in (val_out.get("vetoed_strategy_codes") or []) if c}
     strat_vetoed = {str(c).strip() for c in (strat_out.get("vetoed_strategy_codes") or []) if c}
     risk_vetoed = {str(c).strip() for c in (risk_out.get("vetoed_strategy_codes") or []) if c}
-    vetoed = val_vetoed | strat_vetoed | (risk_vetoed - ({val_rec} if val_rec else set()))
+    # Risk vetoes stand even when the validator recommends the same code.
+    vetoed = val_vetoed | strat_vetoed | risk_vetoed
 
     ordered: list[str] = []
     for code in (val_rec, strat_rec, opp_rec):
@@ -1680,6 +1690,59 @@ def get_broker_adapter_safe() -> BrokerAdapter:
     return get_broker_adapter()
 
 
+async def _shadow_settlement_tick(db: AsyncSession, *, broker: BrokerAdapter, now: datetime) -> None:
+    """Settle open shadow-ledger candidates against fresh quotes (best-effort)."""
+    try:
+        from app.market_data.ingestion.service import MarketDataService
+        from app.models.shadow import ShadowCandidate
+
+        open_rows = list(
+            (
+                await db.scalars(
+                    select(ShadowCandidate).where(ShadowCandidate.status == "OPEN").limit(200)
+                )
+            ).all()
+        )
+        if not open_rows:
+            return
+        symbols = sorted(
+            {
+                str(leg.get("trading_symbol") or "")
+                for row in open_rows
+                for leg in (row.legs or [])
+                if leg.get("trading_symbol")
+            }
+        )[:60]
+        underlyings = sorted({row.underlying_name for row in open_rows})
+        svc = MarketDataService(broker)
+        marks: dict[str, tuple[Decimal, Decimal]] = {}
+        for sym in symbols:
+            try:
+                inst = await svc.get_instrument(db, sym)
+                quote = await broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
+                bid = quote.bid_price or quote.ltp
+                ask = quote.ask_price or quote.ltp
+                if bid and ask and bid > Decimal("0") and ask > Decimal("0"):
+                    marks[sym] = (bid, ask)
+            except Exception:
+                logger.debug("shadow_tick_quote_failed", symbol=sym)
+                continue
+        spots: dict[str, Decimal] = {}
+        for und in underlyings:
+            try:
+                inst = await svc.get_instrument(db, und)
+                quote = await broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
+                if quote.ltp and quote.ltp > Decimal("0"):
+                    spots[und] = quote.ltp
+            except Exception:
+                logger.debug("shadow_tick_spot_failed", underlying=und)
+                continue
+        if marks or spots:
+            await shadow_settle_due(db, marks_by_symbol=marks, spot_by_underlying=spots, now_utc=now)
+    except Exception:
+        logger.warning("shadow_settlement_tick_failed", exc_info=True)
+
+
 async def maybe_auto_trade_for_user(
     db: AsyncSession,
     *,
@@ -1722,6 +1785,7 @@ async def _maybe_auto_trade_for_user_locked(
     min_conf = float(config["min_confidence"])
     new_actions: list[dict[str, Any]] = []
     executed: list[dict[str, Any]] = []
+    executed_candidate_refs: list[str] = []
     skipped: list[dict[str, Any]] = []
 
     if settings.trading_mode != TradingMode.PAPER or settings.live_execution_enabled:
@@ -1763,6 +1827,10 @@ async def _maybe_auto_trade_for_user_locked(
         trigger_source=trigger_source,
         now_override_utc=now,
     )
+
+    # S2 shadow ledger: settle open counterfactual candidates against fresh
+    # marks (best-effort analytics; never blocks the trade path).
+    await _shadow_settlement_tick(db, broker=broker, now=now)
 
     profile = await get_or_create_risk_profile(db, uid)
     if profile.kill_switch_active:
@@ -1926,6 +1994,27 @@ async def _maybe_auto_trade_for_user_locked(
 
     strat_map = {k.upper(): list(v) for k, v in (candidates_by_symbol or {}).items()}
     ai_map = await _load_recent_ai_map(db, ai_results=ai_results, now=now)
+
+    # S2 shadow ledger: record EVERY generated candidate (taken, vetoed, WAIT,
+    # capital-infeasible) for counterfactual settlement. Best-effort only.
+    try:
+        regime_by_symbol = {
+            sym: str((ai_map.get(sym) or {}).get("market_regime") or "UNKNOWN")
+            for sym in strat_map
+        }
+        all_records = [rec for recs in strat_map.values() for rec in recs]
+        if all_records:
+            await shadow_record_candidates(
+                db,
+                all_records,
+                source="PAPER",
+                user_id=uid,
+                capital_inr=profile.capital_inr,
+                risk_pct=min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct),
+                regime_by_symbol=regime_by_symbol,
+            )
+    except Exception:
+        logger.warning("shadow_record_candidates_failed", exc_info=True)
     notifier = NotificationService()
     trades_left = int(config["max_trades_per_scan"])
     holding_default = str(config["holding_mode"] or "INTRADAY")
@@ -2383,6 +2472,8 @@ async def _maybe_auto_trade_for_user_locked(
                 reason=f"Filled in Paper ({eff_holding}, edge={comp_score:.1f}): {fill_detail}",
             )
             executed.append({**act, "execution": exec_res, "lots": target_lots, "composite_score": comp_score})
+            if cand.get("candidate_id"):
+                executed_candidate_refs.append(str(cand["candidate_id"]))
             new_actions.append(act)
 
             eff_trail_pct = _effective_trailing_sl_pct(strat_code, trailing_sl_pct)
@@ -2455,6 +2546,9 @@ async def _maybe_auto_trade_for_user_locked(
             )
             skipped.append(act)
             new_actions.append(act)
+
+    if executed_candidate_refs:
+        await shadow_mark_executed(db, executed_candidate_refs)
 
     if not executed and not skipped and near_misses:
         near_misses.sort(key=lambda x: x[0], reverse=True)

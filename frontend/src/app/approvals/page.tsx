@@ -58,8 +58,8 @@ interface ProposalRow {
   mobile_review?: {
     max_loss_inr: string;
     max_profit_inr: string | null;
-    net_expectancy_inr: string;
-    expectancy_to_max_loss_ratio: number;
+    net_expectancy_inr: string | null;
+    expectancy_to_max_loss_ratio: number | null;
     breakevens: string[];
     payoff_preview: Array<{ spot: number; pnl_inr: number }>;
     requires_mfa_step_up: boolean;
@@ -399,11 +399,17 @@ const ProposalCard = memo(function ProposalCard({
               shocks={shocks.length > 0 ? shocks : undefined}
             />
             <div className="text-[11px] font-mono text-terminal-secondary">
-              Net expectancy{" "}
-              <span className={Number(p.mobile_review.net_expectancy_inr) >= 0 ? "text-profit font-semibold" : "text-loss font-semibold"}>
-                {formatInr(p.mobile_review.net_expectancy_inr, 2, { signed: true })}
-              </span>{" "}
-              (Exp/MaxLoss {p.mobile_review.expectancy_to_max_loss_ratio}x)
+              {p.mobile_review.net_expectancy_inr === null ? (
+                <>Net expectancy <span className="font-semibold">Unavailable</span> (no measured EV for this proposal)</>
+              ) : (
+                <>
+                  Net expectancy{" "}
+                  <span className={Number(p.mobile_review.net_expectancy_inr) >= 0 ? "text-profit font-semibold" : "text-loss font-semibold"}>
+                    {formatInr(p.mobile_review.net_expectancy_inr, 2, { signed: true })}
+                  </span>{" "}
+                  (Exp/MaxLoss {p.mobile_review.expectancy_to_max_loss_ratio}x)
+                </>
+              )}
               {p.mobile_review.max_profit_inr === null && " · Max profit uncapped"}
             </div>
           </div>
