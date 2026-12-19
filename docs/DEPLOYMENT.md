@@ -62,14 +62,27 @@ POSTGRES_PASSWORD="<strong-db-password>"
 DATABASE_URL="postgresql+asyncpg://trading_app:<strong-db-password>@postgres:5432/ai_options_intel"
 SYNC_DATABASE_URL="postgresql+psycopg://trading_app:<strong-db-password>@postgres:5432/ai_options_intel"
 
-DOMAIN="trade.yourdomain.com"
+# Required by compose (no defaults - startup fails without them):
+REDIS_PASSWORD="<strong-redis-password>"   # Redis runs with --requirepass; URLs are built from this
+DOMAIN="trade.yourdomain.com"              # required by compose.caddy.yml (no plaintext-HTTP default)
 NEXT_PUBLIC_API_URL="https://trade.yourdomain.com/api/v1"
 NEXT_PUBLIC_WS_URL="wss://trade.yourdomain.com/ws/v1/stream"
 BIND_HOST="127.0.0.1"
 
 NVIDIA_API_KEY="<your-nvidia-nim-key>"
 ANGEL_STATIC_IP="<your-vps-static-ipv4>"
-GRAFANA_ADMIN_PASSWORD="<strong-grafana-password>"
+GRAFANA_ADMIN_PASSWORD="<strong-grafana-password>"  # required by compose
+
+# Safety gates default ON - do not turn off outside throwaway local experiments:
+LADDER_ENFORCE_LIVE_GATE="true"
+STRATEGY_ENFORCE_PROMOTION_GATE="true"
+# Long random value; ML artifacts cannot be promoted without it (unsigned = shadow-only):
+ML_ARTIFACT_HMAC_KEY="<generated-hmac-key>"
+# Keep false so mock/PAPER chains never contaminate ML/backtest evidence:
+RECORD_PAPER_CHAINS="false"
+# Telegram inline exit buttons additionally need a public webhook URL + secret:
+TELEGRAM_WEBHOOK_URL="https://trade.yourdomain.com/api/v1/notifications/telegram/webhook"
+TELEGRAM_ALLOWED_USER_IDS=""
 ```
 
 ---
@@ -82,7 +95,7 @@ Launch the full stack with production hardening and automatic Caddy HTTPS/WSS re
 docker compose -f docker-compose.yml -f infrastructure/docker/compose.prod.yml -f infrastructure/docker/compose.caddy.yml up -d --build
 ```
 
-Apply database migrations (installs `timescaledb` extension and creates hypertables):
+Apply database migrations (installs `timescaledb` extension and creates hypertables; head is `20261219_0019` - participant-OI, recorder-hardening and Telegram-outbox migrations 0017-0019 included):
 
 ```bash
 docker compose exec backend alembic upgrade head
@@ -101,11 +114,14 @@ Open `https://trade.yourdomain.com/login` to bootstrap the initial `ADMIN` accou
 
 ## 5. Monitoring & Encrypted Backups
 
-- **Prometheus**: Scrapes internal `backend:8000/metrics` (`http_request_duration_seconds`, `nim_inference_latency_seconds`, `nim_inference_errors_total`, `risk_checks_rejected_total`, `order_submissions_total`). Not exposed via Caddy.
+- **Prometheus**: Scrapes internal `backend:8000/metrics` (`http_request_duration_seconds`, `nim_inference_latency_seconds`, `nim_inference_errors_total`, `risk_checks_rejected_total`, `order_submissions_total`). Not exposed via Caddy (404), and the backend itself only serves direct private-network scrapes unless `METRICS_ACCESS_TOKEN` is set - in which case add a matching `authorization` block to `infrastructure/monitoring/prometheus.yml`. API docs (`/docs`, `/openapi.json`) are disabled in production; unauthenticated `/system/health` returns liveness only.
 - **Grafana**: Bound to `127.0.0.1:3001`. Access securely over an SSH tunnel from your local machine:
   ```bash
   ssh -L 3001:127.0.0.1:3001 user@<server-ip>
   ```
   Then open `http://localhost:3001`.
-- **Encrypted Backups**: Run `infrastructure/backups/backup.sh` via cron inside or against the `postgres` container; restore with `infrastructure/backups/restore.sh`.
+- **Encrypted Backups (authenticated)**: `infrastructure/backups/backup.sh` writes a `pg_dump` custom-format archive encrypted with AES-256-CBC + HMAC-SHA256 (PBKDF2 600k iterations, key from `BACKUP_ENCRYPTION_PASSPHRASE`), prunes local copies older than `BACKUP_RETENTION_DAYS` (default 14), and optionally copies offsite via `BACKUP_OFFSITE_CMD` (receives the file path as `$1`, e.g. `rclone copy "$1" oci:ai-options-backups/`). Backups on the same host as the database do not survive host loss - configure the offsite copy before live money.
+  - **Schedule**: install the systemd timer (daily 02:30 IST) with `sudo cp infrastructure/backups/ai-options-backup.{service,timer} /etc/systemd/system/ && sudo systemctl enable --now ai-options-backup.timer` (adjust the checkout path in the service), or use `infrastructure/backups/ai-options-backup.cron`.
+  - **Restore**: `infrastructure/backups/restore.sh <backup-file>` verifies the HMAC and checksum, restores into a scratch database first, and only then applies the verified archive to the target (`pg_restore --clean --single-transaction --exit-on-error`). Legacy v1 backups remain readable with `ON_ERROR_STOP`.
+  - **Restore drill (do this before live money, then quarterly)**: run `RESTORE_SKIP_TARGET=1 infrastructure/backups/restore.sh <latest-backup>` and confirm it prints the scratch table count; time the full restore once against a throwaway stack.
 - **Service Isolation**: `market-worker`, `ai-worker`, `celery-worker`, `celery-beat`, and `reconciliation-worker` run as isolated read-only containers separate from `frontend`, so UI restarts never interrupt order reconciliation or risk monitoring.

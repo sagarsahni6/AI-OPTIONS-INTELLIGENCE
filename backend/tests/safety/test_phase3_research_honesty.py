@@ -203,7 +203,9 @@ def test_exercise_stt_and_expiry_day_elm_margin() -> None:
         underlying_name="NIFTY",
         start_date=date(2026, 11, 2),
         end_date=date(2026, 11, 2),
-        initial_capital_inr=Decimal("200000.00"),
+        # Track 2A H7: expiry-day long calls size on premium-at-risk
+        # under the 0.5% 0DTE budget; Rs 20L funds the ~Rs 9.2k premium.
+        initial_capital_inr=Decimal("2000000.00"),
         holding_mode="SWING",
         enable_quant_filters=False,
     )

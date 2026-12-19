@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useRef, useState } from "react";
 import Link from "next/link";
 import { AppShell } from "@/components/common/AppShell";
 import { ConfirmAction } from "@/components/common/ConfirmAction";
@@ -70,16 +70,19 @@ export default function SystemPage() {
   const [logs, setLogs] = useState<AuditLogEntry[] | null>(null);
   const [logsError, setLogsError] = useState<string | null>(null);
   const [updatedAt, setUpdatedAt] = useState<number | null>(null);
+  const holidayDirtyRef = useRef(false);
   const [signedIn, setSignedIn] = useState<boolean | null>(null);
 
   const loadAll = useCallback(async () => {
     const hasToken = Boolean(getStoredAccessToken());
     setSignedIn(hasToken);
+    let anyProbeOk = false;
 
     try {
       const r = await apiRequest<ReadinessStatus>("/system/readiness");
       setReadiness(r);
       setReadinessError(null);
+      anyProbeOk = true;
     } catch (err) {
       setReadinessError(err instanceof Error ? err.message : "Readiness probe failed");
     }
@@ -88,7 +91,12 @@ export default function SystemPage() {
       const ms = await apiRequest<MarketSessionStatus>("/system/market-status");
       setMarketStatus(ms);
       setMarketError(null);
-      setHolidayInput((prev) => (prev === "" ? (ms.custom_holidays || []).join(", ") : prev));
+      anyProbeOk = true;
+      // Never refill an input the operator is editing — clearing all
+      // holidays must survive the next poll (L3).
+      if (!holidayDirtyRef.current) {
+        setHolidayInput((ms.custom_holidays || []).join(", "));
+      }
     } catch (err) {
       setMarketError(err instanceof Error ? err.message : "Market status request failed");
     }
@@ -96,6 +104,7 @@ export default function SystemPage() {
     if (!hasToken) {
       setIntegrations(null);
       setLogs(null);
+      if (anyProbeOk) setUpdatedAt(Date.now());
       return;
     }
 
@@ -103,6 +112,7 @@ export default function SystemPage() {
       const items = await apiRequest<IntegrationHealthItem[]>("/system/integrations");
       setIntegrations(items);
       setIntegrationsError(null);
+      anyProbeOk = true;
     } catch (err) {
       setIntegrationsError(err instanceof Error ? err.message : "Integration status request failed");
     }
@@ -111,11 +121,13 @@ export default function SystemPage() {
       const rows = await apiRequest<AuditLogEntry[]>("/system/logs?limit=25");
       setLogs(rows);
       setLogsError(null);
+      anyProbeOk = true;
     } catch (err) {
       setLogsError(err instanceof Error ? err.message : "Audit log request failed");
     }
 
-    setUpdatedAt(Date.now());
+    // A round where every probe failed must not stamp the page fresh (M1).
+    if (anyProbeOk) setUpdatedAt(Date.now());
   }, []);
 
   usePolling(loadAll, 15000);
@@ -139,6 +151,7 @@ export default function SystemPage() {
         }),
       });
       setMarketStatus(updated);
+      holidayDirtyRef.current = false;
       setHolidayInput((updated.custom_holidays || []).join(", "));
       setMarketNotice({
         tone: "success",
@@ -329,6 +342,7 @@ export default function SystemPage() {
                     aria-invalid={holidayError ? true : undefined}
                     aria-describedby={holidayError ? "system-holidays-error" : undefined}
                     onChange={(e) => {
+                      holidayDirtyRef.current = true;
                       setHolidayInput(e.target.value);
                       setHolidayError(null);
                     }}

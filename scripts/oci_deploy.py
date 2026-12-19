@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import configparser
 import io
+import ipaddress
 import json
 import os
 import secrets
@@ -216,16 +217,41 @@ def _ensure_network(
         uses_session_token=uses_session_token,
     )
 
+    # SSH must never be world-open: require an explicit operator CIDR.
+    ssh_cidr = os.environ.get("OCI_SSH_ALLOWED_CIDR", "").strip()
+    if not ssh_cidr:
+        raise DeployError(
+            "OCI_SSH_ALLOWED_CIDR is required (e.g. OCI_SSH_ALLOWED_CIDR=203.0.113.7/32). "
+            "Refusing to provision a VM with SSH open to the world."
+        )
+    try:
+        ssh_network = ipaddress.ip_network(ssh_cidr, strict=False)
+    except ValueError as exc:
+        raise DeployError(f"OCI_SSH_ALLOWED_CIDR is not a valid CIDR: {ssh_cidr}") from exc
+    if ssh_network.prefixlen == 0 and os.environ.get("OCI_ALLOW_WORLD_SSH") != "true":
+        raise DeployError(
+            "OCI_SSH_ALLOWED_CIDR=0.0.0.0/0 would expose SSH to the world. "
+            "Set OCI_ALLOW_WORLD_SSH=true only as a deliberate, temporary override."
+        )
+
     sl_id = str(vcn["default-security-list-id"])
     ingress_rules = json.dumps(
         [
+            {
+                "protocol": "6",
+                "source": str(ssh_network),
+                "isStateless": False,
+                "tcpOptions": {"destinationPortRange": {"min": 22, "max": 22}},
+            }
+        ]
+        + [
             {
                 "protocol": "6",
                 "source": "0.0.0.0/0",
                 "isStateless": False,
                 "tcpOptions": {"destinationPortRange": {"min": port, "max": port}},
             }
-            for port in (22, 80, 443)
+            for port in (80, 443)
         ]
         + [
             {

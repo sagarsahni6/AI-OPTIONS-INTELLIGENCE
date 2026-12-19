@@ -29,7 +29,7 @@ import {
 import { AppShell } from "@/components/common/AppShell";
 import { ConfirmAction } from "@/components/common/ConfirmAction";
 import { EmptyState, NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
-import { Button, PanelError, SectionHeader, SkeletonRows, StaleChip, StatusPill, type PillTone, IconButton } from "@/components/common/ui";
+import { Button, PanelError, SectionHeader, SkeletonRows, StaleChip, StatusPill, type PillTone } from "@/components/common/ui";
 import { useLiveStream } from "@/hooks/useLiveStream";
 import { useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";

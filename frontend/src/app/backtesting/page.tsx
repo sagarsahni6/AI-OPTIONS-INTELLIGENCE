@@ -16,7 +16,7 @@ import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
 /** Elapsed-time leaf for long backtest runs (A5); own 1s clock. */
 function RunElapsedHint({ startedAt }: { startedAt: number }) {
   const now = useNow(1000);
-  const elapsedSec = Math.max(0, Math.floor((now - startedAt) / 1000));
+  const elapsedSec = now === null ? 0 : Math.max(0, Math.floor((now - startedAt) / 1000));
   return (
     <span role="status" className="text-data font-mono text-terminal-muted">
       Running… {elapsedSec}s elapsed (live-stack backtests typically take 20–45s)
@@ -353,8 +353,13 @@ export default function BacktestingPage() {
     if (startDate > endDate) return "Start date must be on or before end date.";
     const cap = Number(capitalInr);
     if (!capitalInr || !Number.isFinite(cap) || cap <= 0) return "Enter initial capital greater than ₹0.";
+    if (trailingSlPct.trim() !== "") {
+      const tsl = Number(trailingSlPct);
+      if (!Number.isFinite(tsl) || tsl <= 0 || tsl >= 100)
+        return "Trailing SL % must be greater than 0 and less than 100 (e.g. 2.5 for 2.5%).";
+    }
     return null;
-  }, [startDate, endDate, capitalInr]);
+  }, [startDate, endDate, capitalInr, trailingSlPct]);
 
   async function runBacktest() {
     if (windowError) {
@@ -382,7 +387,8 @@ export default function BacktestingPage() {
           start_date: startDate,
           end_date: endDate,
           initial_capital_inr: Number(capitalInr).toFixed(2),
-          trailing_sl_pct: trailingSlPct ? (Number(trailingSlPct) / 100).toFixed(2) : null,
+          // Full precision: toFixed(2) quantised 2.5% to 3% (M13).
+          trailing_sl_pct: trailingSlPct ? (Number(trailingSlPct) / 100).toFixed(4) : null,
           holding_mode: resolvedHolding,
           asset_class: assetClass,
           data_source_mode: selectedDatasetId ? "CSV" : dataSourceMode,
@@ -680,11 +686,22 @@ export default function BacktestingPage() {
               <input
                 type="number"
                 step="any"
+                min="0"
+                max="100"
                 value={trailingSlPct}
+                aria-invalid={
+                  trailingSlPct.trim() !== "" &&
+                  (!Number.isFinite(Number(trailingSlPct)) ||
+                    Number(trailingSlPct) <= 0 ||
+                    Number(trailingSlPct) >= 100)
+                    ? true
+                    : undefined
+                }
                 onChange={(e) => setTrailingSlPct(e.target.value)}
-                placeholder="e.g. 20"
+                placeholder="e.g. 2.5"
                 className="terminal-input w-full min-h-[40px]"
               />
+              <span className="block text-data text-terminal-muted">Percent, greater than 0 and less than 100.</span>
             </label>
           </div>
 

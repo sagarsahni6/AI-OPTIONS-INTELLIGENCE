@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
+import os
 import sys
 from pathlib import Path
 
@@ -11,10 +13,10 @@ BACKEND_DIR = Path(__file__).resolve().parents[1] / "backend"
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.audit.service import record_audit_log  # noqa: E402
-from app.core.security import CryptoVault  # noqa: E402
-from app.database.session import get_session_factory  # noqa: E402
-from app.models.user import EncryptedBrokerCredential, User  # noqa: E402
+from app.audit.service import record_audit_log
+from app.core.security import CryptoVault
+from app.database.session import get_session_factory
+from app.models.user import EncryptedBrokerCredential, User
 
 
 def _next_key_version(current: str) -> str:
@@ -70,14 +72,38 @@ async def rotate_master_key(*, old_key: str, new_key: str, dry_run: bool = False
     return {"broker_credentials_rotated": broker_rotated, "mfa_secrets_rotated": mfa_rotated}
 
 
+def _resolve_key(cli_value: str | None, env_name: str, prompt: str) -> str:
+    if cli_value:
+        print(
+            f"WARNING: --{env_name.lower().replace('_', '-')} passed on the command line is visible "
+            "in ps output and shell history; prefer the env var or the interactive prompt.",
+            file=sys.stderr,
+        )
+        return cli_value
+    env_value = os.environ.get(env_name, "").strip()
+    if env_value:
+        return env_value
+    return getpass.getpass(prompt)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Rotate ENCRYPTION_MASTER_KEY for stored encrypted secrets.")
-    parser.add_argument("--old-key", required=True, help="Current ENCRYPTION_MASTER_KEY")
-    parser.add_argument("--new-key", required=True, help="New ENCRYPTION_MASTER_KEY (min 32 chars)")
+    parser.add_argument(
+        "--old-key",
+        default=None,
+        help="Current ENCRYPTION_MASTER_KEY (prefer OLD_ENCRYPTION_MASTER_KEY env or prompt)",
+    )
+    parser.add_argument(
+        "--new-key",
+        default=None,
+        help="New ENCRYPTION_MASTER_KEY, min 32 chars (prefer NEW_ENCRYPTION_MASTER_KEY env or prompt)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Decrypt and verify without committing changes")
     args = parser.parse_args()
 
-    result = asyncio.run(rotate_master_key(old_key=args.old_key, new_key=args.new_key, dry_run=args.dry_run))
+    old_key = _resolve_key(args.old_key, "OLD_ENCRYPTION_MASTER_KEY", "Current ENCRYPTION_MASTER_KEY: ")
+    new_key = _resolve_key(args.new_key, "NEW_ENCRYPTION_MASTER_KEY", "New ENCRYPTION_MASTER_KEY (min 32 chars): ")
+    result = asyncio.run(rotate_master_key(old_key=old_key, new_key=new_key, dry_run=args.dry_run))
     mode = "DRY-RUN" if args.dry_run else "COMMITTED"
     print(f"[KEY ROTATION {mode}] {result}")
     return 0

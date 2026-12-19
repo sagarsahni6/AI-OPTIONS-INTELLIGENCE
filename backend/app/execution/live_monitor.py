@@ -8,13 +8,13 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.brokers.base import BrokerAdapter, BrokerOrderRequest
+from app.brokers.base import BrokerAdapter, BrokerOrderRequest, normalize_broker_order_status
 from app.core.config import get_settings
 from app.core.exceptions import BrokerError, ConflictError
 from app.core.logging import get_logger
 from app.core.time_utils import NSE_EXPIRY_POSITION_FLATTEN, NSE_INTRADAY_SQUAREOFF, to_ist, utc_now
 from app.execution.live_exit import submit_live_position_exit
-from app.execution.reconciler import reconcile_orders_and_trades
+from app.execution.reconciler import _place_broker_stop_loss, reconcile_orders_and_trades
 from app.market_data.ingestion.service import MarketDataService
 from app.models.market import Instrument
 from app.models.trading import BrokerOrder, Position
@@ -49,12 +49,30 @@ class LivePositionMonitor:
         user_id: uuid.UUID,
         now_override_utc=None,
     ) -> dict[str, Any]:
-        reconcile_summary = await reconcile_orders_and_trades(db, broker=self.broker, user_id=user_id)
+        # H-08: a reconcile failure must degrade, not abort monitoring.
+        try:
+            reconcile_summary = await reconcile_orders_and_trades(db, broker=self.broker, user_id=user_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("monitor_reconcile_failed", user_id=str(user_id), error=str(exc))
+            reconcile_summary = {"error": str(exc), "degraded": True}
+            await self.notifier.emit(
+                db,
+                user_id=user_id,
+                event_type=NotificationType.ORDER_REJECTED,
+                severity="CRITICAL",
+                title="Live Monitor Degraded: Reconciliation Failed",
+                message=f"Reconciliation failed ({exc}); SL/target checks continue on last-known positions.",
+                dedup_key=f"monitor-reconcile-fail-{user_id}",
+            )
+            await db.commit()
         positions = (
             await db.scalars(
                 select(Position).where(
                     Position.user_id == user_id,
-                    Position.status == "OPEN",
+                    # H-06: EXIT_REJECTED positions must stay monitored:
+                    # their broker SL was already cancelled by the failed
+                    # exit attempt.
+                    Position.status.in_(["OPEN", "EXIT_REJECTED"]),
                 )
             )
         ).all()
@@ -68,7 +86,97 @@ class LivePositionMonitor:
         spot_by_u: dict[str, Decimal | None] = {}
         live_baskets: dict[uuid.UUID, list[tuple[Position, Instrument | None]]] = {}
 
-        for pos in positions:
+        basket_leg_reasons: dict[uuid.UUID, str] = {}
+        # Capture ids up front: a rollback after one position's failure
+        # expires every loaded ORM object, so each position is re-fetched
+        # by id and its primitives captured before any await that can fail.
+        position_ids = [p.id for p in positions]
+        for position_id in position_ids:
+            pos = await db.get(Position, position_id)
+            if pos is None or pos.status not in ("OPEN", "EXIT_REJECTED"):
+                continue
+            pos_symbol = pos.trading_symbol
+            try:
+                await self._monitor_single_position(
+                    db,
+                    user_id=user_id,
+                    pos=pos,
+                    now_ist=now_ist,
+                    exited=exited,
+                    mtm_updates=mtm_updates,
+                    spot_by_u=spot_by_u,
+                    live_baskets=live_baskets,
+                    basket_leg_reasons=basket_leg_reasons,
+                )
+                # Commit MTM/SL ratchets per position (H-08): a later
+                # position's failure must not roll back earlier updates.
+                await db.commit()
+            except ConflictError:
+                await db.rollback()
+                continue
+            except Exception as exc:  # noqa: BLE001 - one bad quote must not stop all monitoring
+                await db.rollback()
+                logger.warning("monitor_position_failed", position_id=str(position_id), error=str(exc))
+                await self.notifier.emit(
+                    db,
+                    user_id=user_id,
+                    event_type=NotificationType.ORDER_REJECTED,
+                    severity="CRITICAL",
+                    title=f"Live Monitor Skipped Position: {pos_symbol}",
+                    message=(
+                        f"Monitor cycle failed for this position ({exc}); "
+                        "other positions continue to be monitored."
+                    ),
+                    dedup_key=f"monitor-skip-{position_id}",
+                )
+                await db.commit()
+                continue
+
+        for _bid, leg_pairs in live_baskets.items():
+            try:
+                await self._monitor_basket(
+                    db,
+                    user_id=user_id,
+                    basket_id=_bid,
+                    leg_pairs=leg_pairs,
+                    leg_reason=basket_leg_reasons.get(_bid),
+                    now_ist=now_ist,
+                    spot_by_u=spot_by_u,
+                    exited=exited,
+                )
+                await db.commit()
+            except Exception as exc:  # noqa: BLE001
+                await db.rollback()
+                logger.warning("monitor_basket_failed", basket_id=str(_bid), error=str(exc))
+                continue
+
+        await db.commit()
+        if mtm_updates:
+            await publish_ws_event(
+                f"user:{user_id}:positions",
+                "POSITION_MTM_UPDATE",
+                {"positions": mtm_updates},
+            )
+        return {
+            "reconciled": reconcile_summary,
+            "checked_positions": len(position_ids),
+            "exited": exited,
+        }
+
+    async def _monitor_single_position(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        pos: Position,
+        now_ist,
+        exited: list[dict[str, Any]],
+        mtm_updates: list[dict[str, Any]],
+        spot_by_u: dict[str, Decimal | None],
+        live_baskets: dict[uuid.UUID, list[tuple[Position, Instrument | None]]],
+        basket_leg_reasons: dict[uuid.UUID, str],
+    ) -> None:
+        if True:
             inst = await db.scalar(select(Instrument).where(Instrument.token == pos.symbol_token))
             u_key = (pos.underlying_name or (inst.underlying_name if inst else "")).strip().upper()
             if u_key and u_key not in spot_by_u:
@@ -215,8 +323,9 @@ class LivePositionMonitor:
                 new_trig = _round_to_tick(pos.stop_loss_price)
                 if (
                     sl_order is not None
-                    and sl_order.status in {"TRIGGER_PENDING", "OPEN", "SUBMITTED", "PENDING_FILL"}
-                    and sl_order.trigger_price != new_trig
+                    and normalize_broker_order_status(sl_order.status)
+                    in {"TRIGGER_PENDING", "OPEN", "PARTIAL", "CANCEL_REQUESTED"}
+                    and (sl_order.trigger_price != new_trig or sl_order.quantity != pos.quantity)
                 ):
                     sl_side = "SELL" if pos.side.upper() == "BUY" else "BUY"
                     _sl_settings = get_settings()
@@ -253,6 +362,7 @@ class LivePositionMonitor:
                         if mod_res.accepted:
                             sl_order.trigger_price = new_trig
                             sl_order.limit_price = new_limit
+                            sl_order.quantity = pos.quantity
                     except (BrokerError, Exception) as exc:
                         logger.warning("sl_modify_failed", position_id=str(pos.id), error=str(exc))
 
@@ -349,9 +459,20 @@ class LivePositionMonitor:
                         },
                     )
 
-            if reason is None and pos.basket_id is not None:
+            # H-04: basket legs are never exited individually. Any
+            # per-leg reason (SL/target/EOD/expiry) escalates to a
+            # basket-level exit decision; exiting a BUY hedge alone
+            # would strip protection from its SELL counterpart.
+            if pos.basket_id is not None:
                 live_baskets.setdefault(pos.basket_id, []).append((pos, inst))
-                continue
+                if reason is not None:
+                    basket_leg_reasons.setdefault(pos.basket_id, reason)
+                return
+
+            # H-06: EXIT_REJECTED positions retry the exit every cycle
+            # (their broker SL is already gone) with escalation.
+            if pos.status == "EXIT_REJECTED" and reason is None:
+                reason = "EXIT_RETRY_AFTER_REJECTION"
 
             if reason is not None:
                 try:
@@ -363,83 +484,148 @@ class LivePositionMonitor:
                         reason=reason,
                     )
                     exited.append(res)
+                    if res.get("status") == "EXIT_REJECTED":
+                        await self._escalate_exit_rejected(db, user_id=user_id, pos=pos)
                 except ConflictError:
-                    continue
+                    return
 
-        for _bid, leg_pairs in live_baskets.items():
-            head_pos, head_inst = leg_pairs[0]
-            legs_meta = [
-                {
-                    "side": p_r.side,
-                    "option_type": i_r.option_type if i_r else "",
-                    "strike_price": i_r.strike_price if i_r else None,
-                    "expiry_date": i_r.expiry_date if i_r else None,
-                    "quantity": p_r.quantity,
-                    "entry_price": p_r.average_entry_price,
-                    "current_price": p_r.current_price,
-                }
-                for p_r, i_r in leg_pairs
-            ]
-            net_basket_pnl = sum((p_r.unrealized_pnl_inr for p_r, _ in leg_pairs), Decimal("0.00"))
-            b_credit = compute_basket_net_credit_inr(legs_meta)
-            u_k = (head_pos.underlying_name or (head_inst.underlying_name if head_inst else "")).strip().upper()
-            b_reason = evaluate_monthly_roll_exit(
+    async def _escalate_exit_rejected(self, db: AsyncSession, *, user_id: uuid.UUID, pos: Position) -> None:
+        """Re-place broker SL and escalate after repeated exit rejections (H-06)."""
+        from sqlalchemy import func as _func
+
+        from app.models.trading import PositionEvent
+
+        failures = int(
+            (
+                await db.scalar(
+                    select(_func.count(PositionEvent.id)).where(
+                        PositionEvent.position_id == pos.id,
+                        PositionEvent.event_type == "EXIT_ORDER_SUBMITTED",
+                        PositionEvent.notes.like("%EXIT_REJECTED%"),
+                    )
+                )
+            )
+            or 0
+        )
+        await self.notifier.emit(
+            db,
+            user_id=user_id,
+            event_type=NotificationType.ORDER_REJECTED,
+            severity="CRITICAL",
+            title=f"Exit Rejected Again: {pos.trading_symbol}",
+            message=(
+                f"Exit for {pos.trading_symbol} rejected ({failures} failure(s)); position is unprotected "
+                "by a broker SL and will be retried next monitor cycle."
+            ),
+            dedup_key=f"exit-rejected-{pos.id}-{failures}",
+        )
+        # Re-place the broker SL if none is resting.
+        await db.refresh(pos)
+        if not pos.sl_broker_order_id and pos.proposal_id is not None:
+            entry_order = await db.scalar(
+                select(BrokerOrder).where(
+                    BrokerOrder.proposal_id == pos.proposal_id,
+                    BrokerOrder.order_purpose == "ENTRY",
+                    BrokerOrder.trading_symbol == pos.trading_symbol,
+                )
+            )
+            if entry_order is not None:
+                with contextlib.suppress(Exception):
+                    await _place_broker_stop_loss(
+                        db, broker=self.broker, user_id=user_id, order=entry_order, pos=pos
+                    )
+        if failures >= 3 and get_settings().live_execution_enabled:
+            from app.strategies.scaling_ladder import trigger_safety_incident_live_lock
+
+            await trigger_safety_incident_live_lock(
+                db,
+                user_id=user_id,
+                incident_code="EXIT_REPEATEDLY_REJECTED",
+                reason=f"Exit for {pos.trading_symbol} rejected {failures} times",
+                details={"position_id": str(pos.id)},
+            )
+
+    async def _monitor_basket(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        basket_id: uuid.UUID,
+        leg_pairs: list[tuple[Position, Instrument | None]],
+        leg_reason: str | None,
+        now_ist,
+        spot_by_u: dict[str, Decimal | None],
+        exited: list[dict[str, Any]],
+    ) -> None:
+        head_pos, head_inst = leg_pairs[0]
+        legs_meta = [
+            {
+                "side": p_r.side,
+                "option_type": i_r.option_type if i_r else "",
+                "strike_price": i_r.strike_price if i_r else None,
+                "expiry_date": i_r.expiry_date if i_r else None,
+                "quantity": p_r.quantity,
+                "entry_price": p_r.average_entry_price,
+                "current_price": p_r.current_price,
+            }
+            for p_r, i_r in leg_pairs
+        ]
+        net_basket_pnl = sum((p_r.unrealized_pnl_inr for p_r, _ in leg_pairs), Decimal("0.00"))
+        b_credit = compute_basket_net_credit_inr(legs_meta)
+        u_k = (head_pos.underlying_name or (head_inst.underlying_name if head_inst else "")).strip().upper()
+        b_reason = (
+            leg_reason
+            or evaluate_monthly_roll_exit(
                 holding_mode=head_pos.holding_mode,
                 expiry_date=head_inst.expiry_date if head_inst else None,
                 opened_at_utc=head_pos.opened_at,
                 now_ist=now_ist,
                 net_pnl_inr=net_basket_pnl,
                 net_credit_inr=b_credit,
-            ) or evaluate_premium_exit_discipline(
+            )
+            or evaluate_premium_exit_discipline(
                 strategy_code=head_pos.strategy_code,
                 legs_meta=legs_meta,
                 spot_price=spot_by_u.get(u_k),
                 net_pnl_inr=net_basket_pnl,
                 now_ist=now_ist,
             )
-            if (
-                b_reason in {"SHORT_STRIKE_TOUCH_EXIT", "SHORT_LEG_DELTA_BREACH_EXIT"}
-                and get_settings().condor_adjustment_enabled
-                and len(leg_pairs) == 4
-            ):
-                staged = await self._try_stage_condor_adjustment(
-                    db,
-                    user_id=user_id,
-                    basket_id=_bid,
-                    leg_pairs=leg_pairs,
-                    legs_meta=legs_meta,
-                    spot=spot_by_u.get(u_k),
-                )
-                if staged:
-                    b_reason = None
-            if b_reason is not None:
-                for p_r, _ in leg_pairs:
-                    if p_r.status != "OPEN":
-                        continue
-                    try:
-                        res = await submit_live_position_exit(
-                            db,
-                            broker=self.broker,
-                            pos=p_r,
-                            user_id=user_id,
-                            reason=b_reason,
-                        )
-                        exited.append(res)
-                    except ConflictError:
-                        continue
-
-        await db.commit()
-        if mtm_updates:
-            await publish_ws_event(
-                f"user:{user_id}:positions",
-                "POSITION_MTM_UPDATE",
-                {"positions": mtm_updates},
+        )
+        if (
+            b_reason in {"SHORT_STRIKE_TOUCH_EXIT", "SHORT_LEG_DELTA_BREACH_EXIT"}
+            and get_settings().condor_adjustment_enabled
+            and len(leg_pairs) == 4
+        ):
+            staged = await self._try_stage_condor_adjustment(
+                db,
+                user_id=user_id,
+                basket_id=basket_id,
+                leg_pairs=leg_pairs,
+                legs_meta=legs_meta,
+                spot=spot_by_u.get(u_k),
             )
-        return {
-            "reconciled": reconcile_summary,
-            "checked_positions": len(positions),
-            "exited": exited,
-        }
+            if staged:
+                b_reason = None
+        if b_reason is not None:
+            # H-04: buy-to-cover SELL legs first, BUY hedges last, so
+            # the basket is never left naked-short mid-exit.
+            ordered_pairs = sorted(leg_pairs, key=lambda pair: 0 if pair[0].side.upper() == "SELL" else 1)
+            for p_r, _ in ordered_pairs:
+                if p_r.status not in {"OPEN", "EXIT_REJECTED"}:
+                    continue
+                try:
+                    res = await submit_live_position_exit(
+                        db,
+                        broker=self.broker,
+                        pos=p_r,
+                        user_id=user_id,
+                        reason=b_reason,
+                    )
+                    exited.append(res)
+                    if res.get("status") == "EXIT_REJECTED":
+                        await self._escalate_exit_rejected(db, user_id=user_id, pos=p_r)
+                except ConflictError:
+                    continue
 
     async def _try_stage_condor_adjustment(
         self,
@@ -463,6 +649,7 @@ class LivePositionMonitor:
                 select(BrokerOrder).where(
                     BrokerOrder.basket_id == basket_id,
                     BrokerOrder.order_purpose == "ADJUSTMENT",
+                    BrokerOrder.filled_quantity > 0,
                 )
             )
         ).all()

@@ -22,7 +22,12 @@ from app.models.trading import TradeJournal
 from app.models.user import SystemSetting
 from app.notifications.service import NotificationService, NotificationType
 from app.risk.kill_switch import get_or_create_risk_profile
-from app.risk.profit_gates import group_logical_journal_trades
+from app.risk.profit_gates import (
+    backtest_baseline_qualification,
+    expectancy_divergence_pct,
+    group_logical_journal_trades,
+    normalize_backtest_expectancy,
+)
 from app.strategies.registry import STRATEGY_BY_CODE, sync_strategy_catalog
 
 STAGE_PAPER_SHADOW = "PAPER_SHADOW"
@@ -97,6 +102,7 @@ def _summarize_logical_window(
             "net_expectancy_inr": 0.0,
             "win_rate_pct": 0.0,
             "max_drawdown_pct": 0.0,
+            "avg_loss_inr": None,
         }
     total_pnl = sum((float(tr["net_pnl_inr"]) for tr in logical), 0.0)
     wins = sum(1 for tr in logical if tr["is_win"])
@@ -110,6 +116,7 @@ def _summarize_logical_window(
             ts_points.append(x_ts)
     days = max(0, (max(ts_points) - min(ts_points)).days) if len(ts_points) >= 2 else 0
     max_dd = compute_equity_curve_drawdown_pct(logical, baseline_capital_inr=baseline_capital_inr)
+    losses = [abs(float(tr["net_pnl_inr"])) for tr in logical if float(tr["net_pnl_inr"]) < 0]
     return {
         "trades": count,
         "days": days,
@@ -117,6 +124,7 @@ def _summarize_logical_window(
         "net_expectancy_inr": round(total_pnl / float(count), 2),
         "win_rate_pct": round((wins / float(count)) * 100.0, 2),
         "max_drawdown_pct": max_dd,
+        "avg_loss_inr": round(sum(losses) / len(losses), 2) if losses else None,
     }
 
 
@@ -449,14 +457,41 @@ async def evaluate_strategy_scaling_ladder(
             )
         ).all()
     )
+    # Qualified baseline only (H12): recorded, OOS basis, >=30 OOS trades,
+    # normalized per lot with a per-unit-max-loss basis for divergence.
     bt_expectancy: float | None = None
+    bt_basis_per_lot: float | None = None
+    bt_qualification = "NO_BACKTEST"
     for run in bt_runs:
         param = await db.scalar(select(BacktestParameter).where(BacktestParameter.backtest_run_id == run.id))
         if param and str((param.strategy_params or {}).get("strategy_code") or "").upper() == code:
             metric = await db.scalar(select(BacktestMetric).where(BacktestMetric.backtest_run_id == run.id))
-            if metric is not None and metric.total_trades >= 1:
-                bt_expectancy = float(metric.expectancy_inr)
-                break
+            if metric is None:
+                continue
+            qualified, reason, _oos = backtest_baseline_qualification(
+                is_synthetic=bool(run.is_synthetic),
+                data_source=run.data_source,
+                total_trades=int(metric.total_trades or 0),
+                validation_config=param.validation_config or {},
+            )
+            bt_qualification = reason
+            if not qualified:
+                continue
+            vc = param.validation_config or {}
+            avg_lots = vc.get("avg_lots_per_trade")
+            bt_expectancy = float(
+                normalize_backtest_expectancy(
+                    expectancy_per_trade_inr=metric.expectancy_inr,
+                    avg_lots_per_trade=avg_lots,
+                )
+            )
+            bt_ml = vc.get("avg_max_loss_per_lot_inr")
+            if bt_ml:
+                bt_basis_per_lot = float(bt_ml)
+            elif metric.avg_loser_inr and float(metric.avg_loser_inr) > 0:
+                lots_f = float(avg_lots) if avg_lots else 1.0
+                bt_basis_per_lot = float(metric.avg_loser_inr) / max(lots_f, 1e-9)
+            break
 
     current_stage = ver.scaling_stage or STAGE_PAPER_SHADOW
     current_lots = int(ver.allowed_max_lots or 0)
@@ -496,18 +531,21 @@ async def evaluate_strategy_scaling_ladder(
         if paper_summary["max_drawdown_pct"] >= max_paper_dd:
             blockers.append(f"PAPER_MAX_DRAWDOWN_GE_{int(max_paper_dd)}PCT")
         if bt_expectancy is not None and bt_expectancy > 0.0 and paper_summary["trades"] > 0:
-            bt_div = (
-                abs(paper_summary["net_expectancy_inr"] - bt_expectancy)
-                / max(1.0, abs(bt_expectancy))
-                * 100.0
+            bt_div = expectancy_divergence_pct(
+                shadow_expectancy_inr=float(paper_summary["net_expectancy_inr"]),
+                shadow_avg_loss_inr=paper_summary.get("avg_loss_inr"),
+                backtest_expectancy_inr=bt_expectancy,
+                backtest_avg_loss_inr=bt_basis_per_lot,
             )
-            if bt_div >= max_micro_div_pct:
+            if bt_div is None or bt_div >= max_micro_div_pct:
                 blockers.append(f"PAPER_VS_BACKTEST_DIVERGENCE_GE_{int(max_micro_div_pct)}PCT")
         gate_progress = {
             "paper_days": {"current": paper_summary["days"], "required": min_paper_days},
             "paper_trades": {"current": paper_summary["trades"], "required": min_paper_trades},
             "paper_expectancy_inr": {"current": paper_summary["net_expectancy_inr"], "required_gt": 0.0},
             "paper_max_drawdown_pct": {"current": paper_summary["max_drawdown_pct"], "required_lt": max_paper_dd},
+            "backtest_qualification": bt_qualification,
+            "backtest_expectancy_per_lot_inr": round(bt_expectancy, 2) if bt_expectancy is not None else None,
         }
 
     elif current_stage == STAGE_LIVE_MICRO:
@@ -521,7 +559,14 @@ async def evaluate_strategy_scaling_ladder(
         paper_exp = paper_summary["net_expectancy_inr"]
         div_pct: float | None = None
         if live_stage_summary["trades"] > 0 and paper_exp > 0.0:
-            div_pct = round(abs(live_exp - paper_exp) / max(1.0, abs(paper_exp)) * 100.0, 2)
+            # Per-unit-loss divergence (H12): live vs paper on
+            # expectancy-per-unit-average-loss both sides.
+            div_pct = expectancy_divergence_pct(
+                shadow_expectancy_inr=float(live_exp),
+                shadow_avg_loss_inr=live_stage_summary.get("avg_loss_inr"),
+                backtest_expectancy_inr=float(paper_exp),
+                backtest_avg_loss_inr=paper_summary.get("avg_loss_inr"),
+            )
 
         if live_stage_summary["trades"] < min_micro_trades:
             blockers.append(f"MICRO_LIVE_TRADES_UNDER_{min_micro_trades}")

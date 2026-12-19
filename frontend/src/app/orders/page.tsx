@@ -260,12 +260,13 @@ export default function OrdersPage() {
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [cancelWarning, setCancelWarning] = useState<string | null>(null);
   const [cancelWarningOrderId, setCancelWarningOrderId] = useState<string | null>(null);
-  const [lastUpdatedMs, setLastUpdatedMs] = useState<number | null>(null);
+  const [liveUpdatedMs, setLiveUpdatedMs] = useState<number | null>(null);
+  const [paperUpdatedMs, setPaperUpdatedMs] = useState<number | null>(null);
   const [highlighted, setHighlighted] = useState<Record<string, number>>({});
   const [focusAnchor, setFocusAnchor] = useState<string | null>(null);
   const prevOrdersRef = useRef<Map<string, { filled: number; status: string }>>(new Map());
   const firstLoadRef = useRef(true);
-  const now = useNow(5000);
+  const now = useNow(5000) ?? 0;
 
   const refresh = useCallback(async () => {
     const hasToken = Boolean(getStoredAccessToken());
@@ -299,6 +300,7 @@ export default function OrdersPage() {
       track(paper.value);
       setPaperOrders((prev) => reconcileByKey(prev, paper.value, (row) => row.id));
       setPaperError(null);
+      setPaperUpdatedMs(Date.now());
     } else {
       setPaperError(
         paper.reason instanceof Error ? paper.reason.message : "Failed to load paper orders"
@@ -308,6 +310,7 @@ export default function OrdersPage() {
       track(live.value);
       setLiveOrders((prev) => reconcileByKey(prev, live.value, (row) => row.id));
       setLiveError(null);
+      setLiveUpdatedMs(Date.now());
     } else {
       setLiveError(
         live.reason instanceof Error ? live.reason.message : "Failed to load live orders"
@@ -317,9 +320,6 @@ export default function OrdersPage() {
       setHighlighted((prev) => ({ ...prev, ...nextHighlights }));
     }
     firstLoadRef.current = false;
-    if (paper.status === "fulfilled" || live.status === "fulfilled") {
-      setLastUpdatedMs(Date.now());
-    }
     setLoading(false);
   }, []);
 
@@ -453,6 +453,7 @@ export default function OrdersPage() {
     const isLive = kind === "live";
     const rows = isLive ? liveOrders : paperOrders;
     const error = isLive ? liveError : paperError;
+    const updatedMs = isLive ? liveUpdatedMs : paperUpdatedMs;
     return (
       <section
         key={kind}
@@ -475,7 +476,7 @@ export default function OrdersPage() {
             }
           />
           <span className="text-data font-mono text-terminal-muted">
-            Source: {isLive ? "Broker order book" : "Paper ledger"} · as of {formatIstTime(lastUpdatedMs)}
+            Source: {isLive ? "Broker order book" : "Paper ledger"} · as of {formatIstTime(updatedMs)}
           </span>
         </div>
 
@@ -506,7 +507,7 @@ export default function OrdersPage() {
             {error && (
               <div className="px-4 pt-3">
                 <PanelError
-                  message={`Refresh failed — showing last loaded ${isLive ? "live" : "paper"} orders as of ${formatIstTime(lastUpdatedMs)}. ${error}`}
+                  message={`Refresh failed — showing last loaded ${isLive ? "live" : "paper"} orders as of ${formatIstTime(updatedMs)}. ${error}`}
                   onRetry={() => void refresh()}
                 />
               </div>
@@ -590,7 +591,7 @@ export default function OrdersPage() {
           actions={
             <>
               <StaleChip
-                updatedAt={lastUpdatedMs}
+                updatedAt={liveUpdatedMs ?? paperUpdatedMs}
                 staleAfterMs={wsConnected ? 45000 : 25000}
                 warnAfterMs={wsConnected ? 35000 : 12000}
               />
@@ -687,7 +688,7 @@ export default function OrdersPage() {
                   <dt className="text-terminal-muted">Created</dt>
                   <dd className="text-right">{formatCreatedIst(cancelConfirm.created_at)}</dd>
                   <dt className="text-terminal-muted">Data as of</dt>
-                  <dd className="text-right">{formatIstTime(lastUpdatedMs)}</dd>
+                  <dd className="text-right">{formatIstTime(liveUpdatedMs)}</dd>
                 </dl>
               </div>
             ) : null

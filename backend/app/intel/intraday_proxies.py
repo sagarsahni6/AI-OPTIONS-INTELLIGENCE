@@ -81,6 +81,12 @@ def classify_oi_buildup(*, spot_change: Decimal, oi_change: int) -> str:
 
 def _basis_pts(snapshot: OptionChainSnapshot) -> float | None:
     payload = snapshot.chain_payload or {}
+    # A parity forward that was not measured from two-sided ATM quotes is
+    # not a basis observation (audit M11): spot-substituted forwards used
+    # to report a fabricated 0.00pt basis.
+    source = payload.get("forward_source")
+    if source is not None and source != "PARITY_TWO_SIDED":
+        return None
     forward = _dec(payload.get("synthetic_forward_price"))
     if forward is None:
         return None
@@ -110,7 +116,7 @@ async def compute_intraday_institutional_proxies(
     """Session ΔOI build-up + parity-basis proxies from recorded chains."""
     now_ist = to_ist(now_utc or utc_now())
     day_start_ist = datetime.combine(now_ist.date(), time(9, 15), tzinfo=IST)
-    snapshots = list(
+    all_snapshots = list(
         (
             await db.scalars(
                 select(OptionChainSnapshot)
@@ -118,15 +124,24 @@ async def compute_intraday_institutional_proxies(
                     OptionChainSnapshot.underlying_name == underlying_name.strip().upper(),
                     OptionChainSnapshot.snapshot_ts >= day_start_ist,
                 )
-                .order_by(OptionChainSnapshot.snapshot_ts.asc())
+                .order_by(OptionChainSnapshot.snapshot_ts.asc(), OptionChainSnapshot.expiry_date.asc())
             )
         ).all()
     )
+    # ΔOI must compare the same contracts (audit H6): the recorder writes
+    # two expiries per minute, so scope everything to the front expiry
+    # instead of pairing nearest-expiry open with next-expiry latest.
+    front_expiry = min(
+        (s.expiry_date for s in all_snapshots if s.expiry_date >= now_ist.date()),
+        default=None,
+    )
+    snapshots = [s for s in all_snapshots if front_expiry is not None and s.expiry_date == front_expiry]
     if len(snapshots) < 2:
         return {
             "status": "UNAVAILABLE",
-            "reason": "fewer than two recorded chain snapshots this session",
+            "reason": "fewer than two recorded front-expiry chain snapshots this session",
             "snapshot_count": len(snapshots),
+            "expiry_date": front_expiry.isoformat() if front_expiry else None,
             "oi_buildup": None,
             "futures_basis_pts": None,
         }
@@ -160,6 +175,7 @@ async def compute_intraday_institutional_proxies(
     return {
         "status": "AVAILABLE",
         "snapshot_count": len(snapshots),
+        "expiry_date": front_expiry.isoformat() if front_expiry else None,
         "oi_buildup": buildup,
         "spot_change_pts": float(spot_change.quantize(Decimal("0.01"))),
         "atm_band_oi_change": total_oi_change,

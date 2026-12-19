@@ -549,9 +549,21 @@ async def test_recorder_stall_alert(db_session, monkeypatch) -> None:
         )
         db_session.add(spot)
         await db_session.flush()
+        # Track 2D C3/M7: stall judgement uses recorder-written rows
+        # inside the 09:15-15:30 IST session. Pin "now" to 10:00 IST
+        # today and seed a recorder row (build_started_ts set) 10
+        # minutes earlier so the stall is real under the new filter.
+        from datetime import UTC, datetime
+        from zoneinfo import ZoneInfo
+
+        _ist = ZoneInfo("Asia/Kolkata")
+        _now_ist = datetime.now(_ist).replace(hour=10, minute=0, second=0, microsecond=0)
+        _now_utc = _now_ist.astimezone(UTC)
+        monkeypatch.setattr(recorder_mod, "utc_now", lambda: _now_utc)
         db_session.add(
             OptionChainSnapshot(
-                snapshot_ts=utc_now() - timedelta(minutes=10),
+                snapshot_ts=_now_utc - timedelta(minutes=10),
+                build_started_ts=_now_utc - timedelta(minutes=10),
                 underlying_instrument_id=spot.id,
                 underlying_name="NIFTY",
                 expiry_date=_date(2026, 12, 22),

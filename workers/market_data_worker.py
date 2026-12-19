@@ -9,7 +9,10 @@ from app.brokers.factory import get_broker_adapter, prime_broker_credentials_fro
 from app.core.config import get_settings
 from app.core.market_session import get_nse_market_status
 from app.database.session import get_session_factory
-from app.market_data.backfill import backfill_contract_history_gaps, backfill_historical_candles
+from app.market_data.backfill import (
+    backfill_contract_history_gaps,
+    backfill_historical_candles,
+)
 from app.market_data.recorder import is_nse_market_hours, record_market_history_snapshot
 from app.market_data.storage_lifecycle import archive_old_chain_payloads
 from workers.celery_app import celery_app
@@ -19,11 +22,12 @@ async def _record_1m_option_chain_task() -> dict[str, Any]:
     mkt = get_nse_market_status()
     if get_settings().environment != "test" and not (is_nse_market_hours() and mkt.monitors_active):
         return {"status": "skipped_market_closed", "contracts_saved": 0}
-    broker = get_broker_adapter()
     session_factory = get_session_factory()
     async with session_factory() as db:
         if get_settings().broker_adapter == "angel_one":
             await prime_broker_credentials_from_db(db)
+        # H-20: fetch the adapter AFTER priming so it carries vault creds.
+        broker = get_broker_adapter()
         return await record_market_history_snapshot(db, broker, timeframe="1m")
 
 
@@ -33,11 +37,12 @@ def record_1m_option_chain_task() -> dict[str, Any]:
 
 
 async def _nightly_backfill_task() -> dict[str, Any]:
-    broker = get_broker_adapter()
     session_factory = get_session_factory()
     async with session_factory() as db:
         if get_settings().broker_adapter == "angel_one":
             await prime_broker_credentials_from_db(db)
+        # H-20: fetch the adapter AFTER priming so it carries vault creds.
+        broker = get_broker_adapter()
         return await backfill_historical_candles(db, broker, timeframes=("1D", "5m"), lookback_days=30)
 
 
@@ -47,11 +52,12 @@ def nightly_backfill_task() -> dict[str, Any]:
 
 
 async def _contract_gap_backfill_task() -> dict[str, Any]:
-    broker = get_broker_adapter()
     session_factory = get_session_factory()
     async with session_factory() as db:
         if get_settings().broker_adapter == "angel_one":
             await prime_broker_credentials_from_db(db)
+        # H-20: fetch the adapter AFTER priming so it carries vault creds.
+        broker = get_broker_adapter()
         return await backfill_contract_history_gaps(db, broker)
 
 

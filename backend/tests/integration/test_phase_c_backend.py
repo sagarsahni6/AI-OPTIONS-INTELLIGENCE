@@ -157,18 +157,27 @@ def test_validation_block_gates_math() -> None:
                     r_multiple=Decimal("-2.0"), net_pnl_inr=Decimal("-2000.00")),
         _shadow_row(status="SETTLED", executed=True, entry_ts=day2, exit_ts=day2 + timedelta(hours=2),
                     r_multiple=Decimal("0.5"), net_pnl_inr=Decimal("500.00")),
-        # Settled but never executed: counts toward shadow_days, not paper trades.
+        # Settled but never executed: not a paper trade; its day (day2) is
+        # already a paper day via the executed row above.
         _shadow_row(status="SETTLED", executed=False, decision="VETOED", entry_ts=day2,
                     exit_ts=day2 + timedelta(hours=1), r_multiple=Decimal("-1.0"),
                     net_pnl_inr=Decimal("-800.00")),
     ]
-    block = compute_validation_block(rows)
+    # H4: expectancy/DD come from TradeJournal realized PnL joined on
+    # candidate_ref; R = journal PnL / (max_loss 2300 x 1 lot).
+    journal = {
+        rows[0].candidate_ref: (Decimal("1000.00"), rows[0].exit_ts),
+        rows[1].candidate_ref: (Decimal("-2000.00"), rows[1].exit_ts),
+        rows[2].candidate_ref: (Decimal("500.00"), rows[2].exit_ts),
+    }
+    block = compute_validation_block(rows, journal_pnl_by_candidate_ref=journal)
     assert block["shadow_days"] == 2
     assert block["settled_trades"] == 3
+    assert block["journal_linked_trades"] == 3
     assert block["settled_total"] == 4
-    assert block["net_expectancy_r"] == -0.1667
+    assert block["net_expectancy_r"] == -0.0725
     assert block["net_expectancy_inr"] == -166.67
-    assert block["max_drawdown_r"] == 2.0
+    assert block["max_drawdown_r"] == 0.8696
     # Equity proxy: 50000 -> 51000 -> 49000 -> 49500; worst DD 2000/51000.
     assert block["max_drawdown_pct"] == 3.9216
     assert block["gates"]["days"] == {"current": 2, "required": 42, "met": False}
@@ -618,6 +627,7 @@ def test_agent_votes_serialization() -> None:
         "confidence": 80,
         "score": 80.0,
         "recommended_strategy_code": None,
+        "panel_bloc": False,
     }
     assert by_key["options_chain"]["score"] == -55.0
     assert by_key["risk"]["score"] == 0.0

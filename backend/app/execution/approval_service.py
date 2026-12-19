@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import uuid
@@ -7,7 +8,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
@@ -16,19 +17,22 @@ from app.brokers.base import BrokerAdapter, BrokerOrderRequest, MarginLegRequest
 from app.compliance.service import evaluate_live_compliance_gate
 from app.core.config import TradingMode, get_settings
 from app.core.exceptions import ConflictError, NotFoundError, SafetyViolationError
+from app.core.logging import get_logger
 from app.core.time_utils import IST, utc_now
 from app.intel.service import is_event_risk_active
 from app.journal.service import record_journal_entry
 from app.market_data.ingestion.service import MarketDataService
 from app.market_data.quality.scoring import compute_symbol_data_quality
+from app.models.paper import PaperAccount, PaperPosition
 from app.models.strategy import StrategyVersion
-from app.models.trading import TradeApproval, TradeProposal
+from app.models.trading import Position, TradeApproval, TradeProposal
 from app.notifications.service import NotificationService, NotificationType
 from app.risk.engine import DeterministicRiskEngine, RiskEvaluationInput
 from app.risk.kill_switch import count_open_baskets, get_or_create_risk_profile, list_open_symbols
 from app.risk.portfolio_guard import get_correlation_matrix_safe
 from app.risk.profit_gates import (
     apply_due_risk_limit_updates,
+    assert_scalp_shadow_gate,
     classify_strategy_sleeve,
     compute_strategy_expectancy_stats,
     evaluate_short_vol_event_blackout,
@@ -38,6 +42,8 @@ from app.risk.state import compute_live_risk_state, compute_stress_loss_per_lot
 from app.strategies.promotion import assert_strategy_live_eligible
 from app.strategies.registry import sync_strategy_catalog
 from app.strategies.scaling_ladder import resolve_live_ladder_lot_cap
+
+logger = get_logger(__name__)
 
 
 def _round_to_tick(price: Decimal, tick: Decimal = Decimal("0.05")) -> Decimal:
@@ -61,6 +67,10 @@ def compute_proposal_binding_hash(
     max_loss_inr: Decimal,
     strategy_version_id: uuid.UUID,
     legs_payload: list[dict[str, Any]] | None = None,
+    product_type: str | None = None,
+    holding_mode: str | None = None,
+    trailing_sl_pct: Decimal | None = None,
+    snapshot_subset: dict[str, Any] | None = None,
 ) -> str:
     canonical: dict[str, Any] = {
         "proposal_id": str(proposal_id),
@@ -77,12 +87,25 @@ def compute_proposal_binding_hash(
         "target_price": str(target_price.quantize(Decimal("0.01"))),
         "max_loss_inr": str(max_loss_inr.quantize(Decimal("0.01"))),
         "strategy_version_id": str(strategy_version_id),
+        # M-02: bind every field the executor trades on.
+        "product_type": product_type,
+        "holding_mode": holding_mode,
+        "trailing_sl_pct": (
+            str(Decimal(str(trailing_sl_pct)).quantize(Decimal("0.01"))) if trailing_sl_pct is not None else None
+        ),
+        "snapshot": snapshot_subset or {},
     }
-    if legs_payload and len(legs_payload) > 1:
+    if legs_payload:
         canonical["legs"] = [
             {
+                "exchange": str(leg.get("exchange") or ""),
+                "token": str(leg.get("token") or ""),
                 "trading_symbol": str(leg["trading_symbol"]),
+                "option_type": str(leg.get("option_type") or ""),
+                "strike_price": str(leg.get("strike_price") or ""),
                 "side": str(leg["side"]).upper(),
+                "lot_size": int(leg.get("lot_size") or 0),
+                "ratio": int(leg.get("ratio") or leg.get("lots") or 0),
                 "quantity": int(leg["quantity"]),
                 "price": str(Decimal(str(leg["price"])).quantize(Decimal("0.01"))),
             }
@@ -90,6 +113,24 @@ def compute_proposal_binding_hash(
         ]
     raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def execution_snapshot_subset(snapshot: dict[str, Any] | None) -> dict[str, Any]:
+    """Execution-relevant analysis-snapshot fields bound into the hash (M-02)."""
+    snap = dict(snapshot or {})
+    keys = (
+        "strategy_code",
+        "expected_value_inr",
+        "iv_percentile",
+        "iv_history_status",
+        "enforce_0dte_cutoff",
+        "enforce_phase4_caps",
+        "is_explicit_event_structure",
+        "source_basket_id",
+        "adjustment_rule",
+        "adjustment_fixed_lots",
+    )
+    return {k: (str(snap[k]) if snap.get(k) is not None else None) for k in keys}
 
 
 class ProposalApprovalService:
@@ -114,6 +155,7 @@ class ProposalApprovalService:
         ttl_seconds: int = 90,
         analysis_snapshot: dict[str, Any] | None = None,
         legs_override: list[dict[str, Any]] | None = None,
+        fixed_lots: int | None = None,
         trailing_sl_pct: Decimal | None = None,
         holding_mode: str = "INTRADAY",
         product_type: str | None = None,
@@ -183,9 +225,21 @@ class ProposalApprovalService:
                 if spot_q.ltp > Decimal("0"):
                     spot_cache[key] = spot_q.ltp
                     return spot_q.ltp
-            except Exception:
+            except Exception as exc:
+                logger.warning("proposal_spot_fetch_failed", underlying=key, error=str(exc))
                 return None
             return None
+
+        async def _require_spot_for_sell(underlying: str) -> Decimal:
+            # M-10/M-34: SELL margin/stress inputs fail closed when the
+            # underlying spot cannot be fetched — never strike-as-spot.
+            spot = await _spot_for_underlying(underlying)
+            if spot is None:
+                raise SafetyViolationError(
+                    f"Underlying spot unavailable for {underlying}; SELL margin/stress cannot be computed safely",
+                    code="SPOT_UNAVAILABLE",
+                )
+            return spot
 
         per_lot_loss_internal: Decimal | None = None
         stress_loss_per_lot: Decimal | None = None
@@ -200,14 +254,39 @@ class ProposalApprovalService:
                 leg_inst = await self.market_svc.get_instrument(db, leg_sym)
                 if leg_inst.strike_price is None or leg_inst.option_type is None:
                     raise SafetyViolationError(f"Leg {leg_sym} must be an option contract")
+                if leg_inst.underlying_name != inst.underlying_name or (
+                    leg_inst.expiry_date is not None
+                    and inst.expiry_date is not None
+                    and leg_inst.expiry_date != inst.expiry_date
+                ):
+                    raise SafetyViolationError(
+                        f"Leg {leg_sym} does not share underlying/expiry with the primary instrument",
+                        code="LEG_UNDERLYING_EXPIRY_MISMATCH",
+                    )
                 leg_quote = await self.broker.get_quote(leg_inst.exchange, leg_inst.token, leg_inst.trading_symbol)
                 leg_side = str(raw_leg["side"]).upper()
+                if leg_side not in {"BUY", "SELL"}:
+                    raise SafetyViolationError(f"Leg {leg_sym} has invalid side {leg_side}", code="LEG_SIDE_INVALID")
                 leg_px = (leg_quote.ask_price if leg_side == "BUY" else leg_quote.bid_price) or leg_quote.ltp
-                leg_lot_size = int(raw_leg.get("lot_size") or leg_inst.lot_size)
+                # H-18: client-supplied lot_size is ignored entirely;
+                # payoff/margin/sizing always use the server lot size.
+                leg_lot_size = int(leg_inst.lot_size)
                 raw_ratio = raw_leg.get("ratio") or raw_leg.get("lots")
                 if raw_ratio is None and raw_leg.get("quantity"):
-                    raw_ratio = max(1, int(raw_leg["quantity"]) // max(1, leg_lot_size))
-                leg_ratio = max(1, int(raw_ratio or 1))
+                    raw_qty = int(raw_leg["quantity"])
+                    if raw_qty <= 0 or raw_qty % leg_lot_size != 0:
+                        raise SafetyViolationError(
+                            f"Leg {leg_sym} quantity {raw_qty} is not a whole multiple of lot size {leg_lot_size}",
+                            code="LEG_QUANTITY_INVALID",
+                        )
+                    raw_ratio = raw_qty // leg_lot_size
+                leg_ratio = int(raw_ratio or 1)
+                ratio_cap = 100 if fixed_lots is not None else 4
+                if leg_ratio < 1 or leg_ratio > ratio_cap:
+                    raise SafetyViolationError(
+                        f"Leg {leg_sym} ratio {leg_ratio} outside allowed 1..{ratio_cap}",
+                        code="LEG_RATIO_INVALID",
+                    )
                 leg_qty = leg_lot_size * leg_ratio
                 resolved_legs.append(
                     {
@@ -221,6 +300,7 @@ class ProposalApprovalService:
                         "ratio": leg_ratio,
                         "lots": leg_ratio,
                         "quantity": leg_qty,
+                        "freeze_quantity": leg_inst.freeze_quantity,
                         "price": str(leg_px),
                     }
                 )
@@ -233,7 +313,7 @@ class ProposalApprovalService:
                         quantity=leg_qty,
                     )
                 )
-                leg_spot = await _spot_for_underlying(leg_inst.underlying_name) if leg_side == "SELL" else None
+                leg_spot = await _require_spot_for_sell(leg_inst.underlying_name) if leg_side == "SELL" else None
                 margin_reqs.append(
                     MarginLegRequest(
                         exchange=leg_inst.exchange,
@@ -259,14 +339,7 @@ class ProposalApprovalService:
             # Never substitute margin for undefined-risk max loss; use payoff max loss or stress loss
             per_lot_loss_internal = payoff.max_loss_inr if defined_risk else None
             if not defined_risk:
-                spot_px = entry_px
-                try:
-                    spot_inst = await self.market_svc.get_instrument(db, inst.underlying_name)
-                    spot_q = await self.broker.get_quote(spot_inst.exchange, spot_inst.token, spot_inst.trading_symbol)
-                    if spot_q.ltp > Decimal("0"):
-                        spot_px = spot_q.ltp
-                except Exception:
-                    spot_px = max(Decimal("1.00"), inst.strike_price or entry_px)
+                spot_px = await _require_spot_for_sell(inst.underlying_name)
                 stress_loss_per_lot = compute_stress_loss_per_lot(
                     legs=payoff_specs,
                     spot_price=spot_px,
@@ -295,7 +368,7 @@ class ProposalApprovalService:
             margin_per_lot = (entry_px * Decimal(inst.lot_size)).quantize(Decimal("0.01"))
             margin_is_est = True
             try:
-                single_spot = await _spot_for_underlying(inst.underlying_name) if side == "SELL" else None
+                single_spot = await _require_spot_for_sell(inst.underlying_name) if side == "SELL" else None
                 margin_est = await self.broker.get_margin(
                     [
                         MarginLegRequest(
@@ -317,7 +390,14 @@ class ProposalApprovalService:
                 if margin_est.total_margin_inr > Decimal("0"):
                     margin_per_lot = margin_est.total_margin_inr
                     margin_is_est = margin_est.is_estimated
-            except Exception:
+            except SafetyViolationError:
+                raise
+            except Exception as exc:
+                if settings.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED:
+                    raise SafetyViolationError(
+                        f"Broker margin confirmation failed: {exc}", code="MARGIN_CONFIRMATION_FAILED"
+                    ) from exc
+                logger.warning("proposal_margin_estimate_failed", error=str(exc))
                 margin_is_est = True
             try:
                 charge_est = await self.broker.estimate_charges(
@@ -336,18 +416,15 @@ class ProposalApprovalService:
                 )
                 if charge_est.total_charges_inr > Decimal("0"):
                     estimated_charges_per_lot = charge_est.total_charges_inr
-            except Exception:
-                pass
+            except Exception as exc:
+                if settings.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED:
+                    raise SafetyViolationError(
+                        f"Broker charge estimate failed: {exc}", code="CHARGE_ESTIMATE_FAILED"
+                    ) from exc
+                logger.warning("proposal_charge_estimate_failed", error=str(exc))
             defined_risk = side == "BUY"
             if side == "SELL" and inst.strike_price is not None and inst.option_type in {"CE", "PE"}:
-                spot_px = inst.strike_price
-                try:
-                    spot_inst = await self.market_svc.get_instrument(db, inst.underlying_name)
-                    spot_q = await self.broker.get_quote(spot_inst.exchange, spot_inst.token, spot_inst.trading_symbol)
-                    if spot_q.ltp > Decimal("0"):
-                        spot_px = spot_q.ltp
-                except Exception:
-                    pass
+                spot_px = await _require_spot_for_sell(inst.underlying_name)
                 stress_loss_per_lot = compute_stress_loss_per_lot(
                     legs=[
                         OptionLegSpec(
@@ -388,6 +465,101 @@ class ProposalApprovalService:
             max_spread_pct=profile.max_bid_ask_spread_pct,
         )
         snap_in = dict(analysis_snapshot or {})
+        # Adjustments transform an existing basket (H-11): risk must be
+        # evaluated on the post-adjustment portfolio, so the source
+        # basket's slot/symbols/remaining-loss are excluded rather than
+        # double-counted against the adjustment legs.
+        _src_basket = snap_in.get("source_basket_id")
+        if _src_basket:
+            _basket_symbols: set[str] = set()
+            try:
+                _basket_uuid = uuid.UUID(str(_src_basket))
+            except ValueError:
+                _basket_uuid = None
+            if _basket_uuid is not None:
+                if mode_key == "LIVE":
+                    _rows = (
+                        await db.scalars(
+                            select(Position).where(
+                                Position.user_id == user_id,
+                                Position.basket_id == _basket_uuid,
+                                Position.status.in_(["OPEN", "EXIT_PENDING", "EXIT_REJECTED"]),
+                            )
+                        )
+                    ).all()
+                else:
+                    _acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == user_id))
+                    _rows = (
+                        (
+                            await db.scalars(
+                                select(PaperPosition).where(
+                                    PaperPosition.paper_account_id == _acc.id,
+                                    PaperPosition.basket_id == _basket_uuid,
+                                    PaperPosition.status == "OPEN",
+                                )
+                            )
+                        ).all()
+                        if _acc is not None
+                        else []
+                    )
+                _basket_symbols = {r.trading_symbol for r in _rows}
+            if _basket_symbols:
+                open_symbols = [sym for sym in open_symbols if sym not in _basket_symbols]
+                open_baskets_count = max(0, open_baskets_count - 1)
+                _facts = snap_in.get("adjustment") or {}
+                _before = _facts.get("max_loss_before_inr")
+                if _before is not None:
+                    risk_state.open_remaining_max_loss_inr = max(
+                        Decimal("0.00"),
+                        risk_state.open_remaining_max_loss_inr - Decimal(str(_before)),
+                    )
+                # The source basket's margin is released by the
+                # adjustment; exclude its estimate from open exposure.
+                with contextlib.suppress(Exception):
+                    _src_margin = await self.broker.get_margin(
+                        [
+                            MarginLegRequest(
+                                exchange=r.exchange,
+                                trading_symbol=r.trading_symbol,
+                                token=r.symbol_token,
+                                side=str(r.side).upper(),
+                                quantity=int(r.quantity),
+                                price=Decimal(str(r.average_entry_price)),
+                                product_type="INTRADAY",
+                            )
+                            for r in _rows
+                        ]
+                    )
+                    risk_state.open_exposure_inr = max(
+                        Decimal("0.00"),
+                        risk_state.open_exposure_inr - _src_margin.total_margin_inr,
+                    )
+                risk_state.open_risk_items = [
+                    item
+                    for item in risk_state.open_risk_items
+                    if str(item.get("basket_id") or "") != str(_src_basket)
+                ]
+                # Risk-size adjustments on the post-adjustment basket
+                # max loss (H-11), not the standalone adjustment debit:
+                # the roll's true remaining risk is the adjusted basket.
+                _after_loss = _facts.get("max_loss_after_inr")
+                if _after_loss is not None and fixed_lots:
+                    _adj_per_lot = (Decimal(str(_after_loss)) / Decimal(fixed_lots)).quantize(Decimal("0.01"))
+                    if _adj_per_lot > Decimal("0"):
+                        per_lot_loss_internal = max(per_lot_loss_internal or Decimal("0.00"), _adj_per_lot)
+                if str(snap_in.get("adjustment_rule") or "").upper() == "TWO_X_CREDIT_LOSS" and resolved_legs:
+                    # A closing basket adds no new max loss; size it on
+                    # the cash debit required to close (slippage risk),
+                    # not the standalone payoff of the closing legs.
+                    _close_debit = sum(
+                        (
+                            Decimal(str(leg["price"])) * Decimal(int(leg["quantity"]))
+                            * (Decimal("1") if leg["side"] == "BUY" else Decimal("-1"))
+                            for leg in resolved_legs
+                        ),
+                        Decimal("0.00"),
+                    )
+                    per_lot_loss_internal = max(Decimal("1.00"), _close_debit).quantize(Decimal("0.01"))
         eff_short_vol = is_short_vol_strategy(
             strategy_code=strategy_code,
             side=side,
@@ -419,19 +591,83 @@ class ProposalApprovalService:
             log_decisions=True,
         )
         corr_matrix = await get_correlation_matrix_safe(db, self.broker)
-        measured_stats = await compute_strategy_expectancy_stats(db, strategy_code=strategy_code)
-        raw_snap_ev = snap_in.get("expected_value_inr")
-        resolved_ev_inr: Decimal | None = (
-            Decimal(str(raw_snap_ev))
-            if raw_snap_ev is not None
-            else (
-                measured_stats.net_expectancy_inr
-                if (measured_stats.sample_count >= 10 or measured_stats.backtest_expectancy_inr is not None)
-                else None
-            )
+        measured_stats = await compute_strategy_expectancy_stats(
+            db, strategy_code=strategy_code, user_id=user_id
         )
+        raw_snap_ev = snap_in.get("expected_value_inr")
+        is_live_mode = settings.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED
+        # L-09/M-04: measured journal expectancy (>=10 samples) outranks
+        # snapshot model EV; in LIVE, backtest-only EV cannot satisfy R16.
+        if measured_stats.sample_count >= 10 and measured_stats.net_expectancy_inr is not None:
+            resolved_ev_inr = measured_stats.net_expectancy_inr
+        elif raw_snap_ev is not None:
+            resolved_ev_inr = Decimal(str(raw_snap_ev))
+        elif not is_live_mode and measured_stats.backtest_expectancy_inr is not None:
+            resolved_ev_inr = measured_stats.backtest_expectancy_inr
+        else:
+            resolved_ev_inr = None
         raw_ivp = snap_in.get("iv_percentile")
         resolved_ivp = Decimal(str(raw_ivp)) if raw_ivp is not None else None
+
+        # H-16: scalp/0DTE shadow gate on the live proposal path.
+        if is_live_mode:
+            await assert_scalp_shadow_gate(
+                db,
+                user_id=user_id,
+                profile=profile,
+                strategy_code=strategy_code,
+                dte_days=eff_dte,
+                equity_inr=risk_state.broker_equity_inr,
+            )
+
+        # M-07: candidate Greeks per lot for the R18 stress panel.
+        cand_delta = cand_gamma = cand_vega = cand_theta = 0.0
+        try:
+            from app.greeks.bsm import compute_option_greeks
+
+            greek_legs: list[tuple[Any, str, Decimal, int]] = []
+            if is_multi_leg and resolved_legs:
+                for leg in resolved_legs:
+                    leg_inst_g = await self.market_svc.get_instrument(db, str(leg["trading_symbol"]))
+                    greek_legs.append(
+                        (
+                            leg_inst_g,
+                            str(leg["side"]),
+                            Decimal(str(leg["price"])),
+                            int(leg["lot_size"]) * int(leg["ratio"]),
+                        )
+                    )
+            elif inst.strike_price is not None and inst.option_type in {"CE", "PE"}:
+                greek_legs.append((inst, side, entry_px, inst.lot_size))
+            for leg_inst_g, leg_side_g, leg_px_g, leg_qty_g in greek_legs:
+                if leg_inst_g.strike_price is None or leg_inst_g.option_type not in {"CE", "PE"}:
+                    continue
+                spot_g = await _spot_for_underlying(leg_inst_g.underlying_name)
+                if spot_g is None:
+                    continue
+                g = compute_option_greeks(
+                    spot_price=spot_g,
+                    strike_price=leg_inst_g.strike_price,
+                    expiry_date=leg_inst_g.expiry_date or effective_expiry,
+                    option_type=leg_inst_g.option_type,
+                    market_price=leg_px_g,
+                )
+                sign = 1.0 if leg_side_g == "BUY" else -1.0
+                cand_delta += float(g.delta) * sign * leg_qty_g
+                cand_gamma += float(g.gamma) * sign * leg_qty_g
+                cand_vega += float(g.vega_per_1pct) * sign * leg_qty_g
+                cand_theta += float(g.theta_per_day) * sign * leg_qty_g
+        except Exception as exc:
+            logger.warning("candidate_greeks_failed", error=str(exc))
+        measured_rr: float | None = None
+        if (
+            measured_stats.avg_win_inr is not None
+            and measured_stats.avg_loss_inr is not None
+            and measured_stats.avg_loss_inr > Decimal("0")
+        ):
+            measured_rr = float(measured_stats.avg_win_inr / measured_stats.avg_loss_inr)
+        vix_raw = snap_in.get("vix_level", snap_in.get("vix"))
+        vix_change_raw = snap_in.get("vix_change_pct")
 
         risk_out = DeterministicRiskEngine().evaluate(
             profile,
@@ -488,9 +724,11 @@ class ProposalApprovalService:
                 is_explicit_event_structure=bool(snap_in.get("is_explicit_event_structure", False)),
                 iv_percentile=resolved_ivp,
                 iv_history_status=str(snap_in.get("iv_history_status") or "") or None,
-                require_iv_regime_gate=(resolved_ivp is not None),
+                require_iv_regime_gate=(
+                    (eff_short_vol or resolved_ivp is not None) if is_live_mode else (resolved_ivp is not None)
+                ),
                 net_expectancy_per_lot_inr=resolved_ev_inr,
-                require_net_expectancy_gate=(resolved_ev_inr is not None),
+                require_net_expectancy_gate=True if is_live_mode else (resolved_ev_inr is not None),
                 open_risk_items=risk_state.open_risk_items,
                 portfolio_correlation_matrix=corr_matrix,
                 portfolio_net_delta=risk_state.net_delta,
@@ -503,10 +741,22 @@ class ProposalApprovalService:
                     float(measured_stats.win_rate * 100) if measured_stats.win_rate is not None else None
                 ),
                 measured_sample_count=measured_stats.sample_count,
+                measured_reward_to_risk=measured_rr,
+                vix_level=(float(Decimal(str(vix_raw))) if vix_raw is not None else None),
+                vix_change_pct=(float(Decimal(str(vix_change_raw))) if vix_change_raw is not None else None),
+                candidate_net_delta_per_lot=cand_delta,
+                candidate_net_gamma_per_lot=cand_gamma,
+                candidate_net_vega_per_lot=cand_vega,
+                candidate_net_theta_per_lot=cand_theta,
                 enforce_drawdown_ladder=True,
-                enforce_0dte_cutoff=(eff_dte == 0 and bool(snap_in.get("enforce_0dte_cutoff", False))),
-                enforce_phase4_caps=bool(snap_in.get("enforce_phase4_caps", False)),
+                enforce_0dte_cutoff=(
+                    (eff_dte == 0)
+                    if is_live_mode
+                    else (eff_dte == 0 and bool(snap_in.get("enforce_0dte_cutoff", False)))
+                ),
+                enforce_phase4_caps=True if is_live_mode else bool(snap_in.get("enforce_phase4_caps", False)),
                 ladder_max_lots=ladder_cap,
+                fixed_lots=fixed_lots,
                 live_safety_review_required=bool(getattr(profile, "live_safety_review_required", False)),
                 live_safety_incident_reason=getattr(profile, "live_safety_incident_reason", None),
             ),
@@ -541,6 +791,25 @@ class ProposalApprovalService:
         effective_qty = risk_out.computed_quantity
         effective_max_loss = risk_out.computed_max_loss_inr
         effective_margin = risk_out.computed_margin_inr
+        if fixed_lots is not None:
+            # Position-derived sizing (adjustments, H-11): the quantity
+            # must match the open position, not fresh risk sizing. The
+            # risk gates above passed at engine sizing; a fixed size
+            # larger than the risk-approved size is refused outright.
+            if fixed_lots > lots_count:
+                raise SafetyViolationError(
+                    f"Fixed lots {fixed_lots} exceed risk-approved lots {lots_count}; close instead of adjusting",
+                    code="ADJUSTMENT_SIZE_EXCEEDS_RISK",
+                )
+            if fixed_lots < lots_count:
+                scale = Decimal(fixed_lots) / Decimal(lots_count)
+                effective_max_loss = (effective_max_loss * scale).quantize(Decimal("0.01"))
+                effective_margin = (effective_margin * scale).quantize(Decimal("0.01"))
+            lots_count = fixed_lots
+            effective_qty = inst.lot_size * fixed_lots
+            _adj_after = (snap_in.get("adjustment") or {}).get("max_loss_after_inr")
+            if _adj_after is not None:
+                effective_max_loss = max(effective_max_loss, Decimal(str(_adj_after)))
         if event_engine_dec.get("halve_size") and lots_count > 1:
             halved_lots = max(1, lots_count // 2)
             scale = Decimal(halved_lots) / Decimal(lots_count)
@@ -555,6 +824,12 @@ class ProposalApprovalService:
                 leg["ratio"] = leg_ratio
                 leg["lots"] = leg_ratio * lots_count
                 leg["quantity"] = int(leg["lot_size"]) * leg_ratio * lots_count
+                freeze_q = leg.get("freeze_quantity")
+                if freeze_q and int(leg["quantity"]) > int(freeze_q):
+                    raise SafetyViolationError(
+                        f"Leg {leg['trading_symbol']} quantity {leg['quantity']} exceeds freeze quantity {freeze_q}",
+                        code="LEG_FREEZE_QUANTITY_EXCEEDED",
+                    )
         else:
             resolved_legs = [
                 {
@@ -582,6 +857,12 @@ class ProposalApprovalService:
             )
         prop_id = uuid.uuid4()
         now = utc_now()
+        final_snapshot: dict[str, Any] = {
+            "strategy_code": strategy_code,
+            **(analysis_snapshot or {}),
+            "expected_value_inr": str(resolved_ev_inr) if resolved_ev_inr is not None else None,
+            "event_engine": event_engine_dec,
+        }
         binding_hash = compute_proposal_binding_hash(
             proposal_id=prop_id,
             underlying_name=inst.underlying_name,
@@ -598,6 +879,10 @@ class ProposalApprovalService:
             max_loss_inr=effective_max_loss,
             strategy_version_id=ver.id,
             legs_payload=resolved_legs,
+            product_type=resolved_product,
+            holding_mode=normalized_holding,
+            trailing_sl_pct=trailing_sl_pct,
+            snapshot_subset=execution_snapshot_subset(final_snapshot),
         )
 
         proposal = TradeProposal(
@@ -622,12 +907,7 @@ class ProposalApprovalService:
             estimated_charges_inr=(estimated_charges_per_lot * Decimal(lots_count)).quantize(Decimal("0.01")),
             reward_to_risk=rr,
             legs_payload=resolved_legs,
-            analysis_snapshot={
-                "strategy_code": strategy_code,
-                **(analysis_snapshot or {}),
-                "expected_value_inr": str(resolved_ev_inr) if resolved_ev_inr is not None else None,
-                "event_engine": event_engine_dec,
-            },
+            analysis_snapshot=final_snapshot,
             data_timestamp=quote.quote_ts_utc,
             expires_at=now + timedelta(seconds=ttl_seconds),
             binding_hash=binding_hash,
@@ -727,7 +1007,11 @@ class ProposalApprovalService:
             target_price=proposal.target_price,
             max_loss_inr=proposal.max_loss_inr,
             strategy_version_id=proposal.strategy_version_id,
-            legs_payload=proposal.legs_payload if proposal.is_multi_leg else None,
+            legs_payload=proposal.legs_payload,
+            product_type=proposal.product_type,
+            holding_mode=proposal.holding_mode,
+            trailing_sl_pct=proposal.trailing_sl_pct,
+            snapshot_subset=execution_snapshot_subset(proposal.analysis_snapshot),
         )
         if expected_hash != proposal.binding_hash:
             proposal.status = "INVALIDATED"
@@ -743,6 +1027,16 @@ class ProposalApprovalService:
             approved_at=now,
             approval_expires_at=proposal.expires_at,
         )
+        # L-01: CAS PROPOSED->APPROVED so concurrent approve/reject
+        # resolves to ConflictError, not a unique-constraint 500.
+        cas = await db.execute(
+            update(TradeProposal)
+            .where(TradeProposal.id == proposal.id, TradeProposal.status == "PROPOSED")
+            .values(status="APPROVED")
+        )
+        if cas.rowcount != 1:
+            await db.rollback()
+            raise ConflictError("Proposal was already decided", code="PROPOSAL_NOT_PENDING")
         proposal.status = "APPROVED"
         db.add(approval)
         await record_audit_log(
@@ -785,6 +1079,14 @@ class ProposalApprovalService:
             approved_at=now,
             approval_expires_at=proposal.expires_at,
         )
+        cas = await db.execute(
+            update(TradeProposal)
+            .where(TradeProposal.id == proposal.id, TradeProposal.status == "PROPOSED")
+            .values(status="REJECTED")
+        )
+        if cas.rowcount != 1:
+            await db.rollback()
+            raise ConflictError("Proposal was already decided", code="PROPOSAL_NOT_PENDING")
         proposal.status = "REJECTED"
         db.add(approval)
         await record_journal_entry(

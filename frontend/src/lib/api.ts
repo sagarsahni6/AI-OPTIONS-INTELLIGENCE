@@ -184,6 +184,8 @@ export async function refreshAccessToken(): Promise<string | null> {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ refresh_token: latestRefresh }),
           cache: "no-store",
+          // A hung refresh must not block 401 retries forever (S1).
+          signal: AbortSignal.timeout(15_000),
         });
       } catch {
         // Transient network / server restart / aborted navigation: never crash or wipe valid tokens
@@ -198,6 +200,14 @@ export async function refreshAccessToken(): Promise<string | null> {
       }
       try {
         const data = await res.json();
+        if (
+          typeof data?.access_token !== "string" ||
+          !data.access_token ||
+          typeof data?.refresh_token !== "string" ||
+          !data.refresh_token
+        ) {
+          return null;
+        }
         setStoredTokens(data.access_token, data.refresh_token, false);
         return data.access_token as string;
       } catch {
@@ -228,11 +238,35 @@ export interface ApiRequestOptions extends RequestInit {
 const LONG_OPERATION_PATH_RE =
   /\/(scan|analyze|recheck|performance-review|auto-trade\/run|ai\/ml\/train|backtests(?:\/compare|\/datasets\/fetch-candles)?)(?:[/?]|$)/i;
 
+/**
+ * Live money-path operations run far longer than a read: the backend
+ * entry chase lasts up to 45s (60s max) per leg plus fill polling,
+ * marketable-limit exits up to 90s, and square-off-all runs exits
+ * sequentially. A 20s client timeout would abandon these mid-flight
+ * and force the UI into an "outcome unknown" state during normal
+ * operation, so each gets a timeout above its backend duration (C1).
+ */
+function resolveLiveTimeoutMs(path: string, method: string): number | null {
+  if (method !== "POST") return null;
+  if (path === "/trading/square-off-all") return 600_000;
+  if (path === "/trading/orders") return 300_000;
+  if (/^\/trading\/positions\/[^/]+\/exit$/.test(path)) return 180_000;
+  if (/^\/trading\/orders\/[^/]+\/cancel$/.test(path)) return 120_000;
+  if (path === "/trading/reconcile") return 180_000;
+  if (path.startsWith("/risk/kill-switch/")) return 120_000;
+  if (/^\/equity-delivery\/signals\/[^/]+\/approve$/.test(path)) return 120_000;
+  if (/^\/equity-delivery\/positions\/[^/]+\/exit$/.test(path)) return 120_000;
+  if (path === "/equity-delivery/positions/monitor") return 120_000;
+  return null;
+}
+
 function resolveTimeoutMs(path: string, options: ApiRequestOptions): number {
   if (typeof options.timeoutMs === "number" && options.timeoutMs > 0) {
     return options.timeoutMs;
   }
   const method = (options.method || "GET").toUpperCase();
+  const liveTimeout = resolveLiveTimeoutMs(path, method);
+  if (liveTimeout !== null) return liveTimeout;
   if (method === "POST" && LONG_OPERATION_PATH_RE.test(path)) {
     return 180_000;
   }
@@ -306,10 +340,14 @@ export async function apiRequest<T>(
       "NETWORK_ERROR",
       `${apiBase}${path} (${reason})`
     );
-  } finally {
+  }
+  // The timeout stays armed until the body is fully read: fetch()
+  // resolves at headers, so clearing it here would let a stalled
+  // body hang the caller forever (S1). releaseGuards() disarms it.
+  const releaseGuards = () => {
     if (timeoutId !== null) window.clearTimeout(timeoutId);
     if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
-  }
+  };
 
   if (res.status === 401 && path !== "/auth/login" && path !== "/auth/refresh") {
     if (!retryOnAuth) {
@@ -356,13 +394,39 @@ export async function apiRequest<T>(
     } else if (res.status === 403 && code === "HTTP_ERROR") {
       message = "You don't have permission to do that. If this seems wrong, sign in again or contact an admin.";
     } else if (res.status >= 500 && code === "HTTP_ERROR") {
-      message = "The server hit an error. Your request was not completed — please try again in a moment.";
+      message =
+        "The server hit an error and could not confirm whether your request completed. For orders or exits, check the Order Book and Positions before retrying.";
     }
+    releaseGuards();
     throw new ApiError(message, res.status, code, details);
   }
 
   if (res.status === 204) {
+    releaseGuards();
     return undefined as T;
   }
-  return (await res.json()) as T;
+  try {
+    const body = (await res.json()) as T;
+    releaseGuards();
+    return body;
+  } catch (err) {
+    releaseGuards();
+    if (timedOut) {
+      throw new ApiError(
+        "The server took too long to respond. Check your connection and try again.",
+        0,
+        "TIMEOUT",
+        `Timed out after ${Math.round(timeoutMs / 1000)}s · ${path}`
+      );
+    }
+    if (externalSignal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+      throw new ApiError("Request aborted", 0, "ABORTED");
+    }
+    throw new ApiError(
+      "The server returned an unreadable response. For orders or exits, verify the outcome before retrying.",
+      res.status,
+      "BAD_RESPONSE",
+      `${path} (${err instanceof Error ? err.message : "body read failed"})`
+    );
+  }
 }

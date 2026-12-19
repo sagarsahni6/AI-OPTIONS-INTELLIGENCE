@@ -347,12 +347,16 @@ function deriveValidation(
 ): ValidationState {
   const raw = asRecord(rawSummary.validation);
   const gatesRaw = asRecord(raw.gates);
-  const derived = rawSummary.validation === undefined;
 
   // Settled trades: validation block → calibration count → status count → group sum.
+  // Fallback sources count counterfactual settled candidates, not only
+  // executed paper trades, so any fallback use must mark the state
+  // derived (S4) — a partial validation block must not silently pass
+  // the 50-trade gate on counterfactual counts.
   const groupSettled = expectancy.reduce((acc, r) => acc + (r.nSettled ?? 0), 0);
+  const settledFromBlock = num(pick(raw, ["settled_trades", "settled_n", "trades"]));
   const settledTrades =
-    num(pick(raw, ["settled_trades", "settled_n", "trades"])) ??
+    settledFromBlock ??
     settledOutcomes ??
     (byStatus.SETTLED !== undefined ? byStatus.SETTLED : null) ??
     (groupSettled > 0 ? groupSettled : null);
@@ -370,10 +374,16 @@ function deriveValidation(
     }
     return weight > 0 ? total / weight : null;
   };
-  const netExpectancyR =
-    num(pick(raw, ["net_expectancy_r", "expectancy_r"])) ?? weighted((r) => r.expectancyR);
-  const netExpectancyInr =
-    num(pick(raw, ["net_expectancy_inr", "expectancy_inr"])) ?? weighted((r) => r.expectancyInr);
+  const expectancyRFromBlock = num(pick(raw, ["net_expectancy_r", "expectancy_r"]));
+  const expectancyInrFromBlock = num(pick(raw, ["net_expectancy_inr", "expectancy_inr"]));
+  const netExpectancyR = expectancyRFromBlock ?? weighted((r) => r.expectancyR);
+  const netExpectancyInr = expectancyInrFromBlock ?? weighted((r) => r.expectancyInr);
+
+  const derived =
+    rawSummary.validation === undefined ||
+    (settledFromBlock === null && settledTrades !== null) ||
+    (expectancyRFromBlock === null && netExpectancyR !== null) ||
+    (expectancyInrFromBlock === null && netExpectancyInr !== null);
 
   const shadowDays = num(pick(raw, ["shadow_days", "days"]));
   const maxDrawdownPct = num(pick(raw, ["max_drawdown_pct", "drawdown_pct"]));

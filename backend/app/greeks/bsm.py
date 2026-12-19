@@ -52,13 +52,19 @@ def compute_synthetic_forward(
     put_price: float,
     t_years: float,
     rate: float = DEFAULT_RISK_FREE_RATE,
-) -> float:
-    """Compute put-call parity implied forward price F = K + exp(rT) * (C - P)."""
-    if t_years <= 1e-8 or call_price <= 0 or put_price <= 0:
-        return spot
+) -> float | None:
+    """Put-call parity implied forward F = K + exp(rT) * (C - P).
+
+    Returns ``None`` when parity cannot be trusted (non-positive inputs,
+    non-positive forward, or >15% deviation from spot) instead of silently
+    substituting spot — a broken parity read must stay visible as missing
+    data (audit H3/M11), never masquerade as a measured flat basis.
+    """
+    if t_years <= 1e-8 or spot <= 0 or strike <= 0 or call_price <= 0 or put_price <= 0:
+        return None
     forward = strike + math.exp(rate * t_years) * (call_price - put_price)
     if forward <= 0 or abs(forward - spot) / max(spot, 1.0) > 0.15:
-        return spot
+        return None
     return forward
 
 
@@ -69,11 +75,17 @@ def implied_carry_yield(
     t_years: float,
     rate: float = DEFAULT_RISK_FREE_RATE,
 ) -> float:
-    """Convert synthetic forward F into continuous dividend/basis yield q = r - ln(F/S)/T."""
+    """Convert synthetic forward F into continuous dividend/basis yield q = r - ln(F/S)/T.
+
+    The |q| cap shrinks linearly toward 0 as T -> 0 (full ±0.25 only from
+    7 days out): at 1-day TTE a 0.1% forward error implies |q| ~ 0.30, so a
+    fixed ±0.25 clamp lets parity noise shift every strike's Greeks (H3).
+    """
     if t_years <= 1e-6 or spot <= 0 or forward <= 0:
         return DEFAULT_DIVIDEND_YIELD
     q = rate - math.log(forward / spot) / t_years
-    return max(-0.25, min(0.25, q))
+    cap = 0.25 * min(1.0, t_years / (7.0 / 365.0))
+    return max(-cap, min(cap, q))
 
 
 def compute_prob_itm(
@@ -194,10 +206,14 @@ def solve_implied_volatility(
     lower_bound = max(0.0, spot * disc_q - strike * disc_r) if is_call else max(0.0, strike * disc_r - spot * disc_q)
     upper_bound = spot * disc_q if is_call else strike * disc_r
 
-    if market_price < lower_bound - 1e-4:
+    # Half a tick (0.025) of tolerance: exchange prices are tick-rounded
+    # (0.05), so a deep-ITM quote a tick below discounted intrinsic is a
+    # rounding artefact with IV ~ 0, not an arbitrage violation (M13).
+    if market_price < lower_bound - 0.025:
         return None, "BELOW_NO_ARBITRAGE_BOUND"
     if market_price >= upper_bound:
         return None, "ABOVE_UPPER_BOUND"
+    target_price = max(market_price, lower_bound)
 
     def objective(sigma: float) -> float:
         p, *_ = bsm_price_and_greeks(
@@ -209,7 +225,15 @@ def solve_implied_volatility(
             rate=rate,
             dividend_yield=dividend_yield,
         )
-        return p - market_price
+        return p - target_price
+
+    # Clamp bracket endpoints: a price at/below the minimum-vol model price
+    # carries no measurable time value (IV ~ 0); a price above the max-vol
+    # model price cannot be inverted honestly.
+    if objective(1e-4) >= 0.0:
+        return 1e-4, "VALID"
+    if objective(5.0) <= 0.0:
+        return None, "SOLVER_DID_NOT_BRACKET"
 
     try:
         from scipy.optimize import brentq

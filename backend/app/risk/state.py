@@ -13,14 +13,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.payoff import OptionLegSpec
-from app.brokers.base import BrokerAdapter
+from app.brokers.base import CANONICAL_PENDING_ORDER_STATUSES, BrokerAdapter
 from app.core.time_utils import IST, utc_now
 from app.greeks.bsm import compute_option_greeks
 from app.models.equity_delivery import DeliveryPosition
 from app.models.market import Instrument
 from app.models.paper import PaperAccount, PaperPosition
 from app.models.risk import DailyRiskSnapshot, RiskProfile
-from app.models.trading import Position
+from app.models.trading import BrokerOrder, Position, TradeProposal
 from app.risk.profit_gates import classify_strategy_sleeve, is_short_vol_strategy
 
 
@@ -129,6 +129,7 @@ async def compute_live_risk_state(
     user_id: uuid.UUID,
     execution_mode: str,
     profile: RiskProfile,
+    exclude_proposal_id: uuid.UUID | None = None,
 ) -> LiveRiskState:
     """Aggregate broker equity, health, unrealized PnL, remaining max-loss exposure, and 7-day PnL."""
     mode_key = "LIVE" if execution_mode.startswith("LIVE") else "PAPER"
@@ -183,11 +184,17 @@ async def compute_live_risk_state(
             )
         ).all()
 
-        # Refresh unrealized MTM from broker.get_positions() when open positions exist
+        # Refresh unrealized MTM + realized cross-check from the broker
+        # position book (M-16: external closes must not hide realized loss).
         broker_mtm_by_tok: dict[str, Decimal] = {}
-        if open_live and broker_healthy:
+        broker_realized_total: Decimal | None = None
+        if broker_healthy:
             with contextlib.suppress(Exception):
-                for bp in await broker.get_positions():
+                broker_positions = await broker.get_positions()
+                broker_realized_total = sum(
+                    (bp.realized_pnl_inr or Decimal("0.00") for bp in broker_positions), Decimal("0.00")
+                ).quantize(Decimal("0.01"))
+                for bp in broker_positions:
                     if bp.symbol_token:
                         broker_mtm_by_tok[bp.symbol_token] = bp.unrealized_pnl_inr
 
@@ -213,9 +220,107 @@ async def compute_live_risk_state(
             )
             fallback_exposure += (dp.avg_price * Decimal(dp.qty)).quantize(Decimal("0.01"))
 
+        # H-09: in-flight EXECUTING proposals / pending ENTRY orders
+        # consume remaining-max-loss budget before fills reconcile.
+        _pos_proposal_ids = {p.proposal_id for p in open_live if p.proposal_id is not None}
+        _inflight_proposals = (
+            await db.scalars(
+                select(TradeProposal).where(
+                    TradeProposal.user_id == user_id,
+                    TradeProposal.status == "EXECUTING",
+                )
+            )
+        ).all()
+        _counted_inflight: set[uuid.UUID] = set()
+        for _prop in _inflight_proposals:
+            if exclude_proposal_id is not None and _prop.id == exclude_proposal_id:
+                continue
+            if _prop.id in _pos_proposal_ids or _prop.id in _counted_inflight:
+                continue
+            _counted_inflight.add(_prop.id)
+            rem_max_loss += max(Decimal("0.00"), _prop.max_loss_inr or Decimal("0.00"))
+            fallback_exposure += max(Decimal("0.00"), _prop.estimated_margin_inr or Decimal("0.00"))
+        _inflight_orders = (
+            await db.scalars(
+                select(BrokerOrder).where(
+                    BrokerOrder.user_id == user_id,
+                    BrokerOrder.order_purpose == "ENTRY",
+                    BrokerOrder.status.in_(sorted(CANONICAL_PENDING_ORDER_STATUSES)),
+                )
+            )
+        ).all()
+        for _ord in _inflight_orders:
+            if exclude_proposal_id is not None and _ord.proposal_id == exclude_proposal_id:
+                continue
+            if (
+                _ord.proposal_id is None
+                or _ord.proposal_id in _pos_proposal_ids
+                or _ord.proposal_id in _counted_inflight
+            ):
+                continue
+            _prop = await db.get(TradeProposal, _ord.proposal_id)
+            if _prop is None:
+                continue
+            _counted_inflight.add(_prop.id)
+            rem_max_loss += max(Decimal("0.00"), _prop.max_loss_inr or Decimal("0.00"))
+            fallback_exposure += max(Decimal("0.00"), _prop.estimated_margin_inr or Decimal("0.00"))
+
+        # M-17: Angel RMS `net` may exclude intraday MTM; never overstate
+        # equity during a drawdown (add unrealized only when negative, so
+        # gains are never double-counted if `net` already includes MTM).
+        if broker_healthy:
+            broker_equity = max(
+                Decimal("0.00"),
+                (available_funds + utilized_margin + min(Decimal("0.00"), unrealized)).quantize(Decimal("0.01")),
+            )
+        # M-16: trust the more negative of internal snapshot vs broker
+        # position-book realized PnL (broker RMS liquidations / manual
+        # square-offs outside the platform still count toward lockouts).
+        if broker_realized_total is not None and broker_realized_total < today_realized:
+            weekly_realized = (weekly_realized + (broker_realized_total - today_realized)).quantize(Decimal("0.01"))
+            today_realized = broker_realized_total
+            if broker_equity > Decimal("0"):
+                _daily_limit = (broker_equity * profile.daily_loss_limit_pct / Decimal("100")).quantize(
+                    Decimal("0.01")
+                )
+                if _daily_limit > Decimal("0") and today_realized <= -_daily_limit:
+                    daily_lockout = True
+                _weekly_limit = (broker_equity * profile.weekly_loss_limit_pct / Decimal("100")).quantize(
+                    Decimal("0.01")
+                )
+                if _weekly_limit > Decimal("0") and weekly_realized <= -_weekly_limit:
+                    weekly_lockout = True
+
         open_exposure = max(utilized_margin, fallback_exposure).quantize(Decimal("0.01"))
+        # L-06: ratchet the drawdown-ladder peak (and halved latch) on
+        # every live risk-state computation, not only at persistence
+        # points, so intraday peaks are never forgotten.
+        if broker_healthy and broker_equity > Decimal("0"):
+            from app.risk.profit_gates import compute_drawdown_ladder_state
+
+            dd = compute_drawdown_ladder_state(
+                current_equity_inr=broker_equity,
+                peak_equity_inr=profile.peak_equity_inr or Decimal("0.00"),
+                peak_drawdown_halved=bool(profile.peak_drawdown_halved),
+                daily_pnl_inr=today_realized + unrealized,
+                weekly_pnl_inr=weekly_realized + unrealized,
+            )
+            new_peak = Decimal(str(dd["peak_equity_inr"]))
+            new_halved = bool(dd["peak_drawdown_halved"])
+            if new_peak != (profile.peak_equity_inr or Decimal("0.00")) or new_halved != bool(
+                profile.peak_drawdown_halved
+            ):
+                profile.peak_equity_inr = new_peak
+                profile.peak_drawdown_halved = new_halved
+                await db.flush()
+        _spot_map = await _fetch_spot_by_underlying(db, broker=broker, positions=open_live)
         open_items, n_d, n_g, n_v, n_t, s_ref = await _aggregate_open_greeks_and_risk_items(
-            db, positions=open_live, delivery_positions=live_del, today_ist=today_ist, is_paper=False
+            db,
+            positions=open_live,
+            delivery_positions=live_del,
+            today_ist=today_ist,
+            is_paper=False,
+            spot_by_underlying=_spot_map,
         )
         return LiveRiskState(
             broker_healthy=broker_healthy,
@@ -314,8 +419,14 @@ async def compute_live_risk_state(
         available_funds = broker_equity
         open_exposure = Decimal("0.00")
 
+    _paper_spot_map = await _fetch_spot_by_underlying(db, broker=broker, positions=paper_open)
     open_items, n_d, n_g, n_v, n_t, s_ref = await _aggregate_open_greeks_and_risk_items(
-        db, positions=paper_open, delivery_positions=paper_del, today_ist=today_ist, is_paper=True
+        db,
+        positions=paper_open,
+        delivery_positions=paper_del,
+        today_ist=today_ist,
+        is_paper=True,
+        spot_by_underlying=_paper_spot_map,
     )
     return LiveRiskState(
         broker_healthy=True,
@@ -338,6 +449,33 @@ async def compute_live_risk_state(
     )
 
 
+
+async def _fetch_spot_by_underlying(
+    db: AsyncSession,
+    *,
+    broker: BrokerAdapter,
+    positions: Sequence[PaperPosition | Position],
+) -> dict[str, Decimal]:
+    """Fetch underlying spot quotes for Greek computation (M-09)."""
+    underlyings = {
+        (getattr(p, "underlying_name", None) or "").strip().upper()
+        for p in positions
+        if getattr(p, "underlying_name", None)
+    }
+    spot_map: dict[str, Decimal] = {}
+    for u in underlyings:
+        if not u:
+            continue
+        with contextlib.suppress(Exception):
+            inst = await db.scalar(select(Instrument).where(Instrument.trading_symbol == u))
+            if inst is None:
+                continue
+            q = await broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
+            if q.ltp > Decimal("0"):
+                spot_map[u] = q.ltp
+    return spot_map
+
+
 async def _aggregate_open_greeks_and_risk_items(
     db: AsyncSession,
     *,
@@ -345,6 +483,7 @@ async def _aggregate_open_greeks_and_risk_items(
     delivery_positions: Sequence[DeliveryPosition],
     today_ist: object,
     is_paper: bool,
+    spot_by_underlying: dict[str, Decimal] | None = None,
 ) -> tuple[list[dict[str, object]], float, float, float, float, float]:
     """Compute portfolio net delta/gamma/vega/theta and Phase 4 risk/sleeve heat items cleanly."""
     tokens = [p.symbol_token for p in positions if getattr(p, "symbol_token", None)]
@@ -366,7 +505,11 @@ async def _aggregate_open_greeks_and_risk_items(
         sign = 1.0 if p.side.upper() == "BUY" else -1.0
         exp_dt = getattr(p, "expiry_date", None) or (inst.expiry_date if inst else None)
         if inst is not None and inst.option_type in {"CE", "PE"} and inst.strike_price is not None and exp_dt:
-            est_spot = inst.strike_price
+            # M-09: Greeks must use the underlying spot, not strike-as-spot
+            # (which treats every leg as ATM). Fall back to strike only
+            # when no spot quote could be fetched.
+            _u = (getattr(p, "underlying_name", None) or inst.underlying_name or "").strip().upper()
+            est_spot = (spot_by_underlying or {}).get(_u) or inst.strike_price
             spot_ref = max(spot_ref, float(est_spot))
             with contextlib.suppress(Exception):
                 g = compute_option_greeks(

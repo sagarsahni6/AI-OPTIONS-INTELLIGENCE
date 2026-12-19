@@ -46,11 +46,12 @@ from app.models.paper import PaperAccount, PaperPosition
 from app.models.risk import DailyRiskSnapshot, RiskProfile
 from app.models.system import AuditLog
 from app.models.trading import BrokerOrder, Execution, TradeJournal
-from app.models.user import User, UserSession
+from app.models.user import EncryptedBrokerCredential, User, UserSession
 from app.notifications.service import NotificationEvent
 from app.notifications.telegram import TelegramNotificationChannel, sign_telegram_action
 from app.option_chain.gex_v2 import compute_gex_v2_profile, evaluate_gex_v2_outcome_validation
 from app.regimes.allocator import compute_sleeve_allocation_for_macro_regime, evaluate_classifier_promotion
+from app.risk.kill_switch import get_or_create_risk_profile
 from app.risk.profit_gates import SLEEVE_BUDGET_LIMITS
 from app.strategies.stock_fno_scanner import scan_stock_fno_momentum
 from app.strategies.zero_dte import build_tuesday_zero_dte_playbook
@@ -112,6 +113,26 @@ async def _seed_admin_user(
             allow_naked_short=True,
         )
     )
+    _existing_cred = await db.scalar(
+        select(EncryptedBrokerCredential).where(
+            EncryptedBrokerCredential.user_id == user.id,
+            EncryptedBrokerCredential.broker_name == "angel_one",
+        )
+    )
+    if _existing_cred is None:
+        db.add(
+            EncryptedBrokerCredential(
+                user_id=user.id,
+                broker_name="angel_one",
+                encrypted_payload=CryptoVault(get_settings().encryption_master_key).encrypt_dict(
+                    {"api_key": "k", "client_id": "A1", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"},
+                    aad=f"{user.id}:angel_one",
+                ),
+                static_ip_registered="203.0.113.10",
+                is_active=True,
+            )
+        )
+        await db.flush()
     for code, _ in REQUIRED_COMPLIANCE_CHECKS:
         await attest_compliance_check(
             db,
@@ -301,11 +322,17 @@ async def test_svi_surface_fit_and_vrp_dashboard(db_session: AsyncSession, clien
         expiry_label="2026-12-31",
         mispricing_threshold_pts=1.5,
     )
-    assert svi.fit_ok is True
+    # Track 2D H5: the isolated rich-wing outlier drives fit RMSE to ~2.2
+    # IV pts (> 1.5 gate), so the surface is honestly rejected instead of
+    # reporting fit_ok with model IVs; consumers fall back to raw IVs and
+    # no wing-mispricing signal is claimed off an unreliable fit.
+    assert svi.fit_ok is False
+    assert svi.fit_reject_reason == "RMSE_EXCEEDED"
+    assert svi.rmse_iv_pct > 1.5
     assert abs(svi.params["rho"]) <= 0.96
     assert svi.params["b"] > 0
-    assert Decimal("25400") in svi.surface_iv_by_strike
-    assert any(w["signal"] == "RICH_WING_SELL" for w in svi.wing_mispricings)
+    assert svi.surface_iv_by_strike[Decimal("25100")] == pytest.approx(22.8)
+    assert svi.wing_mispricings == []
 
     resp = await client.get(
         "/api/v1/analytics/vrp-dashboard?symbol=NIFTY",
@@ -564,6 +591,49 @@ async def test_stock_fno_momentum_scanner_routed_through_risk_engine(db_session:
         assert "R15_BROKER_KILL_SWITCH_COMPLIANCE" in item["risk_failed_rules"]
 
 
+async def _seed_recorded_snapshots(db_session: AsyncSession, sessions: int = 12) -> None:
+    """Seed recorded chain snapshots: spot touches the CE short strike,
+    then holds between the old and rolled strikes (roll wins) in most
+    sessions and falls back in a few (unadjusted wins there)."""
+    nifty_inst = await db_session.scalar(select(Instrument).where(Instrument.trading_symbol == "NIFTY"))
+    assert nifty_inst is not None
+    strikes = [Decimal(24000 + 50 * i) for i in range(21)]
+
+    def _mark(spot: Decimal, strike: Decimal, opt: str) -> Decimal:
+        tv = max(Decimal("4"), Decimal("55") - abs(spot - strike) * Decimal("0.12"))
+        intrinsic = max(spot - strike, Decimal("0")) if opt == "CE" else max(strike - spot, Decimal("0"))
+        return (intrinsic + tv).quantize(Decimal("0.05"))
+
+    base_day = datetime.now(UTC) - timedelta(days=40)
+    for s_idx in range(sessions):
+        day = base_day + timedelta(days=s_idx * 3)
+        expiry = (day + timedelta(days=2)).date()
+        final_spot = Decimal("24720") if s_idx % 3 else Decimal("24550")
+        path = [Decimal("24500"), Decimal("24660"), Decimal("24700"), final_spot, final_spot, final_spot]
+        for step, spot in enumerate(path):
+            payload_strikes = [
+                {
+                    "strike_price": str(k),
+                    "CE": {"ltp": str(_mark(spot, k, "CE"))},
+                    "PE": {"ltp": str(_mark(spot, k, "PE"))},
+                }
+                for k in strikes
+            ]
+            db_session.add(
+                OptionChainSnapshot(
+                    underlying_instrument_id=nifty_inst.id,
+                    underlying_name="NIFTY",
+                    expiry_date=expiry,
+                    spot_price=spot,
+                    atm_strike=Decimal("24500"),
+                    chain_payload={"strikes": payload_strikes},
+                    snapshot_ts=day + timedelta(minutes=step * 30),
+                    provenance="LIVE",
+                )
+            )
+    await db_session.commit()
+
+
 @pytest.mark.asyncio
 async def test_adjustment_engine_backtest_gate_and_roll_proposal(db_session: AsyncSession) -> None:
     user, _, _ = await _seed_admin_user(
@@ -590,7 +660,9 @@ async def test_adjustment_engine_backtest_gate_and_roll_proposal(db_session: Asy
     finally:
         clear_runtime_overrides()
 
-    # Run adjustment rule backtest validation
+    # Run adjustment rule backtest validation over recorded snapshots
+    # (H-12: the gate replays recorded marks; no synthetic fallback).
+    await _seed_recorded_snapshots(db_session)
     bt_res = await backtest_adjustment_rule(
         db_session,
         rule_code="ROLL_TESTED_SIDE",
@@ -598,6 +670,8 @@ async def test_adjustment_engine_backtest_gate_and_roll_proposal(db_session: Asy
         actor_user_id=user.id,
     )
     assert bt_res["backtest_passed"] is True
+    assert bt_res["data_source"] == "RECORDED_OPTION_CHAIN_SNAPSHOTS"
+    assert bt_res["sample_count"] >= 10
 
     # Seed open PAPER defined-risk credit spread basket near spot so adjustment scanner flags & stages roll
     all_ce = list(
@@ -850,12 +924,16 @@ async def test_risk_cockpit_and_mobile_mfa_approval_and_telegram_no_one_tap(
         )
     )
     assert ce_sym is not None
+    _p6_profile = await get_or_create_risk_profile(db_session, user.id)
+    _p6_profile.capital_inr = Decimal("5000000.00")
+    await db_session.commit()
     prop = await ProposalApprovalService(broker).create_proposal(
         db_session,
         user_id=user.id,
         trading_symbol=ce_sym,
         strategy_code="LONG_CALL_MOMENTUM",
         side="BUY",
+        analysis_snapshot={"expected_value_inr": "5000.00"},
     )
 
     list_resp = await client.get("/api/v1/approvals", headers={"Authorization": f"Bearer {token}"})

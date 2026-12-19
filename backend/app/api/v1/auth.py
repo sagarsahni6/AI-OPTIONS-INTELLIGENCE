@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import secrets
 import uuid
 from datetime import timedelta
@@ -7,7 +8,7 @@ from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
@@ -15,7 +16,9 @@ from app.auth.dependencies import (
     get_current_user,
     get_refresh_store,
     require_roles,
+    verify_fresh_mfa_step_up,
 )
+from app.auth.mfa_guard import verify_user_totp
 from app.core.config import UserRole, get_settings
 from app.core.exceptions import AuthenticationError, ConflictError
 from app.core.security import (
@@ -26,7 +29,7 @@ from app.core.security import (
     hash_password,
     verify_password,
 )
-from app.core.time_utils import utc_now
+from app.core.time_utils import to_utc, utc_now
 from app.database.session import get_db_session
 from app.models.paper import PaperAccount
 from app.models.risk import RiskProfile
@@ -45,6 +48,23 @@ from app.schemas.auth import (
 )
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
+
+# M-13: a session may slide via refresh for at most this long from login.
+SESSION_ABSOLUTE_MAX_DAYS = 30
+
+# L-07: serialize first-admin bootstrap (plus a Postgres advisory lock below).
+_bootstrap_lock = asyncio.Lock()
+
+# L-07: dummy hash so unknown-user logins cost the same Argon2 verify as
+# real ones (no user-enumeration timing oracle).
+_dummy_password_hash: str | None = None
+
+
+def _get_dummy_password_hash() -> str:
+    global _dummy_password_hash
+    if _dummy_password_hash is None:
+        _dummy_password_hash = hash_password(secrets.token_urlsafe(32))
+    return _dummy_password_hash
 
 
 def _client_ip(request: Request) -> str | None:
@@ -104,34 +124,39 @@ async def bootstrap_admin(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> UserProfileResponse:
     """Create the very first ADMIN user when the database has zero users."""
-    existing_count = await db.scalar(select(func.count()).select_from(User))
-    if existing_count and existing_count > 0:
-        raise ConflictError("System already initialized; admin bootstrap disabled", code="ALREADY_BOOTSTRAPPED")
+    # L-07: serialize bootstrap so two concurrent first-run requests cannot
+    # both pass the zero-user check (advisory lock covers multi-process PG).
+    async with _bootstrap_lock:
+        if db.bind is not None and db.bind.dialect.name == "postgresql":
+            await db.execute(text("SELECT pg_advisory_xact_lock(727001)"))
+        existing_count = await db.scalar(select(func.count()).select_from(User))
+        if existing_count and existing_count > 0:
+            raise ConflictError("System already initialized; admin bootstrap disabled", code="ALREADY_BOOTSTRAPPED")
 
-    user = User(
-        email=payload.email.lower(),
-        username=payload.username.strip(),
-        full_name=payload.full_name.strip(),
-        password_hash=hash_password(payload.password),
-        role=UserRole.ADMIN.value,
-        is_active=True,
-        mfa_enabled=False,
-    )
-    db.add(user)
-    await db.flush()
-    await _create_default_user_profiles(db, user)
-    await record_audit_log(
-        db,
-        action="USER_BOOTSTRAP_ADMIN",
-        resource_type="user",
-        actor_user_id=user.id,
-        resource_id=str(user.id),
-        ip_address=_client_ip(request),
-        details={"username": user.username},
-    )
-    await db.commit()
-    await db.refresh(user)
-    return UserProfileResponse.model_validate(user)
+        user = User(
+            email=payload.email.lower(),
+            username=payload.username.strip(),
+            full_name=payload.full_name.strip(),
+            password_hash=hash_password(payload.password),
+            role=UserRole.ADMIN.value,
+            is_active=True,
+            mfa_enabled=False,
+        )
+        db.add(user)
+        await db.flush()
+        await _create_default_user_profiles(db, user)
+        await record_audit_log(
+            db,
+            action="USER_BOOTSTRAP_ADMIN",
+            resource_type="user",
+            actor_user_id=user.id,
+            resource_id=str(user.id),
+            ip_address=_client_ip(request),
+            details={"username": user.username},
+        )
+        await db.commit()
+        await db.refresh(user)
+        return UserProfileResponse.model_validate(user)
 
 
 @router.post("/users", response_model=UserProfileResponse, status_code=status.HTTP_201_CREATED)
@@ -141,6 +166,9 @@ async def register_user(
     admin_user: Annotated[User, Depends(require_roles(UserRole.ADMIN))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> UserProfileResponse:
+    # M-15: minting a new ADMIN requires a fresh MFA step-up.
+    if payload.role == UserRole.ADMIN:
+        await verify_fresh_mfa_step_up(request, admin_user, db)
     duplicate = await db.scalar(
         select(User).where(or_(User.email == payload.email.lower(), User.username == payload.username))
     )
@@ -183,6 +211,9 @@ async def login(
     identifier = payload.identifier.strip()
     user = await db.scalar(select(User).where(or_(User.email == identifier.lower(), User.username == identifier)))
     if user is None or not user.is_active:
+        # L-07: burn an Argon2 verify so unknown users are not
+        # distinguishable from wrong passwords by timing.
+        verify_password(payload.password, _get_dummy_password_hash())
         raise AuthenticationError("Invalid credentials")
 
     valid, needs_rehash = verify_password(payload.password, user.password_hash)
@@ -203,19 +234,22 @@ async def login(
         user.password_hash = hash_password(payload.password)
 
     mfa_verified = False
+    mfa_consumed_at = None
+    session_id = uuid.uuid4()
     if user.mfa_enabled:
         if not payload.mfa_code or not user.mfa_secret_encrypted:
             raise AuthenticationError("MFA verification code required", code="MFA_REQUIRED")
         vault = CryptoVault(settings.encryption_master_key)
         secret_data = vault.decrypt_dict(user.mfa_secret_encrypted, aad=str(user.id))
-        if not TOTPManager.verify(secret_data["secret"], payload.mfa_code):
-            raise AuthenticationError("Invalid MFA verification code", code="INVALID_MFA_CODE")
+        # M-11/M-12: replay-guarded + lockout-counted verification.
+        mfa_consumed_at = await verify_user_totp(
+            db, user, secret_data["secret"], payload.mfa_code, purpose="login", session_id=str(session_id)
+        )
         mfa_verified = True
 
     now = utc_now()
-    mfa_verified_at = now if mfa_verified else None
+    mfa_verified_at = mfa_consumed_at if mfa_verified else None
     family_id = secrets.token_urlsafe(24)
-    session_id = uuid.uuid4()
     jwt_mgr = JWTManager(settings)
     access_token, _ = jwt_mgr.create_access_token(
         user_id=str(user.id),
@@ -285,13 +319,25 @@ async def refresh_tokens(
     if not user_id_str or not session_id_str or not family_id or not presented_jti:
         raise AuthenticationError("Malformed refresh token", code="MALFORMED_REFRESH_TOKEN")
 
-    user_uuid = uuid.UUID(user_id_str)
-    session_uuid = uuid.UUID(session_id_str)
+    # L-07: malformed subject/session ids are authentication failures, not 500s.
+    try:
+        user_uuid = uuid.UUID(user_id_str)
+        session_uuid = uuid.UUID(session_id_str)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise AuthenticationError("Invalid token subject", code="INVALID_SUBJECT") from exc
     user = await db.scalar(select(User).where(User.id == user_uuid))
     session_row = await db.scalar(select(UserSession).where(UserSession.id == session_uuid))
 
     if user is None or not user.is_active or session_row is None or session_row.revoked_at is not None:
         raise AuthenticationError("Session unavailable", code="SESSION_REVOKED")
+    # L-07/M-13: session must belong to the subject and be within its
+    # absolute lifetime (30 days from login, regardless of refreshes).
+    now = utc_now()
+    absolute_cap = to_utc(session_row.created_at) + timedelta(days=SESSION_ABSOLUTE_MAX_DAYS)
+    if session_row.user_id != user_uuid or to_utc(session_row.expires_at) <= now or now >= absolute_cap:
+        session_row.revoked_at = now
+        await db.commit()
+        raise AuthenticationError("Session has expired; please sign in again", code="SESSION_EXPIRED")
 
     new_access, _ = jwt_mgr.create_access_token(
         user_id=str(user.id),
@@ -330,6 +376,8 @@ async def refresh_tokens(
         raise AuthenticationError("Refresh token reuse detected; session revoked", code="TOKEN_REUSE")
 
     session_row.current_jti = new_jti
+    # M-13: slide expiry deliberately, never past the absolute cap.
+    session_row.expires_at = min(now + timedelta(days=settings.refresh_token_expire_days), absolute_cap)
     await db.commit()
 
     return TokenResponse(
@@ -410,8 +458,15 @@ async def setup_mfa(
         if not current_code:
             raise AuthenticationError("Current TOTP code required to rotate MFA secret", code="CURRENT_MFA_REQUIRED")
         existing_data = vault.decrypt_dict(current_user.mfa_secret_encrypted, aad=str(current_user.id))
-        if not TOTPManager.verify(existing_data["secret"], current_code):
-            raise AuthenticationError("Invalid current MFA code", code="INVALID_MFA_CODE")
+        rotate_session: UserSession | None = getattr(request.state, "user_session", None)
+        await verify_user_totp(
+            db,
+            current_user,
+            existing_data["secret"],
+            current_code,
+            purpose="step_up",
+            session_id=str(rotate_session.id) if rotate_session is not None else None,
+        )
 
     secret = TOTPManager.generate_secret()
     current_user.mfa_secret_encrypted = vault.encrypt_dict({"secret": secret}, aad=str(current_user.id))
@@ -441,8 +496,11 @@ async def verify_and_enable_mfa(
         raise AuthenticationError("MFA not initialized; run setup first", code="MFA_NOT_INITIALIZED")
     vault = CryptoVault(settings.encryption_master_key)
     secret_data = vault.decrypt_dict(current_user.mfa_secret_encrypted, aad=str(current_user.id))
-    if not TOTPManager.verify(secret_data["secret"], payload.code):
-        raise AuthenticationError("Invalid MFA code", code="INVALID_MFA_CODE")
+    # Enrollment confirmation proves possession without consuming the
+    # replay counter; the first real authentication consumes it (M-11).
+    await verify_user_totp(
+        db, current_user, secret_data["secret"], payload.code, purpose="enroll", consume=False
+    )
     now = utc_now()
     current_user.mfa_enabled = True
     user_session: UserSession | None = getattr(request.state, "user_session", None)
@@ -485,13 +543,21 @@ async def step_up_mfa(
         raise AuthenticationError("MFA is not enabled on this account", code="MFA_NOT_INITIALIZED")
     vault = CryptoVault(settings.encryption_master_key)
     secret_data = vault.decrypt_dict(current_user.mfa_secret_encrypted, aad=str(current_user.id))
-    if not TOTPManager.verify(secret_data["secret"], payload.code):
-        raise AuthenticationError("Invalid MFA verification code", code="INVALID_MFA_CODE")
-
-    now = utc_now()
     user_session: UserSession | None = getattr(request.state, "user_session", None)
     if user_session is None:
         raise AuthenticationError("Session missing for step-up", code="SESSION_REVOKED")
+    # M-11/M-12: replay-guarded verification; idempotent same-session
+    # reuse does not extend step-up freshness.
+    consumed_at = await verify_user_totp(
+        db,
+        current_user,
+        secret_data["secret"],
+        payload.code,
+        purpose="step_up",
+        session_id=str(user_session.id),
+    )
+
+    now = consumed_at
     user_session.mfa_verified = True
     user_session.mfa_verified_at = now
     access_token, _ = JWTManager(settings).create_access_token(

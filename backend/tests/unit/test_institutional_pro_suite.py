@@ -74,6 +74,11 @@ async def test_partial_scale_out_and_wing_rolling_paper_positions(db_session) ->
     mkt = MarketDataService(broker)
     await mkt.sync_instruments(db_session)
     eng = PaperTradingEngine(broker)
+    _scale_acc = await eng.get_or_create_account(db_session, user.id)
+    _scale_acc.cash_balance_inr = Decimal("5000000.00")
+    _scale_profile = await db_session.scalar(select(RiskProfile).where(RiskProfile.user_id == user.id))
+    _scale_profile.capital_inr = Decimal("5000000.00")
+    await db_session.commit()
 
     oc = await AnalyticsService(broker).get_enriched_option_chain(db_session, "NIFTY")
     strikes = oc["strikes"]

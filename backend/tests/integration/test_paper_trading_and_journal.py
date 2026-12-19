@@ -31,6 +31,24 @@ async def test_paper_trading_isolation_execution_exit_and_journal(
     )
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
+    # Premium-at-risk sizing: fund paper capital so 1 lot fits.
+    from app.models.paper import PaperAccount
+    from app.risk.kill_switch import get_or_create_risk_profile
+
+    _fund_user = await db_session.scalar(select(User).where(User.username == "paper_trader"))
+    _fund_profile = await get_or_create_risk_profile(db_session, _fund_user.id)
+    _fund_profile.capital_inr = Decimal("2000000.00")
+    _fund_profile.risk_per_trade_pct = Decimal("1.00")
+    _fund_profile.max_risk_per_trade_pct = Decimal("1.00")
+    _fund_profile.intraday_risk_pct = Decimal("1.00")
+    _fund_acc = await db_session.scalar(select(PaperAccount).where(PaperAccount.user_id == _fund_user.id))
+    if _fund_acc is None:
+        _fund_acc = PaperAccount(user_id=_fund_user.id)
+        db_session.add(_fund_acc)
+    _fund_acc.initial_capital_inr = Decimal("2000000.00")
+    _fund_acc.cash_balance_inr = Decimal("2000000.00")
+    await db_session.commit()
+
     # Fetch an active NIFTY option symbol from option chain
     chain = await client.get("/api/v1/market/options/chain?underlying=NIFTY", headers=headers)
     assert chain.status_code == 200
@@ -83,7 +101,7 @@ async def test_paper_trading_isolation_execution_exit_and_journal(
 
     reset_res = await client.post("/api/v1/paper/reset", headers=headers)
     assert reset_res.status_code == 200
-    assert reset_res.json()["cash_balance_inr"] == "50000.00"
+    assert reset_res.json()["cash_balance_inr"] == "2000000.00"
 
 
 async def test_paper_live_overlay_falls_back_when_broker_raises_403(
@@ -104,6 +122,25 @@ async def test_paper_live_overlay_falls_back_when_broker_raises_403(
         json={"identifier": "paper_403_trader", "password": "StrongPassword#2026"},
     )
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    # Premium-at-risk sizing: fund paper capital so 1 lot fits.
+    from app.models.paper import PaperAccount
+    from app.risk.kill_switch import get_or_create_risk_profile
+
+    _fund_user = await db_session.scalar(select(User).where(User.username == "paper_403_trader"))
+    _fund_profile = await get_or_create_risk_profile(db_session, _fund_user.id)
+    _fund_profile.capital_inr = Decimal("2000000.00")
+    _fund_profile.risk_per_trade_pct = Decimal("1.00")
+    _fund_profile.max_risk_per_trade_pct = Decimal("1.00")
+    _fund_profile.intraday_risk_pct = Decimal("1.00")
+    _fund_acc = await db_session.scalar(select(PaperAccount).where(PaperAccount.user_id == _fund_user.id))
+    if _fund_acc is None:
+        _fund_acc = PaperAccount(user_id=_fund_user.id)
+        db_session.add(_fund_acc)
+    _fund_acc.initial_capital_inr = Decimal("2000000.00")
+    _fund_acc.cash_balance_inr = Decimal("2000000.00")
+    await db_session.commit()
+
     chain = await client.get("/api/v1/market/options/chain?underlying=NIFTY", headers=headers)
     assert chain.status_code == 200
     atm_row = next(s for s in chain.json()["strikes"] if s["is_atm"])

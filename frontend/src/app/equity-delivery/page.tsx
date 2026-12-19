@@ -56,6 +56,7 @@ import type {
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { isUserPositionsChannel, useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
 import { ApiError, apiRequest, getStoredAccessToken, setStoredTokens, subscribeAuthChanges } from "@/lib/api";
+import { describeActionFailure, isOutcomeUnknownError } from "@/lib/outcomes";
 import { formatInr } from "@/lib/format";
 import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
 import { IconButton } from "@/components/common/ui";
@@ -289,7 +290,10 @@ export default function EquityDeliveryPage() {
             }),
             apiRequest<{ sectors: string[] }>(`/equity-delivery/sectors?horizon=${horizon}`, {
               signal: controller.signal,
-            }),
+            }).then(
+              (v) => ({ ok: true as const, v }),
+              () => ({ ok: false as const, v: { sectors: [] as string[] } })
+            ),
             apiRequest<{ agents: DeliveryAgentCard[] }>("/equity-delivery/agents", {
               signal: controller.signal,
             }).then(
@@ -313,7 +317,7 @@ export default function EquityDeliveryPage() {
           const loadedSignals = sigRes.signals || [];
           setSignals(loadedSignals);
           setPositions(posRes.positions || []);
-          setSectors(secRes.sectors || []);
+          if (secRes.ok) setSectors(secRes.v.sectors || []);
           setDeliveryAgents(agRes.v.agents || []);
           if (setRes.ok && setRes.v) {
             setSettings(setRes.v);
@@ -326,6 +330,7 @@ export default function EquityDeliveryPage() {
             setAnalytics(anRes.v);
           }
           const partialFailures = [
+            !secRes.ok ? "sector filter" : null,
             !agRes.ok ? "agent committee" : null,
             !setRes.ok ? "delivery settings" : null,
             !anRes.ok ? "analytics" : null,
@@ -424,9 +429,29 @@ export default function EquityDeliveryPage() {
               };
             })
           );
-          setLastSyncedIst(
-            new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false })
-          );
+          // Stamp sync freshness from the quote's own timestamp and
+          // provenance, never receipt time: a stale tick must not read
+          // as freshly synced (M9).
+          const quoteTsRaw =
+            typeof p.quote_ts_utc === "string"
+              ? p.quote_ts_utc
+              : typeof p.quote_ts_ist === "string"
+                ? p.quote_ts_ist
+                : null;
+          const quoteTsMs = quoteTsRaw ? new Date(quoteTsRaw).getTime() : NaN;
+          const provenance = typeof p.provenance === "string" ? p.provenance.toUpperCase() : "";
+          const quoteFresh =
+            p.is_fresh !== false &&
+            p.is_valid !== false &&
+            provenance !== "STALE" &&
+            (!Number.isFinite(quoteTsMs) || Date.now() - quoteTsMs <= 30_000);
+          if (quoteFresh) {
+            const stampDate = Number.isFinite(quoteTsMs) ? new Date(quoteTsMs) : new Date();
+            setLastSyncedIst(
+              stampDate.toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false })
+            );
+            setLastSyncedMs(stampDate.getTime());
+          }
           return;
         }
 
@@ -639,11 +664,14 @@ export default function EquityDeliveryPage() {
       const perShareRisk = Math.max(0, sig.entry_price - sig.stop_loss);
       const riskInr = perShareRisk * n;
       const budget = sig.max_risk_amount;
-      if (perShareRisk > 0 && budget > 0 && riskInr > budget + perShareRisk) {
-        const maxQty = Math.max(1, Math.floor(budget / perShareRisk));
+      if (perShareRisk > 0 && budget > 0 && riskInr > budget) {
+        const maxQty = Math.floor(budget / perShareRisk);
         return {
           qty: null,
-          error: `Qty breaches the per-trade risk budget ${formatInr(budget, 0)} for this signal — max ${maxQty} shares at this stop-loss.`,
+          error:
+            maxQty >= 1
+              ? `Qty breaches the per-trade risk budget ${formatInr(budget, 0)} for this signal — max ${maxQty} shares at this stop-loss.`
+              : `Even 1 share risks ${formatInr(perShareRisk, 0)}, above the per-trade budget ${formatInr(budget, 0)} for this signal — this trade cannot be sized within budget.`,
         };
       }
       return { qty: n, error: null };
@@ -652,6 +680,7 @@ export default function EquityDeliveryPage() {
   );
 
   const handleApprove = async (sig: DeliverySignal, bypassSectorCap = false) => {
+    if (busyId) return;
     const { qty, error: qtyError } = parseQty(sig);
     if (qty === null) {
       setNotice({ message: qtyError ?? "Invalid quantity.", tone: "error" });
@@ -683,12 +712,26 @@ export default function EquityDeliveryPage() {
       const lower = msg.toLowerCase();
       if (lower.includes("sector cap exceeded") || lower.includes("deployment cap exceeded")) {
         // Explicit override dialog with computed exposure — never a silent
-        // relabelled second click on the same button (C6).
+        // relabelled second click on the same button (C6). A cap refusal
+        // is the server rejecting before submission, so "NOT placed" is
+        // proven here.
         setApproveConfirm(null);
         setCapOverride({ sig, exposure: computeCapExposure(sig, qty, sig.live_ltp ?? sig.entry_price) });
         setNotice({ message: `Order NOT placed: ${msg}`, tone: "error" });
+      } else if (isOutcomeUnknownError(err)) {
+        // Timeout/network/5xx proves nothing: a LIVE CNC order may exist.
+        const outcome = describeActionFailure(err, {
+          actionLabel: mode === "LIVE" ? "LIVE CNC order" : "Paper CNC order",
+          symbol: sig.symbol,
+          verifyHint:
+            "check the positions below (refreshed) and, for LIVE, your broker order book before retrying.",
+          fallback: "Failed to approve CNC order",
+        });
+        setNotice({ message: outcome.message, tone: outcome.tone });
+        setApproveConfirm(null);
+        void loadData(false);
       } else {
-        setNotice({ message: `Order NOT placed: ${msg}`, tone: "error" });
+        setNotice({ message: `Order NOT placed — the server refused it: ${msg}`, tone: "error" });
       }
     } finally {
       setBusyId(null);
@@ -749,10 +792,23 @@ export default function EquityDeliveryPage() {
       });
       await loadData();
     } catch (err) {
-      setNotice({
-        message: `Exit NOT submitted for ${pos.symbol}: ${err instanceof ApiError ? err.message : "Failed to exit position"} The position may still be open.`,
-        tone: "error",
-      });
+      if (isOutcomeUnknownError(err)) {
+        const outcome = describeActionFailure(err, {
+          actionLabel: pos.mode === "LIVE" ? "LIVE CNC exit" : "Paper exit",
+          symbol: pos.symbol,
+          verifyHint:
+            "check the positions below (refreshed) and, for LIVE, your broker order book before retrying the exit.",
+          fallback: "Failed to exit position",
+        });
+        setNotice({ message: outcome.message, tone: outcome.tone });
+        setExitConfirm(null);
+        void loadData(false);
+      } else {
+        setNotice({
+          message: `Exit NOT submitted for ${pos.symbol} — the server refused it: ${err instanceof ApiError ? err.message : "Failed to exit position"} The position may still be open.`,
+          tone: "error",
+        });
+      }
     } finally {
       setBusyId(null);
     }

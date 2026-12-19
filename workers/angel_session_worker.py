@@ -22,11 +22,12 @@ logger = get_logger(__name__)
 async def _sync_scrip_master_daily() -> dict[str, Any]:
     reload_holiday_calendar()
     reload_economic_calendar()
-    broker = get_broker_adapter()
     session_factory = get_session_factory()
     async with session_factory() as db:
         if get_settings().broker_adapter == "angel_one":
             await prime_broker_credentials_from_db(db)
+        # H-20: fetch adapter after priming.
+        broker = get_broker_adapter()
         svc = MarketDataService(broker)
         synced_count = await svc.sync_instruments(db)
         summary = dict(svc.last_sync_summary)
@@ -53,15 +54,16 @@ async def _pre_open_angel_login() -> dict[str, Any]:
     if get_settings().environment != "test" and not is_nse_trading_day(today_ist):
         return {"status": "skipped_non_trading_day", "date_ist": today_ist.isoformat()}
 
-    broker = get_broker_adapter()
     session_factory = get_session_factory()
     async with session_factory() as db:
         await prime_broker_credentials_from_db(db)
+        # H-20: fetch adapter after priming.
+        broker = get_broker_adapter()
         ok = False
         error_msg = ""
         try:
             ok = await broker.authenticate()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - worker loop must survive transient failures
             error_msg = str(exc)
             logger.warning("angel_pre_open_login_failed", error=error_msg)
         await record_audit_log(

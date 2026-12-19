@@ -27,13 +27,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
-from app.brokers.base import BrokerAdapter
+from app.brokers.base import CANONICAL_PENDING_ORDER_STATUSES, BrokerAdapter, normalize_broker_order_status
 from app.core.exceptions import AppError, ConflictError, SafetyViolationError
 from app.core.logging import get_logger
 from app.core.time_utils import utc_now
 from app.execution.live_exit import submit_live_position_exit
 from app.models.paper import PaperAccount, PaperPosition
-from app.models.trading import Position
+from app.models.trading import BrokerOrder, Position
 from app.paper_trading.engine import PaperTradingEngine
 from app.risk.kill_switch import get_or_create_risk_profile
 
@@ -85,6 +85,46 @@ def _snapshot_entries(
     return entries
 
 
+async def _load_blockers(
+    db: AsyncSession, *, user_id: uuid.UUID
+) -> tuple[list[Position], list[BrokerOrder]]:
+    """Non-exitable open exposure that square-off must surface (M-19)."""
+    blocked_positions = list(
+        (
+            await db.scalars(
+                select(Position)
+                .where(
+                    Position.user_id == user_id,
+                    Position.status.in_(["EXIT_PENDING", "UNCERTAIN_RECONCILE"]),
+                )
+                .order_by(Position.opened_at.asc())
+            )
+        ).all()
+    )
+    pending_entries = list(
+        (
+            await db.scalars(
+                select(BrokerOrder)
+                .where(
+                    BrokerOrder.user_id == user_id,
+                    BrokerOrder.order_purpose == "ENTRY",
+                    BrokerOrder.status.in_(sorted(CANONICAL_PENDING_ORDER_STATUSES)),
+                )
+                .order_by(BrokerOrder.created_at.asc())
+            )
+        ).all()
+    )
+    return blocked_positions, pending_entries
+
+
+def _blocker_entries(
+    blocked_positions: list[Position], pending_entries: list[BrokerOrder]
+) -> list[tuple[str, uuid.UUID, int, str]]:
+    entries = [("BLOCKER_POS", p.id, int(p.quantity), p.status) for p in blocked_positions]
+    entries += [("BLOCKER_ORD", o.id, int(o.quantity), o.status) for o in pending_entries]
+    return entries
+
+
 async def build_square_off_preview(db: AsyncSession, *, user_id: uuid.UUID) -> dict[str, Any]:
     """Snapshot of every exitable open position plus its binding hash."""
     live_rows, paper_rows = await _load_open_positions(db, user_id=user_id)
@@ -125,11 +165,45 @@ async def build_square_off_preview(db: AsyncSession, *, user_id: uuid.UUID) -> d
                 "basket_id": str(pos.basket_id) if pos.basket_id else None,
             }
         )
+    blocked_positions, pending_entries = await _load_blockers(db, user_id=user_id)
+    blockers: list[dict[str, Any]] = []
+    for pos in blocked_positions:
+        blockers.append(
+            {
+                "kind": "POSITION_NOT_EXITABLE",
+                "id": str(pos.id),
+                "trading_symbol": pos.trading_symbol,
+                "quantity": int(pos.quantity),
+                "side": pos.side,
+                "status": pos.status,
+                "detail": (
+                    "exit already in flight; square-off will not double-exit"
+                    if pos.status == "EXIT_PENDING"
+                    else "exit outcome uncertain; reconcile before square-off can include it"
+                ),
+            }
+        )
+    for order in pending_entries:
+        blockers.append(
+            {
+                "kind": "PENDING_ENTRY_ORDER",
+                "id": str(order.id),
+                "trading_symbol": order.trading_symbol,
+                "quantity": int(order.quantity),
+                "side": order.side,
+                "status": order.status,
+                "detail": "resting entry order; square-off cancels it before exiting positions",
+            }
+        )
     return {
         "positions": positions,
         "count": len(positions),
+        "blockers": blockers,
+        "has_blockers": bool(blockers),
         "total_unrealized_pnl_inr": str(total_unrealized.quantize(Decimal("0.01"))),
-        "snapshot_hash": compute_snapshot_hash(_snapshot_entries(live_rows, paper_rows)),
+        "snapshot_hash": compute_snapshot_hash(
+            _snapshot_entries(live_rows, paper_rows) + _blocker_entries(blocked_positions, pending_entries)
+        ),
         "generated_at": utc_now().isoformat(),
     }
 
@@ -147,7 +221,10 @@ async def execute_square_off_all(
     and explicit confirmation.
     """
     live_rows, paper_rows = await _load_open_positions(db, user_id=user_id)
-    current_hash = compute_snapshot_hash(_snapshot_entries(live_rows, paper_rows))
+    blocked_positions, pending_entries = await _load_blockers(db, user_id=user_id)
+    current_hash = compute_snapshot_hash(
+        _snapshot_entries(live_rows, paper_rows) + _blocker_entries(blocked_positions, pending_entries)
+    )
     if not snapshot_hash or snapshot_hash != current_hash:
         await record_audit_log(
             db,
@@ -168,9 +245,81 @@ async def execute_square_off_all(
 
     results: list[dict[str, Any]] = []
     paper_engine = PaperTradingEngine(broker)
+
+    # M-19: cancel non-terminal ENTRY orders first so a resting entry
+    # cannot fill into a new position after square-off "succeeds".
+    # Then reconcile and re-verify the exitable set is unchanged.
+    exitable_hash_before = compute_snapshot_hash(_snapshot_entries(live_rows, paper_rows))
+    cancelled_entry_orders: list[dict[str, Any]] = []
+    for order in pending_entries:
+        cancel_entry: dict[str, Any] = {
+            "order_id": str(order.id),
+            "trading_symbol": order.trading_symbol,
+            "status": "CANCEL_UNCONFIRMED",
+        }
+        if order.broker_order_id:
+            try:
+                c_res = await broker.cancel_order(order.broker_order_id)
+                if c_res.accepted:
+                    order.status = "CANCEL_REQUESTED"
+                    for _attempt in range(8):
+                        st = await broker.get_order_status(order.broker_order_id)
+                        if st is None:
+                            break
+                        norm = normalize_broker_order_status(
+                            st.status, filled_quantity=st.filled_quantity, quantity=st.quantity
+                        )
+                        order.filled_quantity = max(order.filled_quantity, int(st.filled_quantity or 0))
+                        if norm in {"CANCELLED", "REJECTED", "COMPLETE"}:
+                            order.status = norm
+                            cancel_entry["status"] = norm
+                            break
+                        import asyncio as _asyncio
+
+                        await _asyncio.sleep(0.01)
+            except Exception as exc:  # noqa: BLE001
+                order.status = "UNCERTAIN_RECONCILE"
+                cancel_entry["status"] = "CANCEL_ERROR"
+                cancel_entry["detail"] = str(exc)
+        else:
+            order.status = "UNCERTAIN_RECONCILE"
+        cancelled_entry_orders.append(cancel_entry)
+    if cancelled_entry_orders:
+        await db.commit()
+        from app.execution.reconciler import reconcile_orders_and_trades
+
+        try:
+            await reconcile_orders_and_trades(db, broker=broker, user_id=user_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("square_off_reconcile_after_cancel_failed", error=str(exc))
+        live_rows, paper_rows = await _load_open_positions(db, user_id=user_id)
+        if compute_snapshot_hash(_snapshot_entries(live_rows, paper_rows)) != exitable_hash_before:
+            await record_audit_log(
+                db,
+                action="SQUARE_OFF_ALL_REJECTED_STALE_SNAPSHOT",
+                resource_type="position",
+                actor_user_id=user_id,
+                resource_id=str(user_id),
+                details={
+                    "provided_hash": snapshot_hash,
+                    "reason": "exitable set changed after entry-order cancellation",
+                    "cancelled_entry_orders": cancelled_entry_orders,
+                    "exits_attempted": 0,
+                },
+            )
+            await db.commit()
+            raise ConflictError(
+                "Positions changed while cancelling pending entries; re-preview before exiting",
+                code="SNAPSHOT_HASH_MISMATCH",
+            )
+
     # Capture plain identifiers up front: per-position exits commit, and ORM
     # attribute access after a commit must never trigger a lazy load.
-    live_targets = [(p.id, p.trading_symbol) for p in live_rows]
+    # H-04: buy-to-cover SELL positions first, BUY hedges last.
+    live_targets = [
+        (p.id, p.trading_symbol)
+        for p in sorted(live_rows, key=lambda p: 0 if p.side.upper() == "SELL" else 1)
+    ]
     paper_targets = [(p.id, p.trading_symbol) for p in paper_rows]
 
     for pos_id, pos_symbol in live_targets:
@@ -197,7 +346,8 @@ async def execute_square_off_all(
                 )
                 res_status = str(res.get("status") or "")
                 if res_status == "EXIT_PENDING":
-                    entry["status"] = "EXITED"
+                    # Distinct from a filled/closed exit (M-19).
+                    entry["status"] = "EXIT_SUBMITTED"
                     entry["detail"] = "exit order submitted; awaiting broker reconciliation"
                 elif res_status == "UNCERTAIN_RECONCILE":
                     entry["status"] = "FAILED"
@@ -260,8 +410,17 @@ async def execute_square_off_all(
         results.append(entry)
 
     exited_count = sum(1 for r in results if r["status"] == "EXITED")
+    submitted_count = sum(1 for r in results if r["status"] == "EXIT_SUBMITTED")
     failed_count = sum(1 for r in results if r["status"] == "FAILED")
     skipped_count = sum(1 for r in results if r["status"] == "SKIPPED")
+    remaining_blockers_positions, remaining_blockers_orders = await _load_blockers(db, user_id=user_id)
+    remaining_blockers = [
+        {"kind": "POSITION_NOT_EXITABLE", "id": str(p.id), "trading_symbol": p.trading_symbol, "status": p.status}
+        for p in remaining_blockers_positions
+    ] + [
+        {"kind": "PENDING_ENTRY_ORDER", "id": str(o.id), "trading_symbol": o.trading_symbol, "status": o.status}
+        for o in remaining_blockers_orders
+    ]
     await record_audit_log(
         db,
         action="SQUARE_OFF_ALL_EXECUTED",
@@ -272,8 +431,11 @@ async def execute_square_off_all(
             "snapshot_hash": snapshot_hash,
             "kill_switch_active": kill_switch_active,
             "exited_count": exited_count,
+            "submitted_count": submitted_count,
             "failed_count": failed_count,
             "skipped_count": skipped_count,
+            "cancelled_entry_orders": cancelled_entry_orders,
+            "remaining_blockers": remaining_blockers,
             "results": results,
         },
     )
@@ -281,8 +443,11 @@ async def execute_square_off_all(
     return {
         "results": results,
         "exited_count": exited_count,
+        "submitted_count": submitted_count,
         "failed_count": failed_count,
         "skipped_count": skipped_count,
+        "cancelled_entry_orders": cancelled_entry_orders,
+        "remaining_blockers": remaining_blockers,
         "kill_switch_active": kill_switch_active,
         "snapshot_hash": snapshot_hash,
     }

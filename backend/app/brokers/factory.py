@@ -10,7 +10,7 @@ from app.brokers.angel_one.client import AngelOneAdapter
 from app.brokers.angel_one.mock_adapter import MockBrokerAdapter
 from app.brokers.base import BrokerAdapter
 from app.brokers.zerodha_kite.client import ZerodhaKiteAdapter
-from app.core.config import Settings, TradingMode, apply_runtime_overrides, get_settings
+from app.core.config import Settings, TradingMode, apply_runtime_overrides, clear_broker_runtime_overrides, get_settings
 from app.core.exceptions import BrokerError, SafetyViolationError
 from app.core.logging import get_logger
 from app.core.security import CryptoVault
@@ -19,6 +19,27 @@ from app.models.user import EncryptedBrokerCredential
 logger = get_logger(__name__)
 
 _adapter_instance: BrokerAdapter | None = None
+_secondary_instance: BrokerAdapter | None = None
+# H-19: the broker session is a process-global singleton. Track which
+# user's vault credential primed it so live execution for any other user
+# can be refused instead of silently trading on the wrong account.
+_primed_user_id: uuid.UUID | None = None
+_primed_from_db: bool = False
+
+
+def primed_credential_user_id() -> uuid.UUID | None:
+    return _primed_user_id
+
+
+def assert_primed_credential_user(user_id: uuid.UUID) -> None:
+    """H-19: refuse live execution when the primed broker credential
+    belongs to a different user than the one executing."""
+    if _primed_from_db and _primed_user_id is not None and _primed_user_id != user_id:
+        raise SafetyViolationError(
+            "Broker session is primed with another user's credentials; "
+            "live execution is single-operator until per-user adapters land",
+            code="BROKER_USER_MISMATCH",
+        )
 
 
 def get_broker_adapter(settings: Settings | None = None) -> BrokerAdapter:
@@ -65,16 +86,26 @@ def get_broker_adapter(settings: Settings | None = None) -> BrokerAdapter:
 
 
 def get_secondary_quote_adapter(settings: Settings | None = None) -> BrokerAdapter | None:
-    """Return standby secondary broker for quote cross-check/failover only (never dual order-routing)."""
+    """Return standby secondary broker for quote cross-check/failover only (never dual order-routing).
+
+    M-22: cached singleton — building a fresh adapter per call forced
+    competing logins/token rotations on the same account.
+    """
+    global _secondary_instance
     cfg = settings or get_settings()
     sec = (cfg.secondary_quote_broker or "").strip().lower()
     if not sec or sec == cfg.broker_adapter:
         return None
+    if settings is None and _secondary_instance is not None and _secondary_instance.adapter_name == sec:
+        return _secondary_instance
+    adapter: BrokerAdapter | None = None
     if sec == "zerodha_kite" and cfg.zerodha_api_key and cfg.zerodha_access_token:
-        return ZerodhaKiteAdapter(cfg)
-    if sec == "angel_one" and cfg.angel_api_key and cfg.angel_client_id:
-        return AngelOneAdapter(cfg)
-    return None
+        adapter = ZerodhaKiteAdapter(cfg)
+    elif sec == "angel_one" and cfg.angel_api_key and cfg.angel_client_id:
+        adapter = AngelOneAdapter(cfg)
+    if adapter is not None and settings is None:
+        _secondary_instance = adapter
+    return adapter
 
 
 async def cross_check_broker_quotes(
@@ -145,6 +176,7 @@ async def prime_broker_credentials_from_db(
     user_id: uuid.UUID | None = None,
 ) -> bool:
     """Decrypt active EncryptedBrokerCredential from DB and apply to runtime broker config."""
+    global _primed_user_id, _primed_from_db
     settings = get_settings()
     stmt = select(EncryptedBrokerCredential).where(
         EncryptedBrokerCredential.broker_name == "angel_one",
@@ -152,8 +184,23 @@ async def prime_broker_credentials_from_db(
     )
     if user_id is not None:
         stmt = stmt.where(EncryptedBrokerCredential.user_id == user_id)
-    row = await db.scalar(stmt.limit(1))
+    # H-19: deterministic selection; ambiguous multi-user priming is refused.
+    rows = list((await db.scalars(stmt.order_by(EncryptedBrokerCredential.created_at.asc()))).all())
+    if user_id is None and len({r.user_id for r in rows}) > 1:
+        logger.critical(
+            "broker_prime_ambiguous_multi_user",
+            detail="Multiple users hold active Angel credentials; refusing to prime a global session",
+        )
+        return False
+    row = rows[0] if rows else None
     if row is None:
+        # H-19: no vault row -> drop stale DB-primed overrides so a deleted
+        # credential cannot keep trading from process memory.
+        if _primed_from_db:
+            clear_broker_runtime_overrides()
+            _primed_user_id = None
+            _primed_from_db = False
+            reset_broker_adapter()
         return False
 
     try:
@@ -177,11 +224,25 @@ async def prime_broker_credentials_from_db(
 
     if updates:
         apply_runtime_overrides(**updates)
+        _primed_user_id = row.user_id
+        _primed_from_db = True
         reset_broker_adapter()
         return True
     return False
 
 
 def reset_broker_adapter() -> None:
-    global _adapter_instance
+    global _adapter_instance, _secondary_instance
+    # L-15: stop the tick streamer bound to the old session before dropping
+    # the singleton so it cannot keep streaming on rotated tokens.
+    old = _adapter_instance
     _adapter_instance = None
+    _secondary_instance = None
+    if old is not None:
+        streamer = getattr(old, "streamer", None) or getattr(old, "_streamer", None)
+        stop_fn = getattr(streamer, "stop", None) if streamer is not None else None
+        if callable(stop_fn):
+            try:
+                stop_fn()
+            except Exception:
+                pass

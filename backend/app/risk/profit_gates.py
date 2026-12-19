@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -11,6 +11,10 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
+from app.backtesting.charges import (
+    calculate_option_exercise_stt,
+    calculate_option_trade_charges,
+)
 from app.core.config import get_settings
 from app.core.market_session import get_holiday_map
 from app.core.time_utils import IST, to_ist, utc_now
@@ -103,33 +107,99 @@ SMALL_ACCOUNT_SCALP_CODES: frozenset[str] = frozenset({"VWAP_BREAKOUT_SCALP", "O
 # tier for lack of shadow proof, and the settled-sample bar that lifts it.
 SCALP_SHADOW_GATE_CODE = "SMALL_ACCOUNT_SCALP_0DTE_SHADOW_REQUIRED"
 SCALP_SHADOW_REQUIRED_SAMPLES = 30
+# C4/M8: proof samples must be independent evidence — distinct setups spread
+# over distinct IST days, with a positive lower confidence bound.
+SCALP_SHADOW_REQUIRED_DISTINCT_DAYS = 5
+SCALP_SHADOW_REQUIRED_DISTINCT_SETUPS = 5
+SCALP_SHADOW_LOOKBACK_DAYS = 90
 
 
 @dataclass(frozen=True)
 class ShadowLedgerExpectancyStats:
-    """Counterfactual expectancy from settled shadow-ledger candidates."""
+    """Counterfactual expectancy from settled shadow-ledger candidates.
+
+    ``net_expectancy_per_lot_inr`` is repriced at 1 lot (H5): brokerage is
+    flat per order, so dividing a multi-lot settlement by lots overstates
+    the 1-lot expectancy a small account would actually earn.
+    """
 
     strategy_code: str
     sample_count: int
     net_expectancy_per_lot_inr: Decimal | None
+    avg_max_loss_per_lot_inr: Decimal | None = None
+    distinct_days: int = 0
+    distinct_setups: int = 0
+    expectancy_ci_lower_per_lot_inr: Decimal | None = None
+    excluded_no_reprice: int = 0
 
     @property
     def shadow_proven(self) -> bool:
-        return (
-            self.sample_count >= SCALP_SHADOW_REQUIRED_SAMPLES
-            and self.net_expectancy_per_lot_inr is not None
-            and self.net_expectancy_per_lot_inr > Decimal("0")
+        # Combined proof bar: independent evidence (C4: >=5 distinct days
+        # and setups), statistical confidence (M8: 95% CI lower > 0), and
+        # magnitude (H-17: expectancy >= 15% of per-lot max loss).
+        if self.sample_count < SCALP_SHADOW_REQUIRED_SAMPLES or self.net_expectancy_per_lot_inr is None:
+            return False
+        if self.distinct_days < SCALP_SHADOW_REQUIRED_DISTINCT_DAYS:
+            return False
+        if self.distinct_setups < SCALP_SHADOW_REQUIRED_DISTINCT_SETUPS:
+            return False
+        if self.expectancy_ci_lower_per_lot_inr is None or self.expectancy_ci_lower_per_lot_inr <= Decimal("0"):
+            return False
+        if self.avg_max_loss_per_lot_inr is None or self.avg_max_loss_per_lot_inr <= Decimal("0"):
+            return False
+        hurdle = (self.avg_max_loss_per_lot_inr * get_settings().min_expectancy_to_max_loss_ratio).quantize(
+            Decimal("0.01")
         )
+        return self.net_expectancy_per_lot_inr >= hurdle
 
 
-def _ledger_row_eligible(row: ShadowCandidate) -> bool:
-    """A settled ledger row counts as scalp-gate evidence when the candidate
-    was taken, or was vetoed *only* by the scalp shadow gate itself.
+def _ledger_leg_signature(row: ShadowCandidate) -> tuple[tuple[str, str], ...]:
+    legs = row.legs or []
+    sig = sorted(
+        (str(leg.get("trading_symbol") or "").upper(), str(leg.get("side") or "").upper())
+        for leg in legs
+        if isinstance(leg, dict)
+    )
+    return tuple(sig)
 
-    Candidates vetoed for any other reason (cost coverage, EV hurdle, entry
-    rules, ...) would not have traded even without the gate, so their
-    counterfactual outcomes must not unlock it.
+
+def _ledger_row_eligible(row: ShadowCandidate, *, user_id: Any | None = None) -> bool:
+    """A settled ledger row counts as scalp-gate evidence only when the
+    candidate would have traded absent the scalp gate (H-17).
+
+    Requirements: taken or vetoed *only* by the scalp gate; non-veto
+    quality gates passed (score >= 55, no entry-rule failures, regime /
+    liquidity / reward-to-risk evidence when the strategy spec is known);
+    recorded in a small-account capital context; and not belonging to a
+    different user than the one asking for proof.
     """
+    if user_id is not None and row.user_id is not None and row.user_id != user_id:
+        return False
+    threshold = get_settings().small_account_capital_threshold_inr
+    if row.capital_inr is None or row.capital_inr >= threshold:
+        return False
+    if row.entry_rule_failures:
+        return False
+    if row.quality_score is None or row.quality_score < Decimal("55.00"):
+        return False
+    try:
+        from app.strategies.registry import STRATEGY_BY_CODE
+
+        spec = STRATEGY_BY_CODE.get((row.strategy_code or "").upper())
+    except Exception:
+        spec = None
+    if spec is not None:
+        if (row.market_regime or "").upper() not in {r.upper() for r in spec.eligible_regimes}:
+            return False
+        if row.reward_to_risk is None or row.reward_to_risk < spec.min_reward_to_risk:
+            return False
+        liq = (row.features or {}).get("min_leg_liquidity_score")
+        if liq is not None:
+            try:
+                if Decimal(str(liq)) < spec.min_liquidity_score:
+                    return False
+            except Exception:
+                return False
     if row.decision == "TAKEN":
         return True
     if row.decision != "VETOED":
@@ -138,28 +208,185 @@ def _ledger_row_eligible(row: ShadowCandidate) -> bool:
     return bool(vetoes) and vetoes <= {SCALP_SHADOW_GATE_CODE}
 
 
+MAX_LEDGER_SAMPLES_PER_DAY = 3
+
+
+def _row_setup_signature(row: ShadowCandidate) -> str:
+    """Setup signature for evidence dedupe (mirrors shadow.service C4)."""
+    stored = (row.features or {}).get("setup_signature")
+    if stored:
+        return str(stored)
+    import hashlib
+
+    leg_parts = sorted(
+        "|".join(
+            [
+                str(leg.get("trading_symbol") or "").upper(),
+                str(leg.get("option_type") or "").upper(),
+                str(leg.get("strike_price") or ""),
+                str(leg.get("side") or "").upper(),
+                str(leg.get("expiry_date") or "")[:10],
+            ]
+        )
+        for leg in (row.legs or [])
+        if isinstance(leg, dict)
+    )
+    entry_day = to_ist(row.entry_ts).date().isoformat() if row.entry_ts is not None else ""
+    payload = "|".join(
+        [
+            (row.strategy_code or "").upper(),
+            (row.underlying_name or "").upper(),
+            entry_day,
+            (row.decision or "").upper(),
+            (row.direction or "").upper(),
+            (row.holding_mode or "").upper(),
+            ",".join(sorted(str(v) for v in (row.veto_reasons or []))),
+            ";".join(leg_parts),
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
+def _reprice_net_per_lot_at_one_lot(row: ShadowCandidate) -> Decimal | None:
+    """Net PnL per lot with charges repriced at exactly 1 lot (H5).
+
+    Gross PnL scales linearly with lots (per-unit fills are identical), but
+    brokerage (₹20/order + GST on it) does not: a 5-lot settlement divided
+    by 5 understates 1-lot costs. Charges are recomputed leg-by-leg at
+    1 lot from the recorded entry fills and exit marks. Returns None when
+    the row lacks the legs/marks needed to reprice honestly.
+    """
+    legs = [leg for leg in (row.legs or []) if isinstance(leg, dict)]
+    if not legs or row.gross_pnl_inr is None:
+        return None
+    marks = row.settlement_marks or {}
+    try:
+        lots = int(marks.get("lots_settled") or 0)
+    except (TypeError, ValueError):
+        lots = 0
+    lots = lots if lots > 0 else max(1, int(row.suggested_lots or 1))
+    entry_fills = marks.get("entry_fills") or {}
+    charges_1lot = Decimal("0.00")
+    for leg in legs:
+        symbol = str(leg.get("trading_symbol") or "")
+        side = str(leg.get("side") or "BUY").upper()
+        lot_size = int(leg.get("lot_size") or 0)
+        leg_lots = max(1, int(leg.get("lots") or 1))
+        qty_1lot = lot_size * leg_lots
+        if qty_1lot <= 0:
+            return None
+        entry_raw = entry_fills.get(symbol) if isinstance(entry_fills, dict) else None
+        if entry_raw is None:
+            entry_raw = leg.get("entry_price")
+        if entry_raw is None:
+            return None
+        entry_px = Decimal(str(entry_raw))
+        charges_1lot += calculate_option_trade_charges(
+            side=side, price=entry_px, quantity=qty_1lot
+        ).total_charges_inr
+        exit_raw = marks.get(symbol)
+        if exit_raw is None:
+            return None
+        exit_px = Decimal(str(exit_raw))
+        if (row.exit_reason or "") == "EXPIRY_SETTLEMENT":
+            if side == "BUY" and exit_px > Decimal("0"):
+                charges_1lot += calculate_option_exercise_stt(
+                    intrinsic_value=exit_px, quantity=qty_1lot
+                )
+        else:
+            charges_1lot += calculate_option_trade_charges(
+                side="SELL" if side == "BUY" else "BUY", price=exit_px, quantity=qty_1lot
+            ).total_charges_inr
+    gross_per_lot = row.gross_pnl_inr / Decimal(lots)
+    return (gross_per_lot - charges_1lot).quantize(Decimal("0.01"))
+
+
 def ledger_expectancy_from_rows(
-    rows: list[ShadowCandidate], *, strategy_code: str
+    rows: list[ShadowCandidate],
+    *,
+    strategy_code: str,
+    user_id: Any | None = None,
+    now_utc: datetime | None = None,
+    lookback_days: int = SCALP_SHADOW_LOOKBACK_DAYS,
 ) -> ShadowLedgerExpectancyStats:
-    """Per-lot net expectancy over eligible settled ledger rows (pure)."""
+    """Per-lot net expectancy over eligible settled ledger rows (pure).
+
+    C4: rows are deduped by setup signature (earliest entry kept) so scan
+    duplicates count once; H-17 additionally caps counted samples at
+    ``MAX_LEDGER_SAMPLES_PER_DAY`` per IST day and scopes evidence to the
+    requesting user. M8: when ``now_utc`` is given, the same evidence
+    window as the gate decision applies (exit_ts within ``lookback_days``,
+    latest 500). H5: each sample is repriced at 1 lot; rows that cannot be
+    repriced are excluded and counted in ``excluded_no_reprice``.
+    """
+    eligible = [
+        r
+        for r in rows
+        if r.status == "SETTLED" and r.net_pnl_inr is not None and _ledger_row_eligible(r, user_id=user_id)
+    ]
+    if now_utc is not None:
+        cutoff = now_utc - timedelta(days=max(7, lookback_days))
+
+        def _exit_key(r: ShadowCandidate) -> datetime:
+            ts = r.exit_ts or r.settled_at or r.entry_ts
+            if ts is not None and ts.tzinfo is None:
+                ts = ts.replace(tzinfo=UTC)
+            return ts or cutoff
+
+        eligible = [r for r in eligible if r.exit_ts is not None and _exit_key(r) >= cutoff]
+        eligible.sort(key=_exit_key, reverse=True)
+        eligible = eligible[:500]
+    eligible.sort(key=lambda r: r.entry_ts or datetime.min.replace(tzinfo=UTC))
     per_lot: list[Decimal] = []
-    for row in rows:
-        if row.status != "SETTLED" or row.net_pnl_inr is None or not _ledger_row_eligible(row):
+    max_losses: list[Decimal] = []
+    seen_signatures: set[str] = set()
+    per_day: dict[Any, int] = {}
+    days: set[Any] = set()
+    excluded_no_reprice = 0
+    for row in eligible:
+        signature = _row_setup_signature(row)
+        if signature in seen_signatures:
             continue
-        marks = row.settlement_marks or {}
-        try:
-            lots = int(marks.get("lots_settled") or 0)
-        except (TypeError, ValueError):
-            lots = 0
-        lots = lots if lots > 0 else max(1, int(row.suggested_lots or 1))
-        per_lot.append((row.net_pnl_inr / Decimal(lots)).quantize(Decimal("0.01")))
-    expectancy = (
-        (sum(per_lot, Decimal("0.00")) / Decimal(len(per_lot))).quantize(Decimal("0.01")) if per_lot else None
+        seen_signatures.add(signature)
+        entry_day = to_ist(row.entry_ts).date() if row.entry_ts is not None else None
+        if entry_day is not None and per_day.get(entry_day, 0) >= MAX_LEDGER_SAMPLES_PER_DAY:
+            continue
+        repriced = _reprice_net_per_lot_at_one_lot(row)
+        if repriced is None:
+            excluded_no_reprice += 1
+            continue
+        if entry_day is not None:
+            per_day[entry_day] = per_day.get(entry_day, 0) + 1
+            days.add(entry_day)
+        per_lot.append(repriced)
+        if row.max_loss_per_lot_inr is not None and row.max_loss_per_lot_inr > Decimal("0"):
+            max_losses.append(row.max_loss_per_lot_inr)
+    expectancy: Decimal | None = None
+    ci_lower: Decimal | None = None
+    if per_lot:
+        n = Decimal(len(per_lot))
+        mean = sum(per_lot, Decimal("0.00")) / n
+        expectancy = mean.quantize(Decimal("0.01"))
+        if len(per_lot) >= 2:
+            variance = sum(((v - mean) ** 2 for v in per_lot), Decimal("0")) / (n - Decimal("1"))
+            std_err = (variance / n).sqrt()
+            ci_lower = (mean - Decimal("1.96") * std_err).quantize(Decimal("0.01"))
+        else:
+            ci_lower = expectancy
+    avg_max_loss = (
+        (sum(max_losses, Decimal("0.00")) / Decimal(len(max_losses))).quantize(Decimal("0.01"))
+        if max_losses
+        else None
     )
     return ShadowLedgerExpectancyStats(
         strategy_code=strategy_code.strip().upper(),
         sample_count=len(per_lot),
         net_expectancy_per_lot_inr=expectancy,
+        avg_max_loss_per_lot_inr=avg_max_loss,
+        distinct_days=len(days),
+        distinct_setups=len(per_lot),
+        expectancy_ci_lower_per_lot_inr=ci_lower,
+        excluded_no_reprice=excluded_no_reprice,
     )
 
 
@@ -168,6 +395,7 @@ async def compute_shadow_ledger_expectancy_stats(
     *,
     strategy_code: str,
     lookback_days: int = 90,
+    user_id: Any | None = None,
 ) -> ShadowLedgerExpectancyStats:
     """Settled counterfactual expectancy for one strategy from the shadow ledger.
 
@@ -193,11 +421,81 @@ async def compute_shadow_ledger_expectancy_stats(
             )
         ).all()
     )
-    return ledger_expectancy_from_rows(rows, strategy_code=code)
+    return ledger_expectancy_from_rows(
+        rows, strategy_code=code, user_id=user_id, now_utc=utc_now(), lookback_days=lookback_days
+    )
 
 
 def is_small_account_profile(profile: RiskProfile | None) -> bool:
     return profile is not None and (getattr(profile, "profile_tier", "") or "").upper() == PROFILE_TIER_SMALL_ACCOUNT
+
+
+SCALP_STRATEGY_CODES: frozenset[str] = frozenset(
+    {
+        "VWAP_BREAKOUT_SCALP",
+        "ORB_GAMMA_SCALP",
+        "GAMMA_SQUEEZE_MOMENTUM",
+        "EXPIRY_GAMMA_BLAST",
+        "EXPIRY_ZERO_DTE_DECAY",
+    }
+)
+
+
+def is_scalp_or_0dte_strategy(strategy_code: str | None, *, dte_days: int | None = None) -> bool:
+    code = (strategy_code or "").strip().upper()
+    if dte_days is not None and dte_days <= 0:
+        return True
+    if code in SCALP_STRATEGY_CODES:
+        return True
+    try:
+        from app.strategies.registry import STRATEGY_BY_CODE
+
+        spec = STRATEGY_BY_CODE.get(code)
+        if spec is not None and (spec.category or "").upper() == "SCALPING":
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def assert_scalp_shadow_gate(
+    db: AsyncSession,
+    *,
+    user_id: Any,
+    profile: RiskProfile | None,
+    strategy_code: str,
+    dte_days: int | None,
+    equity_inr: Decimal | None,
+) -> None:
+    """H-16: enforce the small-account scalp/0DTE shadow-proof gate on
+    proposal creation and live execution, keyed on broker/paper equity
+    or the SMALL_ACCOUNT tier — never self-declared capital."""
+    from app.core.exceptions import SafetyViolationError
+
+    if not is_scalp_or_0dte_strategy(strategy_code, dte_days=dte_days):
+        return
+    threshold = get_settings().small_account_capital_threshold_inr
+    small = is_small_account_profile(profile) or (equity_inr is not None and equity_inr < threshold)
+    if not small:
+        return
+    ledger_stats = await compute_shadow_ledger_expectancy_stats(db, strategy_code=strategy_code, user_id=user_id)
+    if ledger_stats.shadow_proven:
+        return
+    journal_stats = await compute_strategy_expectancy_stats(db, strategy_code=strategy_code, user_id=user_id)
+    journal_proven = (
+        journal_stats.sample_count >= SCALP_SHADOW_REQUIRED_SAMPLES
+        and journal_stats.net_expectancy_inr is not None
+        and journal_stats.net_expectancy_inr > Decimal("0")
+        and journal_stats.source in {"SHADOW_JOURNAL", "HYBRID"}
+    )
+    if journal_proven:
+        return
+    raise SafetyViolationError(
+        f"Scalp/0DTE strategy {strategy_code} requires {SCALP_SHADOW_REQUIRED_SAMPLES} settled shadow samples "
+        f"with expectancy >=15% of per-lot max loss on a small account "
+        f"(have {ledger_stats.sample_count} eligible ledger samples)",
+        code="SCALP_SHADOW_GATE",
+    )
 
 
 def apply_small_account_preset(profile: RiskProfile) -> RiskProfile:
@@ -233,18 +531,149 @@ def apply_standard_preset(profile: RiskProfile) -> RiskProfile:
     return profile
 
 
+# --- Backtest-baseline qualification & normalization (C4 / H12) -------------
+#
+# A backtest may inform live expectancy only when it is evidence about the
+# live policy on recorded data: non-synthetic provenance, an out-of-sample
+# (walk-forward stitched) expectancy basis, and at least 30 OOS trades.
+# Its expectancy is per backtest trade at backtest sizing, so it is
+# normalized per lot — and scaled per unit of max loss when both sides'
+# max-loss bases are known — before any comparison with per-lot live EV.
+# Even then it may only haircut model EV (min(model, backtest)); with no
+# journal sample it never replaces model EV.
+
+MIN_OOS_TRADES_FOR_BASELINE = 30
+
+_MODEL_GENERATED_SOURCES: frozenset[str] = frozenset(
+    {
+        "SYNTHETIC_BSM_REPLAY",
+        "MODEL_GENERATED_FROM_UNDERLYING_CANDLES",
+        "REAL_UNDERLYING_CANDLES",
+        "MODEL_GENERATED",
+    }
+)
+
+
+def backtest_baseline_qualification(
+    *,
+    is_synthetic: bool,
+    data_source: str | None,
+    total_trades: int,
+    validation_config: dict[str, Any] | None = None,
+) -> tuple[bool, str, int]:
+    """Qualify a persisted backtest as a live-expectancy baseline.
+
+    Returns (qualified, reason, oos_trades). Persisted ``BacktestMetric``
+    rows carry OOS-stitched gate metrics by construction; when the run's
+    validation_config records an expectancy basis it must be OOS_STITCHED
+    (an in-sample headline disqualifies), and its recorded OOS trade count
+    is authoritative over the metric row.
+    """
+    if is_synthetic:
+        return False, "SYNTHETIC_DATASET", 0
+    if (data_source or "").strip().upper() in _MODEL_GENERATED_SOURCES:
+        return False, "MODEL_GENERATED_DATASET", 0
+    vc = validation_config or {}
+    basis = vc.get("expectancy_basis")
+    if basis is not None and str(basis).upper() != "OOS_STITCHED":
+        return False, f"NON_OOS_BASIS_{str(basis).upper()}", 0
+    oos_trades = int(total_trades or 0)
+    if vc.get("oos_trades") is not None:
+        try:
+            oos_trades = int(vc["oos_trades"])
+        except (TypeError, ValueError):
+            return False, "INVALID_OOS_TRADE_COUNT", 0
+    if oos_trades < MIN_OOS_TRADES_FOR_BASELINE:
+        return False, f"OOS_TRADES_{oos_trades}_UNDER_{MIN_OOS_TRADES_FOR_BASELINE}", oos_trades
+    return True, "QUALIFIED_OOS_RECORDED", oos_trades
+
+
+def normalize_backtest_expectancy(
+    *,
+    expectancy_per_trade_inr: Decimal,
+    avg_lots_per_trade: Decimal | float | None = None,
+    backtest_max_loss_per_lot_inr: Decimal | None = None,
+    candidate_max_loss_per_lot_inr: Decimal | None = None,
+) -> Decimal:
+    """Normalize per-trade backtest expectancy to the candidate's per-lot basis.
+
+    Per-lot: divide by the backtest's average lots per trade (1.0 only when
+    the run recorded no sizing basis — legacy runs; new runs persist it).
+    Per unit of max loss: when both max-loss bases are known, scale by
+    candidate/backtest max loss so a backtest run at half the candidate's
+    width does not understate the candidate-basis expectancy.
+    """
+    lots = Decimal(str(avg_lots_per_trade)) if avg_lots_per_trade else Decimal("1")
+    if lots <= Decimal("0"):
+        lots = Decimal("1")
+    per_lot = expectancy_per_trade_inr / lots
+    if (
+        backtest_max_loss_per_lot_inr is not None
+        and candidate_max_loss_per_lot_inr is not None
+        and backtest_max_loss_per_lot_inr > Decimal("0")
+        and candidate_max_loss_per_lot_inr > Decimal("0")
+    ):
+        per_lot = per_lot * (candidate_max_loss_per_lot_inr / backtest_max_loss_per_lot_inr)
+    return per_lot.quantize(Decimal("0.01"))
+
+
+def expectancy_per_unit_loss(expectancy_inr: float, avg_loss_inr: float | None) -> float | None:
+    """Dimensionless expectancy per rupee of average loss (H12 divergence basis)."""
+    if avg_loss_inr is None or avg_loss_inr <= 0:
+        return None
+    return expectancy_inr / avg_loss_inr
+
+
+def expectancy_divergence_pct(
+    *,
+    shadow_expectancy_inr: float,
+    shadow_avg_loss_inr: float | None,
+    backtest_expectancy_inr: float,
+    backtest_avg_loss_inr: float | None,
+) -> float | None:
+    """Divergence between shadow and backtest expectancy on a like-for-like basis.
+
+    Inputs are per-lot expectancies. When both sides carry a loss basis
+    (max loss per lot, or average loss per lot as its observable proxy),
+    divergence compares expectancy per unit of that basis, so width/lot
+    differences do not masquerade as strategy divergence. When a side
+    has no loss basis (e.g. an all-win sample), divergence falls back to
+    per-lot expectancy — still lot-normalized, never raw per-trade INR
+    at mismatched sizing. Returns None only when the backtest expectancy
+    is zero (no meaningful denominator).
+    """
+    shadow_ratio = expectancy_per_unit_loss(shadow_expectancy_inr, shadow_avg_loss_inr)
+    bt_ratio = expectancy_per_unit_loss(backtest_expectancy_inr, backtest_avg_loss_inr)
+    if shadow_ratio is not None and bt_ratio is not None and bt_ratio != 0:
+        return round(abs(shadow_ratio - bt_ratio) / abs(bt_ratio) * 100.0, 2)
+    if backtest_expectancy_inr == 0:
+        return None
+    return round(abs(shadow_expectancy_inr - backtest_expectancy_inr) / abs(backtest_expectancy_inr) * 100.0, 2)
+
+
 @dataclass(slots=True)
 class StrategyExpectancyStats:
     strategy_code: str
-    source: str  # SHADOW_JOURNAL | RECORDED_BACKTEST | HYBRID | NONE
+    source: str  # SHADOW_JOURNAL | RECORDED_BACKTEST_HAIRCUT_ONLY | HYBRID | NONE
     sample_count: int
     win_rate: Decimal | None
     avg_win_inr: Decimal | None
     avg_loss_inr: Decimal | None
     avg_charges_inr: Decimal
     avg_slippage_inr: Decimal
+    # Per-trade INR expectancy (legacy unit: mixes lot sizes across trades).
     net_expectancy_inr: Decimal | None
     backtest_expectancy_inr: Decimal | None
+    # H5: expectancy in R units (per-lot max-loss), the unit hurdles compare
+    # against. Sourced from settled shadow-ledger TAKEN rows whose R is
+    # normalized by max_loss_per_lot x lots at settlement time.
+    expectancy_r: Decimal | None = None
+    expectancy_r_sample_count: int = 0
+    expectancy_r_source: str = "NONE"  # SHADOW_LEDGER_TAKEN_R | NONE
+    # C4: backtest baseline qualification (recorded provenance, OOS basis,
+    # >=30 OOS trades) behind backtest_expectancy_inr.
+    backtest_oos_trades: int = 0
+    backtest_qualification: str = "NO_BACKTEST"
 
 
 def is_short_vol_strategy(
@@ -346,20 +775,33 @@ async def compute_strategy_expectancy_stats(
     strategy_code: str,
     lookback_days: int = 90,
     default_slippage_inr: Decimal = Decimal("0.00"),
+    user_id: Any | None = None,
+    candidate_max_loss_per_lot_inr: Decimal | None = None,
 ) -> StrategyExpectancyStats:
-    """Compute post-cost expectancy from resolved shadow/live journal outcomes and recorded backtests."""
+    """Compute post-cost expectancy from resolved shadow/live journal outcomes and recorded backtests.
+
+    Backtest baselines must qualify (C4: recorded provenance, OOS basis,
+    >=30 OOS trades) and are normalized per lot / per unit max loss. A
+    qualified backtest with no journal sample is haircut-only evidence:
+    ``net_expectancy_inr`` stays None and the normalized value is exposed
+    as ``backtest_expectancy_inr`` for callers to apply as
+    ``min(model_ev, backtest_ev)`` — it never replaces model EV outright.
+    """
     code = strategy_code.strip().upper()
     cutoff = utc_now() - timedelta(days=max(7, lookback_days))
+    journal_filters = [
+        TradeJournal.strategy_code == code,
+        TradeJournal.outcome_status != "REJECTED",
+        TradeJournal.exit_ts.is_not(None),
+        TradeJournal.exit_ts >= cutoff,
+    ]
+    if user_id is not None:
+        journal_filters.append(TradeJournal.user_id == user_id)
     j_rows = list(
         (
             await db.scalars(
                 select(TradeJournal)
-                .where(
-                    TradeJournal.strategy_code == code,
-                    TradeJournal.outcome_status != "REJECTED",
-                    TradeJournal.exit_ts.is_not(None),
-                    TradeJournal.exit_ts >= cutoff,
-                )
+                .where(*journal_filters)
                 .order_by(desc(TradeJournal.exit_ts))
                 .limit(500)
             )
@@ -399,8 +841,10 @@ async def compute_strategy_expectancy_stats(
         raw_j_ev = (j_win_rate * j_avg_win) - ((Decimal("1.00") - j_win_rate) * j_avg_loss) - extra_slip
         j_ev = raw_j_ev.quantize(Decimal("0.01"))
 
-    # Inspect non-synthetic recorded backtest runs for baseline expectancy
+    # Inspect recorded backtest runs for a qualified baseline (C4).
     bt_ev: Decimal | None = None
+    bt_oos_trades = 0
+    bt_qualification = "NO_BACKTEST"
     bt_rows = (
         await db.execute(
             select(BacktestRun, BacktestParameter, BacktestMetric)
@@ -414,11 +858,29 @@ async def compute_strategy_expectancy_stats(
             .limit(30)
         )
     ).all()
-    for _run, param, metric in bt_rows:
+    for run, param, metric in bt_rows:
         sp = param.strategy_params or {}
-        if str(sp.get("strategy_code") or "").upper() == code and int(metric.total_trades or 0) >= 10:
-            bt_ev = Decimal(str(metric.expectancy_inr)).quantize(Decimal("0.01"))
-            break
+        if str(sp.get("strategy_code") or "").upper() != code:
+            continue
+        qualified, reason, oos_trades = backtest_baseline_qualification(
+            is_synthetic=bool(run.is_synthetic),
+            data_source=run.data_source,
+            total_trades=int(metric.total_trades or 0),
+            validation_config=param.validation_config or {},
+        )
+        bt_qualification = reason
+        bt_oos_trades = oos_trades
+        if not qualified:
+            continue
+        vc = param.validation_config or {}
+        bt_max_loss = vc.get("avg_max_loss_per_lot_inr")
+        bt_ev = normalize_backtest_expectancy(
+            expectancy_per_trade_inr=Decimal(str(metric.expectancy_inr)),
+            avg_lots_per_trade=vc.get("avg_lots_per_trade"),
+            backtest_max_loss_per_lot_inr=Decimal(str(bt_max_loss)) if bt_max_loss else None,
+            candidate_max_loss_per_lot_inr=candidate_max_loss_per_lot_inr,
+        )
+        break
 
     if n_trades >= 10 and j_ev is not None and bt_ev is not None:
         eff_ev = min(j_ev, bt_ev)
@@ -426,15 +888,58 @@ async def compute_strategy_expectancy_stats(
     elif n_trades >= 10 and j_ev is not None:
         eff_ev = j_ev
         source = "SHADOW_JOURNAL"
-    elif bt_ev is not None:
-        eff_ev = bt_ev
-        source = "RECORDED_BACKTEST"
     elif n_trades >= 1 and j_ev is not None:
         eff_ev = j_ev
         source = "SHADOW_JOURNAL"
+    elif bt_ev is not None:
+        # Haircut-only: no journal sample, so the backtest must not become
+        # the expectancy. Callers apply min(model_ev, backtest_ev).
+        eff_ev = None
+        source = "RECORDED_BACKTEST_HAIRCUT_ONLY"
     else:
         eff_ev = None
         source = "NONE"
+
+    # H5: R-unit expectancy from settled shadow-ledger TAKEN rows (deduped
+    # by setup signature). Journal rows carry no per-trade max-loss, so R
+    # cannot be derived from the journal alone; the ledger's R is already
+    # normalized per lot of max loss.
+    expectancy_r: Decimal | None = None
+    expectancy_r_n = 0
+    try:
+        r_rows = list(
+            (
+                await db.scalars(
+                    select(ShadowCandidate)
+                    .where(
+                        ShadowCandidate.strategy_code == code,
+                        ShadowCandidate.status == "SETTLED",
+                        ShadowCandidate.decision == "TAKEN",
+                        ShadowCandidate.r_multiple.is_not(None),
+                        ShadowCandidate.exit_ts.is_not(None),
+                        ShadowCandidate.exit_ts >= cutoff,
+                    )
+                    .order_by(ShadowCandidate.entry_ts.asc())
+                    .limit(1000)
+                )
+            ).all()
+        )
+        seen_sig: set[str] = set()
+        r_values: list[Decimal] = []
+        for r_row in r_rows:
+            sig = _row_setup_signature(r_row)
+            if sig in seen_sig:
+                continue
+            seen_sig.add(sig)
+            r_values.append(Decimal(str(r_row.r_multiple)))
+        if r_values:
+            expectancy_r_n = len(r_values)
+            expectancy_r = (sum(r_values, Decimal("0")) / Decimal(len(r_values))).quantize(
+                Decimal("0.0001")
+            )
+    except Exception:
+        expectancy_r = None
+        expectancy_r_n = 0
 
     return StrategyExpectancyStats(
         strategy_code=code,
@@ -447,6 +952,11 @@ async def compute_strategy_expectancy_stats(
         avg_slippage_inr=j_avg_slippage,
         net_expectancy_inr=eff_ev,
         backtest_expectancy_inr=bt_ev,
+        expectancy_r=expectancy_r,
+        expectancy_r_sample_count=expectancy_r_n,
+        expectancy_r_source="SHADOW_LEDGER_TAKEN_R" if expectancy_r is not None else "NONE",
+        backtest_oos_trades=bt_oos_trades,
+        backtest_qualification=bt_qualification,
     )
 
 
@@ -472,30 +982,55 @@ def evaluate_net_expectancy_hurdle(
     return passed, hurdle, actual_ratio, detail
 
 
+def evaluate_expectancy_hurdle_r(
+    *,
+    expectancy_r: Decimal | None,
+    min_ratio: Decimal | None = None,
+) -> tuple[bool, str]:
+    """H5: expectancy hurdle in R units — EV >= ratio x max_loss ⟺ R >= ratio.
+
+    Comparing per-trade INR expectancy (mixed lot sizes) against a per-lot
+    hurdle inflates/deflates the ratio by historical position size; R units
+    compare like with like.
+    """
+    ratio_req = min_ratio if min_ratio is not None else get_settings().min_expectancy_to_max_loss_ratio
+    if expectancy_r is None:
+        return False, f"MISSING_EXPECTANCY_R hurdle_r={ratio_req}"
+    passed = expectancy_r >= ratio_req
+    return passed, f"expectancy_r={expectancy_r}, hurdle_r={ratio_req} ({ratio_req * 100:.0f}% of max loss)"
+
+
 def evaluate_cost_coverage_gate(
     *,
     round_trip_charges_inr: Decimal,
     slippage_estimate_inr: Decimal,
     target_profit_inr: Decimal | None,
     max_cost_ratio: Decimal | None = None,
+    round_trip_slippage_inr: Decimal | None = None,
 ) -> tuple[bool, Decimal | None, str]:
     """Reject candidates whose friction eats too much of the target profit.
 
-    ``slippage_estimate_inr`` is the one-way (entry) slippage estimate; the
-    gate charges it twice (entry + exit). It fails when round-trip charges +
-    2x slippage exceed ``max_cost_ratio`` (default 15%) of the managed
-    target profit — at small capital these trades are structurally
-    negative-expectancy regardless of direction.
+    Costs are the single round-trip figure shared with payoff/EV (H1):
+    round-trip charges plus round-trip slippage. Prefer
+    ``round_trip_slippage_inr`` (entry crossing + widened exit crossing);
+    the legacy ``slippage_estimate_inr`` one-way input is doubled for
+    callers that only know the entry half-spread. Fails when total costs
+    exceed ``max_cost_ratio`` (default 15%) of the managed target profit.
     """
     ratio_cap = max_cost_ratio if max_cost_ratio is not None else get_settings().cost_coverage_max_ratio
-    total_cost = (round_trip_charges_inr + (slippage_estimate_inr * Decimal("2"))).quantize(Decimal("0.01"))
+    slip_rt = (
+        round_trip_slippage_inr
+        if round_trip_slippage_inr is not None
+        else slippage_estimate_inr * Decimal("2")
+    )
+    total_cost = (round_trip_charges_inr + slip_rt).quantize(Decimal("0.01"))
     if target_profit_inr is None or target_profit_inr <= Decimal("0"):
         return False, None, f"COST_COVERAGE_TOO_LOW target_profit_unavailable costs={total_cost}"
     ratio = (total_cost / target_profit_inr).quantize(Decimal("0.0001"))
     passed = ratio <= ratio_cap
     detail = (
         f"COST_COVERAGE_TOO_LOW costs={total_cost} (charges={round_trip_charges_inr} "
-        f"+ 2x_slippage={slippage_estimate_inr * Decimal('2')}) target_profit={target_profit_inr} "
+        f"+ round_trip_slippage={slip_rt.quantize(Decimal('0.01'))}) target_profit={target_profit_inr} "
         f"ratio={ratio} cap={ratio_cap}"
     )
     return passed, ratio, detail
@@ -519,11 +1054,22 @@ def evaluate_calibrated_expectancy_gate(
     max_loss_inr: Decimal,
     min_ratio: Decimal | None = None,
 ) -> dict[str, Any]:
-    """Gate on calibrated EV after costs when a calibration model is available.
+    """Gate on calibrated EV when a calibration model is available.
 
-    Returns calibration_status UNAVAILABLE (and no veto) when the calibration
+    ``win_inr``/``loss_inr`` are gross managed outcomes (target/stop before
+    costs); the round-trip cost is subtracted exactly once here, and the
+    hurdle denominator is the true max loss (C3/M11) — callers must not
+    pass a loss figure that already embeds charges. Returns
+    calibration_status UNAVAILABLE (and no veto) when the calibration
     module is absent or declines to score; the caller then applies the
     existing model-EV hurdle and records the unavailable status.
+
+    M5: the calibrated probability is P(net R > 0) with the label already
+    net of charges and slippage, so round-trip costs are NOT subtracted
+    again here (``round_trip_cost_inr`` is accepted for call compatibility
+    and reporting only). Remaining limitation: p is the probability of any
+    net-positive managed exit, multiplied by the target/managed-risk
+    payoffs — an approximation of E[PnL], not an exact expectation.
     """
     result: dict[str, Any] = {
         "calibration_status": "UNAVAILABLE",
@@ -548,7 +1094,9 @@ def evaluate_calibrated_expectancy_gate(
     if prob is None or not (0.0 <= prob <= 1.0):
         return result
     p = Decimal(str(prob))
-    calibrated_ev = (p * win_inr - (Decimal("1") - p) * loss_inr - round_trip_cost_inr).quantize(Decimal("0.01"))
+    # M5: p is net-of-cost (label R > 0 after charges+slippage); do not
+    # subtract round_trip_cost_inr a second time.
+    calibrated_ev = (p * win_inr - (Decimal("1") - p) * loss_inr).quantize(Decimal("0.01"))
     passed, _hurdle, _ratio, detail = evaluate_net_expectancy_hurdle(
         expected_value_inr=calibrated_ev,
         max_loss_inr=max_loss_inr,
@@ -571,11 +1119,19 @@ class RegimeExpectancyStats:
     strategy_code: str
     market_regime: str
     cell_sample_count: int
+    # Legacy per-trade INR units (mix lot sizes; kept for compatibility).
     cell_expectancy_inr: Decimal | None
     strategy_expectancy_inr: Decimal | None
     shrunk_expectancy_inr: Decimal | None
     trusted: bool
     source: str  # REGIME_SHRUNK | STRATEGY_LEVEL | NONE
+    # H5: R-unit cell estimates from settled shadow-ledger TAKEN rows —
+    # the units expectancy hurdles compare against.
+    cell_expectancy_r: Decimal | None = None
+    cell_r_sample_count: int = 0
+    strategy_expectancy_r: Decimal | None = None
+    shrunk_expectancy_r: Decimal | None = None
+    r_trusted: bool = False
 
 
 async def compute_regime_conditional_expectancy(
@@ -630,6 +1186,67 @@ async def compute_regime_conditional_expectancy(
             Decimal("0.01")
         )
 
+    # H5: R-unit regime cells from settled shadow-ledger TAKEN rows,
+    # deduped by setup signature, shrunk toward the strategy-level R.
+    cell_r: Decimal | None = None
+    cell_r_n = 0
+    strategy_r: Decimal | None = (
+        strategy_stats.expectancy_r if strategy_stats is not None else None
+    )
+    shrunk_r: Decimal | None = strategy_r
+    r_trusted = False
+    try:
+        r_rows = list(
+            (
+                await db.scalars(
+                    select(ShadowCandidate)
+                    .where(
+                        ShadowCandidate.strategy_code == code,
+                        ShadowCandidate.status == "SETTLED",
+                        ShadowCandidate.decision == "TAKEN",
+                        ShadowCandidate.r_multiple.is_not(None),
+                        ShadowCandidate.exit_ts.is_not(None),
+                        ShadowCandidate.exit_ts >= cutoff,
+                    )
+                    .order_by(ShadowCandidate.entry_ts.asc())
+                    .limit(2000)
+                )
+            ).all()
+        )
+        seen_sig: set[str] = set()
+        all_r: list[Decimal] = []
+        cell_r_values: list[Decimal] = []
+        for r_row in r_rows:
+            sig = _row_setup_signature(r_row)
+            if sig in seen_sig:
+                continue
+            seen_sig.add(sig)
+            value = Decimal(str(r_row.r_multiple))
+            all_r.append(value)
+            if (r_row.market_regime or "").upper() == regime_key:
+                cell_r_values.append(value)
+        if strategy_r is None and all_r:
+            strategy_r = (sum(all_r, Decimal("0")) / Decimal(len(all_r))).quantize(Decimal("0.0001"))
+        cell_r_n = len(cell_r_values)
+        if cell_r_values:
+            cell_r = (sum(cell_r_values, Decimal("0")) / Decimal(cell_r_n)).quantize(Decimal("0.0001"))
+        if cell_r is not None and cell_r_n >= min_n:
+            r_trusted = True
+            if strategy_r is not None:
+                weight_r = Decimal(cell_r_n) / Decimal(cell_r_n + max(1, k))
+                shrunk_r = (weight_r * cell_r + (Decimal("1") - weight_r) * strategy_r).quantize(
+                    Decimal("0.0001")
+                )
+            else:
+                shrunk_r = cell_r
+        else:
+            shrunk_r = strategy_r
+    except Exception:
+        cell_r = None
+        cell_r_n = 0
+        shrunk_r = strategy_r
+        r_trusted = False
+
     if cell_ev is not None and cell_n >= min_n:
         if strategy_ev is not None:
             weight = Decimal(cell_n) / Decimal(cell_n + max(1, k))
@@ -645,6 +1262,11 @@ async def compute_regime_conditional_expectancy(
             shrunk_expectancy_inr=shrunk,
             trusted=True,
             source="REGIME_SHRUNK",
+            cell_expectancy_r=cell_r,
+            cell_r_sample_count=cell_r_n,
+            strategy_expectancy_r=strategy_r,
+            shrunk_expectancy_r=shrunk_r,
+            r_trusted=r_trusted,
         )
     return RegimeExpectancyStats(
         strategy_code=code,
@@ -655,6 +1277,11 @@ async def compute_regime_conditional_expectancy(
         shrunk_expectancy_inr=strategy_ev,
         trusted=False,
         source="STRATEGY_LEVEL" if strategy_ev is not None else "NONE",
+        cell_expectancy_r=cell_r,
+        cell_r_sample_count=cell_r_n,
+        strategy_expectancy_r=strategy_r,
+        shrunk_expectancy_r=shrunk_r,
+        r_trusted=r_trusted,
     )
 
 
@@ -1123,9 +1750,21 @@ def detect_loosened_risk_limits(
     max_bid_ask_spread_pct: Decimal,
     allow_naked_short: bool,
     allow_averaging_losers: bool,
+    capital_inr: Decimal | None = None,
+    profile_tier: str | None = None,
 ) -> dict[str, Any]:
     """Identify risk-limit parameters being loosened so they can be deferred to next session."""
     loosened: dict[str, Any] = {}
+    # M-06/H-16(a): capital raises and selectivity-removing tier
+    # changes (SMALL_ACCOUNT -> STANDARD) are loosenings.
+    if capital_inr is not None and capital_inr > profile.capital_inr:
+        loosened["capital_inr"] = str(capital_inr)
+    if (
+        profile_tier is not None
+        and (profile.profile_tier or "").upper() == PROFILE_TIER_SMALL_ACCOUNT
+        and profile_tier.upper() == PROFILE_TIER_STANDARD
+    ):
+        loosened["profile_tier"] = PROFILE_TIER_STANDARD
     checks = [
         ("risk_per_trade_pct", risk_per_trade_pct > profile.risk_per_trade_pct, str(risk_per_trade_pct)),
         (
@@ -1195,6 +1834,7 @@ async def apply_due_risk_limit_updates(
         return False
 
     dec_fields = {
+        "capital_inr",
         "risk_per_trade_pct",
         "max_risk_per_trade_pct",
         "scalping_risk_pct",
@@ -1209,6 +1849,7 @@ async def apply_due_risk_limit_updates(
     bool_fields = {"allow_naked_short", "allow_averaging_losers"}
 
     applied_copy = dict(pending)
+    old_capital = profile.capital_inr
     for k, val in applied_copy.items():
         if k in dec_fields and val is not None:
             setattr(profile, k, Decimal(str(val)))
@@ -1216,6 +1857,18 @@ async def apply_due_risk_limit_updates(
             setattr(profile, k, int(val))
         elif k in bool_fields and val is not None:
             setattr(profile, k, bool(val))
+        elif k == "profile_tier" and val is not None:
+            profile.profile_tier = str(val).upper()
+    if profile.capital_inr != old_capital:
+        from app.models.paper import PaperAccount
+
+        paper_acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == profile.user_id))
+        if paper_acc is not None:
+            delta = (profile.capital_inr - old_capital).quantize(Decimal("0.01"))
+            paper_acc.initial_capital_inr = profile.capital_inr
+            paper_acc.cash_balance_inr = max(
+                Decimal("0.00"), (paper_acc.cash_balance_inr + delta).quantize(Decimal("0.01"))
+            )
 
     profile.pending_risk_limits = None
     profile.pending_limits_effective_date = None

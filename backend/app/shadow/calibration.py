@@ -9,9 +9,10 @@ quality score, POP, EV/max-loss, cost ratio):
   logistic model's raw score.
 
 ``calibrated_probability`` returns None until the ledger holds >= 200 settled
-outcomes *and* the fitted calibrator beats the base rate on a held-out,
-day-grouped split (Brier skill > 0). Until then callers must treat
-probabilities as uncalibrated — the gate is the point.
+outcomes spanning >= 5 distinct days/setups *and* the worse of the two
+calibrators beats the base rate on a held-out, day-grouped split of
+>= 100 rows (Brier skill > 0 with bootstrap lower bound > 0). Until then
+callers must treat probabilities as uncalibrated — the gate is the point.
 """
 
 from __future__ import annotations
@@ -40,6 +41,11 @@ FEATURE_NAMES: list[str] = [
 ]
 
 MIN_SETTLED_OUTCOMES = 200
+# H7: activation requires a materially sized holdout, not 20 rows.
+MIN_HOLDOUT_OUTCOMES = 100
+# C4: evidence must span independent days/setups, not scan duplicates.
+MIN_DISTINCT_DAYS = 5
+MIN_DISTINCT_SETUPS = 5
 _ACTIVE_STATE: dict[str, Any] | None = None
 
 
@@ -216,15 +222,88 @@ def _isotonic_predict(params: dict[str, Any], score: float) -> float:
 # ---------------------------------------------------------------------------
 
 def _day_grouped_split(rows: list[dict[str, Any]], *, holdout_frac: float = 0.30) -> tuple[list[int], list[int]]:
-    """Chronological day-grouped split: last ~30% of trading days are holdout."""
-    days = sorted({str(r.get("day") or "") for r in rows})
+    """Chronological day-grouped split: last ~30% of trading days are holdout.
+
+    Undated rows (``day == ""``) are excluded from both sides (L8): an
+    unknown day cannot be placed chronologically without leakage risk.
+    """
+    dated = [i for i, r in enumerate(rows) if str(r.get("day") or "")]
+    days = sorted({str(rows[i].get("day")) for i in dated})
     if len(days) < 2:
-        return list(range(len(rows))), []
+        return dated, []
     n_hold = max(1, round(len(days) * holdout_frac))
     holdout_days = set(days[-n_hold:])
-    train_idx = [i for i, r in enumerate(rows) if str(r.get("day") or "") not in holdout_days]
-    hold_idx = [i for i, r in enumerate(rows) if str(r.get("day") or "") in holdout_days]
+    train_idx = [i for i in dated if str(rows[i].get("day")) not in holdout_days]
+    hold_idx = [i for i in dated if str(rows[i].get("day")) in holdout_days]
     return train_idx, hold_idx
+
+
+def _oof_logistic_scores(rows: list[dict[str, Any]], *, n_folds: int = 5) -> list[float]:
+    """Out-of-fold logistic raw scores via chronological day-grouped folds.
+
+    Each fold's model (and its imputation medians) is fit only on the other
+    folds, so the pooled scores have the distribution the logistic produces
+    on unseen data — the honest input for isotonic calibration (H7).
+    """
+    days = sorted({str(r.get("day") or "") for r in rows if str(r.get("day") or "")})
+    scores: list[float | None] = [None] * len(rows)
+    if len(days) < 2:
+        medians = _medians(rows)
+        logistic = _fit_logistic(_vectorize(rows, medians), [int(r["label"]) for r in rows])
+        return [_logistic_raw(logistic, vec) for vec in _vectorize(rows, medians)]
+    folds = min(n_folds, len(days))
+    per = len(days) / folds
+    day_blocks: list[set[str]] = []
+    for f in range(folds):
+        start = int(f * per)
+        end = int((f + 1) * per) if f < folds - 1 else len(days)
+        if end > start:
+            day_blocks.append(set(days[start:end]))
+    for block in day_blocks:
+        train_rows = [r for r in rows if str(r.get("day") or "") not in block]
+        test_idx = [i for i, r in enumerate(rows) if str(r.get("day") or "") in block]
+        if not train_rows or not test_idx:
+            continue
+        medians = _medians(train_rows)
+        logistic = _fit_logistic(_vectorize(train_rows, medians), [int(r["label"]) for r in train_rows])
+        for i in test_idx:
+            scores[i] = _logistic_raw(logistic, _vectorize([rows[i]], medians)[0])
+    # Any row left unscored (undated) falls back to a full-fit score; such
+    # rows are excluded from fitting by fit_calibrator before this is used.
+    if any(s is None for s in scores):
+        medians = _medians(rows)
+        logistic = _fit_logistic(_vectorize(rows, medians), [int(r["label"]) for r in rows])
+        for i, s in enumerate(scores):
+            if s is None:
+                scores[i] = _logistic_raw(logistic, _vectorize([rows[i]], medians)[0])
+    return [float(s) for s in scores]
+
+
+def _bootstrap_skill_lower_bound(
+    probs_by_method: dict[str, list[float]], labels: list[int], *, resamples: int = 200, seed: int = 20261219
+) -> float:
+    """5th-percentile bootstrap bound of the worse-of-two-methods Brier skill."""
+    import random
+
+    n = len(labels)
+    if n == 0:
+        return 0.0
+    rng = random.Random(seed)  # noqa: S311 - deterministic statistical resampling
+    skills: list[float] = []
+    for _ in range(resamples):
+        idx = [rng.randrange(n) for _ in range(n)]
+        sample_labels = [labels[i] for i in idx]
+        if len(set(sample_labels)) < 2:
+            continue
+        worst = min(
+            brier_skill([probs[i] for i in idx], sample_labels)
+            for probs in probs_by_method.values()
+        )
+        skills.append(worst)
+    if not skills:
+        return 0.0
+    skills.sort()
+    return skills[max(0, int(0.05 * len(skills)) - 1)]
 
 
 def fit_calibrator(
@@ -234,8 +313,20 @@ def fit_calibrator(
 
     ``rows``: [{"features": {...}, "label": 0|1, "day": "YYYY-MM-DD"}, ...]
     Returns None when there are too few rows to fit at all.
+
+    H7 honesty structure:
+    - isotonic is fit on out-of-fold logistic scores within the train split,
+      never on in-sample scores;
+    - the activation gate tests the *worse* of the two methods' holdout
+      Brier skills (method selection cannot inflate the gate statistic);
+      a bootstrap 5th-percentile lower bound is reported as a diagnostic;
+    - activation requires n_holdout >= MIN_HOLDOUT_OUTCOMES and evidence
+      spanning >= MIN_DISTINCT_DAYS days / >= MIN_DISTINCT_SETUPS setups (C4);
+    - after gating, the chosen calibrator is refit on all data (isotonic
+      again on OOF scores); reported Brier/skill remain the honest holdout
+      evaluation of the pre-refit models.
     """
-    usable = [r for r in rows if r.get("label") is not None]
+    usable = [r for r in rows if r.get("label") is not None and str(r.get("day") or "")]
     if len(usable) < 20:
         return None
     labels_all = [int(r["label"]) for r in usable]
@@ -248,8 +339,8 @@ def fit_calibrator(
     x_train = _vectorize(train_rows, medians)
     y_train = [int(r["label"]) for r in train_rows]
     logistic = _fit_logistic(x_train, y_train)
-    train_scores = [_logistic_raw(logistic, vec) for vec in x_train]
-    isotonic = _fit_isotonic(train_scores, y_train)
+    oof_scores = _oof_logistic_scores(train_rows)
+    isotonic = _fit_isotonic(oof_scores, y_train)
 
     def _predict(method: str, vec: list[float]) -> float:
         raw = _logistic_raw(logistic, vec)
@@ -261,23 +352,40 @@ def fit_calibrator(
     x_eval = _vectorize(eval_rows, medians)
     y_eval = [int(r["label"]) for r in eval_rows]
     results: dict[str, dict[str, float]] = {}
+    probs_by_method: dict[str, list[float]] = {}
     for method in ("logistic", "isotonic"):
         probs = [_predict(method, vec) for vec in x_eval]
+        probs_by_method[method] = probs
         results[method] = {
             "brier": brier_score(probs, y_eval),
             "skill": brier_skill(probs, y_eval),
         }
     method = min(results, key=lambda m: results[m]["brier"])
-    eval_probs = [_predict(method, vec) for vec in x_eval]
+    eval_probs = probs_by_method[method]
     skill = results[method]["skill"]
+    gate_skill = min(results[m]["skill"] for m in results)
+    skill_lower = (
+        _bootstrap_skill_lower_bound(probs_by_method, y_eval) if hold_rows else 0.0
+    )
+    distinct_days = len({str(r.get("day")) for r in usable})
+    signatures = {str(r["setup_signature"]) for r in usable if r.get("setup_signature")}
+    distinct_setups = len(signatures) if signatures else len(usable)
+    # Gate statistic is the worse method's holdout skill (selection-bias
+    # proof); the bootstrap lower bound is reported as a diagnostic.
     gates_pass = (
         len(usable) >= min_samples
-        and len(hold_rows) >= 20
-        and skill > 0.0
+        and len(hold_rows) >= MIN_HOLDOUT_OUTCOMES
+        and gate_skill > 0.0
+        and distinct_days >= MIN_DISTINCT_DAYS
+        and distinct_setups >= MIN_DISTINCT_SETUPS
     )
-    params: dict[str, Any] = {"logistic": logistic, "medians": medians}
+
+    # Refit the chosen calibrator on all data for deployment.
+    all_medians = _medians(usable)
+    all_logistic = _fit_logistic(_vectorize(usable, all_medians), labels_all)
+    params: dict[str, Any] = {"logistic": all_logistic, "medians": all_medians}
     if method == "isotonic":
-        params["isotonic"] = isotonic
+        params["isotonic"] = _fit_isotonic(_oof_logistic_scores(usable), labels_all)
     return {
         "method": method,
         "params": params,
@@ -285,9 +393,15 @@ def fit_calibrator(
         "n_train": len(train_rows),
         "n_holdout": len(hold_rows),
         "n_total": len(usable),
+        "n_refit": len(usable),
+        "distinct_days": distinct_days,
+        "distinct_setups": distinct_setups,
         "brier": round(results[method]["brier"], 6),
         "base_rate_brier": round(base_rate_brier(y_eval), 6),
         "brier_skill": round(skill, 6),
+        "gate_brier_skill_worse_method": round(gate_skill, 6),
+        "gate_skill_bootstrap_lower": round(skill_lower, 6),
+        "method_skills": {m: round(results[m]["skill"], 6) for m in results},
         "base_rate": round(sum(labels_all) / len(labels_all), 4),
         "reliability": reliability_bins(eval_probs, y_eval),
         "active": gates_pass,
@@ -297,20 +411,43 @@ def fit_calibrator(
             if gates_pass
             else (
                 f"inactive: n_total={len(usable)} (need {min_samples}), "
-                f"n_holdout={len(hold_rows)} (need 20), brier_skill={skill:.4f} (need > 0)"
+                f"n_holdout={len(hold_rows)} (need {MIN_HOLDOUT_OUTCOMES}), "
+                f"worse_method_skill={gate_skill:.4f} (need > 0), "
+                f"skill_bootstrap_lower={skill_lower:.4f} (diagnostic), "
+                f"distinct_days={distinct_days} (need {MIN_DISTINCT_DAYS}), "
+                f"distinct_setups={distinct_setups} (need {MIN_DISTINCT_SETUPS})"
             )
         ),
     }
 
 
 def predict_with_state(state: dict[str, Any], features: dict[str, Any]) -> float:
+    """Predict with a persisted calibrator state.
+
+    M6: the state's own ``feature_names`` define the vector layout. A state
+    whose feature names or weight dimensions do not match the persisted
+    parameters raises ValueError (fail closed) instead of silently applying
+    weights to the wrong features.
+    """
     params = state.get("params") or {}
     medians = params.get("medians") or {}
-    vec = []
-    for name in FEATURE_NAMES:
-        val = _feature_value(features, name)
-        vec.append(val if val is not None else float(medians.get(name) or 0.0))
+    feature_names = state.get("feature_names")
+    if not feature_names or not isinstance(feature_names, list):
+        raise ValueError("calibrator state missing feature_names")
     logistic = params.get("logistic") or {}
+    weights = logistic.get("weights") or []
+    if len(weights) != len(feature_names):
+        raise ValueError(
+            f"calibrator feature/weight mismatch: {len(feature_names)} names vs {len(weights)} weights"
+        )
+    if len(logistic.get("means") or []) != len(feature_names) or len(logistic.get("stds") or []) != len(
+        feature_names
+    ):
+        raise ValueError("calibrator standardization dimension mismatch")
+    vec = []
+    for name in feature_names:
+        val = _feature_value(features, str(name))
+        vec.append(val if val is not None else float(medians.get(str(name)) or 0.0))
     raw = _logistic_raw(logistic, vec) if logistic else 0.0
     if state.get("method") == "isotonic" and params.get("isotonic"):
         prob = _isotonic_predict(params["isotonic"], raw)

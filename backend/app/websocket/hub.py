@@ -2,17 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.exceptions import AuthenticationError
 from app.core.logging import get_logger
 from app.core.security import JWTManager
-from app.core.time_utils import utc_now
+from app.core.time_utils import to_utc, utc_now
 from app.database.redis_client import get_redis
+from app.database.session import get_db_session
+from app.models.user import User, UserSession
 
 logger = get_logger(__name__)
 router = APIRouter(tags=["WebSocket"])
@@ -25,6 +30,16 @@ PUBLIC_CHANNELS = {
 }
 
 
+# M-27: every process tags its Redis broadcasts with an origin id so the
+# relay can skip messages the originating process already delivered locally.
+PROCESS_ORIGIN = uuid.uuid4().hex
+
+
+def should_relay_ws_message(data: dict[str, Any]) -> bool:
+    """False when this process originated the message (already delivered)."""
+    return data.get("origin") != PROCESS_ORIGIN
+
+
 @dataclass(slots=True)
 class ClientSubscription:
     user_id: str
@@ -34,6 +49,8 @@ class ClientSubscription:
     seq: int = 0
     option_underlying: str = "NIFTY"
     option_expiry: str | None = None
+    session_id: str = ""
+    token_exp: int = 0
 
 
 def _json_safe_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -49,8 +66,10 @@ class WebSocketHub:
         self._clients: dict[WebSocket, ClientSubscription] = {}
         self._lock = asyncio.Lock()
 
-    async def register(self, user_id: str, websocket: WebSocket) -> ClientSubscription:
-        sub = ClientSubscription(user_id=user_id, websocket=websocket)
+    async def register(
+        self, user_id: str, websocket: WebSocket, *, session_id: str = "", token_exp: int = 0
+    ) -> ClientSubscription:
+        sub = ClientSubscription(user_id=user_id, websocket=websocket, session_id=session_id, token_exp=token_exp)
         async with self._lock:
             self._clients[websocket] = sub
         return sub
@@ -84,7 +103,8 @@ class WebSocketHub:
             return len(parts) >= 2 and parts[1] == user_id
         return False
 
-    async def broadcast(self, channel: str, event_type: str, payload: dict[str, Any]) -> None:
+    async def broadcast_local(self, channel: str, event_type: str, payload: dict[str, Any]) -> None:
+        """Deliver to clients connected to THIS process only (relay path)."""
         async with self._lock:
             clients = list(self._clients.values())
         targets = [
@@ -119,18 +139,35 @@ class WebSocketHub:
 ws_hub = WebSocketHub()
 
 
-async def publish_ws_event(channel: str, event_type: str, payload: dict[str, Any]) -> None:
-    """Broadcast in-process AND publish to Redis ws:broadcast so worker processes reach WS clients."""
-    await ws_hub.broadcast(channel, event_type, payload)
+async def _relay_to_redis(channel: str, event_type: str, payload: dict[str, Any]) -> None:
     redis = await get_redis()
     if redis is not None:
         try:
             await redis.publish(
                 "ws:broadcast",
-                json.dumps({"channel": channel, "event_type": event_type, "payload": payload}, default=str),
+                json.dumps(
+                    {"channel": channel, "event_type": event_type, "payload": payload, "origin": PROCESS_ORIGIN},
+                    default=str,
+                ),
             )
         except Exception:
             pass
+
+
+# M-27: hub.broadcast is the single entry point: local delivery plus one
+# origin-tagged Redis relay, so clients on other processes receive the
+# event exactly once and this process never double-delivers its own.
+async def _broadcast_with_relay(channel: str, event_type: str, payload: dict[str, Any]) -> None:
+    await ws_hub.broadcast_local(channel, event_type, payload)
+    await _relay_to_redis(channel, event_type, payload)
+
+
+ws_hub.broadcast = _broadcast_with_relay  # type: ignore[method-assign]
+
+
+async def publish_ws_event(channel: str, event_type: str, payload: dict[str, Any]) -> None:
+    """Broadcast locally and relay (origin-tagged) so other processes deliver once."""
+    await ws_hub.broadcast(channel, event_type, payload)
 
 
 def orders_channel(user_id: Any) -> str:
@@ -173,26 +210,80 @@ async def publish_order_update(
         logger.debug("order_ws_publish_failed", exc_info=True)
 
 
+async def _validate_ws_session(db: AsyncSession, user_id: str, session_id: str) -> bool:
+    """M-25: mirror HTTP auth checks (active user, live bound session)."""
+    try:
+        user_uuid = uuid.UUID(user_id)
+        session_uuid = uuid.UUID(session_id)
+    except (ValueError, TypeError, AttributeError):
+        return False
+    try:
+        user = await db.scalar(select(User).where(User.id == user_uuid))
+        if user is None or not user.is_active:
+            return False
+        sess = await db.scalar(select(UserSession).where(UserSession.id == session_uuid))
+        if sess is None or sess.revoked_at is not None or sess.user_id != user_uuid:
+            return False
+        return to_utc(sess.expires_at) > utc_now()
+    except Exception:
+        return False
+
+
+def _extract_ws_token(websocket: WebSocket) -> tuple[str | None, str | None]:
+    """M-26: prefer Sec-WebSocket-Protocol / Authorization over query string.
+
+    Returns (token, subprotocol_to_echo). Query-string tokens remain
+    accepted for compatibility but are redacted from access logs.
+    """
+    proto_header = websocket.headers.get("sec-websocket-protocol", "")
+    parts = [part.strip() for part in proto_header.split(",") if part.strip()]
+    if len(parts) >= 2 and parts[0].lower() == "bearer":
+        return parts[1], "bearer"
+    auth_header = websocket.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:], None
+    return websocket.query_params.get("token"), None
+
+
 @router.websocket("/ws/v1/stream")
-async def stream_endpoint(websocket: WebSocket) -> None:
-    token = websocket.query_params.get("token")
+async def stream_endpoint(websocket: WebSocket, db: AsyncSession = Depends(get_db_session)) -> None:
+    token, echo_subprotocol = _extract_ws_token(websocket)
+    accepted = False
     if not token:
-        auth_header = websocket.headers.get("authorization", "")
-        if auth_header.lower().startswith("bearer "):
-            token = auth_header[7:]
-    if not token:
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-        return
+        # M-26: first-message auth keeps the token out of the URL/logs.
+        await websocket.accept()
+        accepted = True
+        try:
+            raw_first = await asyncio.wait_for(websocket.receive_text(), timeout=5.0)
+            first_msg = json.loads(raw_first)
+            if str(first_msg.get("action", "")).lower() == "auth":
+                token = str(first_msg.get("token") or "") or None
+        except Exception:
+            token = None
+        if not token:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
 
     try:
         claims = JWTManager(get_settings()).decode_token(token, expected_type="access")
         user_id = str(claims["sub"])
-    except AuthenticationError:
+        session_id = str(claims.get("sid") or "")
+        token_exp = int(claims.get("exp") or 0)
+    except (AuthenticationError, KeyError, TypeError, ValueError):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    await websocket.accept()
-    client = await ws_hub.register(user_id, websocket)
+    # M-25: validate session binding + account state at connect.
+    if not session_id or not await _validate_ws_session(db, user_id, session_id):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    if not accepted:
+        if echo_subprotocol:
+            await websocket.accept(subprotocol=echo_subprotocol)
+        else:
+            await websocket.accept()
+    client = await ws_hub.register(user_id, websocket, session_id=session_id, token_exp=token_exp)
 
     async def writer_loop() -> None:
         while True:
@@ -210,7 +301,20 @@ async def stream_endpoint(websocket: WebSocket) -> None:
             except Exception:
                 break
 
+    async def revalidate_loop() -> None:
+        """M-25: terminate the socket when the session/token dies."""
+        while True:
+            await asyncio.sleep(60.0)
+            if client.token_exp and int(utc_now().timestamp()) >= client.token_exp:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+            await db.rollback()
+            if not await _validate_ws_session(db, client.user_id, client.session_id):
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+
     writer_task = asyncio.create_task(writer_loop())
+    revalidate_task = asyncio.create_task(revalidate_loop())
     try:
         await websocket.send_json(
             {
@@ -234,19 +338,19 @@ async def stream_endpoint(websocket: WebSocket) -> None:
                 await websocket.send_json({"event_type": "pong", "ts_utc": utc_now().isoformat()})
             elif action == "subscribe":
                 channels = msg.get("channels") or []
-                accepted: list[str] = []
+                accepted_channels: list[str] = []
                 rejected: list[str] = []
                 for ch in channels:
                     ch_str = str(ch)
                     if ws_hub.is_channel_authorized(user_id, ch_str):
                         client.channels.add(ch_str)
-                        accepted.append(ch_str)
+                        accepted_channels.append(ch_str)
                     else:
                         rejected.append(ch_str)
                 await websocket.send_json(
                     {
                         "event_type": "SUBSCRIBED",
-                        "accepted": accepted,
+                        "accepted": accepted_channels,
                         "rejected": rejected,
                     }
                 )
@@ -271,4 +375,5 @@ async def stream_endpoint(websocket: WebSocket) -> None:
         pass
     finally:
         writer_task.cancel()
+        revalidate_task.cancel()
         await ws_hub.unregister(websocket)

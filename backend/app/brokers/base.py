@@ -5,9 +5,73 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.core.config import DataProvenance
+
+# Canonical broker order statuses used across the execution stack. Every
+# adapter MUST map its raw broker status strings into this vocabulary so
+# reconciliation, kill-switch cancels and SL management can rely on a
+# single set of values (CRIT-01: raw Angel strings such as
+# "trigger pending"/"modified" previously dropped out of reconciliation).
+CANONICAL_PENDING_ORDER_STATUSES = frozenset(
+    {
+        "PENDING_SUBMIT",
+        "PENDING_FILL",
+        "SUBMITTED",
+        "OPEN",
+        "PARTIAL",
+        "TRIGGER_PENDING",
+        "UNCERTAIN_RECONCILE",
+        "CANCEL_REQUESTED",
+        # Legacy raw variants that may already exist in persisted rows.
+        "MODIFIED",
+        "PENDING",
+        "TRIGGER PENDING",
+        "CANCEL PENDING",
+    }
+)
+
+_RAW_STATUS_MAP = {
+    "TRIGGER PENDING": "TRIGGER_PENDING",
+    "TRIGGER_PENDING": "TRIGGER_PENDING",
+    "PENDING": "OPEN",
+    "MODIFIED": "OPEN",
+    "OPEN": "OPEN",
+    "SUBMITTED": "OPEN",
+    "VALIDATION PENDING": "OPEN",
+    "PUT ORDER REQ RECEIVED": "OPEN",
+    "AMO REQ RECEIVED": "OPEN",
+    "AFTER MARKET ORDER REQ RECEIVED": "OPEN",
+    "CANCEL PENDING": "CANCEL_REQUESTED",
+    "CANCEL_REQUESTED": "CANCEL_REQUESTED",
+    "COMPLETE": "COMPLETE",
+    "FILLED": "COMPLETE",
+    "EXECUTED": "COMPLETE",
+    "CANCELLED": "CANCELLED",
+    "CANCELED": "CANCELLED",
+    "REJECTED": "REJECTED",
+    "PARTIAL": "PARTIAL",
+    "PARTIALLY FILLED": "PARTIAL",
+}
+
+
+def normalize_broker_order_status(raw_status: str | None, *, filled_quantity: int = 0, quantity: int = 0) -> str:
+    """Map a raw broker order-status string to the canonical vocabulary.
+
+    Unknown statuses are preserved upper-cased (fail-visible) rather than
+    silently coerced. A live order with a partial fill normalizes to
+    PARTIAL so exposure accounting sees the filled portion.
+    """
+    raw = str(raw_status or "UNKNOWN").strip().upper()
+    mapped = _RAW_STATUS_MAP.get(raw, raw)
+    if mapped == "OPEN" and filled_quantity > 0:
+        if quantity > 0 and filled_quantity >= quantity:
+            return "COMPLETE"
+        return "PARTIAL"
+    if mapped == "COMPLETE" and quantity > 0 and 0 < filled_quantity < quantity:
+        return "PARTIAL"
+    return mapped
 
 
 class InstrumentSpec(BaseModel):
@@ -109,6 +173,21 @@ class BrokerOrderRequest(BaseModel):
     trigger_price: Decimal = Decimal("0.00")
     order_tag: str
     idempotency_key: str
+
+    @model_validator(mode="after")
+    def _validate_order_fields(self) -> BrokerOrderRequest:
+        if self.side.upper() not in {"BUY", "SELL"}:
+            raise ValueError(f"Invalid order side: {self.side}")
+        ot = self.order_type.upper()
+        if ot not in {"MARKET", "LIMIT", "STOPLOSS_LIMIT", "STOPLOSS_MARKET"}:
+            raise ValueError(f"Invalid order_type: {self.order_type}")
+        if ot in {"LIMIT", "STOPLOSS_LIMIT"} and self.price <= Decimal("0"):
+            raise ValueError(f"{ot} orders require a positive limit price")
+        if ot in {"STOPLOSS_LIMIT", "STOPLOSS_MARKET"} and self.trigger_price <= Decimal("0"):
+            raise ValueError(f"{ot} orders require a positive trigger price")
+        if self.price < Decimal("0") or self.trigger_price < Decimal("0"):
+            raise ValueError("Order price/trigger_price cannot be negative")
+        return self
 
 
 class BrokerOrderResult(BaseModel):

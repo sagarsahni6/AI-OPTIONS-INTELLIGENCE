@@ -7,7 +7,7 @@ import { AppShell } from "@/components/common/AppShell";
 import { EmptyState, NoticeBanner, PageHeader, pnlTone } from "@/components/common/TerminalUI";
 import { Button, PanelError, SectionHeader, SkeletonRows, StatusPill } from "@/components/common/ui";
 import { ShadowJournalSection } from "@/components/shadow/ShadowJournalSection";
-import { apiRequest, getApiBase, getStoredAccessToken } from "@/lib/api";
+import { apiRequest, getApiBase, getStoredAccessToken, refreshAccessToken } from "@/lib/api";
 import { formatInr, formatIstTime, formatNumber } from "@/lib/format";
 import type { FnoTaxExportResponse, JournalAnalyticsResponse } from "@/types/v2";
 import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
@@ -150,18 +150,32 @@ export default function JournalPage() {
 
   async function downloadTaxCsv() {
     setNotice(null);
-    const token = getStoredAccessToken();
-    if (!token) {
+    if (!getStoredAccessToken()) {
       setNotice("Sign in to download the tax CSV.");
       return;
     }
     try {
       const modeQs = modeFilter !== "ALL" ? `&execution_mode=${encodeURIComponent(modeFilter)}` : "";
-      const res = await fetch(
-        `${getApiBase()}/reports/tax-export?financial_year=${encodeURIComponent(fy)}&reconcile_broker=true&format=csv${modeQs}`,
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-      if (!res.ok) throw new Error(`Export failed (${res.status})`);
+      const exportUrl = `${getApiBase()}/reports/tax-export?financial_year=${encodeURIComponent(fy)}&reconcile_broker=true&format=csv${modeQs}`;
+      // Go through the same refresh path as the API layer: an expired
+      // access token refreshes once instead of failing the export (L6).
+      const fetchCsv = (bearer: string) =>
+        fetch(exportUrl, {
+          headers: { Authorization: `Bearer ${bearer}` },
+          signal: AbortSignal.timeout(60_000),
+        });
+      let res = await fetchCsv(getStoredAccessToken() ?? "");
+      if (res.status === 401) {
+        const refreshed = await refreshAccessToken();
+        if (refreshed) res = await fetchCsv(refreshed);
+      }
+      if (!res.ok) {
+        throw new Error(
+          res.status === 401
+            ? "Session expired — sign in again to download the tax CSV."
+            : `Export failed (${res.status})`
+        );
+      }
       const csvText = await res.text();
       const blob = new Blob([csvText], { type: "text/csv;charset=utf-8" });
       const url = URL.createObjectURL(blob);

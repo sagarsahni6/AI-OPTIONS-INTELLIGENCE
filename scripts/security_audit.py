@@ -8,9 +8,20 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
+# NOTE: this is a fast local pre-check only. The authoritative gate is
+# gitleaks in CI (full history). Keep patterns broad but low-noise.
 SECRET_PATTERNS = [
     re.compile(r"nvapi-[A-Za-z0-9_-]{20,}"),
     re.compile(r"-----BEGIN (RSA|EC|OPENSSH|PRIVATE) KEY-----"),
+    re.compile(r"\bghp_[A-Za-z0-9]{36,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bsk_live_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    re.compile(r"\b\d{8,10}:AA[0-9A-Za-z_-]{30,}\b"),  # Telegram bot token
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),  # JWT
 ]
 
 FORBIDDEN_FILES = {".env", ".env.local", ".env.production", ".env.staging"}
@@ -19,7 +30,7 @@ FORBIDDEN_FILES = {".env", ".env.local", ".env.production", ".env.staging"}
 def _iter_non_ignored_files() -> list[pathlib.Path]:
     git_exe = shutil.which("git")
     if git_exe and (ROOT / ".git").exists():
-        res = subprocess.run(  # noqa: S603
+        res = subprocess.run(
             [git_exe, "ls-files", "--cached", "--others", "--exclude-standard"],
             cwd=ROOT,
             capture_output=True,
@@ -41,7 +52,7 @@ def main() -> int:
             continue
         if path.name in FORBIDDEN_FILES:
             issues.append(f"Unignored or tracked secret file present: {path}")
-        if path.suffix in {".py", ".ts", ".tsx", ".yml", ".yaml", ".json", ".md"}:
+        if path.suffix in {".py", ".ts", ".tsx", ".yml", ".yaml", ".json", ".md", ".sh", ".toml"}:
             try:
                 text = path.read_text(encoding="utf-8")
             except UnicodeDecodeError:

@@ -115,6 +115,9 @@ class RiskEvaluationInput:
     ladder_block_reason: str | None = None
     live_safety_review_required: bool = False
     live_safety_incident_reason: str | None = None
+    # Position-derived sizing (adjustments): evaluate the candidate at
+    # exactly this many lots; exceeding the risk-budget sizing fails R07.
+    fixed_lots: int | None = None
 
 
 @dataclass(slots=True)
@@ -169,13 +172,17 @@ class DeterministicRiskEngine:
         record("R02_EXPIRY_VALID", r02_ok, f"expiry={req.expiry_date}, today_ist={now_ist.date()}")
 
         # 3. Validate market data freshness & continuity quality score
-        age_ms = max(0, int((now - req.quote_ts_utc).total_seconds() * 1000))
+        # L-08: future-dated quotes (>2s ahead) are not fresh data.
+        raw_age_ms = int((now - req.quote_ts_utc).total_seconds() * 1000)
+        future_dated = raw_age_ms < -2000
+        age_ms = max(0, raw_age_ms)
         min_dq = Decimal(str(settings.min_symbol_data_quality_score))
         dq_missing = req.require_data_quality_score and req.data_quality_score is None
         dq_gap_bad = "GAP_DEGRADED" in req.data_quality_issues or "STALE_QUOTE" in req.data_quality_issues
         dq_score_ok = req.data_quality_score is None or req.data_quality_score >= min_dq
         r03_ok = (
-            age_ms <= stale_limit_ms
+            not future_dated
+            and age_ms <= stale_limit_ms
             and req.quote_provenance != DataProvenance.STALE.value
             and not dq_missing
             and not dq_gap_bad
@@ -185,7 +192,7 @@ class DeterministicRiskEngine:
             "R03_DATA_FRESHNESS",
             r03_ok,
             (
-                f"age_ms={age_ms}, provenance={req.quote_provenance}, "
+                f"age_ms={age_ms}, future_dated={future_dated}, provenance={req.quote_provenance}, "
                 f"dq_score={req.data_quality_score}, min_dq={min_dq}"
             ),
         )
@@ -338,6 +345,8 @@ class DeterministicRiskEngine:
                 lot_size=req.lot_size,
                 freeze_quantity=req.freeze_quantity,
                 estimated_charges_per_lot=req.estimated_charges_per_lot_inr,
+                is_0dte=is_0dte,
+                apply_premium_floor=not req.is_equity_cash,
             )
 
         r06_ok = sizing.risk_per_lot_inr > Decimal("0")
@@ -380,15 +389,22 @@ class DeterministicRiskEngine:
             eff_max_loss = (sizing.risk_per_lot_inr * Decimal(eff_lots)).quantize(Decimal("0.01"))
             ladder_capped = True
 
-        r07_ok = eff_lots >= 1 and eff_qty >= req.lot_size
+        fixed_exceeds_budget = False
+        if req.fixed_lots is not None:
+            fixed_exceeds_budget = req.fixed_lots < 1 or req.fixed_lots > eff_lots
+            eff_lots = max(0, req.fixed_lots)
+            eff_qty = eff_lots * req.lot_size
+            eff_max_loss = (sizing.risk_per_lot_inr * Decimal(eff_lots)).quantize(Decimal("0.01"))
+        r07_ok = eff_lots >= 1 and eff_qty >= req.lot_size and not fixed_exceeds_budget
         if req.freeze_quantity is not None and eff_qty > req.freeze_quantity:
             r07_ok = False
         k_suffix = f", kelly={','.join(kelly_notes)}" if kelly_notes else ""
         l_suffix = f", ladder_cap={eff_lots}" if ladder_capped else ""
+        f_suffix = f", fixed_lots={req.fixed_lots}" if req.fixed_lots is not None else ""
         record(
             "R07_POSITION_SIZE",
             r07_ok,
-            f"lots={eff_lots}, qty={eff_qty}, reason={sizing.reason}{k_suffix}{l_suffix}",
+            f"lots={eff_lots}, qty={eff_qty}, reason={sizing.reason}{k_suffix}{l_suffix}{f_suffix}",
         )
 
         # 8. Verify capital & 9. Verify margin

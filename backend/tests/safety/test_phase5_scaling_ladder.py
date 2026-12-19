@@ -17,7 +17,7 @@ from app.brokers.base import BrokerPositionItem
 from app.compliance.service import REQUIRED_COMPLIANCE_CHECKS, attest_compliance_check
 from app.core.config import TradingMode, apply_runtime_overrides, clear_runtime_overrides, get_settings
 from app.core.exceptions import SafetyViolationError
-from app.core.security import JWTManager, hash_password
+from app.core.security import CryptoVault, JWTManager, hash_password
 from app.core.time_utils import utc_now
 from app.execution.approval_service import ProposalApprovalService
 from app.execution.reconciler import reconcile_broker_positions
@@ -25,7 +25,7 @@ from app.models.market import Instrument
 from app.models.risk import RiskEvent, RiskProfile
 from app.models.strategy import StrategyVersion
 from app.models.trading import TradeJournal
-from app.models.user import User
+from app.models.user import EncryptedBrokerCredential, User
 from app.strategies.registry import sync_strategy_catalog
 from app.strategies.scaling_ladder import (
     STAGE_LIVE_MICRO,
@@ -71,6 +71,26 @@ async def _create_ladder_user(
             allow_naked_short=True,
         )
     )
+    _existing_cred = await db.scalar(
+        select(EncryptedBrokerCredential).where(
+            EncryptedBrokerCredential.user_id == user.id,
+            EncryptedBrokerCredential.broker_name == "angel_one",
+        )
+    )
+    if _existing_cred is None:
+        db.add(
+            EncryptedBrokerCredential(
+                user_id=user.id,
+                broker_name="angel_one",
+                encrypted_payload=CryptoVault(get_settings().encryption_master_key).encrypt_dict(
+                    {"api_key": "k", "client_id": "A1", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"},
+                    aad=f"{user.id}:angel_one",
+                ),
+                static_ip_registered="203.0.113.10",
+                is_active=True,
+            )
+        )
+        await db.flush()
     for code, _ in REQUIRED_COMPLIANCE_CHECKS:
         await attest_compliance_check(
             db,
@@ -219,7 +239,7 @@ async def test_live_micro_1_lot_cap_and_30_trade_expectancy_divergence_gate(
         user_id=user.id,
         strategy_code="LONG_CALL_MOMENTUM",
         execution_mode="PAPER",
-        pnls=[Decimal("500.00")] * 52,
+        pnls=[Decimal("4000.00")] * 52,
         start_ts=now - timedelta(days=46),
         step=timedelta(hours=20),
     )
@@ -231,6 +251,9 @@ async def test_live_micro_1_lot_cap_and_30_trade_expectancy_divergence_gate(
             broker_adapter="angel_one",
             angel_static_ip="203.0.113.10",
             ladder_enforce_live_gate=True,
+            # Isolate the ladder gate: the strategy promotion gate now also
+            # defaults ON and would otherwise block first with its own error.
+            strategy_enforce_promotion_gate=False,
         )
         # 1. Still PAPER_SHADOW -> LIVE proposal creation blocked when ladder_enforce_live_gate=True
         with pytest.raises(SafetyViolationError, match="SCALING_LADDER_LIVE_BLOCKED|PAPER_SHADOW"):
@@ -269,7 +292,7 @@ async def test_live_micro_1_lot_cap_and_30_trade_expectancy_divergence_gate(
             user_id=user.id,
             strategy_code="LONG_CALL_MOMENTUM",
             execution_mode="LIVE",
-            pnls=[Decimal("450.00")] * 29,
+            pnls=[Decimal("3600.00")] * 29,
             start_ts=now - timedelta(days=14),
             step=timedelta(hours=8),
         )
@@ -311,13 +334,13 @@ async def test_live_micro_1_lot_cap_and_30_trade_expectancy_divergence_gate(
                 db_session, strategy_code="BEAR_CALL_SPREAD", user_id=user.id, actor_user_id=user.id
             )
 
-        # 5. Add the 30th trade within 30% of paper (450 avg vs 500 = 10% div) -> advances to LIVE_SMALL_2_3_LOTS
+        # 5. Add the 30th trade within 30% of paper (3600 avg vs 4000 = 10% div) -> advances to LIVE_SMALL_2_3_LOTS
         await _seed_journal_trades(
             db_session,
             user_id=user.id,
             strategy_code="LONG_CALL_MOMENTUM",
             execution_mode="LIVE",
-            pnls=[Decimal("450.00")],
+            pnls=[Decimal("3600.00")],
             start_ts=now - timedelta(hours=1),
             step=timedelta(minutes=30),
         )
@@ -511,6 +534,26 @@ async def test_safety_incident_turns_live_off_and_blocks_until_manual_mfa_review
 
         user = await db_session.scalar(select(User).where(User.username == "p5safe_admin"))
         assert user is not None
+        _existing_cred = await db_session.scalar(
+            select(EncryptedBrokerCredential).where(
+                EncryptedBrokerCredential.user_id == user.id,
+                EncryptedBrokerCredential.broker_name == "angel_one",
+            )
+        )
+        if _existing_cred is None:
+            db_session.add(
+                EncryptedBrokerCredential(
+                    user_id=user.id,
+                    broker_name="angel_one",
+                    encrypted_payload=CryptoVault(get_settings().encryption_master_key).encrypt_dict(
+                        {"api_key": "k", "client_id": "A1", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"},
+                        aad=f"{user.id}:angel_one",
+                    ),
+                    static_ip_registered="203.0.113.10",
+                    is_active=True,
+                )
+            )
+            await db_session.flush()
         for code, _ in REQUIRED_COMPLIANCE_CHECKS:
             await attest_compliance_check(
                 db_session, user_id=user.id, check_code=code, is_satisfied=True, evidence_note="p5-live"

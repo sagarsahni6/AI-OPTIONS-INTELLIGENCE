@@ -128,6 +128,13 @@ async def test_phase4_net_expectancy_gate_and_measured_stats(db_session: AsyncSe
 
     profile = await get_or_create_risk_profile(db_session, user.id)
     profile.capital_inr = Decimal("500000.00")
+    # Track 2A H7: the long call sizes on premium-at-risk (Rs 6,540/lot),
+    # so the per-trade budget must be 2% (Rs 10,000) for 1 lot to size.
+    profile.risk_per_trade_pct = Decimal("2.00")
+    profile.max_risk_per_trade_pct = Decimal("2.00")
+    profile.intraday_risk_pct = Decimal("2.00")
+    profile.swing_risk_pct = Decimal("2.00")
+    profile.scalping_risk_pct = Decimal("2.00")
     now = datetime(2026, 12, 18, 5, 30, tzinfo=UTC)  # 11:00 IST
 
     # Seed 12 resolved trades yielding net expectancy = +85 INR (< 15% of 1000 max loss = 150)
@@ -175,7 +182,8 @@ async def test_phase4_net_expectancy_gate_and_measured_stats(db_session: AsyncSe
     assert stats.net_expectancy_inr == Decimal("85.00")
 
     engine = DeterministicRiskEngine()
-    # Per-lot loss = (100 - 85) * 65 + 40 = 1015 -> 15% hurdle = 152.25; 85 fails R16
+    # Track 2A C3/H7: per-lot max loss is premium-at-risk
+    # 100 * 65 + 40 = 6,540 -> 15% hurdle = 981; 85 fails R16
     blocked = engine.evaluate(
         profile,
         _base_p4_input(
@@ -195,13 +203,13 @@ async def test_phase4_net_expectancy_gate_and_measured_stats(db_session: AsyncSe
     )
     assert "R16_NET_EXPECTANCY" in missing_ev.failed_rules
 
-    # Above hurdle (EV = 200 >= 152.25) passes R16
+    # Above hurdle (EV = 1,100 >= 981) passes R16
     ok_res = engine.evaluate(
         profile,
         _base_p4_input(
             user.id,
             now,
-            net_expectancy_per_lot_inr=Decimal("200.00"),
+            net_expectancy_per_lot_inr=Decimal("1100.00"),
             require_net_expectancy_gate=True,
         ),
     )
@@ -252,7 +260,8 @@ async def test_phase4_sleeves_iv_regime_and_macro_event_blackout(db_session: Asy
     )
     assert bypass_ev is False
 
-    # Enforce sleeve budget ceiling (DIRECTIONAL max 25% of 6% portfolio heat = 1.50% * equity = 7,500 on 5L)
+    # Enforce sleeve budget ceiling (DIRECTIONAL max 25% of 6% portfolio heat = 1.50% * equity = 7,500 on 5L).
+    # Open sleeve risk alone (8,000) already breaches the 7,500 ceiling.
     profile = _sample_profile(uuid.uuid4(), capital_inr=Decimal("500000.00"))
     over_sleeve = DeterministicRiskEngine().evaluate(
         profile,
@@ -265,7 +274,7 @@ async def test_phase4_sleeves_iv_regime_and_macro_event_blackout(db_session: Asy
                 {
                     "basket_id": "b1",
                     "underlying_name": "BANKNIFTY",
-                    "risk_inr": "7000.00",
+                    "risk_inr": "8000.00",
                     "sleeve": "DIRECTIONAL",
                     "is_short_vol": False,
                     "is_zero_dte": False,

@@ -11,6 +11,7 @@ import pyotp
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from starlette.testclient import TestClient
 
 from app.brokers.angel_one.mock_adapter import MockBrokerAdapter
@@ -25,10 +26,15 @@ from app.compliance.service import REQUIRED_COMPLIANCE_CHECKS, attest_compliance
 from app.core.config import DataProvenance, TradingMode, apply_runtime_overrides, clear_runtime_overrides, get_settings
 from app.core.exceptions import AuthorizationError, BrokerError, ConflictError, SafetyViolationError, ValidationError
 from app.core.locks import acquire_position_lock, clear_local_locks, try_acquire_lease
-from app.core.security import JWTManager, hash_password
+from app.core.security import CryptoVault, JWTManager, hash_password
 from app.core.time_utils import utc_now
+from app.database.session import get_db_session
 from app.equity_delivery.service import EquityDeliveryService
-from app.execution.approval_service import ProposalApprovalService, compute_proposal_binding_hash
+from app.execution.approval_service import (
+    ProposalApprovalService,
+    compute_proposal_binding_hash,
+    execution_snapshot_subset,
+)
 from app.execution.live_executor import LiveOrderExecutor
 from app.execution.live_monitor import LivePositionMonitor
 from app.execution.reconciler import reconcile_broker_positions, reconcile_orders_and_trades, reconcile_startup_state
@@ -36,9 +42,10 @@ from app.main import create_app
 from app.market_data.ingestion.streamer import live_streamer
 from app.models.equity_delivery import DeliveryPosition, DeliverySignal
 from app.models.market import Instrument
+from app.models.paper import PaperAccount
 from app.models.risk import RiskEvent, RiskProfile
 from app.models.trading import BrokerOrder, BrokerOrderEvent, ExecutionIdempotencyClaim, Position, TradeProposal
-from app.models.user import User, UserSession
+from app.models.user import EncryptedBrokerCredential, User, UserSession
 from app.risk.engine import DeterministicRiskEngine, RiskEvaluationInput
 from app.risk.kill_switch import activate_kill_switch, get_or_create_risk_profile
 
@@ -81,10 +88,10 @@ async def _create_live_ready_user(
     profile = RiskProfile(
         user_id=user.id,
         capital_inr=capital,
-        risk_per_trade_pct=Decimal("1.00"),
-        max_risk_per_trade_pct=Decimal("1.50"),
-        intraday_risk_pct=Decimal("1.00"),
-        swing_risk_pct=Decimal("1.00"),
+        risk_per_trade_pct=Decimal("2.00"),
+        max_risk_per_trade_pct=Decimal("2.00"),
+        intraday_risk_pct=Decimal("2.00"),
+        swing_risk_pct=Decimal("2.00"),
         daily_loss_limit_pct=Decimal("10.00"),
         weekly_loss_limit_pct=Decimal("20.00"),
         max_simultaneous_positions=4,
@@ -92,6 +99,26 @@ async def _create_live_ready_user(
         allow_naked_short=True,
     )
     db_session.add(profile)
+    _existing_cred = await db_session.scalar(
+        select(EncryptedBrokerCredential).where(
+            EncryptedBrokerCredential.user_id == user.id,
+            EncryptedBrokerCredential.broker_name == "angel_one",
+        )
+    )
+    if _existing_cred is None:
+        db_session.add(
+            EncryptedBrokerCredential(
+                user_id=user.id,
+                broker_name="angel_one",
+                encrypted_payload=CryptoVault(get_settings().encryption_master_key).encrypt_dict(
+                    {"api_key": "k", "client_id": "A1", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"},
+                    aad=f"{user.id}:angel_one",
+                ),
+                static_ip_registered="203.0.113.10",
+                is_active=True,
+            )
+        )
+        await db_session.flush()
     for code, _label in REQUIRED_COMPLIANCE_CHECKS:
         await attest_compliance_check(
             db_session,
@@ -137,9 +164,12 @@ async def _bootstrap_mfa_user(client: AsyncClient, *, username: str, email: str)
     return {"Authorization": f"Bearer {mfa_login.json()['access_token']}"}, secret
 
 
-async def test_c1_cnc_live_execution_no_fabricated_fills_and_reconciler_isolation(db_session) -> None:
+async def test_c1_cnc_live_execution_no_fabricated_fills_and_reconciler_isolation(db_session, monkeypatch) -> None:
     """C1: CNC LIVE defaults disabled, uses risk/compliance/margin, never fabricates fills or options Position."""
     broker = _ConfirmedMockBroker(initial_cash_inr=Decimal("500000.00"))
+    monkeypatch.setattr(
+        "app.equity_delivery.service.get_nse_market_status", lambda: type("S", (), {"is_open": True})()
+    )
     user = await _create_live_ready_user(db_session, username="cnc_live", email="cnc_live@aioptions.in")
     svc = EquityDeliveryService(broker)
     await svc.market_svc.sync_instruments(db_session)
@@ -177,6 +207,8 @@ async def test_c1_cnc_live_execution_no_fabricated_fills_and_reconciler_isolatio
             equity_delivery_live_enabled=False,
             broker_adapter="angel_one",
             angel_static_ip="203.0.113.10",
+            ladder_enforce_live_gate=False,
+            strategy_enforce_promotion_gate=False,
         )
         with pytest.raises(AuthorizationError, match="EQUITY_DELIVERY_LIVE_ENABLED"):
             await svc.approve_signal(db_session, user_id=user.id, signal_id=sig.id, mode="LIVE")
@@ -243,7 +275,7 @@ async def test_c1_cnc_live_execution_no_fabricated_fills_and_reconciler_isolatio
 
 async def test_c2_atomic_approval_claim_replay_and_compliance_release(db_session) -> None:
     """C2: Server-derived idempotency & CAS claim block replay; failed compliance releases claim."""
-    broker = _ConfirmedMockBroker()
+    broker = _ConfirmedMockBroker(initial_cash_inr=Decimal("5000000.00"))
     user = await _create_live_ready_user(db_session, username="c2_user", email="c2@aioptions.in")
     svc = ProposalApprovalService(broker)
     await svc.market_svc.sync_instruments(db_session)
@@ -258,8 +290,16 @@ async def test_c2_atomic_approval_claim_replay_and_compliance_release(db_session
             live_execution_enabled=True,
             broker_adapter="angel_one",
             angel_static_ip="203.0.113.10",
+            strategy_enforce_promotion_gate=False,
+            ladder_enforce_live_gate=False,
         )
-        prop = await svc.create_proposal(db_session, user_id=user.id, trading_symbol=inst.trading_symbol, side="BUY")
+        prop = await svc.create_proposal(
+            db_session,
+            user_id=user.id,
+            trading_symbol=inst.trading_symbol,
+            side="BUY",
+            analysis_snapshot={"expected_value_inr": "5000.00"},
+        )
         approval = await svc.approve_proposal(db_session, user_id=user.id, proposal_id=prop.id)
         uid = user.id
         prop_id = prop.id
@@ -344,6 +384,7 @@ async def test_c3_crash_after_broker_accept_recovered_by_tag_startup_reconciliat
             return res
 
     broker = _CrashAfterAcceptBroker()
+    broker._cash_inr = Decimal("5000000.00")
     user = await _create_live_ready_user(db_session, username="c3_user", email="c3@aioptions.in")
     svc = ProposalApprovalService(broker)
     await svc.market_svc.sync_instruments(db_session)
@@ -358,8 +399,16 @@ async def test_c3_crash_after_broker_accept_recovered_by_tag_startup_reconciliat
             live_execution_enabled=True,
             broker_adapter="angel_one",
             angel_static_ip="203.0.113.10",
+            strategy_enforce_promotion_gate=False,
+            ladder_enforce_live_gate=False,
         )
-        prop = await svc.create_proposal(db_session, user_id=user.id, trading_symbol=inst.trading_symbol, side="BUY")
+        prop = await svc.create_proposal(
+            db_session,
+            user_id=user.id,
+            trading_symbol=inst.trading_symbol,
+            side="BUY",
+            analysis_snapshot={"expected_value_inr": "5000.00"},
+        )
         approval = await svc.approve_proposal(db_session, user_id=user.id, proposal_id=prop.id)
         prop_id = prop.id
         approval_id = approval.id
@@ -632,6 +681,20 @@ async def test_c7_mfa_step_up_on_all_sensitive_endpoints_and_setup_guard(client:
         await client.post("/api/v1/risk/kill-switch/deactivate", headers=fresh_headers, json={"reason": "cleared"})
     ).status_code == 200
 
+    # M-08 premium-floor sizing: fund the paper account + risk budget so
+    # one lot fits (fixture setup, not an API capital raise).
+    _c7_profile = await get_or_create_risk_profile(db_session, user.id)
+    _c7_profile.capital_inr = Decimal("1000000.00")
+    _c7_profile.risk_per_trade_pct = Decimal("1.00")
+    _c7_profile.max_risk_per_trade_pct = Decimal("1.00")
+    _c7_paper = await db_session.scalar(select(PaperAccount).where(PaperAccount.user_id == user.id))
+    if _c7_paper is None:
+        _c7_paper = PaperAccount(user_id=user.id)
+        db_session.add(_c7_paper)
+    _c7_paper.initial_capital_inr = Decimal("1000000.00")
+    _c7_paper.cash_balance_inr = Decimal("1000000.00")
+    await db_session.commit()
+
     chain = await client.get("/api/v1/market/options/chain?underlying=NIFTY", headers=stale_headers)
     atm = next(s for s in chain.json()["strikes"] if s["is_atm"])["CE"]
     ltp = float(atm["ltp"])
@@ -645,7 +708,7 @@ async def test_c7_mfa_step_up_on_all_sensitive_endpoints_and_setup_guard(client:
             "target_price": f"{ltp + 5.0:.2f}",
         },
     )
-    assert prop_res.status_code == 200
+    assert prop_res.status_code == 200, prop_res.text
     p_id = prop_res.json()["id"]
     assert (await client.post(f"/api/v1/approvals/{p_id}/approve", headers=stale_headers)).status_code == 403
     assert (
@@ -669,6 +732,13 @@ async def test_c8_ws_rejects_public_positions_updates_and_isolates_users(client:
     token1 = headers1["Authorization"].split(" ", 1)[1]
 
     app = create_app()
+    _test_factory = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+
+    async def _override_db():
+        async with _test_factory() as _s:
+            yield _s
+
+    app.dependency_overrides[get_db_session] = _override_db
     with TestClient(app) as tc:
         with tc.websocket_connect(f"/ws/v1/stream?token={token1}") as ws:
             hello = ws.receive_json()
@@ -721,6 +791,26 @@ async def test_c9_c12_equity_sizing_ratio_spread_stress_loss_and_qty_assert(clie
     profile.risk_per_trade_pct = Decimal("2.00")  # 2% of 50k = 1000 budget (vs 100k on stale profile!)
     profile.max_risk_per_trade_pct = Decimal("5.00")
     profile.allow_naked_short = True
+    _existing_cred = await db_session.scalar(
+        select(EncryptedBrokerCredential).where(
+            EncryptedBrokerCredential.user_id == user.id,
+            EncryptedBrokerCredential.broker_name == "angel_one",
+        )
+    )
+    if _existing_cred is None:
+        db_session.add(
+            EncryptedBrokerCredential(
+                user_id=user.id,
+                broker_name="angel_one",
+                encrypted_payload=CryptoVault(get_settings().encryption_master_key).encrypt_dict(
+                    {"api_key": "k", "client_id": "A1", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"},
+                    aad=f"{user.id}:angel_one",
+                ),
+                static_ip_registered="203.0.113.10",
+                is_active=True,
+            )
+        )
+        await db_session.flush()
     for code, _ in REQUIRED_COMPLIANCE_CHECKS:
         await attest_compliance_check(
             db_session, user_id=user.id, check_code=code, is_satisfied=True, evidence_note="ok"
@@ -775,10 +865,11 @@ async def test_c9_c12_equity_sizing_ratio_spread_stress_loss_and_qty_assert(clie
                 Instrument.option_type == "CE",
                 Instrument.strike_price >= Decimal("24500"),
             )
-            .order_by(Instrument.strike_price.asc())
-            .limit(3)
+            .order_by(Instrument.expiry_date.asc(), Instrument.strike_price.asc())
+            .limit(6)
         )
     ).all()
+    ces = [c for c in ces if c.expiry_date == ces[0].expiry_date]
     assert len(ces) >= 2
     ce1, ce2 = ces[0], ces[1]
 
@@ -799,8 +890,10 @@ async def test_c9_c12_equity_sizing_ratio_spread_stress_loss_and_qty_assert(clie
             live_execution_enabled=True,
             broker_adapter="angel_one",
             angel_static_ip="203.0.113.10",
+            strategy_enforce_promotion_gate=False,
+            ladder_enforce_live_gate=False,
         )
-        small_broker = _ConfirmedMockBroker(initial_cash_inr=Decimal("450000.00"))
+        small_broker = _ConfirmedMockBroker(initial_cash_inr=Decimal("2000000.00"))
         profile.capital_inr = Decimal("5000000.00")
         await db_session.commit()
         small_svc = ProposalApprovalService(small_broker)
@@ -809,9 +902,10 @@ async def test_c9_c12_equity_sizing_ratio_spread_stress_loss_and_qty_assert(clie
             user_id=user.id,
             trading_symbol=ce1.trading_symbol,
             side="BUY",
+            analysis_snapshot={"expected_value_inr": "5000.00"},
         )
-        # Max loss must stay within 1.5% directional sleeve of 450k (6.75k), NOT 1% of stale 5M (50k)!
-        assert single_prop.max_loss_inr <= Decimal("6750.00")
+        # Max loss must stay within 1.5% directional sleeve of 2M broker equity (30k), NOT of stale 5M profile (75k)!
+        assert single_prop.max_loss_inr <= Decimal("30000.00")
 
         ratio_prop = await svc.create_proposal(
             db_session,
@@ -822,6 +916,7 @@ async def test_c9_c12_equity_sizing_ratio_spread_stress_loss_and_qty_assert(clie
                 {"trading_symbol": ce1.trading_symbol, "side": "BUY", "ratio": 1},
                 {"trading_symbol": ce2.trading_symbol, "side": "SELL", "ratio": 2},
             ],
+            analysis_snapshot={"expected_value_inr": "100000.00"},
         )
         assert ratio_prop.legs_payload is not None and len(ratio_prop.legs_payload) == 2
         ratios = {leg["side"]: leg["quantity"] for leg in ratio_prop.legs_payload}
@@ -847,6 +942,10 @@ async def test_c9_c12_equity_sizing_ratio_spread_stress_loss_and_qty_assert(clie
             max_loss_inr=ratio_prop.max_loss_inr,
             strategy_version_id=ratio_prop.strategy_version_id,
             legs_payload=ratio_prop.legs_payload,
+            product_type=ratio_prop.product_type,
+            holding_mode=ratio_prop.holding_mode,
+            trailing_sl_pct=ratio_prop.trailing_sl_pct,
+            snapshot_subset=execution_snapshot_subset(ratio_prop.analysis_snapshot),
         )
         ratio_prop.binding_hash = new_hash
         approval.bound_hash = new_hash
@@ -893,10 +992,11 @@ async def test_h8_h11_basket_partial_flatten_and_position_drift_reconciliation(d
                 Instrument.option_type == "CE",
                 Instrument.strike_price >= Decimal("24500"),
             )
-            .order_by(Instrument.strike_price.asc())
-            .limit(2)
+            .order_by(Instrument.expiry_date.asc(), Instrument.strike_price.asc())
+            .limit(6)
         )
     ).all()
+    ces = [c for c in ces if c.expiry_date == ces[0].expiry_date][:2]
     assert len(ces) == 2
 
     try:
@@ -905,6 +1005,8 @@ async def test_h8_h11_basket_partial_flatten_and_position_drift_reconciliation(d
             live_execution_enabled=True,
             broker_adapter="angel_one",
             angel_static_ip="203.0.113.10",
+            strategy_enforce_promotion_gate=False,
+            ladder_enforce_live_gate=False,
         )
         prop = await svc.create_proposal(
             db_session,
@@ -915,6 +1017,7 @@ async def test_h8_h11_basket_partial_flatten_and_position_drift_reconciliation(d
                 {"trading_symbol": ces[0].trading_symbol, "side": "BUY", "ratio": 1},
                 {"trading_symbol": ces[1].trading_symbol, "side": "SELL", "ratio": 1},
             ],
+            analysis_snapshot={"expected_value_inr": "5000.00"},
         )
         approval = await svc.approve_proposal(db_session, user_id=user.id, proposal_id=prop.id)
         prop_id = prop.id
@@ -1069,10 +1172,11 @@ async def test_h8_basket_unfilled_buy_hedge_cancels_and_blocks_sell_leg(db_sessi
                 Instrument.option_type == "CE",
                 Instrument.strike_price >= Decimal("24500"),
             )
-            .order_by(Instrument.strike_price.asc())
-            .limit(2)
+            .order_by(Instrument.expiry_date.asc(), Instrument.strike_price.asc())
+            .limit(6)
         )
     ).all()
+    ces = [c for c in ces if c.expiry_date == ces[0].expiry_date][:2]
     assert len(ces) == 2
 
     try:
@@ -1081,6 +1185,8 @@ async def test_h8_basket_unfilled_buy_hedge_cancels_and_blocks_sell_leg(db_sessi
             live_execution_enabled=True,
             broker_adapter="angel_one",
             angel_static_ip="203.0.113.10",
+            strategy_enforce_promotion_gate=False,
+            ladder_enforce_live_gate=False,
         )
         prop = await svc.create_proposal(
             db_session,
@@ -1091,6 +1197,7 @@ async def test_h8_basket_unfilled_buy_hedge_cancels_and_blocks_sell_leg(db_sessi
                 {"trading_symbol": ces[0].trading_symbol, "side": "BUY", "ratio": 1},
                 {"trading_symbol": ces[1].trading_symbol, "side": "SELL", "ratio": 1},
             ],
+            analysis_snapshot={"expected_value_inr": "5000.00"},
         )
         approval = await svc.approve_proposal(db_session, user_id=user.id, proposal_id=prop.id)
         prop_id = prop.id

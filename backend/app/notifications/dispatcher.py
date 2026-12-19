@@ -16,7 +16,7 @@ import asyncio
 import time
 from datetime import timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -99,9 +99,19 @@ async def _deliver_one(
 ) -> DeliveryResult:
     if pace:
         await _pace()
-    delivery.status = "SENDING"
-    delivery.attempts += 1
-    await db.flush()
+    # M-21: CAS-claim the row (PENDING/RETRY -> SENDING) so two dispatcher
+    # processes cannot send the same delivery twice.
+    claim = await db.execute(
+        update(NotificationDelivery)
+        .where(
+            NotificationDelivery.id == delivery.id,
+            NotificationDelivery.status.in_(["PENDING", "RETRY"]),
+        )
+        .values(status="SENDING", attempts=NotificationDelivery.attempts + 1)
+    )
+    if (claim.rowcount or 0) == 0:
+        return DeliveryResult(ok=False, error="delivery already claimed by another dispatcher")
+    await db.refresh(delivery)
     result = await channel.send(event, db=db)
     now = utc_now()
     if result.ok:
@@ -169,6 +179,8 @@ async def deliver_due(
         result = await _deliver_one(db, delivery, event, ch)
         if result.ok:
             counts["delivered"] += 1
+        elif "already claimed" in (result.error or ""):
+            counts["skipped"] += 1
         elif delivery.status == "DEAD":
             counts["dead"] += 1
         else:

@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,6 +32,26 @@ from app.websocket.hub import ws_hub
 
 router = APIRouter(prefix="/system", tags=["System"])
 
+_optional_bearer = HTTPBearer(auto_error=False)
+
+
+async def _optional_current_user(
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_optional_bearer)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> User | None:
+    """Resolve the caller when a valid token is present; never raise.
+
+    Used by health/readiness so unauthenticated probes get a minimal
+    response while authenticated operators keep the full detail payload.
+    """
+    if credentials is None and "access_token" not in request.cookies:
+        return None
+    try:
+        return await get_current_user(request, credentials, db)
+    except Exception:
+        return None
+
 
 class ModeSwitchRequest(BaseModel):
     trading_mode: TradingMode
@@ -53,10 +75,22 @@ class MarketSessionControlsRequest(BaseModel):
     custom_holidays: list[str] | None = Field(default=None, max_length=120)
 
 
-@router.get("/health", response_model=HealthResponse)
+@router.get("/healthz")
+async def liveness_check() -> dict[str, str]:
+    """Minimal public liveness probe (no mode/recorder reconnaissance detail)."""
+    return {"status": "ok"}
+
+
+@router.get("/health")
 async def health_check(
     db: Annotated[AsyncSession, Depends(get_db_session)],
-) -> HealthResponse:
+    current_user: Annotated[User | None, Depends(_optional_current_user)],
+) -> JSONResponse:
+    # Unauthenticated callers (load balancers, uptime checks, attackers doing
+    # recon) learn nothing beyond liveness; the detailed payload - trading
+    # mode, live flag, recorder state - requires a valid session.
+    if current_user is None:
+        return JSONResponse(content={"status": "ok"})
     settings = get_settings()
     now = utc_now()
     recorder_health: dict[str, Any] = {}
@@ -66,7 +100,7 @@ async def health_check(
         recorder_health = await get_recorder_health(db, now_utc=now)
     except Exception:
         recorder_health = {"stalled": None, "error": "recorder health unavailable"}
-    return HealthResponse(
+    detailed = HealthResponse(
         status="ok",
         app_name=settings.app_name,
         version=settings.app_version,
@@ -78,10 +112,13 @@ async def health_check(
         market_session=get_nse_market_status(now).to_dict(),
         recorder=recorder_health,
     )
+    return JSONResponse(content=detailed.model_dump(mode="json"))
 
 
 @router.get("/market-status")
-async def get_system_market_status() -> dict[str, Any]:
+async def get_system_market_status(
+    _user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
     s = get_settings()
     return {
         **get_nse_market_status().to_dict(),
@@ -147,10 +184,11 @@ async def update_system_market_controls(
     return {"status": "updated", **mkt_dict}
 
 
-@router.get("/readiness", response_model=ReadinessResponse)
+@router.get("/readiness")
 async def readiness_check(
     db: Annotated[AsyncSession, Depends(get_db_session)],
-) -> ReadinessResponse:
+    current_user: Annotated[User | None, Depends(_optional_current_user)],
+) -> JSONResponse:
     settings = get_settings()
     db_status = "ok"
     try:
@@ -162,7 +200,9 @@ async def readiness_check(
     redis_status = "ok" if redis_client is not None else "unavailable"
     ready = db_status == "ok" and (redis_status == "ok" or settings.environment in {"development", "test"})
 
-    return ReadinessResponse(
+    if current_user is None:
+        return JSONResponse(content={"ready": ready})
+    detailed = ReadinessResponse(
         ready=ready,
         database=db_status,
         redis=redis_status,
@@ -171,6 +211,7 @@ async def readiness_check(
         live_execution_enabled=settings.live_execution_enabled,
         timestamp_utc=utc_now(),
     )
+    return JSONResponse(content=detailed.model_dump(mode="json"))
 
 
 @router.get("/integrations", response_model=list[IntegrationStatusItem])

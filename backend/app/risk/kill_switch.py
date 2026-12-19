@@ -5,20 +5,20 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
-from app.brokers.base import BrokerAdapter
+from app.brokers.base import CANONICAL_PENDING_ORDER_STATUSES, BrokerAdapter, normalize_broker_order_status
 from app.core.config import TradingMode, get_settings
-from app.core.exceptions import BrokerError
+from app.core.exceptions import BrokerError, ConflictError
 from app.core.logging import get_logger
 from app.core.time_utils import IST, utc_now
 from app.models.paper import PaperAccount, PaperOrder, PaperPosition
 from app.models.risk import DailyRiskSnapshot, KillSwitchEvent, RiskEvent, RiskProfile
-from app.models.trading import BrokerOrder, BrokerOrderEvent, Position
+from app.models.trading import BrokerOrder, BrokerOrderEvent, Position, TradeProposal
 from app.notifications.service import NotificationService, NotificationType
 
 logger = get_logger(__name__)
@@ -88,7 +88,7 @@ async def activate_kill_switch(
         await db.scalars(
             select(BrokerOrder).where(
                 BrokerOrder.user_id == user_id,
-                BrokerOrder.status.in_(["PENDING_SUBMIT", "SUBMITTED", "OPEN", "PARTIAL", "TRIGGER_PENDING"]),
+                BrokerOrder.status.in_(sorted(CANONICAL_PENDING_ORDER_STATUSES)),
             )
         )
     ).all()
@@ -99,7 +99,33 @@ async def activate_kill_switch(
                 res = await broker.cancel_order(bo.broker_order_id, variety=variety)
                 if res.accepted:
                     bo.status = "CANCEL_REQUESTED"
-                    cancelled_count += 1
+                    # Confirm the cancel reaches a terminal state
+                    # (H-05): an async cancel can fill milliseconds
+                    # later; flattening must see that fill.
+                    confirmed_terminal = False
+                    for _attempt in range(8):
+                        st = await broker.get_order_status(bo.broker_order_id)
+                        if st is None:
+                            break
+                        norm = normalize_broker_order_status(
+                            st.status, filled_quantity=st.filled_quantity, quantity=st.quantity
+                        )
+                        bo.filled_quantity = max(bo.filled_quantity, int(st.filled_quantity or 0))
+                        if st.average_price is not None:
+                            bo.average_fill_price = st.average_price
+                        if norm in {"CANCELLED", "REJECTED", "COMPLETE"}:
+                            bo.status = norm
+                            confirmed_terminal = True
+                            break
+                        import asyncio as _asyncio
+
+                        await _asyncio.sleep(0.01 if get_settings().environment == "test" else 0.25)
+                    if not confirmed_terminal:
+                        bo.status = "UNCERTAIN_RECONCILE"
+                        uncertain_count += 1
+                        uncertain_order_ids.append(str(bo.id))
+                    else:
+                        cancelled_count += 1
                     db.add(
                         BrokerOrderEvent(
                             broker_order_id_fk=bo.id,
@@ -151,32 +177,60 @@ async def activate_kill_switch(
     flatten_errors: list[str] = []
     if broker is not None:
         from app.execution.live_exit import submit_live_position_exit
+        from app.execution.reconciler import reconcile_orders_and_trades
 
-        open_pos_ids = (
+        # Materialize any fills that landed during cancellation, then
+        # flatten OPEN and EXIT_REJECTED positions (H-05). Two passes
+        # catch positions created by late fills. Buy-to-cover (SELL
+        # positions) exit first so baskets never sit naked-short (H-04).
+        for _pass in range(2):
+            try:
+                await reconcile_orders_and_trades(db, broker=broker, user_id=user_id)
+            except Exception as exc:  # noqa: BLE001
+                flatten_errors.append(f"reconcile:{exc}")
+            open_positions = (
+                await db.scalars(
+                    select(Position).where(
+                        Position.user_id == user_id,
+                        Position.status.in_(["OPEN", "EXIT_REJECTED"]),
+                    )
+                )
+            ).all()
+            if not open_positions:
+                break
+            ordered = sorted(open_positions, key=lambda p: 0 if p.side.upper() == "SELL" else 1)
+            for pos in ordered:
+                await db.refresh(pos)
+                if pos.status not in {"OPEN", "EXIT_REJECTED"}:
+                    continue
+                try:
+                    flat_res = await submit_live_position_exit(
+                        db,
+                        broker=broker,
+                        pos=pos,
+                        user_id=user_id,
+                        actor_user_id=user_id,
+                        reason=f"KILL_SWITCH:{trigger_source}",
+                    )
+                    flattened_positions.append(flat_res)
+                    if flat_res.get("status") == "EXIT_REJECTED":
+                        flatten_errors.append(f"{pos.id}:exit rejected during kill-switch flatten")
+                except Exception as exc:
+                    flatten_errors.append(f"{pos.id}:{exc}")
+                    logger.warning("kill_switch_flatten_failed", position_id=str(pos.id), error=str(exc))
+        # Escalate anything still exposed after both passes.
+        remaining = (
             await db.scalars(
-                select(Position.id).where(
+                select(Position).where(
                     Position.user_id == user_id,
-                    Position.status == "OPEN",
+                    Position.status.in_(["OPEN", "EXIT_PENDING", "EXIT_REJECTED", "UNCERTAIN_RECONCILE"]),
                 )
             )
         ).all()
-        for pid in open_pos_ids:
-            pos = await db.get(Position, pid)
-            if pos is None or pos.status != "OPEN":
-                continue
-            try:
-                flat_res = await submit_live_position_exit(
-                    db,
-                    broker=broker,
-                    pos=pos,
-                    user_id=user_id,
-                    actor_user_id=user_id,
-                    reason=f"KILL_SWITCH:{trigger_source}",
-                )
-                flattened_positions.append(flat_res)
-            except Exception as exc:
-                flatten_errors.append(f"{pos.id}:{exc}")
-                logger.warning("kill_switch_flatten_failed", position_id=str(pid), error=str(exc))
+        for pos in remaining:
+            if pos.status == "EXIT_PENDING":
+                continue  # exit in flight; reconciler/monitor owns it now
+            flatten_errors.append(f"{pos.id}:still {pos.status} after kill-switch flatten")
 
     db.add(
         KillSwitchEvent(
@@ -280,6 +334,25 @@ async def deactivate_kill_switch(
     user_id: uuid.UUID,
     reason: str,
 ) -> dict[str, Any]:
+    # H-05: never deactivate while uncertain orders/positions exist;
+    # the exposure picture is not trustworthy until reconciled.
+    uncertain_orders = await db.scalar(
+        select(func.count(BrokerOrder.id)).where(
+            BrokerOrder.user_id == user_id,
+            BrokerOrder.status == "UNCERTAIN_RECONCILE",
+        )
+    )
+    uncertain_positions = await db.scalar(
+        select(func.count(Position.id)).where(
+            Position.user_id == user_id,
+            Position.status == "UNCERTAIN_RECONCILE",
+        )
+    )
+    if int(uncertain_orders or 0) > 0 or int(uncertain_positions or 0) > 0:
+        raise ConflictError(
+            "Kill switch cannot be deactivated while UNCERTAIN_RECONCILE orders/positions exist; reconcile first",
+            code="KILL_SWITCH_DEACTIVATION_BLOCKED",
+        )
     profile = await get_or_create_risk_profile(db, user_id)
     profile.kill_switch_active = False
     db.add(
@@ -320,6 +393,7 @@ async def count_open_baskets(
     user_id: uuid.UUID,
     execution_mode: str,
     paper_account_id: uuid.UUID | None = None,
+    exclude_proposal_id: uuid.UUID | None = None,
 ) -> int:
     """Count open logical positions grouping multi-leg baskets as 1 position."""
     if execution_mode == "PAPER":
@@ -337,13 +411,58 @@ async def count_open_baskets(
         )
         return int(cnt or 0)
 
-    cnt = await db.scalar(
-        select(func.count(func.distinct(func.coalesce(Position.basket_id, Position.id)))).where(
-            Position.user_id == user_id,
-            Position.status.in_(["OPEN", "EXIT_PENDING"]),
+    pos_rows = (
+        await db.scalars(
+            select(Position).where(
+                Position.user_id == user_id,
+                Position.status.in_(["OPEN", "EXIT_PENDING", "EXIT_REJECTED", "UNCERTAIN_RECONCILE"]),
+            )
         )
-    )
-    return int(cnt or 0)
+    ).all()
+    counted_keys: set[str] = set()
+    counted_proposals: set[uuid.UUID] = set()
+    for p in pos_rows:
+        counted_keys.add(str(p.basket_id or p.id))
+        if p.proposal_id is not None:
+            counted_proposals.add(p.proposal_id)
+    # H-09: in-flight exposure counts too — EXECUTING proposals and
+    # non-terminal ENTRY orders that have not reconciled into positions
+    # yet must consume basket slots, or two proposals each pass full-size
+    # risk checks before either fill lands.
+    inflight_orders = (
+        await db.scalars(
+            select(BrokerOrder).where(
+                BrokerOrder.user_id == user_id,
+                BrokerOrder.order_purpose == "ENTRY",
+                BrokerOrder.status.in_(sorted(CANONICAL_PENDING_ORDER_STATUSES)),
+            )
+        )
+    ).all()
+    for o in inflight_orders:
+        if exclude_proposal_id is not None and o.proposal_id == exclude_proposal_id:
+            continue
+        if o.proposal_id is not None and o.proposal_id in counted_proposals:
+            continue
+        key = str(o.basket_id or o.proposal_id or o.id)
+        counted_keys.add(key)
+        if o.proposal_id is not None:
+            counted_proposals.add(o.proposal_id)
+    executing = (
+        await db.scalars(
+            select(TradeProposal).where(
+                TradeProposal.user_id == user_id,
+                TradeProposal.status == "EXECUTING",
+            )
+        )
+    ).all()
+    for prop in executing:
+        if exclude_proposal_id is not None and prop.id == exclude_proposal_id:
+            continue
+        if prop.id in counted_proposals:
+            continue
+        counted_keys.add(str(prop.id))
+        counted_proposals.add(prop.id)
+    return len(counted_keys)
 
 
 async def list_open_symbols(
@@ -352,6 +471,7 @@ async def list_open_symbols(
     user_id: uuid.UUID,
     execution_mode: str,
     paper_account_id: uuid.UUID | None = None,
+    exclude_proposal_id: uuid.UUID | None = None,
 ) -> list[str]:
     """Return active open symbols for duplicate/averaging risk validation."""
     if execution_mode == "PAPER":
@@ -375,11 +495,45 @@ async def list_open_symbols(
         await db.scalars(
             select(Position.trading_symbol).where(
                 Position.user_id == user_id,
-                Position.status.in_(["OPEN", "EXIT_PENDING"]),
+                Position.status.in_(["OPEN", "EXIT_PENDING", "EXIT_REJECTED", "UNCERTAIN_RECONCILE"]),
             )
         )
     ).all()
-    return list(rows)
+    symbols = list(rows)
+    # H-09: include in-flight ENTRY order symbols and EXECUTING
+    # proposal symbols (all leg symbols) so the duplicate/averaging
+    # guard sees exposure before fills reconcile.
+    inflight_orders = (
+        await db.scalars(
+            select(BrokerOrder).where(
+                BrokerOrder.user_id == user_id,
+                BrokerOrder.order_purpose == "ENTRY",
+                BrokerOrder.status.in_(sorted(CANONICAL_PENDING_ORDER_STATUSES)),
+            )
+        )
+    ).all()
+    symbols.extend(
+        o.trading_symbol
+        for o in inflight_orders
+        if exclude_proposal_id is None or o.proposal_id != exclude_proposal_id
+    )
+    executing = (
+        await db.scalars(
+            select(TradeProposal).where(
+                TradeProposal.user_id == user_id,
+                TradeProposal.status == "EXECUTING",
+            )
+        )
+    ).all()
+    for prop in executing:
+        if exclude_proposal_id is not None and prop.id == exclude_proposal_id:
+            continue
+        symbols.append(prop.trading_symbol)
+        for leg in prop.legs_payload or []:
+            leg_sym = str(leg.get("trading_symbol") or "")
+            if leg_sym:
+                symbols.append(leg_sym)
+    return symbols
 
 
 async def record_daily_realized_pnl(
@@ -389,36 +543,111 @@ async def record_daily_realized_pnl(
     profile: RiskProfile,
     execution_mode: str,
     realized_delta: Decimal,
+    basket_id: uuid.UUID | None = None,
+    equity_inr: Decimal | None = None,
 ) -> DailyRiskSnapshot:
-    """Update daily risk snapshot and trigger daily/weekly loss lockouts across PAPER or LIVE."""
+    """Update daily risk snapshot and trigger daily/weekly loss lockouts across PAPER or LIVE.
+
+    M-20: the snapshot update is an atomic upsert (no read-modify-write
+    race). M-16: consecutive losses count once per basket, not per leg.
+    L-03: LIVE lockout thresholds use broker equity when available.
+    """
     today_ist = utc_now().astimezone(IST).date()
     mode_key = "LIVE" if execution_mode.startswith("LIVE") else "PAPER"
+
+    count_loss = realized_delta < Decimal("0.00")
+    if count_loss and basket_id is not None:
+        recent_markers = (
+            await db.scalars(
+                select(RiskEvent).where(
+                    RiskEvent.user_id == user_id,
+                    RiskEvent.event_type == "BASKET_LOSS_COUNTED",
+                    RiskEvent.occurred_at >= utc_now() - timedelta(hours=48),
+                )
+            )
+        ).all()
+        already_counted = any(
+            (m.metadata_payload or {}).get("basket_id") == str(basket_id)
+            and (m.metadata_payload or {}).get("trading_date") == today_ist.isoformat()
+            and (m.metadata_payload or {}).get("execution_mode") == mode_key
+            for m in recent_markers
+        )
+        if already_counted:
+            count_loss = False
+        else:
+            db.add(
+                RiskEvent(
+                    user_id=user_id,
+                    event_type="BASKET_LOSS_COUNTED",
+                    severity="INFO",
+                    message=f"Basket {basket_id} loss counted toward consecutive-loss pause ({mode_key})",
+                    metadata_payload={
+                        "basket_id": str(basket_id),
+                        "trading_date": today_ist.isoformat(),
+                        "execution_mode": mode_key,
+                    },
+                )
+            )
+            await db.flush()
+
+    insert_fn = pg_insert if db.bind is not None and db.bind.dialect.name == "postgresql" else sqlite_insert
+    now = utc_now()
+    stmt = insert_fn(DailyRiskSnapshot).values(
+        id=uuid.uuid4(),
+        user_id=user_id,
+        trading_date=today_ist,
+        execution_mode=mode_key,
+        realized_pnl_inr=realized_delta,
+        unrealized_pnl_inr=Decimal("0.00"),
+        consecutive_losses=1 if count_loss else 0,
+        daily_lockout_triggered=False,
+        weekly_lockout_triggered=False,
+        created_at=now,
+        updated_at=now,
+    )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["user_id", "trading_date", "execution_mode"],
+        set_={
+            "realized_pnl_inr": DailyRiskSnapshot.realized_pnl_inr + realized_delta,
+            "consecutive_losses": case(
+                (realized_delta > Decimal("0.00"), 0),
+                (count_loss, DailyRiskSnapshot.consecutive_losses + 1),
+                else_=DailyRiskSnapshot.consecutive_losses,
+            ),
+            "updated_at": now,
+        },
+    )
+    await db.execute(stmt)
     snap = await db.scalar(
-        select(DailyRiskSnapshot).where(
+        select(DailyRiskSnapshot)
+        .where(
             DailyRiskSnapshot.user_id == user_id,
             DailyRiskSnapshot.trading_date == today_ist,
             DailyRiskSnapshot.execution_mode == mode_key,
         )
+        .execution_options(populate_existing=True)
     )
-    if snap is None:
-        snap = DailyRiskSnapshot(
-            user_id=user_id,
-            trading_date=today_ist,
-            execution_mode=mode_key,
-            realized_pnl_inr=Decimal("0.00"),
-            unrealized_pnl_inr=Decimal("0.00"),
-            consecutive_losses=0,
-        )
-        db.add(snap)
+    if snap is None:  # pragma: no cover - upsert guarantees the row
+        raise RuntimeError("DailyRiskSnapshot upsert did not produce a row")
+    snap.realized_pnl_inr = snap.realized_pnl_inr.quantize(Decimal("0.01"))
 
-    snap.realized_pnl_inr = (snap.realized_pnl_inr + realized_delta).quantize(Decimal("0.01"))
-    if realized_delta < Decimal("0.00"):
-        snap.consecutive_losses += 1
-    elif realized_delta > Decimal("0.00"):
-        snap.consecutive_losses = 0
+    # L-03: LIVE thresholds track broker equity, not declared capital.
+    limit_base = equity_inr if (equity_inr is not None and equity_inr > Decimal("0")) else None
+    if limit_base is None and mode_key == "LIVE":
+        try:
+            from app.brokers.factory import get_broker_adapter
+
+            funds = await get_broker_adapter().get_funds()
+            broker_equity = (funds.net_available_inr + funds.utilized_margin_inr).quantize(Decimal("0.01"))
+            if broker_equity > Decimal("0"):
+                limit_base = broker_equity
+        except Exception:
+            limit_base = None
+    if limit_base is None:
+        limit_base = profile.capital_inr
 
     notifier = NotificationService()
-    daily_limit = (profile.capital_inr * profile.daily_loss_limit_pct / Decimal("100")).quantize(Decimal("0.01"))
+    daily_limit = (limit_base * profile.daily_loss_limit_pct / Decimal("100")).quantize(Decimal("0.01"))
     if daily_limit > Decimal("0") and snap.realized_pnl_inr < Decimal("0"):
         daily_used_pct = (-snap.realized_pnl_inr / daily_limit * Decimal("100")).quantize(Decimal("0.1"))
         for threshold in (60, 85):
@@ -460,7 +689,7 @@ async def record_daily_realized_pnl(
         )
     ).all()
     weekly_pnl = snap.realized_pnl_inr + sum((s.realized_pnl_inr for s in past_snaps), Decimal("0.00"))
-    weekly_limit = (profile.capital_inr * profile.weekly_loss_limit_pct / Decimal("100")).quantize(Decimal("0.01"))
+    weekly_limit = (limit_base * profile.weekly_loss_limit_pct / Decimal("100")).quantize(Decimal("0.01"))
     if weekly_limit > Decimal("0") and weekly_pnl < Decimal("0") and weekly_pnl > -weekly_limit:
         weekly_used_pct = (-weekly_pnl / weekly_limit * Decimal("100")).quantize(Decimal("0.1"))
         for threshold in (60, 85):

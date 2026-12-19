@@ -141,7 +141,15 @@ def test_purged_walk_forward_train_promotes_and_predicts(tmp_path: Path, monkeyp
         label_source="option_chain_snapshots",
         provenance_source="option_chain_snapshots",
         label_definition="synthetic option-chain 30m return outcome",
-        shadow_eval={"shadow_days": 30, "evaluated_predictions": 60, "expectancy_delta_inr": 250.0},
+        artifact_version="lgbm-test-v1",
+        shadow_eval={
+            "shadow_days": 30,
+            "evaluated_predictions": 60,
+            "candidate_settled_predictions": 60,
+            "evaluation_basis": "CANDIDATE_STRUCTURES",
+            "model_version": "lgbm-test-v1",
+            "expectancy_delta_inr": 250.0,
+        },
     )
     assert res["promoted"] is True
     assert res["shadow_only"] is False

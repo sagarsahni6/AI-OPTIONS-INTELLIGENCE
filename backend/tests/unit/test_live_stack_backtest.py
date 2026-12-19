@@ -127,8 +127,60 @@ def test_build_pit_strikes_greeks_atm_and_gex() -> None:
     )
 
 
+def _make_skewed_ce_opts() -> list[HistoricalOptionBar]:
+    """CE surface with upside vol rich (IV rising with strike).
+
+    Track 2A H4: gating EV is risk-neutral, so a BSM-fair spread no
+    longer passes on trend drift — acceptance needs a real pricing
+    edge. Selling rich upside vol against cheap ATM vol is that edge.
+    """
+    t = time_to_expiry_years(EXPIRY, as_of_utc=TS)
+    out: list[HistoricalOptionBar] = []
+    for o in _make_opts():
+        if o.option_type != "CE":
+            out.append(o)
+            continue
+        iv = 0.06 + (float(o.strike_price) - 23800) * 0.00012
+        px, *_ = bsm_price_and_greeks(
+            spot=float(SPOT), strike=float(o.strike_price), t_years=t, volatility=iv, option_type="CE"
+        )
+        p = max(Decimal("0.10"), Decimal(str(round(px, 2))))
+        half = max(Decimal("0.10"), (p * Decimal("0.004")).quantize(Decimal("0.05")))
+        out.append(
+            dataclasses.replace(
+                o,
+                open_price=p,
+                high_price=p + half,
+                low_price=max(Decimal("0.05"), p - half),
+                close_price=p,
+                bid_price=max(Decimal("0.05"), p - half),
+                ask_price=p + half,
+            )
+        )
+    return out
+
+
+def _evaluate_skewed(code: str, *, capital: str = "3000000", risk_pct: str = "0.50"):
+    bars = _make_bars()
+    ind = calculate_indicators(bars, timeframe="5m")
+    reg = classify_market_regime(ind)
+    return evaluate_live_candidate(
+        strategy_code=code,
+        regime=reg,
+        indicators=ind,
+        spot=SPOT,
+        visible_opts=_make_skewed_ce_opts(),
+        hist_bars=bars,
+        sim_ts_utc=TS,
+        capital_inr=Decimal(capital),
+        risk_pct=Decimal(risk_pct),
+        iv_history=[Decimal(str(11 + (i % 5))) for i in range(40)],
+        prior_trade_pnls=[],
+    )
+
+
 def test_live_candidate_accepted_and_sized_by_live_rules() -> None:
-    d = _evaluate("SWING_BULL_CALL_SPREAD")
+    d = _evaluate_skewed("SWING_BULL_CALL_SPREAD")
     assert d.accepted, (d.decision, d.veto_reasons)
     assert d.decision == "CANDIDATE"
     assert d.capital_feasible and d.lots >= 1
@@ -139,12 +191,12 @@ def test_live_candidate_accepted_and_sized_by_live_rules() -> None:
 
 
 def test_live_candidate_capital_infeasible_at_small_capital() -> None:
-    d = _evaluate("SWING_BULL_CALL_SPREAD", capital="500000")
+    d = _evaluate_skewed("SWING_BULL_CALL_SPREAD", capital="500000")
     assert not d.accepted
     assert d.decision == "CAPITAL_INFEASIBLE"
     assert d.capital_feasible is False
     assert d.lots == 0
-    tiny = _evaluate("SWING_BULL_CALL_SPREAD", capital="5000")
+    tiny = _evaluate_skewed("SWING_BULL_CALL_SPREAD", capital="5000")
     assert not tiny.accepted and tiny.lots == 0
 
 

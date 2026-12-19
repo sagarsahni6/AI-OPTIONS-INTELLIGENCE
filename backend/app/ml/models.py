@@ -44,6 +44,12 @@ class MLPrediction:
     shadow_win_prob_pct: float | None = None
     promotion_blockers: tuple[str, ...] = ()
     checksum_verified: bool = False
+    # Artifact decision threshold (probability) selected in training; the
+    # deployed veto/blend should key off this, not a static config floor.
+    decision_threshold: float | None = None
+    # H2: True when the candidate's category was never seen in training
+    # (SCALPING) and the prediction was excluded from the POP blend.
+    excluded_unseen_category: bool = False
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -188,14 +194,41 @@ def evaluate_promotion_gate(
         blockers.append("SHADOW_EVAL_MISSING")
     else:
         s_days = int(shadow_eval.get("shadow_days") or 0)
-        exp_delta = float(shadow_eval.get("expectancy_delta_inr") or 0.0)
         evaluated = int(shadow_eval.get("evaluated_predictions") or 0)
         if s_days < shadow_days_floor:
             blockers.append(f"SHADOW_WINDOW_UNDER_{shadow_days_floor}_DAYS")
         if evaluated < evaluated_floor:
             blockers.append(f"SHADOW_EVALUATED_UNDER_{evaluated_floor}")
-        if exp_delta <= 0.0:
+        # H3: shadow evidence must belong to THIS artifact version — a
+        # predecessor's predictions cannot promote its successor.
+        eval_version = str(shadow_eval.get("model_version") or "")
+        if eval_version and meta.get("version") and eval_version != str(meta.get("version")):
+            blockers.append("SHADOW_EVIDENCE_VERSION_MISMATCH")
+        # H3: promotion evidence must come from candidate-structure
+        # settlement, not the long-ATM proxy. Proxy-only (or unrecorded)
+        # evidence cannot promote.
+        basis = str(shadow_eval.get("evaluation_basis") or "")
+        candidate_settled = int(shadow_eval.get("candidate_settled_predictions") or 0)
+        if basis != "CANDIDATE_STRUCTURES" or candidate_settled <= 0:
+            blockers.append("SHADOW_EVIDENCE_PROXY_ONLY")
+        exp_delta_raw = shadow_eval.get("expectancy_delta_inr")
+        if exp_delta_raw is None:
+            blockers.append("SHADOW_DELTA_UNAVAILABLE")
+        elif float(exp_delta_raw) <= 0.0:
             blockers.append("NO_SHADOW_EXPECTANCY_IMPROVEMENT")
+        # M4 (partial): stale shadow evidence must be re-earned.
+        last_pred_raw = shadow_eval.get("last_prediction_ts")
+        if last_pred_raw:
+            try:
+                last_pred = datetime.fromisoformat(str(last_pred_raw))
+                if last_pred.tzinfo is None:
+                    from datetime import UTC as _UTC
+
+                    last_pred = last_pred.replace(tzinfo=_UTC)
+                if (utc_now() - last_pred).days > 90:
+                    blockers.append("SHADOW_EVIDENCE_STALE_OVER_90_DAYS")
+            except (TypeError, ValueError):
+                blockers.append("SHADOW_EVIDENCE_TIMESTAMP_UNPARSEABLE")
 
     if bool(meta.get("shadow_only", False)):
         blockers.append("MARKED_SHADOW_ONLY")
@@ -403,8 +436,27 @@ class _BaseCalibratedMetaModel:
         except Exception:
             drivers = []
 
-        if not self._promotion_passed:
+        decision_threshold = (
+            float(meta["decision_threshold"]) if meta.get("decision_threshold") is not None else None
+        )
+
+        # H2: SCALPING structures (strategy_cat_code == 1.0) never appear in
+        # training (only BUYING / DEFINED_RISK_SELLING structures are
+        # labeled). Scoring them would extrapolate into an unseen feature
+        # region, so scalp candidates are excluded from the ML POP blend:
+        # the prediction is recorded in shadow mode with an honest flag and
+        # never alters POP or score.
+        excluded_unseen = False
+        if self.artifact_name == "options_meta_lgbm" and "strategy_cat_code" in self.feature_names:
+            cat_idx = self.feature_names.index("strategy_cat_code")
+            if x.shape[1] > cat_idx and float(x[0, cat_idx]) == 1.0:
+                excluded_unseen = True
+
+        if excluded_unseen or not self._promotion_passed:
             # Shadow-only mode: record shadow probability & drivers, NEVER gate or alter POP/score
+            blockers = tuple(self._promotion_blockers)
+            if excluded_unseen:
+                blockers = (*blockers, "SCALP_CATEGORY_UNSEEN_IN_TRAINING_EXCLUDED_FROM_BLEND")
             return MLPrediction(
                 win_prob_pct=round(fallback_prob_pct, 2),
                 raw_prob=round(cal_prob, 4),
@@ -415,8 +467,10 @@ class _BaseCalibratedMetaModel:
                 top_drivers=drivers,
                 shadow_mode=True,
                 shadow_win_prob_pct=win_pct,
-                promotion_blockers=tuple(self._promotion_blockers),
+                promotion_blockers=blockers,
                 checksum_verified=True,
+                decision_threshold=decision_threshold,
+                excluded_unseen_category=excluded_unseen,
             )
 
         base_wr = float(meta.get("baseline_win_rate_pct") or 52.0)
@@ -433,6 +487,7 @@ class _BaseCalibratedMetaModel:
             shadow_win_prob_pct=win_pct,
             promotion_blockers=(),
             checksum_verified=True,
+            decision_threshold=decision_threshold,
         )
 
 

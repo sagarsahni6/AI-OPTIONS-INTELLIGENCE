@@ -320,13 +320,13 @@ def test_quorum_gate_guardian_schema_and_chop_guards() -> None:
     ]
     ok_full, diag_full = MultiAgentOrchestrator._evaluate_analytical_quorum(
         primary_keys,
-        {k: "COMPLETED" for k in [*primary_keys, "independent_validation"]},
+        {k: "VALID" for k in [*primary_keys, "independent_validation"]},
     )
     assert ok_full is True and diag_full["quorum_pct"] == 100.0
 
     # Degrade 5 primary agents -> quorum 4/9 = 44.4% < 60% => blocked
-    degraded_statuses = {k: ("DEGRADED_WAIT" if i < 5 else "COMPLETED") for i, k in enumerate(primary_keys)}
-    degraded_statuses["independent_validation"] = "COMPLETED"
+    degraded_statuses = {k: ("DEGRADED_WAIT" if i < 5 else "VALID") for i, k in enumerate(primary_keys)}
+    degraded_statuses["independent_validation"] = "VALID"
     ok_low, diag_low = MultiAgentOrchestrator._evaluate_analytical_quorum(
         primary_keys,
         degraded_statuses,
@@ -334,7 +334,7 @@ def test_quorum_gate_guardian_schema_and_chop_guards() -> None:
     assert ok_low is False and diag_low["quorum_pct"] < 60.0
 
     # Degrade mandatory risk agent even when 8/9 OK -> blocked
-    risk_deg_statuses = {**{k: "COMPLETED" for k in primary_keys}, "risk": "DEGRADED_WAIT"}
+    risk_deg_statuses = {**{k: "VALID" for k in primary_keys}, "risk": "DEGRADED_WAIT"}
     ok_no_risk, diag_no_risk = MultiAgentOrchestrator._evaluate_analytical_quorum(
         primary_keys,
         risk_deg_statuses,

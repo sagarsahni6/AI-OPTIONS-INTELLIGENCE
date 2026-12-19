@@ -171,7 +171,9 @@ uv lock --check
 pip-audit --desc
 pytest -q --tb=short
 
-# Failure-injection chaos verification & secret hygiene audit (from repo root)
+# Failure-injection chaos verification & secret hygiene pre-check (from repo root)
+# NOTE: the authoritative secret gate is gitleaks in CI (full history);
+# security_audit.py is only a fast local pre-check.
 python scripts/chaos_day_test.py
 python scripts/security_audit.py
 

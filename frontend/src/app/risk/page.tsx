@@ -21,9 +21,11 @@ import {
   StatusPill,
   type NoticeTone,
 } from "@/components/common/TerminalUI";
-import { apiRequest, getStoredAccessToken, setStoredTokens } from "@/lib/api";
+import { ApiError, apiRequest, getStoredAccessToken, setStoredTokens } from "@/lib/api";
+import { isOutcomeUnknownError } from "@/lib/outcomes";
+import { isValidTotpCode } from "@/lib/totp";
 import { RiskLimitsSchema, RiskStatusSchema, apiRequestParsed } from "@/lib/schemas";
-import { formatInr, formatIstTime } from "@/lib/format";
+import { formatCroreInr, formatInr, formatIstDateTime, formatIstTime } from "@/lib/format";
 import { usePolling } from "@/lib/polling";
 import type { FiiDiiSnapshotItem,
   IntelSyncHealthResponse, MarketEventsResponse, RiskCockpitResponse, ScalingLadderItem } from "@/types/v2";
@@ -202,12 +204,52 @@ function validateDraft(draft: DraftLimits): Partial<Record<keyof DraftLimits, st
   if (Number.isFinite(rpt) && Number.isFinite(maxRpt) && rpt > maxRpt && !errors.risk_per_trade_pct) {
     errors.risk_per_trade_pct = "Risk / Trade cannot exceed Max Trade.";
   }
+  // Style risks are capped to the max server-side on save — flag them
+  // here instead of letting the saved value silently differ (L9).
+  for (const key of ["scalping_risk_pct", "intraday_risk_pct", "swing_risk_pct"] as const) {
+    const v = Number(draft[key]);
+    if (Number.isFinite(v) && Number.isFinite(maxRpt) && v > maxRpt && !errors[key]) {
+      errors[key] = "Style risk cannot exceed Max Risk / Trade (the server would cap it on save).";
+    }
+  }
   const daily = Number(draft.daily_loss_limit_pct);
   const weekly = Number(draft.weekly_loss_limit_pct);
   if (Number.isFinite(daily) && Number.isFinite(weekly) && weekly < daily && !errors.weekly_loss_limit_pct) {
     errors.weekly_loss_limit_pct = "Weekly loss cap should be at least the daily cap.";
   }
   return errors;
+}
+
+const RAISE_FIELDS: Array<keyof DraftLimits> = [
+  "capital_inr",
+  "risk_per_trade_pct",
+  "max_risk_per_trade_pct",
+  "scalping_risk_pct",
+  "intraday_risk_pct",
+  "swing_risk_pct",
+  "daily_loss_limit_pct",
+  "weekly_loss_limit_pct",
+  "max_simultaneous_positions",
+  "consecutive_loss_pause_count",
+  "max_open_exposure_pct",
+  "max_bid_ask_spread_pct",
+];
+
+/**
+ * Mirror of the backend raise test (PUT /risk/limits requires fresh MFA
+ * on any raise). On a tier switch the server applies its own preset, so
+ * the preset values are what get judged — compare those, not the draft.
+ */
+function draftIsRaise(draft: DraftLimits, limits: RiskLimits, tierChanged: boolean, draftTier: string): boolean {
+  const effective: DraftLimits = tierChanged
+    ? { ...draft, ...TIER_PRESETS[draftTier] }
+    : draft;
+  const saved = limitsToDraft(limits);
+  return RAISE_FIELDS.some((key) => {
+    const next = Number(effective[key]);
+    const prev = Number(saved[key]);
+    return Number.isFinite(next) && Number.isFinite(prev) && next > prev;
+  });
 }
 
 function num(v: string | number | null | undefined): number | null {
@@ -289,6 +331,8 @@ export default function RiskPage() {
   const [ksReason, setKsReason] = useState("Manual trader safety halt");
   const [confirmEdit, setConfirmEdit] = useState(false);
   const [limitsBusy, setLimitsBusy] = useState(false);
+  const [limitsTotp, setLimitsTotp] = useState("");
+  const [limitsMfaError, setLimitsMfaError] = useState<string | null>(null);
   const [fiiList, setFiiList] = useState<FiiDiiSnapshotItem[]>([]);
   const [intelHealth, setIntelHealth] = useState<IntelSyncHealthResponse | null>(null);
   const [marketEvents, setMarketEvents] = useState<MarketEventsResponse | null>(null);
@@ -302,6 +346,13 @@ export default function RiskPage() {
   const [eventCategory, setEventCategory] = useState("MACRO");
   const [eventImpact, setEventImpact] = useState<"HIGH" | "MEDIUM" | "LOW">("HIGH");
   const [eventBlockTrades, setEventBlockTrades] = useState(true);
+  const [eventDate, setEventDate] = useState(() =>
+    new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date())
+  );
+  const [eventStartTime, setEventStartTime] = useState("");
+  const [fiiTradeDate, setFiiTradeDate] = useState(() =>
+    new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date())
+  );
   const [eventError, setEventError] = useState<string | null>(null);
   const [eventBusy, setEventBusy] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState<{
@@ -320,17 +371,22 @@ export default function RiskPage() {
   const [reviewNotes, setReviewNotes] = useState("Root cause audited; reconciliation and risk controls verified");
   const [confirmReview, setConfirmReview] = useState(false);
   const [safetyBusy, setSafetyBusy] = useState(false);
+  const [safetyTotp, setSafetyTotp] = useState("");
+  const [safetyMfaError, setSafetyMfaError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [noticeTone, setNoticeTone] = useState<NoticeTone>("info");
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [subPanelWarning, setSubPanelWarning] = useState<string | null>(null);
   const [lastUpdatedMs, setLastUpdatedMs] = useState<number | null>(null);
+  const [statusUpdatedMs, setStatusUpdatedMs] = useState<number | null>(null);
+  const [limitsUpdatedMs, setLimitsUpdatedMs] = useState<number | null>(null);
   const [ksConfirm, setKsConfirm] = useState<"activate" | "deactivate" | null>(null);
   const [ksBusy, setKsBusy] = useState(false);
   const [ksTotp, setKsTotp] = useState("");
   const [ksError, setKsError] = useState<string | null>(null);
   const draftDirtyRef = useRef(false);
+  const fiiDirtyRef = useRef(false);
 
   const showNotice = useCallback((text: string, tone: NoticeTone = "info") => {
     setNotice(text);
@@ -355,27 +411,28 @@ export default function RiskPage() {
       apiRequest<FeasibilityResponse>("/risk/feasibility"),
     ]);
 
-    let coreOk = false;
     if (s.status === "fulfilled") {
       setStatus(s.value);
-      coreOk = true;
+      setStatusUpdatedMs(Date.now());
     }
     if (l.status === "fulfilled") {
       setLimits(l.value);
+      setLimitsUpdatedMs(Date.now());
       // Never clobber an in-progress edit with a poll (M15/M16).
       if (!draftDirtyRef.current) {
         setDraft(limitsToDraft(l.value));
         setDraftTier(l.value.profile_tier ?? "STANDARD");
       }
-      coreOk = true;
     }
     if (e.status === "fulfilled") setEvents(e.value);
     if (fii.status === "fulfilled") {
       setFiiList(fii.value);
-      if (fii.value.length > 0) {
+      // Never clobber an in-progress manual override with a poll (M5).
+      if (fii.value.length > 0 && !fiiDirtyRef.current) {
         setFiiCash(fii.value[0].fii_net_cash_inr);
         setDiiCash(fii.value[0].dii_net_cash_inr);
         setFiiFut(fii.value[0].fii_index_fut_net_inr);
+        setFiiTradeDate(fii.value[0].trade_date);
       }
     }
     if (ih.status === "fulfilled") setIntelHealth(ih.value);
@@ -397,6 +454,9 @@ export default function RiskPage() {
     }
 
     const subFailures = [
+      s.status === "rejected" ? "risk status (kill switch)" : null,
+      l.status === "rejected" ? "risk limits" : null,
+      ih.status === "rejected" ? "FII sync health" : null,
       fii.status === "rejected" ? "FII/DII" : null,
       evs.status === "rejected" ? "event calendar" : null,
       lad.status === "rejected" ? "scaling ladder" : null,
@@ -404,13 +464,17 @@ export default function RiskPage() {
     ].filter(Boolean);
     setSubPanelWarning(
       subFailures.length > 0
-        ? `Some panels failed to refresh (${subFailures.join(", ")}) — their last loaded values are shown.`
+        ? `Some panels failed to refresh (${subFailures.join(", ")}) — their last loaded values are shown and may be stale.`
         : null
     );
 
-    if (coreOk) {
+    if (s.status === "fulfilled" && l.status === "fulfilled") {
       setLoadError(null);
       setLastUpdatedMs(Date.now());
+    } else if (s.status === "fulfilled" || l.status === "fulfilled") {
+      // Partial core load: keep the page usable, but the stale source is
+      // named in the warning above and keeps its own older stamp (M1).
+      setLoadError(null);
     } else {
       const firstRejected = [s, l, e].find(
         (r): r is PromiseRejectedResult => r.status === "rejected"
@@ -468,21 +532,31 @@ export default function RiskPage() {
         return;
       }
     }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fiiTradeDate)) {
+      setFiiError("Choose the trade date these flows belong to.");
+      return;
+    }
     setFiiError(null);
     setFiiSaving(true);
     setNotice(null);
-    const todayIst = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    // Preserve the stored index-options net for this date instead of
+    // zeroing it on every manual save (M5).
+    const storedOptNet =
+      fiiList.find((f) => f.trade_date === fiiTradeDate)?.fii_index_opt_net_inr ??
+      fiiList[0]?.fii_index_opt_net_inr ??
+      "0.00";
     try {
       await apiRequest("/intel/fii-dii", {
         method: "POST",
         body: JSON.stringify({
-          trade_date: todayIst,
+          trade_date: fiiTradeDate,
           fii_net_cash_inr: fiiCash,
           dii_net_cash_inr: diiCash,
           fii_index_fut_net_inr: fiiFut,
-          fii_index_opt_net_inr: "0.00",
+          fii_index_opt_net_inr: storedOptNet,
         }),
       });
+      fiiDirtyRef.current = false;
       await refreshAll();
       showNotice("FII/DII flow snapshot recorded.", "success");
     } catch (err) {
@@ -499,17 +573,25 @@ export default function RiskPage() {
       setEventError("Event title is required — e.g. “RBI MPC decision”. Nothing was saved.");
       return;
     }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(eventDate)) {
+      setEventError("Choose the event date — a future RBI/CPI event must not be dated today.");
+      return;
+    }
+    if (eventStartTime && !/^\d{2}:\d{2}$/.test(eventStartTime)) {
+      setEventError("Start time must be HH:MM (IST), or leave it blank for an all-day event.");
+      return;
+    }
     setEventError(null);
     setEventBusy(true);
     setNotice(null);
-    const todayIst = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
     try {
       await apiRequest("/intel/events", {
         method: "POST",
         body: JSON.stringify({
           title: eventTitle.trim(),
           category: eventCategory,
-          event_date: todayIst,
+          event_date: eventDate,
+          start_time_ist: eventStartTime || null,
           impact_level: eventImpact,
           block_new_trades: eventBlockTrades,
         }),
@@ -542,18 +624,37 @@ export default function RiskPage() {
   async function clearSafetyReview(e: React.FormEvent) {
     e.preventDefault();
     if (safetyBusy || !confirmReview || reviewNotes.trim().length < 5) return;
+    if (safetyTotp.trim() && !isValidTotpCode(safetyTotp)) {
+      setSafetyMfaError("Enter the 6-digit TOTP code from your authenticator app.");
+      return;
+    }
     setSafetyBusy(true);
     setNotice(null);
+    setSafetyMfaError(null);
     try {
       await apiRequest("/risk/safety-review/clear", {
         method: "POST",
+        headers: safetyTotp.trim() ? { "X-MFA-Code": safetyTotp.trim() } : undefined,
         body: JSON.stringify({ resolution_notes: reviewNotes.trim(), confirmed: true }),
       });
       setConfirmReview(false);
+      setSafetyTotp("");
       await refreshAll();
       showNotice("Manual safety review cleared. Live execution remains OFF until explicit mode switch.", "success");
     } catch (err) {
-      showNotice(err instanceof Error ? err.message : "Failed to clear safety review lock", "error");
+      if (err instanceof ApiError && err.code.startsWith("MFA_")) {
+        setSafetyMfaError(
+          "Fresh MFA step-up required — enter a current 6-digit TOTP code above and clear again. The lock is still in place."
+        );
+      } else if (isOutcomeUnknownError(err)) {
+        await refreshAll();
+        showNotice(
+          `Safety-review clear outcome unknown — the request did not complete (${err instanceof Error ? err.message : "request failed"}). The lock state above has been refreshed; verify before retrying.`,
+          "warning"
+        );
+      } else {
+        showNotice(err instanceof Error ? err.message : "Failed to clear safety review lock", "error");
+      }
     } finally {
       setSafetyBusy(false);
     }
@@ -602,7 +703,16 @@ export default function RiskPage() {
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : "Kill switch action failed";
-      setKsError(`${message} The kill-switch state was not changed by this attempt — verify the state above before retrying.`);
+      if (isOutcomeUnknownError(err)) {
+        // The action may have applied despite the failed response —
+        // refresh first, then tell the operator to verify (C1).
+        await refreshAll();
+        setKsError(
+          `${message} The kill-switch outcome is UNKNOWN — the state above has been refreshed. Verify it before retrying.`
+        );
+      } else {
+        setKsError(`${message} The server refused the action, so the kill-switch state was not changed by this attempt.`);
+      }
     } finally {
       setKsBusy(false);
     }
@@ -627,8 +737,16 @@ export default function RiskPage() {
   }, [draftDiff, tierChanged]);
 
   const draftValid = Object.keys(draftErrors).length === 0;
+  const isRaise = Boolean(draft && limits && draftIsRaise(draft, limits, tierChanged, draftTier));
+  const limitsTotpInvalid = limitsTotp.trim() !== "" && !isValidTotpCode(limitsTotp);
   const canSaveLimits = Boolean(
-    draft && limits && (draftDiff.length > 0 || tierChanged) && draftValid && confirmEdit && !limitsBusy,
+    draft &&
+      limits &&
+      (draftDiff.length > 0 || tierChanged) &&
+      draftValid &&
+      confirmEdit &&
+      !limitsBusy &&
+      !limitsTotpInvalid,
   );
 
   async function saveLimits(e: React.FormEvent) {
@@ -636,6 +754,7 @@ export default function RiskPage() {
     if (!draft || !limits || !canSaveLimits) return;
     setLimitsBusy(true);
     setNotice(null);
+    setLimitsMfaError(null);
     try {
       const payload: Record<string, unknown> = { ...limits, confirmed: true, profile_tier: draftTier };
       for (const f of DRAFT_FIELDS) {
@@ -643,13 +762,18 @@ export default function RiskPage() {
       }
       const saved = await apiRequestParsed<RiskLimits>("/risk/limits", RiskLimitsSchema, {
         method: "PUT",
+        // Fresh MFA step-up for raises, sent inline so the save cannot
+        // fail five minutes after login with no remedy on this page (H4).
+        headers: limitsTotp.trim() ? { "X-MFA-Code": limitsTotp.trim() } : undefined,
         body: JSON.stringify(payload),
       });
       setLimits(saved);
+      setLimitsUpdatedMs(Date.now());
       setDraft(limitsToDraft(saved));
       setDraftTier(saved.profile_tier ?? draftTier);
       setDraftTouched(false);
       setConfirmEdit(false);
+      setLimitsTotp("");
       await refreshAll();
       showNotice(
         saved.loosening_deferred
@@ -658,7 +782,20 @@ export default function RiskPage() {
         "success",
       );
     } catch (err) {
-      showNotice(err instanceof Error ? err.message : "Update failed — limits unchanged", "error");
+      if (err instanceof ApiError && err.code.startsWith("MFA_")) {
+        setLimitsMfaError(
+          "Fresh MFA step-up required for this raise — enter a current 6-digit TOTP code above and save again. Your edits are kept; nothing was saved yet."
+        );
+        showNotice("Risk limits not saved yet: fresh MFA step-up required for a raise.", "warning");
+      } else if (isOutcomeUnknownError(err)) {
+        await refreshAll();
+        showNotice(
+          `Risk-limits save outcome unknown — the request did not complete (${err instanceof Error ? err.message : "request failed"}). The saved values above have been refreshed; verify them before retrying.`,
+          "warning"
+        );
+      } else {
+        showNotice(err instanceof Error ? err.message : "Update failed — limits unchanged", "error");
+      }
     } finally {
       setLimitsBusy(false);
     }
@@ -1022,7 +1159,7 @@ export default function RiskPage() {
             <form onSubmit={clearSafetyReview} className="rounded border border-loss-border bg-loss-bg/60 p-3 space-y-2.5">
               <div className="font-mono font-semibold text-loss">
                 LIVE SAFETY REVIEW REQUIRED: {status.live_safety_incident_reason ?? "SAFETY_INCIDENT"} (
-                {status.live_safety_incident_at ?? "time unavailable"})
+                {status.live_safety_incident_at ? formatIstDateTime(status.live_safety_incident_at) : "time unavailable"})
               </div>
               <label className="block space-y-1">
                 <span className="font-medium text-terminal-text">Resolution notes (min 5 characters)</span>
@@ -1034,6 +1171,34 @@ export default function RiskPage() {
                   className="terminal-input w-full font-mono min-h-[40px]"
                 />
               </label>
+              <label className="block space-y-1">
+                <span className="font-medium text-terminal-text">
+                  TOTP code (fresh MFA step-up, required to clear)
+                </span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  aria-label="TOTP code for safety review clear"
+                  aria-invalid={safetyMfaError ? true : undefined}
+                  aria-describedby={safetyMfaError ? "safety-mfa-error" : undefined}
+                  value={safetyTotp}
+                  onChange={(e) => {
+                    setSafetyTotp(e.target.value);
+                    if (safetyMfaError) setSafetyMfaError(null);
+                  }}
+                  className="terminal-input w-full font-mono min-h-[40px]"
+                  placeholder="123456"
+                />
+                <span className="block text-data text-terminal-muted">
+                  Leave blank only if you stepped up within the last 5 minutes.
+                </span>
+              </label>
+              {safetyMfaError && (
+                <p id="safety-mfa-error" role="alert" className="text-data font-semibold text-loss">
+                  {safetyMfaError}
+                </p>
+              )}
               <label className="flex items-start gap-2 text-terminal-text cursor-pointer">
                 <input
                   type="checkbox"
@@ -1061,7 +1226,7 @@ export default function RiskPage() {
           ) : (
             <div className="text-data font-mono text-profit bg-profit-bg border border-profit-border rounded px-2.5 py-1.5">
               SAFETY INCIDENT LOCK: CLEAR{" "}
-              {status?.live_safety_reviewed_at ? `(Last reviewed: ${status.live_safety_reviewed_at})` : ""}
+              {status?.live_safety_reviewed_at ? `(Last reviewed: ${formatIstDateTime(status.live_safety_reviewed_at)})` : ""}
             </div>
           )}
         </section>
@@ -1131,7 +1296,7 @@ export default function RiskPage() {
                     : "INACTIVE — trading guards armed"
                   : "Unavailable"}
               </span>{" "}
-              · Last updated {formatIstTime(lastUpdatedMs)}
+              · Last updated {formatIstTime(statusUpdatedMs)}
             </p>
           </section>
 
@@ -1158,7 +1323,7 @@ export default function RiskPage() {
               />
               <div className="space-y-2">
                 <div className="text-terminal-muted font-medium">
-                  Risk tier <span className="text-meta">(saved: {savedTier === "SMALL_ACCOUNT" ? "Small account" : "Standard"})</span>
+                  Risk tier <span className="text-meta">(saved: {savedTier === "SMALL_ACCOUNT" ? "Small account" : "Standard"} · limits as of {formatIstTime(limitsUpdatedMs)})</span>
                 </div>
                 <div className="grid grid-cols-2 gap-2.5" role="radiogroup" aria-label="Risk tier">
                   {(
@@ -1249,6 +1414,47 @@ export default function RiskPage() {
                 </div>
               )}
 
+              {isRaise && (
+                <div className="rounded-md border border-warn-border bg-warn-bg px-3 py-2 space-y-2">
+                  <div className="font-semibold text-warn">
+                    This change raises risk limits — fresh MFA step-up required
+                  </div>
+                  <p className="text-data text-terminal-secondary">
+                    The server requires a TOTP verification no older than 5 minutes for any raise
+                    (including the Small-account tier switch). Enter a current 6-digit code; leave
+                    it blank only if you stepped up within the last 5 minutes.
+                  </p>
+                  <label className="block space-y-1">
+                    <span className="text-terminal-muted font-medium block">TOTP code (6 digits)</span>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      aria-label="TOTP code for risk limit raise"
+                      aria-invalid={limitsMfaError || limitsTotpInvalid ? true : undefined}
+                      aria-describedby={limitsMfaError ? "limits-mfa-error" : undefined}
+                      value={limitsTotp}
+                      onChange={(e) => {
+                        setLimitsTotp(e.target.value);
+                        if (limitsMfaError) setLimitsMfaError(null);
+                      }}
+                      className="terminal-input w-full min-h-[40px] font-mono"
+                      placeholder="123456"
+                    />
+                  </label>
+                  {limitsTotpInvalid && (
+                    <p role="alert" className="text-data font-semibold text-loss">
+                      Enter exactly 6 digits.
+                    </p>
+                  )}
+                  {limitsMfaError && (
+                    <p id="limits-mfa-error" role="alert" className="text-data font-semibold text-loss">
+                      {limitsMfaError}
+                    </p>
+                  )}
+                </div>
+              )}
+
               <label className="flex items-start gap-2 text-terminal-secondary cursor-pointer">
                 <input
                   type="checkbox"
@@ -1267,7 +1473,9 @@ export default function RiskPage() {
                     ? "No changes to save."
                     : !draftValid
                       ? "Fix the highlighted fields before saving."
-                      : "Tick the confirmation above to enable saving."}
+                      : limitsTotpInvalid
+                        ? "Enter a valid 6-digit TOTP code (or clear the field if you stepped up within 5 minutes)."
+                        : "Tick the confirmation above to enable saving."}
                 </p>
               )}
             </form>
@@ -1342,6 +1550,26 @@ export default function RiskPage() {
                 <option value="MEDIUM">MEDIUM</option>
                 <option value="LOW">LOW</option>
               </select>
+              <label className="space-y-1 font-sans">
+                <span className="text-terminal-muted block">Event date</span>
+                <input
+                  type="date"
+                  aria-label="Event date"
+                  value={eventDate}
+                  onChange={(e) => setEventDate(e.target.value)}
+                  className="terminal-input w-full min-h-[40px]"
+                />
+              </label>
+              <label className="space-y-1 font-sans">
+                <span className="text-terminal-muted block">Start time IST (optional)</span>
+                <input
+                  type="time"
+                  aria-label="Event start time IST"
+                  value={eventStartTime}
+                  onChange={(e) => setEventStartTime(e.target.value)}
+                  className="terminal-input w-full min-h-[40px]"
+                />
+              </label>
               <label className="sm:col-span-2 flex items-center gap-2 text-terminal-secondary cursor-pointer font-sans min-h-[40px]">
                 <input
                   type="checkbox"
@@ -1431,9 +1659,23 @@ export default function RiskPage() {
                 aria-label="FII DII sync health"
               >
                 <div className="flex flex-wrap items-center gap-2">
-                  <StatusPill tone={intelHealth.sync_health.stale_alert ? "loss" : "profit"}>
-                    {intelHealth.sync_health.stale_alert ? "SYNC STALE" : "SYNC HEALTHY"}
-                  </StatusPill>
+                  {(() => {
+                    const fiiStatus = (intelHealth.fii_status ?? "").toUpperCase();
+                    const healthy =
+                      !intelHealth.sync_health.stale_alert &&
+                      (fiiStatus === "AVAILABLE" || fiiStatus === "FRESH");
+                    return (
+                      <StatusPill
+                        tone={intelHealth.sync_health.stale_alert ? "loss" : healthy ? "profit" : "warn"}
+                      >
+                        {intelHealth.sync_health.stale_alert
+                          ? "SYNC STALE"
+                          : healthy
+                            ? "SYNC HEALTHY"
+                            : `SYNC ${fiiStatus || "UNKNOWN"}`}
+                      </StatusPill>
+                    );
+                  })()}
                   <span className="text-terminal-secondary">
                     Status {intelHealth.fii_status ?? "Unavailable"}
                     {intelHealth.age_trading_days != null &&
@@ -1452,7 +1694,17 @@ export default function RiskPage() {
                 )}
                 {intelHealth.positioning && (
                   <p className="text-terminal-secondary">
-                    FII index-futures positioning:{" "}
+                    FII index-futures positioning{" "}
+                    <span
+                      className={`font-semibold ${
+                        intelHealth.positioning.status.toUpperCase() === "AVAILABLE"
+                          ? "text-terminal-muted"
+                          : "text-warn"
+                      }`}
+                    >
+                      ({intelHealth.positioning.status.replaceAll("_", " ")})
+                    </span>
+                    :{" "}
                     <span className="font-semibold text-terminal-text">
                       {intelHealth.positioning.bucket.replaceAll("_", " ")}
                     </span>
@@ -1466,7 +1718,7 @@ export default function RiskPage() {
                 )}
                 {intelHealth.sync_health.last_sync_success_at && (
                   <p className="text-meta text-terminal-muted">
-                    Last successful sync {intelHealth.sync_health.last_sync_success_at}
+                    Last successful sync {formatIstDateTime(intelHealth.sync_health.last_sync_success_at)}
                   </p>
                 )}
               </div>
@@ -1480,17 +1732,36 @@ export default function RiskPage() {
                 ] as const
               ).map(([label, value, setter]) => (
                 <label key={label} className="space-y-1">
-                  <span className="text-terminal-muted block">{label}</span>
+                  <span className="text-terminal-muted block">{label} (₹ cr)</span>
                   <input
                     type="text"
                     inputMode="decimal"
                     aria-label={`${label} net value in crore INR`}
                     value={value}
-                    onChange={(e) => setter(e.target.value)}
+                    onChange={(e) => {
+                      fiiDirtyRef.current = true;
+                      setter(e.target.value);
+                    }}
                     className="terminal-input w-full min-h-[40px]"
                   />
                 </label>
               ))}
+              <label className="col-span-3 space-y-1 font-sans">
+                <span className="text-terminal-muted block">Trade date these flows belong to</span>
+                <input
+                  type="date"
+                  aria-label="FII DII trade date"
+                  value={fiiTradeDate}
+                  onChange={(e) => {
+                    fiiDirtyRef.current = true;
+                    setFiiTradeDate(e.target.value);
+                  }}
+                  className="terminal-input w-full min-h-[40px]"
+                />
+                <span className="block text-data text-terminal-muted">
+                  Saving records/updates this date&apos;s row and preserves its stored index-options net.
+                </span>
+              </label>
               {fiiError && (
                 <p role="alert" className="col-span-3 font-sans text-data font-semibold text-loss">
                   {fiiError}
@@ -1508,7 +1779,7 @@ export default function RiskPage() {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-terminal-secondary">
-                      {f.trade_date} · FII {formatInr(f.fii_net_cash_inr, 0)} · DII {formatInr(f.dii_net_cash_inr, 0)}
+                      {f.trade_date} · FII {formatCroreInr(f.fii_net_cash_inr)} · DII {formatCroreInr(f.dii_net_cash_inr)}
                     </span>
                     <span
                       className={`font-semibold ${
@@ -1571,7 +1842,7 @@ export default function RiskPage() {
                   ) : (
                     events.map((ev) => (
                       <Tr key={ev.id} className="hover:bg-terminal-surface/60 transition-colors">
-                        <Td className="text-terminal-secondary">{ev.occurred_at}</Td>
+                        <Td className="text-terminal-secondary">{formatIstDateTime(ev.occurred_at)}</Td>
                         <Td className="">
                           <StatusPill
                             tone={
@@ -1616,7 +1887,7 @@ export default function RiskPage() {
                 broker confirmation.
               </p>
               <p className="font-mono text-data text-terminal-muted">
-                Reason (audit-logged): {ksReason.trim() || "—"} · State as of {formatIstTime(lastUpdatedMs)}
+                Reason (audit-logged): {ksReason.trim() || "—"} · State as of {formatIstTime(statusUpdatedMs)}
               </p>
               {ksError && (
                 <p role="alert" className="font-semibold text-loss">

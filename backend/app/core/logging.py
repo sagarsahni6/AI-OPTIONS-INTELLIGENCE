@@ -46,10 +46,33 @@ def _add_context_processor(
     return cast(MutableMapping[str, Any], redact_sensitive_data(dict(event_dict)))
 
 
+_TOKEN_IN_URL_PATTERN = re.compile(r"((?:access_token|token)=)[^&\s\"']+", re.IGNORECASE)
+
+
+class TokenRedactionFilter(logging.Filter):
+    """M-26: keep bearer tokens out of uvicorn access logs (WS query tokens)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = _TOKEN_IN_URL_PATTERN.sub(r"\1***REDACTED***", record.msg)
+        if record.args:
+            record.args = tuple(
+                _TOKEN_IN_URL_PATTERN.sub(r"\1***REDACTED***", arg) if isinstance(arg, str) else arg
+                for arg in record.args
+            )
+        return True
+
+
 def configure_logging(log_level: str = "INFO") -> None:
     """Configure structured JSON logging via structlog."""
     numeric_level = getattr(logging, log_level.upper(), logging.INFO)
     logging.basicConfig(level=numeric_level, format="%(message)s")
+    # M-26: redact tokens from uvicorn access/error logs.
+    _token_filter = TokenRedactionFilter()
+    for _logger_name in ("uvicorn.access", "uvicorn.error"):
+        _lg = logging.getLogger(_logger_name)
+        if not any(isinstance(f, TokenRedactionFilter) for f in _lg.filters):
+            _lg.addFilter(_token_filter)
     structlog.configure(
         processors=[
             structlog.contextvars.merge_contextvars,

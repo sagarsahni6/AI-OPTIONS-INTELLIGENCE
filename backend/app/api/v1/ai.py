@@ -16,7 +16,7 @@ from app.ai.learning import compute_learning_scoreboard
 from app.ai.models.router import upsert_model_profile_config
 from app.ai.nim.client import NvidiaNIMClient, get_model_health_snapshot
 from app.ai.orchestration.pipeline import MultiAgentOrchestrator, _round_to_tick
-from app.ai.schemas.analysis import AgentOutputEnvelope
+from app.ai.schemas.analysis import AgentOutputEnvelope, canonical_strategy_code
 from app.audit.service import record_audit_log
 from app.auth.dependencies import get_current_user, require_roles
 from app.brokers.factory import get_broker_adapter
@@ -217,6 +217,39 @@ async def scan_instruments(
     return {"count": len(results), "results": results}
 
 
+def _resolve_scan_consensus(
+    structured: dict[str, Any],
+    agent_envelopes: dict[str, AgentOutputEnvelope],
+    *,
+    bias: str,
+    adaptive_multipliers: dict[str, float] | None = None,
+    excluded_agent_keys: set[str] | frozenset[str] | None = None,
+) -> dict[str, Any] | None:
+    """Serve the consensus computed at analysis time; never recount panel votes as independent.
+
+    Analyses persisted after the Track 2C fix carry ``consensus_summary``
+    (bloc-capped) verbatim. Older rows reconstruct with the stored bloc
+    keys/scale from gate_diagnostics so agreement stays bloc-faithful.
+    """
+    stored = structured.get("consensus_summary")
+    if isinstance(stored, dict) and stored.get("agreement_pct") is not None:
+        return stored
+    if not agent_envelopes:
+        return None
+    gate = structured.get("gate_diagnostics") or {}
+    bloc_keys = {str(k) for k in (gate.get("panel_bloc_keys") or [])}
+    bloc_votes_raw = gate.get("panel_bloc_effective_votes")
+    _, summary = MultiAgentOrchestrator._compute_agent_consensus(
+        agent_envelopes,
+        {"regime": {"bias": bias}},
+        adaptive_multipliers=adaptive_multipliers,
+        panel_bloc_keys=bloc_keys or None,
+        panel_bloc_effective_votes=float(bloc_votes_raw) if bloc_votes_raw is not None else None,
+        excluded_agent_keys=excluded_agent_keys,
+    )
+    return summary
+
+
 async def _serialize_analysis_scan_item(
     db: AsyncSession,
     row: AIAnalysis,
@@ -234,6 +267,7 @@ async def _serialize_analysis_scan_item(
     ttl_seconds = int(cands[0].get("ttl_seconds") or 120) if cands and isinstance(cands[0], dict) else 120
 
     agent_envelopes: dict[str, AgentOutputEnvelope] = {}
+    excluded_keys: set[str] = set()
     val_verdict = (
         "APPROVE_FOR_RISK_CHECK"
         if row.decision == "CANDIDATE"
@@ -248,14 +282,17 @@ async def _serialize_analysis_scan_item(
             continue
         with contextlib.suppress(Exception):
             agent_envelopes[out.agent_key] = AgentOutputEnvelope.model_validate(out.output_payload)
+        if out.validation_status in {"DEGRADED_WAIT", "UNCONFIGURED_PLACEHOLDER"}:
+            excluded_keys.add(out.agent_key)
+    excluded_keys |= MultiAgentOrchestrator._grounding_blocked_agents(agent_envelopes)
 
-    consensus_summary: dict[str, Any] | None = None
-    if agent_envelopes:
-        _, consensus_summary = MultiAgentOrchestrator._compute_agent_consensus(
-            agent_envelopes,
-            {"regime": {"bias": row.bias}},
-            adaptive_multipliers=adaptive_multipliers,
-        )
+    consensus_summary = _resolve_scan_consensus(
+        structured,
+        agent_envelopes,
+        bias=row.bias,
+        adaptive_multipliers=adaptive_multipliers,
+        excluded_agent_keys=excluded_keys,
+    )
 
     signals = (
         await db.scalars(
@@ -347,15 +384,16 @@ async def _serialize_analysis_scan_item(
     if "instrument" not in structured:
         structured["instrument"] = row.instrument
 
-    # Bloc-aware effective votes were computed at analysis time and persisted
-    # in gate_diagnostics; the recomputed consensus above cannot recover the
-    # panel-bloc keys, so prefer the stored value when present.
+    # Effective votes come from the bloc-faithful consensus resolved above
+    # (stored verbatim, or reconstructed with stored bloc keys).
     stored_gate = structured.get("gate_diagnostics") or {}
-    effective_votes = stored_gate.get("effective_independent_votes")
-    if effective_votes is None and consensus_summary is not None:
-        effective_votes = consensus_summary.get("effective_independent_votes")
-    if consensus_summary is not None and effective_votes is not None:
-        consensus_summary = {**consensus_summary, "effective_independent_votes": effective_votes}
+    effective_votes = (consensus_summary or {}).get("effective_independent_votes")
+    if effective_votes is None:
+        effective_votes = stored_gate.get("effective_independent_votes")
+    bloc_keys = {
+        str(k)
+        for k in ((consensus_summary or {}).get("panel_bloc_keys") or stored_gate.get("panel_bloc_keys") or [])
+    }
 
     return {
         "run_id": str(row.run_id),
@@ -363,7 +401,11 @@ async def _serialize_analysis_scan_item(
         "validation_verdict": val_verdict,
         "nim_configured": nim_configured,
         "consensus": consensus_summary,
-        "agent_votes": MultiAgentOrchestrator.build_agent_votes(agent_envelopes),
+        "agent_votes": MultiAgentOrchestrator.build_agent_votes(
+            agent_envelopes,
+            excluded_agent_keys=excluded_keys,
+            panel_bloc_keys=bloc_keys,
+        ),
         "effective_independent_votes": effective_votes,
         "opportunity": {
             **opportunity_meta,
@@ -1066,6 +1108,72 @@ class StageProposalRequest(BaseModel):
 
 
 @router.post("/analyses/{analysis_id}/stage-proposal")
+def _validate_stageable_analysis(
+    *,
+    decision: str,
+    structured: dict[str, Any],
+    input_data_ts: Any,
+    created_at: Any,
+    requested_code: str | None,
+    now: Any,
+) -> tuple[list[str], set[str]]:
+    """Gate staging on the referenced analysis itself (H-1).
+
+    Returns (ai_codes, agent_vetoed_codes), both canonicalised. Raises
+    SafetyViolationError when: the analysis is not CANDIDATE, carries no
+    AI-approved candidates, is older than its candidate TTL, or the
+    requested code was not AI-approved / was agent-vetoed in that analysis.
+    A stale or vetoed AI approval must never become a staging token for a
+    fresh trade the validator never cleared.
+    """
+    if decision != "CANDIDATE":
+        raise SafetyViolationError(
+            f"Only CANDIDATE analyses can be staged (current decision={decision})",
+            code="AI_ANALYSIS_NOT_CANDIDATE",
+        )
+    ai_cands = [
+        c
+        for c in (structured.get("strategy_candidates") or [])
+        if isinstance(c, dict) and canonical_strategy_code(c.get("strategy_code"))
+    ]
+    ai_codes = [canonical_strategy_code(c.get("strategy_code")) for c in ai_cands]
+    if not ai_codes:
+        raise SafetyViolationError(
+            "AI analysis carries no approved strategy candidates to stage",
+            code="AI_ANALYSIS_NO_CANDIDATES",
+        )
+    ttl_seconds = min(int(c.get("ttl_seconds") or 120) for c in ai_cands)
+    ref_ts = input_data_ts or created_at
+    if ref_ts is None:
+        raise SafetyViolationError(
+            "AI analysis has no timestamp; freshness cannot be verified",
+            code="AI_ANALYSIS_STALE",
+        )
+    age_seconds = (to_utc(now) - to_utc(ref_ts)).total_seconds()
+    if age_seconds > ttl_seconds:
+        raise SafetyViolationError(
+            f"AI analysis is stale (age {int(age_seconds)}s exceeds candidate TTL {ttl_seconds}s); re-run analysis",
+            code="AI_ANALYSIS_STALE",
+        )
+    gate = structured.get("gate_diagnostics") or {}
+    vetoed = {
+        canonical_strategy_code(c) for c in (gate.get("agent_vetoed_codes") or []) if canonical_strategy_code(c)
+    }
+    if requested_code:
+        req = canonical_strategy_code(requested_code)
+        if req not in ai_codes:
+            raise SafetyViolationError(
+                f"Requested strategy '{requested_code}' was not approved by the referenced AI analysis",
+                code="REQUESTED_STRATEGY_NOT_AI_APPROVED",
+            )
+        if req in vetoed:
+            raise SafetyViolationError(
+                f"Requested strategy '{requested_code}' was vetoed by an agent in the referenced AI analysis",
+                code="REQUESTED_STRATEGY_AGENT_VETOED",
+            )
+    return ai_codes, vetoed
+
+
 async def stage_proposal_from_ai_analysis(
     analysis_id: uuid.UUID,
     current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
@@ -1076,11 +1184,16 @@ async def stage_proposal_from_ai_analysis(
     analysis = await db.scalar(select(AIAnalysis).where(AIAnalysis.id == analysis_id))
     if analysis is None:
         raise NotFoundError("AIAnalysis", str(analysis_id))
-    if analysis.decision != "CANDIDATE":
-        raise SafetyViolationError(
-            f"Only CANDIDATE analyses can be staged (current decision={analysis.decision})",
-            code="AI_ANALYSIS_NOT_CANDIDATE",
-        )
+    structured = analysis.structured_payload or {}
+    requested_code = payload.strategy_code if (payload and payload.strategy_code) else None
+    ai_codes, agent_vetoed = _validate_stageable_analysis(
+        decision=analysis.decision,
+        structured=structured,
+        input_data_ts=analysis.input_data_ts,
+        created_at=analysis.created_at,
+        requested_code=requested_code,
+        now=utc_now(),
+    )
 
     broker = get_broker_adapter()
     profile = await get_or_create_risk_profile(db, current_user.id)
@@ -1094,22 +1207,21 @@ async def stage_proposal_from_ai_analysis(
         risk_pct=eff_risk_pct,
     )
     candidates = strat_res.get("candidates") or []
-    structured = analysis.structured_payload or {}
-    ai_codes = [
-        str(c.get("strategy_code")) for c in (structured.get("strategy_candidates") or []) if c.get("strategy_code")
-    ]
-    requested_code = payload.strategy_code if (payload and payload.strategy_code) else None
 
     def _is_stageable(c: dict[str, Any]) -> bool:
         return (
             c.get("status") == "CANDIDATE"
             and not c.get("veto_reasons")
             and bool(c.get("capital_feasible", True))
+            and canonical_strategy_code(c.get("strategy_code")) not in agent_vetoed
         )
 
     chosen = None
     if requested_code:
-        req_cand = next((c for c in candidates if c["strategy_code"] == requested_code), None)
+        req = canonical_strategy_code(requested_code)
+        req_cand = next(
+            (c for c in candidates if canonical_strategy_code(c.get("strategy_code")) == req), None
+        )
         if req_cand is None or not _is_stageable(req_cand):
             raise SafetyViolationError(
                 f"Requested strategy '{requested_code}' is not an eligible CANDIDATE",
@@ -1117,12 +1229,19 @@ async def stage_proposal_from_ai_analysis(
             )
         chosen = req_cand
     if chosen is None:
+        # Only codes the referenced analysis actually approved may stage;
+        # there is no any-stageable fallback.
         for ac in ai_codes:
-            chosen = next((c for c in candidates if c["strategy_code"] == ac and _is_stageable(c)), None)
+            chosen = next(
+                (
+                    c
+                    for c in candidates
+                    if canonical_strategy_code(c.get("strategy_code")) == ac and _is_stageable(c)
+                ),
+                None,
+            )
             if chosen is not None:
                 break
-    if chosen is None:
-        chosen = next((c for c in candidates if _is_stageable(c)), None)
     if chosen is None or not chosen.get("legs"):
         raise SafetyViolationError("No eligible defined-risk legs available to stage", code="NO_ELIGIBLE_LEGS")
 
@@ -1163,7 +1282,8 @@ async def stage_proposal_from_ai_analysis(
             "legs": chosen["legs"],
         },
         legs_override=chosen["legs"] if len(chosen["legs"]) > 1 else None,
-        max_loss_per_lot_override=(Decimal(str(chosen["max_loss_per_lot_inr"])) if len(chosen["legs"]) > 1 else None),
+        # M-05: no client/AI-supplied max-loss override (C11); the
+        # server payoff computation is authoritative.
     )
     return {
         "proposal_id": str(prop.id),

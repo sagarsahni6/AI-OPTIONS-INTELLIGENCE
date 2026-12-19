@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import ipaddress
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
 from app.auth.dependencies import get_current_user, require_fresh_mfa, require_roles
-from app.brokers.angel_one.client import AngelOneAdapter
-from app.brokers.factory import prime_broker_credentials_from_db, reset_broker_adapter
-from app.compliance.service import attest_compliance_check, evaluate_live_compliance_gate
+from app.brokers.factory import get_broker_adapter, prime_broker_credentials_from_db, reset_broker_adapter
+from app.compliance.service import (
+    attest_compliance_check,
+    evaluate_live_compliance_gate,
+    invalidate_compliance_checks,
+)
 from app.core.config import UserRole, clear_broker_runtime_overrides, get_settings
 from app.core.security import CryptoVault
 from app.database.session import get_db_session
@@ -32,6 +36,15 @@ class SaveBrokerCredentialsRequest(BaseModel):
     password_or_pin: str = Field(min_length=4, max_length=64)
     totp_secret: str = Field(min_length=8, max_length=128)
     static_ip_registered: str = Field(min_length=7, max_length=64)
+
+    @field_validator("static_ip_registered")
+    @classmethod
+    def _validate_static_ipv4(cls, value: str) -> str:
+        # M-14: a registered static IP must be a real, routable IPv4.
+        ip = ipaddress.IPv4Address(value.strip())
+        if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+            raise ValueError("static_ip_registered must be a routable public IPv4 address")
+        return str(ip)
 
 
 @router.get("/status")
@@ -60,7 +73,8 @@ async def get_compliance_status(
 @router.post("/attest")
 async def update_compliance_attestation(
     payload: AttestCheckRequest,
-    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN))],
+    # M-14: attestation is a live-enablement action; require fresh MFA.
+    current_user: Annotated[User, Depends(require_fresh_mfa(UserRole.ADMIN))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     row = await attest_compliance_check(
@@ -121,6 +135,12 @@ async def save_encrypted_broker_credentials(
         row.static_ip_registered = static_ip
         row.is_active = True
 
+    # M-14: credential/IP changes force re-attestation before live use.
+    await invalidate_compliance_checks(
+        db,
+        user_id=current_user.id,
+        check_codes=("STATIC_IP_WHITELISTED", "ANGEL_ONE_API_PERMISSIONS"),
+    )
     await record_audit_log(
         db,
         action="BROKER_CREDENTIALS_STORED_ENCRYPTED",
@@ -186,7 +206,15 @@ async def verify_active_broker_credentials(
     """Verify active Angel One SmartAPI login without exposing credentials."""
     await prime_broker_credentials_from_db(db, user_id=current_user.id)
     cfg = get_settings()
-    adapter = AngelOneAdapter(cfg)
+    # M-22: verify through the shared singleton session instead of a fresh
+    # adapter that would force a competing login/token rotation.
+    adapter = get_broker_adapter()
+    if getattr(adapter, "adapter_name", "") != "angel_one":
+        return {
+            "authenticated": False,
+            "client_id_masked": _mask_client_id(cfg.angel_client_id),
+            "detail": f"Active broker adapter is {getattr(adapter, 'adapter_name', 'unknown')}, not angel_one.",
+        }
     try:
         ok = await adapter.authenticate()
         return {
@@ -216,6 +244,11 @@ async def clear_broker_credentials_vault(
     )
     if row is not None:
         row.is_active = False
+    await invalidate_compliance_checks(
+        db,
+        user_id=current_user.id,
+        check_codes=("STATIC_IP_WHITELISTED", "ANGEL_ONE_API_PERMISSIONS"),
+    )
     clear_broker_runtime_overrides()
     reset_broker_adapter()
     await record_audit_log(

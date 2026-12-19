@@ -15,6 +15,7 @@ celery_app = Celery(
     include=[
         "workers.ai_worker",
         "workers.analytics_worker",
+        "workers.delivery_worker",
         "workers.angel_session_worker",
         "workers.live_monitor_worker",
         "workers.market_data_worker",
@@ -39,6 +40,10 @@ celery_app.conf.update(
         "monitor-paper-positions-5s": {
             "task": "workers.paper.monitor_positions",
             "schedule": 5.0,
+        },
+        "monitor-delivery-positions-10s": {
+            "task": "workers.delivery.monitor_positions",
+            "schedule": 10.0,
         },
         "refresh-analytics-snapshots-60s": {
             "task": "workers.analytics.refresh_snapshots",

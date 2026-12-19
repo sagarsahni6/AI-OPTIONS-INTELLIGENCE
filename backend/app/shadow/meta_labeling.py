@@ -17,21 +17,38 @@ from typing import Any
 from app.shadow.calibration import FEATURE_NAMES, _feature_value, _medians, _vectorize
 
 
+def _holding_days(entry_day: str, exit_day: str) -> int:
+    try:
+        return max(0, (date.fromisoformat(exit_day) - date.fromisoformat(entry_day)).days)
+    except (TypeError, ValueError):
+        return 0
+
+
 def build_meta_label_dataset(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Build the meta-label dataset from settled ledger rows.
 
     ``rows`` come from ``service.calibration_dataset``:
-    ``{"features", "label", "r_multiple", "day", "decision", "strategy_code"}``.
+    ``{"features", "label", "r_multiple", "day", "exit_day", ...}``.
+
+    H6: ``exit_days`` and ``max_holding_days`` are carried so CV can purge
+    by label interval [entry_day, exit_day]. ``medians`` here are full-data
+    medians kept only for scorer convenience; CV must use
+    :func:`fold_medians` (computed inside each train fold).
     """
     usable = [r for r in rows if r.get("label") is not None and r.get("r_multiple") is not None]
     medians = _medians(usable)
+    days = [str(r.get("day") or "") for r in usable]
+    exit_days = [str(r.get("exit_day") or r.get("day") or "") for r in usable]
+    max_holding = max((_holding_days(d, e) for d, e in zip(days, exit_days, strict=True)), default=0)
     return {
         "feature_names": list(FEATURE_NAMES),
         "X": _vectorize(usable, medians),
         "features": [dict(r.get("features") or {}) for r in usable],
         "y": [int(r["label"]) for r in usable],
         "r": [float(r["r_multiple"]) for r in usable],
-        "days": [str(r.get("day") or "") for r in usable],
+        "days": days,
+        "exit_days": exit_days,
+        "max_holding_days": max_holding,
         "decisions": [str(r.get("decision") or "") for r in usable],
         "strategy_codes": [str(r.get("strategy_code") or "") for r in usable],
         "medians": medians,
@@ -39,19 +56,48 @@ def build_meta_label_dataset(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def purged_day_grouped_splits(
-    days: list[str], *, n_splits: int = 5, embargo_days: int = 1
-) -> list[tuple[list[int], list[int]]]:
-    """Purged, day-grouped CV splits.
+def fold_medians(dataset: dict[str, Any], train_idx: list[int]) -> dict[str, float]:
+    """Imputation medians computed on a train fold only (H6: no test leakage)."""
+    rows = [{"features": dataset["features"][i]} for i in train_idx]
+    return _medians(rows)
 
-    Unique trading days are partitioned into ``n_splits`` contiguous test
-    blocks; the train set for a block excludes every day within
-    ``embargo_days`` calendar days of the block (purge + embargo), so no
-    overlapping trade horizon can leak across the boundary.
+
+def vectorize_fold(dataset: dict[str, Any], train_idx: list[int], idx: list[int]) -> list[list[float]]:
+    """Vectorize ``idx`` rows with medians fit on ``train_idx`` only."""
+    medians = fold_medians(dataset, train_idx)
+    return _vectorize([{"features": dataset["features"][i]} for i in idx], medians)
+
+
+def purged_day_grouped_splits(
+    days: list[str],
+    *,
+    n_splits: int = 5,
+    embargo_days: int = 1,
+    exit_days: list[str] | None = None,
+) -> list[tuple[list[int], list[int]]]:
+    """Purged, day-grouped CV splits with label-interval purging (H6).
+
+    Unique entry days are partitioned into ``n_splits`` contiguous test
+    blocks. A train row is excluded when its label interval
+    [entry_day, exit_day] intersects the test block expanded by the
+    embargo on both sides — a multi-day trade entered before the block but
+    exiting inside it is purged, since its label was determined by
+    test-period prices. When ``exit_days`` are supplied the embargo is at
+    least the maximum holding period in the data. Without ``exit_days``
+    the interval degenerates to the entry day (legacy behaviour).
+
+    Note: train sets include days after the test block (standard purged
+    K-fold); for a non-stationary market, prefer walk-forward evaluation
+    for deployment decisions.
     """
     unique_days = sorted({d for d in days if d})
     if len(unique_days) < 2 or n_splits < 1:
         return []
+    exits = exit_days if exit_days is not None else list(days)
+    max_holding = 0
+    if exit_days is not None:
+        max_holding = max((_holding_days(d, e) for d, e in zip(days, exits, strict=False)), default=0)
+    embargo = max(int(embargo_days), max_holding)
     n_splits = min(n_splits, len(unique_days))
     blocks: list[list[str]] = []
     per = len(unique_days) / n_splits
@@ -64,8 +110,8 @@ def purged_day_grouped_splits(
     for block in blocks:
         d0 = date.fromisoformat(block[0])
         d1 = date.fromisoformat(block[-1])
-        lo = d0 - timedelta(days=embargo_days)
-        hi = d1 + timedelta(days=embargo_days)
+        lo = d0 - timedelta(days=embargo)
+        hi = d1 + timedelta(days=embargo)
         test_days = set(block)
         train_idx: list[int] = []
         test_idx: list[int] = []
@@ -73,8 +119,16 @@ def purged_day_grouped_splits(
             if d in test_days:
                 test_idx.append(i)
             elif d:
-                dd = date.fromisoformat(d)
-                if dd < lo or dd > hi:
+                entry_d = date.fromisoformat(d)
+                exit_raw = exits[i] if i < len(exits) else d
+                try:
+                    exit_d = date.fromisoformat(exit_raw) if exit_raw else entry_d
+                except ValueError:
+                    exit_d = entry_d
+                if exit_d < entry_d:
+                    exit_d = entry_d
+                # Interval [entry_d, exit_d] must not intersect [lo, hi].
+                if exit_d < lo or entry_d > hi:
                     train_idx.append(i)
         if train_idx and test_idx:
             splits.append((train_idx, test_idx))
@@ -103,12 +157,14 @@ def evaluate_meta_filter(
     """
     primary_idx = [i for i, d in enumerate(dataset["decisions"]) if d == "TAKEN"]
     filtered_idx: list[int] = []
+    scored_idx: list[int] = []
     unscored = 0
     for i in primary_idx:
         score = scorer(dataset["features"][i])
         if score is None:
             unscored += 1
             continue
+        scored_idx.append(i)
         if float(score) >= threshold:
             filtered_idx.append(i)
 
@@ -118,24 +174,29 @@ def evaluate_meta_filter(
         return round(sum(dataset["y"][i] for i in idxs) / len(idxs), 4)
 
     primary_prec = _precision(primary_idx)
+    # L7: lift is measured against the scored subset for both arms —
+    # unscored rows must not inflate the apparent filter value.
+    primary_scored_prec = _precision(scored_idx)
     filtered_prec = _precision(filtered_idx)
     lift = (
-        round(filtered_prec - primary_prec, 4)
-        if (primary_prec is not None and filtered_prec is not None)
+        round(filtered_prec - primary_scored_prec, 4)
+        if (primary_scored_prec is not None and filtered_prec is not None)
         else None
     )
     return {
         "n_primary": len(primary_idx),
+        "n_scored": len(scored_idx),
         "n_filtered": len(filtered_idx),
         "n_unscored": unscored,
         "coverage": round(len(filtered_idx) / len(primary_idx), 4) if primary_idx else 0.0,
         "primary_precision": primary_prec,
+        "primary_precision_scored": primary_scored_prec,
         "filtered_precision": filtered_prec,
         "precision_lift": lift,
-        "pf_primary": _profit_factor([dataset["r"][i] for i in primary_idx]),
+        "pf_primary": _profit_factor([dataset["r"][i] for i in scored_idx]),
         "pf_filtered": _profit_factor([dataset["r"][i] for i in filtered_idx]),
         "expectancy_r_primary": (
-            round(sum(dataset["r"][i] for i in primary_idx) / len(primary_idx), 4) if primary_idx else None
+            round(sum(dataset["r"][i] for i in scored_idx) / len(scored_idx), 4) if scored_idx else None
         ),
         "expectancy_r_filtered": (
             round(sum(dataset["r"][i] for i in filtered_idx) / len(filtered_idx), 4) if filtered_idx else None

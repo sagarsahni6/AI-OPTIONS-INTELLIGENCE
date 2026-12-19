@@ -63,6 +63,7 @@ import { ConfirmAction } from "@/components/common/ConfirmAction";
 import { Button, PanelError, StaleChip, StatusPill, IconButton, Backdrop } from "@/components/common/ui";
 import { KillSwitchContext, useTerminal, type KillSwitchState } from "@/components/common/TerminalProvider";
 import type { MarketSessionStatus, SystemHealth, TradingMode, UserProfile } from "@/types/trading";
+import { RiskStatusSchema, apiRequestParsed } from "@/lib/schemas";
 
 /* Kill-switch state (H2): the context + useKillSwitch hook live in
    TerminalProvider; AppShell owns the /risk/status polling that fills it.
@@ -243,6 +244,13 @@ function useFocusTrap(
 /** Isolated 1s IST clock leaf (H39) — only this node re-renders per second. */
 const IstClock = memo(function IstClock({ className = "" }: { className?: string }) {
   const now = useNow(1000);
+  if (now === null) {
+    return (
+      <span className={`tabular-nums ${className}`} aria-label="Current time loading">
+        --:--:-- IST
+      </span>
+    );
+  }
   const formatted = new Intl.DateTimeFormat("en-IN", {
     timeZone: "Asia/Kolkata",
     hour: "2-digit",
@@ -267,7 +275,7 @@ const MarketPill = memo(function MarketPill({
 }) {
   const now = useNow(1000);
   const formatRemaining = (targetIso?: string | null): string => {
-    if (!targetIso) return "";
+    if (!targetIso || now === null) return "";
     const diffSec = Math.max(0, Math.floor((new Date(targetIso).getTime() - now) / 1000));
     if (!Number.isFinite(diffSec) || diffSec <= 0) return "";
     const hrs = Math.floor(diffSec / 3600);
@@ -383,11 +391,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const refreshKillStatus = useCallback(async () => {
     if (!getStoredAccessToken()) return;
     try {
-      const res = await apiRequest<RiskStatusResponse>("/risk/status");
+      // Schema-validated: a missing/mistyped kill_switch_active must
+      // surface as an error (state stays unknown), never as "inactive".
+      const res = await apiRequestParsed<RiskStatusResponse>("/risk/status", RiskStatusSchema);
       setKillStatus({
-        active: Boolean(res.kill_switch_active),
-        dailyLockout: Boolean(res.daily_lockout_triggered),
-        weeklyLockout: Boolean(res.weekly_lockout_triggered),
+        active: res.kill_switch_active,
+        dailyLockout: res.daily_lockout_triggered,
+        weeklyLockout: res.weekly_lockout_triggered,
         drawdownHalted: Boolean(res.drawdown_ladder?.trading_halted),
         openPositions: typeof res.open_positions === "number" ? res.open_positions : null,
         maxPositions:
@@ -416,6 +426,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const fetchHealth = useCallback(async () => {
     try {
       const res = await apiRequest<SystemHealth>("/system/health");
+      if (
+        typeof res?.trading_mode !== "string" ||
+        !res.trading_mode ||
+        typeof res?.live_execution_enabled !== "boolean"
+      ) {
+        setHealthError("System health returned an unexpected shape — mode shown may be stale.");
+        return;
+      }
       setHealth(res);
       setHealthUpdatedAt(Date.now());
       setHealthError(null);
@@ -459,9 +477,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       } else {
         setAuthVerifying(true);
       }
+      const requestToken = token;
       apiRequest<UserProfile>("/auth/me")
         .then((u) => {
           if (!active) return;
+          // A logout (or account switch) in another tab may have
+          // replaced the token while this request was in flight; a
+          // late response must not resurrect the old session (M10).
+          if (getStoredAccessToken() !== requestToken) return;
           setCachedUserProfile(u);
           setUser(u);
           wasSignedInRef.current = true;
@@ -469,12 +492,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         })
         .catch((err) => {
           if (!active || (err instanceof ApiError && err.code === "ABORTED")) return;
+          if (getStoredAccessToken() !== requestToken) return;
           if (!getStoredAccessToken() || (err instanceof ApiError && err.status === 401)) {
             setUser(null);
           }
         })
         .finally(() => {
-          if (active) setAuthVerifying(false);
+          if (active && getStoredAccessToken() === requestToken) setAuthVerifying(false);
         });
       void fetchNotifications();
     };

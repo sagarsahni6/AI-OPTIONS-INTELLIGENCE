@@ -20,6 +20,7 @@ from app.core.time_utils import IST, to_utc, utc_now
 from app.indicators.engine import compute_order_flow_imbalance
 from app.market_data.quality.validator import validate_quote_quality
 from app.models.market import Instrument, InstrumentExpiry, MarketCandle, MarketQuote
+from app.models.system import AuditLog
 from app.models.user import User
 from app.notifications.service import NotificationService, NotificationType
 
@@ -51,6 +52,12 @@ def _get_candle_fetch_lock(exchange: str, token: str, timeframe: str) -> asyncio
     return lock
 
 
+def _known_quote_ts(quote: BrokerQuote) -> datetime | None:
+    """Exchange timestamp, or None for the epoch sentinel (unknown ts, H1)."""
+    ts = to_utc(quote.quote_ts_utc)
+    return ts if ts.year >= 2000 else None
+
+
 def _expected_latest_daily_session_date(now_ist: datetime) -> date:
     """Latest completed NSE daily session date expected in historical 1D bars."""
     wd = now_ist.weekday()
@@ -74,6 +81,7 @@ class MarketDataService:
             "deactivated_count": 0,
             "lot_size_changes": [],
         }
+        self._last_sync_ist_date: date | None = None
 
     async def ensure_instruments_synced(self, db: AsyncSession) -> int:
         # Serialize first-run syncs: concurrent requests on a fresh database
@@ -83,7 +91,30 @@ class MarketDataService:
         async with _instrument_sync_lock:
             return await self._ensure_instruments_synced_locked(db)
 
+    async def _lookup_last_sync_ist_date(self, db: AsyncSession) -> date | None:
+        """IST date of the last scrip-master sync (audit marker, cached in-process).
+
+        Falls back to the newest InstrumentExpiry touch for databases synced
+        before the audit marker existed.
+        """
+        if self._last_sync_ist_date is not None:
+            return self._last_sync_ist_date
+        last_ts = await db.scalar(
+            select(func.max(AuditLog.occurred_at)).where(AuditLog.action == "SCRIP_MASTER_SYNCED")
+        )
+        if last_ts is None:
+            last_ts = await db.scalar(select(func.max(InstrumentExpiry.updated_at)))
+        if last_ts is not None:
+            self._last_sync_ist_date = to_utc(last_ts).astimezone(IST).date()
+        return self._last_sync_ist_date
+
     async def _ensure_instruments_synced_locked(self, db: AsyncSession) -> int:
+        # Staleness guard (audit C1): the scrip master must re-sync on the
+        # first call of each IST day. Without it weekly expiries stop
+        # rolling and lot-size revisions never land over a long shadow.
+        today_ist = utc_now().astimezone(IST).date()
+        synced_today = (await self._lookup_last_sync_ist_date(db)) == today_ist
+
         if getattr(self.broker, "adapter_name", "mock") == "angel_one":
             sample = await db.scalar(
                 select(Instrument.raw_spec)
@@ -92,22 +123,76 @@ class MarketDataService:
             )
             has_live_master = isinstance(sample, dict) and sample.get("source") == "angel_one"
             if has_live_master:
-                count = await db.scalar(
-                    select(func.count()).select_from(Instrument).where(Instrument.is_active.is_(True))
+                if synced_today:
+                    count = await db.scalar(
+                        select(func.count()).select_from(Instrument).where(Instrument.is_active.is_(True))
+                    )
+                    return int(count or 0)
+                logger.info("scrip_master_daily_resync", today_ist=today_ist.isoformat())
+                return await self.sync_instruments(db)
+            # M-24: fetch first and sanity-check before wiping the current
+            # universe; a truncated master must not empty the tradable set.
+            specs = await self.broker.get_instruments()
+            current_active = int(
+                await db.scalar(select(func.count()).select_from(Instrument).where(Instrument.is_active.is_(True)))
+                or 0
+            )
+            if not self._specs_plausible(specs, current_active):
+                logger.critical(
+                    "scrip_master_sync_aborted_implausible",
+                    fetched=len(specs),
+                    current_active=current_active,
                 )
-                return int(count or 0)
+                return current_active
             await db.execute(update(Instrument).values(is_active=False))
             await db.execute(update(InstrumentExpiry).values(is_active=False))
             await db.commit()
-            return await self.sync_instruments(db)
+            return await self.sync_instruments(db, specs=specs)
 
+        # M-24: re-sync when the stored master came from a different broker
+        # (tokens are broker-specific; stale Angel tokens break Kite calls).
+        adapter_name = getattr(self.broker, "adapter_name", "mock")
+        sample = await db.scalar(
+            select(Instrument.raw_spec)
+            .where(Instrument.instrument_type == "INDEX", Instrument.is_active.is_(True))
+            .limit(1)
+        )
+        stored_source = sample.get("source") if isinstance(sample, dict) else None
         count = await db.scalar(select(func.count()).select_from(Instrument).where(Instrument.is_active.is_(True)))
-        if count and count > 0:
+        if count and count > 0 and synced_today and stored_source in (None, adapter_name):
             return int(count)
+        if stored_source is not None and stored_source != adapter_name:
+            logger.info("scrip_master_resync_broker_switch", stored=stored_source, current=adapter_name)
         return await self.sync_instruments(db)
 
-    async def sync_instruments(self, db: AsyncSession) -> int:
-        specs = await self.broker.get_instruments()
+    @staticmethod
+    def _specs_plausible(specs: list[Any], current_active: int) -> bool:
+        """M-24 sanity guard: refuse masters that would wipe the universe."""
+        if not specs:
+            return current_active == 0
+        if current_active >= 100 and len(specs) < int(current_active * 0.5):
+            return False
+        return True
+
+    async def sync_instruments(self, db: AsyncSession, specs: list[Any] | None = None) -> int:
+        if specs is None:
+            specs = await self.broker.get_instruments()
+        current_active = int(
+            await db.scalar(select(func.count()).select_from(Instrument).where(Instrument.is_active.is_(True))) or 0
+        )
+        if not self._specs_plausible(specs, current_active):
+            logger.critical(
+                "scrip_master_sync_aborted_implausible",
+                fetched=len(specs),
+                current_active=current_active,
+            )
+            self.last_sync_summary = {
+                "synced_count": 0,
+                "deactivated_count": 0,
+                "lot_size_changes": [],
+                "aborted_implausible_master": True,
+            }
+            return current_active
         today_ist = utc_now().astimezone(IST).date()
         existing_rows = (await db.scalars(select(Instrument))).all()
         by_key = {(r.exchange, r.token): r for r in existing_rows}
@@ -255,16 +340,30 @@ class MarketDataService:
             "deactivated_count": deactivated_count,
             "lot_size_changes": lot_size_changes,
         }
+        # Daily-sync marker for the C1 staleness guard (same transaction).
+        await record_audit_log(
+            db,
+            action="SCRIP_MASTER_SYNCED",
+            resource_type="instrument_master",
+            actor_user_id=None,
+            details={
+                "ist_date": today_ist.isoformat(),
+                "synced_count": len(specs),
+                "deactivated_count": deactivated_count,
+            },
+        )
         try:
             await db.commit()
         except IntegrityError:
             # Another process synced first; its rows win. Roll back our copy
             # and report the stored count instead of failing the request.
             await db.rollback()
+            self._last_sync_ist_date = today_ist
             count = await db.scalar(
                 select(func.count()).select_from(Instrument).where(Instrument.is_active.is_(True))
             )
             return int(count or 0)
+        self._last_sync_ist_date = today_ist
         return len(specs)
 
     async def get_instrument(self, db: AsyncSession, symbol_or_underlying: str) -> Instrument:
@@ -387,13 +486,16 @@ class MarketDataService:
             if is_live_broker and fetched_map:
                 latest_q = max(fetched_map.values(), key=lambda q: to_utc(q.quote_ts_utc))
                 latest_ts = to_utc(latest_q.quote_ts_utc)
-                await shared_cache.set_json(
-                    "market:latest_quote_ts",
-                    {"ts_utc": latest_ts.isoformat(), "ts_ist": latest_ts.astimezone(IST).isoformat()},
-                    ttl_seconds=30,
-                )
+                if latest_ts.year >= 2000:
+                    await shared_cache.set_json(
+                        "market:latest_quote_ts",
+                        {"ts_utc": latest_ts.isoformat(), "ts_ist": latest_ts.astimezone(IST).isoformat()},
+                        ttl_seconds=30,
+                    )
                 inst_by_key = {(inst.exchange, inst.token): inst for inst in still_missing}
                 for (q_ex, tok), q in fetched_map.items():
+                    if _known_quote_ts(q) is None:
+                        continue  # unknown exchange ts: never cache as a fresh quote (H1)
                     inst_meta = inst_by_key.get((q_ex, tok))
                     ttl_s = 4 if (inst_meta is not None and inst_meta.option_type in {"CE", "PE"}) else 3
                     await shared_cache.set_json(
@@ -844,7 +946,8 @@ class MarketDataService:
             quote = await self.broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
         quality = validate_quote_quality(quote, max_stale_ms=settings.market_data_stale_ms)
         persist_key = f"q_db:{inst.token}"
-        if await shared_cache.get_json(persist_key) is None:
+        # Never persist an epoch-sentinel quote timestamp as market evidence.
+        if _known_quote_ts(quote) is not None and await shared_cache.get_json(persist_key) is None:
             try:
                 db.add(
                     MarketQuote(
@@ -934,6 +1037,9 @@ class MarketDataService:
         if spot_quote is None:
             spot_quote = await self.broker.get_quote(spot_inst.exchange, spot_inst.token, spot_inst.trading_symbol)
 
+        if spot_quote.ltp <= Decimal("0"):
+            raise BrokerError(f"Spot quote for {u_name} has non-positive LTP; chain unavailable")
+
         today_ist = utc_now().astimezone(IST).date()
         exp_rows = (
             await db.scalars(
@@ -947,22 +1053,25 @@ class MarketDataService:
                 .order_by(InstrumentExpiry.expiry_date)
             )
         ).all()
-        if not exp_rows:
-            exp_rows = (
-                await db.scalars(
-                    select(InstrumentExpiry.expiry_date)
-                    .where(
-                        InstrumentExpiry.underlying_name == u_name,
-                        InstrumentExpiry.instrument_type.in_(["OPTIDX", "OPTSTK"]),
-                        InstrumentExpiry.is_active.is_(True),
-                    )
-                    .order_by(InstrumentExpiry.expiry_date)
-                )
-            ).all()
         unique_expiries = sorted(set(exp_rows))
         if not unique_expiries:
-            raise NotFoundError("Option expiries", u_name)
+            # No fallback to expired expiries (audit C1): a chain built on
+            # dead contracts is fabricated evidence. Fail loudly instead.
+            logger.warning(
+                "scrip_master_no_active_expiry",
+                underlying=u_name,
+                today_ist=today_ist.isoformat(),
+            )
+            raise NotFoundError("Option expiries (scrip master stale: no active expiry >= today)", u_name)
         target_expiry = expiry_date or unique_expiries[0]
+        if target_expiry < today_ist or target_expiry not in unique_expiries:
+            logger.warning(
+                "scrip_master_expiry_unavailable",
+                underlying=u_name,
+                requested_expiry=target_expiry.isoformat(),
+                nearest_active_expiry=unique_expiries[0].isoformat(),
+            )
+            raise NotFoundError("Option expiry", f"{u_name} {target_expiry.isoformat()}")
 
         all_contracts = (
             await db.scalars(
@@ -977,7 +1086,9 @@ class MarketDataService:
             )
         ).all()
 
-        # Cover up to 35 strikes (±17 around ATM) so outer OI walls, Max Pain & GEX aren't clipped
+        # Quoted legs cover up to 35 strikes (±17 around ATM); PCR and max
+        # pain are computed over the FULL contract set from the same batch
+        # fetch so their scope labels stay honest (audit M3).
         valid_strikes = sorted({c.strike_price for c in all_contracts if c.strike_price is not None})
         if len(valid_strikes) > 35:
             atm_idx = min(range(len(valid_strikes)), key=lambda idx: abs(valid_strikes[idx] - spot_quote.ltp))
@@ -985,42 +1096,88 @@ class MarketDataService:
             hi = min(len(valid_strikes), lo + 35)
             lo = max(0, hi - 35)
             kept_strikes = set(valid_strikes[lo:hi])
-            contracts = [c for c in all_contracts if c.strike_price in kept_strikes]
         else:
-            contracts = list(all_contracts)
+            kept_strikes = set(valid_strikes)
+        window_contracts = [c for c in all_contracts if c.strike_price in kept_strikes]
 
-        quotes_map = await self._fetch_quotes_map(contracts)
-        strikes_map: dict[Decimal, dict[str, Any]] = {}
+        settings = get_settings()
+        chain_stale_ms = max(settings.market_data_stale_ms, 20_000)
+        spot_qual = validate_quote_quality(spot_quote, max_stale_ms=chain_stale_ms)
+
+        quotes_map = await self._fetch_quotes_map(list(all_contracts))
+        has_batch = getattr(self.broker, "get_quotes_batch", None) is not None
+        if not has_batch:
+            for c in all_contracts:
+                if (c.exchange, c.token) not in quotes_map:
+                    quotes_map[(c.exchange, c.token)] = await self.broker.get_quote(
+                        c.exchange, c.token, c.trading_symbol
+                    )
+
+        # Full-chain OI/volume totals + max-pain OI map (OI is a fact even
+        # for legs whose LTP is unusable and which are dropped below).
         total_call_oi = 0
         total_put_oi = 0
         total_call_vol = 0
         total_put_vol = 0
-        settings = get_settings()
-        chain_stale_ms = max(settings.market_data_stale_ms, 20_000)
-
-        has_batch = getattr(self.broker, "get_quotes_batch", None) is not None
-        for c in contracts:
+        oi_by_strike: dict[Decimal, dict[str, int]] = {}
+        fetched_contracts = 0
+        for c in all_contracts:
             if c.strike_price is None or c.option_type not in {"CE", "PE"}:
                 continue
             q = quotes_map.get((c.exchange, c.token))
             if q is None:
-                if has_batch:
-                    continue
-                q = await self.broker.get_quote(c.exchange, c.token, c.trading_symbol)
-            qual = validate_quote_quality(q, max_stale_ms=chain_stale_ms)
-            bucket = strikes_map.setdefault(
-                c.strike_price,
-                {"strike_price": c.strike_price, "CE": None, "PE": None},
-            )
+                continue
+            fetched_contracts += 1
             oi = q.open_interest or 0
             vol = q.volume or 0
+            oi_by_strike.setdefault(c.strike_price, {"CE": 0, "PE": 0})[c.option_type] += oi
             if c.option_type == "CE":
                 total_call_oi += oi
                 total_call_vol += vol
             else:
                 total_put_oi += oi
                 total_put_vol += vol
+        total_contracts = sum(
+            1 for c in all_contracts if c.strike_price is not None and c.option_type in {"CE", "PE"}
+        )
+        pcr_scope = "FULL_CHAIN" if fetched_contracts >= total_contracts else "PARTIAL_CHAIN"
 
+        max_pain_strike: Decimal | None = None
+        if oi_by_strike and (total_call_oi + total_put_oi) > 0:
+            best_payout: Decimal | None = None
+            for settle in sorted(oi_by_strike):
+                payout = Decimal("0")
+                for k, sides in oi_by_strike.items():
+                    if settle > k:
+                        payout += (settle - k) * Decimal(sides["CE"])
+                    elif settle < k:
+                        payout += (k - settle) * Decimal(sides["PE"])
+                if best_payout is None or payout < best_payout:
+                    best_payout = payout
+                    max_pain_strike = settle
+
+        strikes_map: dict[Decimal, dict[str, Any]] = {}
+        leg_ts_values: list[datetime] = []
+        dropped_legs = 0
+        for c in window_contracts:
+            if c.strike_price is None or c.option_type not in {"CE", "PE"}:
+                continue
+            q = quotes_map.get((c.exchange, c.token))
+            if q is None:
+                continue
+            # Non-positive LTP legs are dropped, never floored into fake
+            # 0.05 bars downstream (audit H8).
+            if q.ltp <= Decimal("0"):
+                dropped_legs += 1
+                continue
+            qual = validate_quote_quality(q, max_stale_ms=chain_stale_ms)
+            known_ts = _known_quote_ts(q)
+            if known_ts is not None:
+                leg_ts_values.append(known_ts)
+            bucket = strikes_map.setdefault(
+                c.strike_price,
+                {"strike_price": c.strike_price, "CE": None, "PE": None},
+            )
             bucket[c.option_type] = {
                 "instrument_id": str(c.id),
                 "token": c.token,
@@ -1033,15 +1190,24 @@ class MarketDataService:
                 "bid_qty": q.bid_qty,
                 "ask_qty": q.ask_qty,
                 "spread_pct": qual.spread_pct,
-                "volume": vol,
-                "open_interest": oi,
-                "quote_ts_utc": q.quote_ts_utc,
+                "volume": q.volume or 0,
+                "open_interest": q.open_interest or 0,
+                "quote_ts_utc": known_ts,
                 "provenance": qual.provenance.value,
                 "warnings": qual.warnings,
             }
+        if dropped_legs:
+            logger.warning(
+                "option_chain_legs_dropped_nonpositive_ltp",
+                underlying=u_name,
+                expiry=target_expiry.isoformat(),
+                dropped_legs=dropped_legs,
+            )
+        if not strikes_map:
+            raise BrokerError(f"No usable option legs for {u_name} {target_expiry.isoformat()}")
 
         sorted_strikes = [strikes_map[k] for k in sorted(strikes_map.keys())]
-        atm_strike = min(strikes_map.keys(), key=lambda s: abs(s - spot_quote.ltp)) if strikes_map else spot_quote.ltp
+        atm_strike = min(strikes_map.keys(), key=lambda s: abs(s - spot_quote.ltp))
         pcr_oi = (
             (Decimal(total_put_oi) / Decimal(total_call_oi)).quantize(Decimal("0.0001")) if total_call_oi > 0 else None
         )
@@ -1051,6 +1217,18 @@ class MarketDataService:
             else None
         )
 
+        # Chain provenance reflects spot freshness and the median leg age,
+        # not just the spot quote's own label (audit M4).
+        now = utc_now()
+        chain_stale = not spot_qual.is_fresh
+        if leg_ts_values:
+            ages_ms = sorted(int((now - ts).total_seconds() * 1000) for ts in leg_ts_values)
+            median_age_ms = ages_ms[len(ages_ms) // 2]
+            spread_ms = int((max(leg_ts_values) - min(leg_ts_values)).total_seconds() * 1000)
+            if median_age_ms > chain_stale_ms or spread_ms > 90_000:
+                chain_stale = True
+        provenance = "STALE" if chain_stale else spot_quote.provenance.value
+
         return {
             "underlying_name": u_name,
             "expiry_date": target_expiry,
@@ -1058,8 +1236,12 @@ class MarketDataService:
             "spot_price": spot_quote.ltp,
             "atm_strike": atm_strike,
             "pcr_oi": pcr_oi,
+            "pcr_oi_scope": pcr_scope,
             "pcr_volume": pcr_vol,
-            "snapshot_ts_utc": utc_now(),
-            "provenance": spot_quote.provenance.value if spot_quote.provenance != DataProvenance.STALE else "STALE",
+            "max_pain_strike": max_pain_strike,
+            "max_pain_scope": pcr_scope,
+            "dropped_nonpositive_ltp_legs": dropped_legs,
+            "snapshot_ts_utc": now,
+            "provenance": provenance,
             "strikes": sorted_strikes,
         }

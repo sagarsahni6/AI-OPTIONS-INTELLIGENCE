@@ -62,15 +62,19 @@ function usePanel<T>(fetcher: () => Promise<T>, enabled: boolean) {
   const [panel, setPanel] = useState<Panel<T>>(initialPanel);
   const fetcherRef = useRef(fetcher);
   fetcherRef.current = fetcher;
+  const seqRef = useRef(0);
   const refresh = useCallback(async () => {
     if (!enabled) {
       setPanel((p) => ({ ...p, loading: false }));
       return;
     }
+    const seq = ++seqRef.current;
     try {
       const data = await fetcherRef.current();
+      if (seqRef.current !== seq) return; // superseded by a newer refresh
       setPanel({ data, error: null, updatedAt: Date.now(), loading: false });
     } catch (e) {
+      if (seqRef.current !== seq) return;
       setPanel((p) => ({
         ...p,
         error: e instanceof Error ? e.message : "Request failed",
@@ -533,8 +537,14 @@ export default function ShadowEvidencePage() {
                           <span className="text-data font-medium text-terminal-text">
                             {humaniseCode(row.strategyCode)}
                           </span>
-                          <StatusPill tone={row.proven ? "profit" : "warn"}>
-                            {row.proven ? "Proven — gate lifted" : "Locked"}
+                          <StatusPill
+                            tone={row.proven === true ? "profit" : row.proven === false ? "warn" : "neutral"}
+                          >
+                            {row.proven === true
+                              ? "Proven — gate lifted"
+                              : row.proven === false
+                                ? "Locked"
+                                : "Unavailable"}
                           </StatusPill>
                         </div>
                         <ProgressGateMeter
@@ -542,7 +552,7 @@ export default function ShadowEvidencePage() {
                           gate={{
                             current: row.settledSamples,
                             required: row.requiredSamples,
-                            met: row.proven,
+                            met: row.proven === true,
                           }}
                           unit="samples"
                           compact

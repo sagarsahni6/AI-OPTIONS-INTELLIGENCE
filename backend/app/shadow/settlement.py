@@ -20,8 +20,8 @@ their counterfactual R-multiple is comparable.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
-from decimal import Decimal
+from datetime import UTC, date, datetime, time
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from app.backtesting.charges import (
@@ -41,6 +41,28 @@ from app.risk.profit_gates import is_short_vol_strategy
 
 DEFAULT_SLIPPAGE_BPS = Decimal("15.0")
 
+# Exit reason used when a candidate cannot be settled honestly (e.g. no
+# expiry-day settlement spot was observed). The service maps this to the
+# EXPIRED_NO_DATA ledger status and records no PnL.
+EXPIRED_NO_DATA_REASON = "EXPIRED_NO_DATA"
+
+# An expiry-day spot qualifies as the settlement reference only when it was
+# observed at/after this IST time on the expiry date (H1).
+EXPIRY_SETTLEMENT_SPOT_CUTOFF_IST = time(15, 15)
+
+_TICK = Decimal("0.05")
+
+
+def tick_round(price: Decimal) -> Decimal:
+    """Round to the nearest valid 5-paise NSE option tick (L1).
+
+    ``Decimal.quantize(Decimal("0.05"))`` only rounds to paise (exponent -2);
+    a true tick rounding divides by the tick, rounds to whole ticks, and
+    multiplies back.
+    """
+    ticks = (price / _TICK).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    return (ticks * _TICK).quantize(Decimal("0.01"))
+
 
 @dataclass(slots=True)
 class SettlementResult:
@@ -53,6 +75,7 @@ class SettlementResult:
     r_multiple: Decimal | None
     lots_settled: int
     exit_marks: dict[str, str]
+    entry_marks: dict[str, str] | None = None
 
 
 def _dec(val: Any, default: str = "0") -> Decimal:
@@ -77,17 +100,24 @@ def _entry_fill(leg: dict[str, Any], slippage_bps: Decimal) -> tuple[Decimal, De
         base = _dec(leg["bid_price"])
     else:
         base = _dec(leg.get("entry_price"))
-    slip = (base * slippage_bps / Decimal("10000")).quantize(Decimal("0.05"))
+    slip_raw = base * slippage_bps / Decimal("10000")
     if side == "BUY":
-        return (base + slip).quantize(Decimal("0.05")), slip
-    return max(Decimal("0.05"), base - slip).quantize(Decimal("0.05")), slip
+        exec_px = tick_round(base + slip_raw)
+    else:
+        exec_px = max(_TICK, tick_round(base - slip_raw))
+    return exec_px, abs(exec_px - base)
 
 
 def _intrinsic(leg: dict[str, Any], spot: Decimal) -> Decimal:
     strike = _dec(leg.get("strike_price"))
-    if str(leg.get("option_type") or "").upper() == "CE":
+    opt_type = str(leg.get("option_type") or "").upper()
+    if opt_type == "CE":
         return max(Decimal("0.00"), spot - strike)
-    return max(Decimal("0.00"), strike - spot)
+    if opt_type == "PE":
+        return max(Decimal("0.00"), strike - spot)
+    # Non-option legs never reach here (settle_candidate rejects them, C2);
+    # return zero rather than silently pricing them as puts.
+    return Decimal("0.00")
 
 
 def settle_candidate(
@@ -111,6 +141,12 @@ def settle_candidate(
     "marks": {trading_symbol: (bid, ask)}}``.
     """
     if not legs:
+        return None
+    # C2: this settler prices option baskets only. Futures/equity legs must
+    # never settle through option intrinsic/charges (a long future was
+    # settling as a deep-ITM put). Reject -> stays OPEN -> age-expired by the
+    # service as EXPIRED_NO_DATA rather than poisoning the ledger.
+    if any(str(leg.get("option_type") or "").upper() not in {"CE", "PE"} for leg in legs):
         return None
     # SQLite returns naive datetimes for tz-aware columns; normalize once.
     entry_ts = entry_ts if entry_ts.tzinfo is not None else entry_ts.replace(tzinfo=UTC)
@@ -171,10 +207,11 @@ def settle_candidate(
                         intrinsic_value=exec_px, quantity=qty, config=cfg
                     )
             else:
-                slip_pts = (raw * slippage_bps / Decimal("10000")).quantize(Decimal("0.05"))
+                slip_raw = raw * slippage_bps / Decimal("10000")
                 exec_px = (
-                    max(Decimal("0.05"), raw - slip_pts) if side == "BUY" else (raw + slip_pts)
-                ).quantize(Decimal("0.05"))
+                    max(_TICK, tick_round(raw - slip_raw)) if side == "BUY" else tick_round(raw + slip_raw)
+                )
+                slip_pts = abs(exec_px - raw)
                 exit_slip_inr += slip_pts * Decimal(qty)
                 exit_charges += calculate_option_trade_charges(
                     side="SELL" if side == "BUY" else "BUY", price=exec_px, quantity=qty, config=cfg
@@ -198,7 +235,30 @@ def settle_candidate(
             r_multiple=r_mult,
             lots_settled=lots_settled,
             exit_marks=marks,
+            entry_marks={
+                str(leg.get("trading_symbol") or idx): str(entry_fills[idx])
+                for idx, leg in enumerate(legs)
+            },
         )
+
+    def _expired_no_data(ts: datetime) -> SettlementResult:
+        return SettlementResult(
+            exit_reason=EXPIRED_NO_DATA_REASON,
+            exit_ts=ts,
+            gross_pnl_inr=Decimal("0.00"),
+            charges_inr=Decimal("0.00"),
+            slippage_inr=Decimal("0.00"),
+            net_pnl_inr=Decimal("0.00"),
+            r_multiple=None,
+            lots_settled=lots_settled,
+            exit_marks={},
+        )
+
+    # H1: expiry intrinsic settles at the last spot observed ON the expiry
+    # date at/after 15:15 IST. A later day's spot is never borrowed: without
+    # a qualifying expiry-day observation the candidate is EXPIRED_NO_DATA.
+    last_expiry_spot: Decimal | None = None
+    last_expiry_spot_ts: datetime | None = None
 
     for snap in price_path:
         ts = snap.get("ts")
@@ -214,19 +274,33 @@ def settle_candidate(
         spot_dec = _dec(spot) if spot is not None else None
         marks: dict[str, Any] = snap.get("marks") or {}
 
-        # Expiry settlement (intrinsic) takes precedence once any leg has expired.
-        if nearest_expiry is not None and (
-            ts_ist.date() > nearest_expiry
-            or (ts_ist.date() == nearest_expiry and ts_ist.time() >= NSE_INTRADAY_SQUAREOFF)
-        ):
-            if spot_dec is not None and spot_dec > Decimal("0"):
-                return _finalize(
-                    "EXPIRY_SETTLEMENT",
-                    ts,
-                    [_intrinsic(leg, spot_dec) for leg in legs],
-                    expiry_settlement=True,
-                )
-            continue
+        if nearest_expiry is not None:
+            snap_day = ts_ist.date()
+            if (
+                snap_day == nearest_expiry
+                and ts_ist.time() >= EXPIRY_SETTLEMENT_SPOT_CUTOFF_IST
+                and spot_dec is not None
+                and spot_dec > Decimal("0")
+            ):
+                last_expiry_spot = spot_dec
+                last_expiry_spot_ts = ts
+            expiry_due = snap_day > nearest_expiry or (
+                snap_day == nearest_expiry and ts_ist.time() >= NSE_INTRADAY_SQUAREOFF
+            )
+            if expiry_due:
+                if last_expiry_spot is not None and last_expiry_spot_ts is not None:
+                    return _finalize(
+                        "EXPIRY_SETTLEMENT",
+                        last_expiry_spot_ts,
+                        [_intrinsic(leg, last_expiry_spot) for leg in legs],
+                        expiry_settlement=True,
+                    )
+                if snap_day > nearest_expiry:
+                    # Expiry day is fully past and no qualifying settlement
+                    # spot was observed on it — never settle on a later
+                    # day's spot.
+                    return _expired_no_data(ts)
+                continue
 
         exit_marks: list[Decimal] = []
         mtm = Decimal("0.00")
@@ -311,7 +385,7 @@ def settle_candidate(
                 ),
                 Decimal("0.00"),
             )
-            basket_px = ((mtm + net_debit_inr) / qty0).quantize(Decimal("0.05"))
+            basket_px = tick_round((mtm + net_debit_inr) / qty0)
             if stop_loss_price is not None and basket_px <= stop_loss_price:
                 return _finalize("STOP_LOSS", ts, exit_marks)
             if target_price is not None and basket_px >= target_price:

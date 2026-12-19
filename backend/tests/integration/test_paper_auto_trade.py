@@ -316,6 +316,7 @@ async def test_paper_auto_trade_strict_threshold_validation_and_risk_gate(
 
 async def test_paper_live_mtm_overlay_and_portfolio_heatmap(
     client: AsyncClient,
+    db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await client.post(
@@ -343,6 +344,24 @@ async def test_paper_live_mtm_overlay_and_portfolio_heatmap(
             broker_adapter="mock",
             live_execution_enabled=False,
         )
+        # Premium-at-risk sizing: fund paper capital so 1 lot fits.
+        from app.models.paper import PaperAccount
+        from app.risk.kill_switch import get_or_create_risk_profile
+
+        _mtm_user = await db_session.scalar(select(User).where(User.username == "pnl_watcher"))
+        _mtm_profile = await get_or_create_risk_profile(db_session, _mtm_user.id)
+        _mtm_profile.capital_inr = Decimal("2000000.00")
+        _mtm_profile.risk_per_trade_pct = Decimal("1.00")
+        _mtm_profile.max_risk_per_trade_pct = Decimal("1.00")
+        _mtm_profile.intraday_risk_pct = Decimal("1.00")
+        _mtm_acc = await db_session.scalar(select(PaperAccount).where(PaperAccount.user_id == _mtm_user.id))
+        if _mtm_acc is None:
+            _mtm_acc = PaperAccount(user_id=_mtm_user.id)
+            db_session.add(_mtm_acc)
+        _mtm_acc.initial_capital_inr = Decimal("2000000.00")
+        _mtm_acc.cash_balance_inr = Decimal("2000000.00")
+        await db_session.commit()
+
         chain_res = await client.get("/api/v1/market/options/chain?underlying=NIFTY", headers=headers)
         assert chain_res.status_code == 200
         atm_row = next(s for s in chain_res.json()["strikes"] if s["is_atm"])
@@ -732,7 +751,11 @@ async def test_submit_basket_long_straddle_honors_basket_stop_loss_and_midday_sp
     try:
         ce_inst = await db_session.scalar(
             select(Instrument)
-            .where(Instrument.underlying_name == "NIFTY", Instrument.option_type == "CE")
+            .where(
+                Instrument.underlying_name == "NIFTY",
+                Instrument.option_type == "CE",
+                Instrument.strike_price == Decimal("24500"),
+            )
             .limit(1)
         )
         pe_inst = await db_session.scalar(
@@ -778,6 +801,17 @@ async def test_submit_basket_long_straddle_honors_basket_stop_loss_and_midday_sp
         assert len(res["legs"]) == 2
         assert res["lots"] == 1
 
+        # Close the straddle so the auto-trader duplicate-underlying guard
+        # does not mask the midday-chop behaviour under test below.
+        from app.models.paper import PaperPosition
+
+        _positions = (
+            await db_session.scalars(select(PaperPosition).where(PaperPosition.paper_account_id == acc.id))
+        ).all()
+        for _pp in _positions:
+            _pp.status = "CLOSED"
+        await db_session.commit()
+
         # Verify midday chop blocks unhedged single-leg buy on SCANNER, but permits AI-approved 2-leg spread
         ce_far = await db_session.scalar(
             select(Instrument)
@@ -790,11 +824,10 @@ async def test_submit_basket_long_straddle_honors_basket_stop_loss_and_midday_sp
         )
         assert ce_far is not None
 
-        import app.core.config as config_mod
 
         midday_dt = datetime(2026, 12, 8, 12, 30, tzinfo=IST).astimezone(auto_trader_mod.utc_now().tzinfo)
         monkeypatch.setattr(auto_trader_mod, "utc_now", lambda: midday_dt)
-        monkeypatch.setitem(config_mod._runtime_overrides, "environment", "development")
+        apply_runtime_overrides(environment="development")
 
         from app.paper_trading.auto_trader import update_auto_trade_config
 
@@ -1038,7 +1071,6 @@ async def test_auto_trader_respects_ai_veto_and_prefers_hedged_spread_and_skips_
     import uuid as _uuid
     from datetime import datetime
 
-    import app.core.config as config_mod
     import app.paper_trading.auto_trader as auto_trader_mod
     from app.core.time_utils import IST
     from app.models.ai import AIAgentOutput, AIAnalysis, AIModelRun
@@ -1098,7 +1130,7 @@ async def test_auto_trader_respects_ai_veto_and_prefers_hedged_spread_and_skips_
 
         midday_dt = datetime(2026, 12, 8, 12, 50, tzinfo=IST).astimezone(auto_trader_mod.utc_now().tzinfo)
         monkeypatch.setattr(auto_trader_mod, "utc_now", lambda: midday_dt)
-        monkeypatch.setitem(config_mod._runtime_overrides, "environment", "development")
+        apply_runtime_overrides(environment="development")
 
         await update_auto_trade_config(
             db_session,
@@ -1321,11 +1353,14 @@ async def test_partial_exit_cash_basket_profit_lock_hedge_preference_and_guardia
 
         engine = PaperTradingEngine(broker)
         prof = await get_or_create_risk_profile(db_session, user.id)
-        prof.capital_inr = Decimal("500000.00")
-        prof.risk_per_trade_pct = Decimal("2.00")
+        # Premium-at-risk sizing (Track 2A H7): 2 lots need ~14k budget
+        # and worst-case loss must fit the 2% daily limit.
+        prof.capital_inr = Decimal("5000000.00")
+        prof.risk_per_trade_pct = Decimal("0.50")
+        prof.max_risk_per_trade_pct = Decimal("0.50")
         prof.max_open_exposure_pct = Decimal("80.00")
         acc = await engine.get_or_create_account(db_session, user.id)
-        acc.cash_balance_inr = Decimal("500000.00")
+        acc.cash_balance_inr = Decimal("5000000.00")
         await db_session.commit()
 
         chain = (await client.get("/api/v1/market/options/chain?underlying=NIFTY", headers=headers)).json()
@@ -1358,7 +1393,7 @@ async def test_partial_exit_cash_basket_profit_lock_hedge_preference_and_guardia
         # Exit remaining runner; cash reflects 1 entry + 2 exit brokerages (~₹23.60 diff vs split net_pnl)
         await engine.exit_position(db_session, user_id=user.id, position_id=pos.id, exit_reason="TEST_CLEANUP")
         await db_session.refresh(acc)
-        assert abs((acc.cash_balance_inr - Decimal("500000.00")) - acc.realized_pnl_inr) <= Decimal("30.00")
+        assert abs((acc.cash_balance_inr - Decimal("5000000.00")) - acc.realized_pnl_inr) <= Decimal("30.00")
 
         # 2. Auto-Hedge Upgrade Policy: prefer BULL_CALL_SPREAD when hedge_upgrade_recommended=True
         single_ce = {

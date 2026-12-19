@@ -36,7 +36,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import case, desc, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -208,7 +208,55 @@ async def _upsert_spot_candle(
     spot_px: Decimal,
     provenance: str,
 ) -> bool:
-    """Recorder spot candle — provisional until broker backfill overwrites it (E4)."""
+    """Recorder spot candle — provisional until broker backfill overwrites it (E4).
+
+    Atomic ON CONFLICT upsert (audit C2): the old read-modify-write raced
+    the unique constraint and could roll back a whole recorder minute.
+    The update arm only touches RECORDER_PROVISIONAL rows, so a
+    broker-authoritative bar is never degraded.
+    """
+    dialect = db.bind.dialect.name if db.bind is not None else ""
+    if dialect in ("postgresql", "sqlite"):
+        # Existence pre-check only decides the "new candle" count; the
+        # write itself is atomic regardless of the race outcome.
+        existed = await db.scalar(
+            select(MarketCandle.id).where(
+                MarketCandle.instrument_id == spot_inst_id,
+                MarketCandle.timeframe == timeframe,
+                MarketCandle.candle_ts == candle_ts,
+            )
+        )
+        insert_fn = pg_insert if dialect == "postgresql" else sqlite_insert
+        stmt = (
+            insert_fn(MarketCandle)
+            .values(
+                id=uuid.uuid4(),
+                candle_ts=candle_ts,
+                instrument_id=spot_inst_id,
+                timeframe=timeframe,
+                open_price=spot_px,
+                high_price=spot_px,
+                low_price=spot_px,
+                close_price=spot_px,
+                volume=0,
+                provenance="RECORDER_PROVISIONAL",
+            )
+            .on_conflict_do_update(
+                index_elements=["instrument_id", "timeframe", "candle_ts"],
+                set_={
+                    "high_price": case(
+                        (MarketCandle.high_price < spot_px, spot_px), else_=MarketCandle.high_price
+                    ),
+                    "low_price": case(
+                        (MarketCandle.low_price > spot_px, spot_px), else_=MarketCandle.low_price
+                    ),
+                    "close_price": spot_px,
+                },
+                where=MarketCandle.provenance == "RECORDER_PROVISIONAL",
+            )
+        )
+        await db.execute(stmt)
+        return existed is None
     existing = await db.scalar(
         select(MarketCandle).where(
             MarketCandle.instrument_id == spot_inst_id,
@@ -232,7 +280,6 @@ async def _upsert_spot_candle(
         )
         return True
     if existing.provenance != "RECORDER_PROVISIONAL":
-        # A broker-authoritative bar already exists; never degrade it.
         return False
     existing.high_price = max(existing.high_price, spot_px)
     existing.low_price = min(existing.low_price, spot_px)
@@ -240,25 +287,25 @@ async def _upsert_spot_candle(
     return False
 
 
-async def _record_gap_if_any(
-    db: AsyncSession, *, underlying_name: str, bar_ts: datetime
+def _recorder_snapshot_filter() -> Any:
+    """Recorder-written snapshots only (audit C3).
+
+    Analytics on-demand snapshots carry no build timestamps; counting them
+    as recorder bars let dashboard polling mask a dead recorder in the
+    gap ledger, stall detection and completeness metrics.
+    """
+    return OptionChainSnapshot.build_started_ts.is_not(None)
+
+
+async def _write_gap(
+    db: AsyncSession,
+    *,
+    underlying_name: str,
+    gap_start: datetime,
+    gap_end: datetime,
+    reason: str,
 ) -> int:
-    """Write a RecordingGap row when minutes before ``bar_ts`` were missed (E3)."""
-    prev_ts = await db.scalar(
-        select(func.max(OptionChainSnapshot.snapshot_ts)).where(
-            OptionChainSnapshot.underlying_name == underlying_name,
-            OptionChainSnapshot.snapshot_ts < bar_ts,
-        )
-    )
-    if prev_ts is None:
-        return 0
-    prev_utc = to_utc(prev_ts)
-    if prev_utc.astimezone(IST).date() != bar_ts.astimezone(IST).date():
-        return 0  # first bar of a new session — overnight is not a gap
-    gap_start = prev_utc + timedelta(minutes=1)
-    if gap_start >= bar_ts:
-        return 0
-    missing = int((bar_ts - gap_start).total_seconds() // 60)
+    missing = int((gap_end - gap_start).total_seconds() // 60) + 1
     if missing <= 0:
         return 0
     added = await _add_ignore_conflict(
@@ -268,9 +315,9 @@ async def _record_gap_if_any(
             "id": uuid.uuid4(),
             "underlying_name": underlying_name,
             "gap_start_ts": gap_start,
-            "gap_end_ts": bar_ts - timedelta(minutes=1),
+            "gap_end_ts": gap_end,
             "missing_minutes": missing,
-            "reason": "MISSED_CYCLE",
+            "reason": reason,
             "detected_at": utc_now(),
         },
         ["underlying_name", "gap_start_ts"],
@@ -281,8 +328,78 @@ async def _record_gap_if_any(
             underlying=underlying_name,
             gap_start=gap_start.isoformat(),
             missing_minutes=missing,
+            reason=reason,
         )
     return missing
+
+
+async def _record_gap_if_any(
+    db: AsyncSession, *, underlying_name: str, bar_ts: datetime
+) -> int:
+    """Write a RecordingGap row when recorder minutes before ``bar_ts`` were missed (E3/C3)."""
+    prev_ts = await db.scalar(
+        select(func.max(OptionChainSnapshot.snapshot_ts)).where(
+            OptionChainSnapshot.underlying_name == underlying_name,
+            OptionChainSnapshot.snapshot_ts < bar_ts,
+            _recorder_snapshot_filter(),
+        )
+    )
+    bar_ist = bar_ts.astimezone(IST)
+    session_open_utc = to_utc(datetime.combine(bar_ist.date(), _SESSION_OPEN_IST, tzinfo=IST))
+    if prev_ts is None or to_utc(prev_ts).astimezone(IST).date() != bar_ist.date():
+        # First recorder bar of the session: minutes between the 09:15 open
+        # and this bar were missed too (overnight itself is not a gap).
+        if bar_ts <= session_open_utc:
+            return 0
+        return await _write_gap(
+            db,
+            underlying_name=underlying_name,
+            gap_start=session_open_utc,
+            gap_end=bar_ts - timedelta(minutes=1),
+            reason="SESSION_START_LATE",
+        )
+    gap_start = to_utc(prev_ts) + timedelta(minutes=1)
+    if gap_start >= bar_ts:
+        return 0
+    return await _write_gap(
+        db,
+        underlying_name=underlying_name,
+        gap_start=gap_start,
+        gap_end=bar_ts - timedelta(minutes=1),
+        reason="MISSED_CYCLE",
+    )
+
+
+async def _record_trailing_gap_if_any(
+    db: AsyncSession, *, underlying_name: str, session_date: date
+) -> int:
+    """Record the gap between the last recorder bar and the 15:30 close (C3).
+
+    Only when the session demonstrably ran (at least one recorder bar that
+    day) — otherwise a holiday would fabricate a full-day gap.
+    """
+    day_start_utc = to_utc(datetime.combine(session_date, _SESSION_OPEN_IST, tzinfo=IST))
+    last_bar_ts = to_utc(datetime.combine(session_date, _SESSION_CLOSE_IST, tzinfo=IST)) - timedelta(minutes=1)
+    last_ts = await db.scalar(
+        select(func.max(OptionChainSnapshot.snapshot_ts)).where(
+            OptionChainSnapshot.underlying_name == underlying_name,
+            OptionChainSnapshot.snapshot_ts >= day_start_utc,
+            OptionChainSnapshot.snapshot_ts <= last_bar_ts,
+            _recorder_snapshot_filter(),
+        )
+    )
+    if last_ts is None:
+        return 0
+    gap_start = to_utc(last_ts) + timedelta(minutes=1)
+    if gap_start > last_bar_ts:
+        return 0
+    return await _write_gap(
+        db,
+        underlying_name=underlying_name,
+        gap_start=gap_start,
+        gap_end=last_bar_ts,
+        reason="SESSION_END_TRAILING",
+    )
 
 
 async def _record_one_expiry(
@@ -331,8 +448,12 @@ async def _record_one_expiry(
             "pcr_oi": _dec_or_none(chain.get("pcr_oi")),
             "pcr_volume": _dec_or_none(chain.get("pcr_volume")),
             "chain_payload": {
+                "writer": "RECORDER",
                 "timeframe": timeframe,
                 "synthetic_forward_price": chain.get("synthetic_forward_price"),
+                "forward_source": chain.get("forward_source"),
+                "flip_method": chain.get("flip_method"),
+                "pcr_oi_scope": chain.get("pcr_oi_scope"),
                 "atm_iv": chain.get("atm_iv"),
                 "next_expiry_atm_iv": chain.get("next_expiry_atm_iv"),
                 "iv_term_spread": chain.get("iv_term_spread"),
@@ -366,7 +487,18 @@ async def _record_one_expiry(
     if added:
         chains_saved = 1
 
-    atm_idx = int(chain.get("atm_index") or (len(strikes) // 2))
+    # Centre the typed-history slice on ATM (audit M12): prefer the
+    # analyzer's atm_index, else locate atm_strike, else the median strike.
+    atm_idx_raw = chain.get("atm_index")
+    if atm_idx_raw is not None:
+        atm_idx = int(atm_idx_raw)
+    else:
+        atm_strike_dec = _dec_or_none(chain.get("atm_strike"))
+        atm_idx = next(
+            (i for i, r in enumerate(strikes) if _dec_or_none(r.get("strike_price")) == atm_strike_dec),
+            len(strikes) // 2,
+        )
+    atm_idx = max(0, min(atm_idx, len(strikes) - 1))
     lo = max(0, atm_idx - strike_radius)
     hi = min(len(strikes), atm_idx + strike_radius + 1)
 
@@ -425,7 +557,11 @@ async def _record_one_expiry(
             t_sym = str(leg.get("trading_symbol") or "")
             target_inst = inst_by_sym.get(t_sym)
             target_inst_id = target_inst.id if target_inst is not None else spot_inst.id
-            ltp = _dec_or_none(leg.get("ltp")) or Decimal("0.05")
+            ltp = _dec_or_none(leg.get("ltp"))
+            if ltp is None or ltp <= Decimal("0"):
+                # No valid LTP -> no bar. Flooring to the 0.05 tick would
+                # record a fabricated price as live evidence (audit H8).
+                continue
             bid = _dec_or_none(leg.get("bid_price"))
             ask = _dec_or_none(leg.get("ask_price"))
             two_sided = bool(bid is not None and ask is not None and bid > 0 and ask >= bid)
@@ -434,6 +570,9 @@ async def _record_one_expiry(
                 int((build_finished_ts - quote_ts).total_seconds() * 1000) if quote_ts is not None else None
             )
             iv_dec = _leg_iv(leg)
+            iv_status = str(leg.get("iv_status") or ("VALID" if iv_dec is not None else "UNKNOWN"))
+            if iv_status != "VALID":
+                iv_dec = None  # unmeasured IV is stored as NULL, not a number (H2)
             prev_vol = prev_volume.get((strike_val, opt_type))
             volume_delta = max(0, vol_val - prev_vol) if prev_vol is not None else None
 
@@ -473,6 +612,11 @@ async def _record_one_expiry(
                 contracts_saved += 1
 
             if target_inst is not None:
+                # Persist iv_status + the true pricing model; Greeks from a
+                # non-VALID IV are stored as NULL, never as measured values
+                # (audit H2). The analyzer already nulls them; enforce here
+                # too so no payload shape can smuggle fallback Greeks in.
+                iv_valid = iv_status == "VALID" and iv_dec is not None
                 added_g = await _add_ignore_conflict(
                     db,
                     GreeksSnapshot,
@@ -481,14 +625,15 @@ async def _record_one_expiry(
                         "snapshot_ts": bar_ts,
                         "instrument_id": target_inst.id,
                         "spot_price": spot_px,
-                        "implied_volatility": iv_dec,
-                        "delta": _dec_or_none(leg.get("delta")),
-                        "gamma": _dec_or_none(leg.get("gamma")),
-                        "theta": _dec_or_none(leg.get("theta")),
-                        "vega": _dec_or_none(leg.get("vega")),
-                        "rho": _dec_or_none(leg.get("rho")),
+                        "implied_volatility": iv_dec if iv_valid else None,
+                        "delta": _dec_or_none(leg.get("delta")) if iv_valid else None,
+                        "gamma": _dec_or_none(leg.get("gamma")) if iv_valid else None,
+                        "theta": _dec_or_none(leg.get("theta")) if iv_valid else None,
+                        "vega": _dec_or_none(leg.get("vega")) if iv_valid else None,
+                        "rho": _dec_or_none(leg.get("rho")) if iv_valid else None,
                         "time_to_expiry_years": t_exp_years,
-                        "pricing_model": "BSM_EUROPEAN",
+                        "pricing_model": str(leg.get("pricing_model") or "BSM_EUROPEAN"),
+                        "iv_status": iv_status,
                     },
                     ["instrument_id", "snapshot_ts"],
                 )
@@ -534,6 +679,19 @@ async def record_market_history_snapshot(
         now = now_override_utc or cycle_started
         bar_ts = _floor_1m_utc(now) if timeframe == "1m" else _floor_5m_utc(now)
         bar_ts_5m = _floor_5m_utc(now)
+        # F&O trading ends 15:30 IST: bars at/after the close are static
+        # post-close quotes, not tradable minutes (audit M7).
+        if bar_ts.astimezone(IST).time() >= _SESSION_CLOSE_IST:
+            return {
+                "status": "skipped_after_close",
+                "bar_ts_utc": bar_ts.isoformat(),
+                "timeframe": timeframe,
+                "recorded_underlyings": [],
+                "chains_saved": 0,
+                "contracts_saved": 0,
+                "greeks_saved": 0,
+                "candles_saved": 0,
+            }
         target_underlyings = await resolve_tracked_underlyings(db, explicit_underlyings=underlyings)
         expiries_to_record = max(1, int(settings.recorder_expiries_to_record))
 
@@ -547,6 +705,12 @@ async def record_market_history_snapshot(
 
         for sym in target_underlyings:
             u_name = sym.strip().upper()
+            # Per-underlying transaction (audit C2): commit each underlying
+            # on its own so one bad chain cannot roll back the whole
+            # minute for every underlying. Counters merge only after the
+            # commit succeeds, and recorded_underlyings lists only
+            # underlyings whose rows actually landed.
+            u_chains = u_contracts = u_greeks = u_candles = u_gaps = 0
             try:
                 build_started = utc_now()
                 spot_inst = await analytics.market_svc.get_instrument(db, u_name)
@@ -555,9 +719,10 @@ async def record_market_history_snapshot(
                 if prov != "LIVE" and not settings.record_paper_chains:
                     skipped_paper.append(u_name)
                     logger.info("history_record_skipped_non_live", underlying=u_name, provenance=prov)
+                    await db.rollback()
                     continue
 
-                gaps_detected += await _record_gap_if_any(db, underlying_name=u_name, bar_ts=bar_ts)
+                u_gaps += await _record_gap_if_any(db, underlying_name=u_name, bar_ts=bar_ts)
 
                 spot_px = Decimal(str(chain["spot_price"]))
                 if await _upsert_spot_candle(
@@ -568,7 +733,7 @@ async def record_market_history_snapshot(
                     spot_px=spot_px,
                     provenance=prov,
                 ):
-                    candles_saved += 1
+                    u_candles += 1
                 if timeframe != "5m":
                     await _upsert_spot_candle(
                         db,
@@ -596,39 +761,45 @@ async def record_market_history_snapshot(
                     build_finished_ts=build_finished,
                     vol_ctx=vol_ctx,
                 )
-                chains_saved += c_saved
-                contracts_saved += k_saved
-                greeks_saved += g_saved
+                u_chains += c_saved
+                u_contracts += k_saved
+                u_greeks += g_saved
 
-                # E2: record the next expiry chain(s) too.
+                # E2: record the next expiry chain(s) too, each in its own
+                # savepoint so an extra-expiry failure cannot poison the
+                # nearest-expiry rows of the same underlying.
                 avail = [str(e) for e in (chain.get("available_expiries") or [])]
                 nearest = str(chain.get("expiry_date") or "")
                 extra_expiries = [e for e in avail if e and e != nearest][: expiries_to_record - 1]
                 for extra_exp in extra_expiries:
                     try:
-                        extra_started = utc_now()
-                        extra_chain = await analytics.get_enriched_option_chain(
-                            db,
-                            u_name,
-                            expiry_date=date.fromisoformat(extra_exp),
-                            include_term_structure=False,
-                        )
-                        if str(extra_chain.get("provenance") or "LIVE") != "LIVE" and not settings.record_paper_chains:
-                            continue
-                        c2, k2, g2 = await _record_one_expiry(
-                            db,
-                            chain=extra_chain,
-                            u_name=u_name,
-                            spot_inst=spot_inst,
-                            bar_ts=bar_ts,
-                            timeframe=timeframe,
-                            strike_radius=strike_radius,
-                            build_started_ts=extra_started,
-                            build_finished_ts=utc_now(),
-                        )
-                        chains_saved += c2
-                        contracts_saved += k2
-                        greeks_saved += g2
+                        async with db.begin_nested():
+                            extra_started = utc_now()
+                            extra_chain = await analytics.get_enriched_option_chain(
+                                db,
+                                u_name,
+                                expiry_date=date.fromisoformat(extra_exp),
+                                include_term_structure=False,
+                            )
+                            if (
+                                str(extra_chain.get("provenance") or "LIVE") != "LIVE"
+                                and not settings.record_paper_chains
+                            ):
+                                continue
+                            c2, k2, g2 = await _record_one_expiry(
+                                db,
+                                chain=extra_chain,
+                                u_name=u_name,
+                                spot_inst=spot_inst,
+                                bar_ts=bar_ts,
+                                timeframe=timeframe,
+                                strike_radius=strike_radius,
+                                build_started_ts=extra_started,
+                                build_finished_ts=utc_now(),
+                            )
+                            u_chains += c2
+                            u_contracts += k2
+                            u_greeks += g2
                     except Exception as exc:
                         logger.warning(
                             "history_record_extra_expiry_failed",
@@ -637,15 +808,21 @@ async def record_market_history_snapshot(
                             error=str(exc),
                         )
 
+                await db.commit()
+                chains_saved += u_chains
+                contracts_saved += u_contracts
+                greeks_saved += u_greeks
+                candles_saved += u_candles
+                gaps_detected += u_gaps
                 recorded_underlyings.append(u_name)
-                if lease_held:
-                    await renew_lease(RECORDER_LEASE_KEY, _RECORDER_OWNER, ttl_seconds=90)
+                if lease_held and not await renew_lease(RECORDER_LEASE_KEY, _RECORDER_OWNER, ttl_seconds=90):
+                    logger.warning("history_recorder_lease_lost", underlying=u_name)
+                    break
             except Exception as exc:
                 logger.warning("history_record_underlying_failed", underlying=u_name, error=str(exc))
                 await db.rollback()
                 continue
 
-        await db.commit()
         return {
             "status": "recorded",
             "bar_ts_utc": bar_ts.isoformat(),
@@ -767,8 +944,15 @@ async def get_recorder_health(db: AsyncSession, *, now_utc: datetime | None = No
     market_open = is_nse_market_hours(now)
     expected = _expected_session_minutes(now)
     day_start_utc = to_utc(datetime.combine(now.astimezone(IST).date(), _SESSION_OPEN_IST, tzinfo=IST))
+    session_end_utc = day_start_utc + timedelta(minutes=_SESSION_MINUTES)
+    # Stall judgement only inside the tradable session (09:15-15:30 IST):
+    # the post-close monitor buffer must not read as a stall (M7), and
+    # analytics snapshots must not reset the stall clock (C3).
+    in_trading_session = day_start_utc <= now < session_end_utc
 
-    last_ts = await db.scalar(select(func.max(OptionChainSnapshot.snapshot_ts)))
+    last_ts = await db.scalar(
+        select(func.max(OptionChainSnapshot.snapshot_ts)).where(_recorder_snapshot_filter())
+    )
     last_age = int((now - to_utc(last_ts)).total_seconds()) if last_ts is not None else None
 
     underlyings: list[dict[str, Any]] = []
@@ -779,7 +963,8 @@ async def get_recorder_health(db: AsyncSession, *, now_utc: datetime | None = No
     for u_name in tracked:
         u_last = await db.scalar(
             select(func.max(OptionChainSnapshot.snapshot_ts)).where(
-                OptionChainSnapshot.underlying_name == u_name
+                OptionChainSnapshot.underlying_name == u_name,
+                _recorder_snapshot_filter(),
             )
         )
         recorded_today = int(
@@ -787,7 +972,9 @@ async def get_recorder_health(db: AsyncSession, *, now_utc: datetime | None = No
                 select(func.count(func.distinct(OptionChainSnapshot.snapshot_ts))).where(
                     OptionChainSnapshot.underlying_name == u_name,
                     OptionChainSnapshot.snapshot_ts >= day_start_utc,
+                    OptionChainSnapshot.snapshot_ts < session_end_utc,
                     OptionChainSnapshot.snapshot_ts <= now,
+                    _recorder_snapshot_filter(),
                 )
             )
             or 0
@@ -801,7 +988,7 @@ async def get_recorder_health(db: AsyncSession, *, now_utc: datetime | None = No
             )
             or 0
         )
-        completeness = (100.0 * recorded_today / expected) if expected > 0 else None
+        completeness = min(100.0, 100.0 * recorded_today / expected) if expected > 0 else None
         underlyings.append(
             {
                 "underlying_name": u_name,
@@ -817,7 +1004,7 @@ async def get_recorder_health(db: AsyncSession, *, now_utc: datetime | None = No
     from app.market_data.tick_store import get_tick_writer_stats
 
     stall_threshold = int(settings.recorder_stall_alert_seconds)
-    stalled = bool(market_open and (last_age is None or last_age > stall_threshold))
+    stalled = bool(in_trading_session and (last_age is None or last_age > stall_threshold))
     low_completeness = [
         u["underlying_name"]
         for u in underlyings
@@ -827,6 +1014,7 @@ async def get_recorder_health(db: AsyncSession, *, now_utc: datetime | None = No
     ]
     return {
         "market_open": market_open,
+        "in_trading_session": in_trading_session,
         "last_snapshot_ts": to_utc(last_ts).isoformat() if last_ts else None,
         "last_snapshot_age_seconds": last_age,
         "stall_threshold_seconds": stall_threshold,
@@ -843,7 +1031,23 @@ async def check_recorder_stall(db: AsyncSession, *, now_utc: datetime | None = N
     """Health check + deduped stall alert emission (E8). Fail-soft."""
     health = await get_recorder_health(db, now_utc=now_utc)
     health["alert_emitted"] = False
-    if not health["market_open"]:
+    if not health["in_trading_session"]:
+        # After the 15:30 close, close out the day's evidence: record any
+        # trailing gap between the last recorder bar and the close (C3).
+        now_ist = to_utc(now_utc or utc_now()).astimezone(IST)
+        if now_ist.time() >= _SESSION_CLOSE_IST:
+            try:
+                trailing = 0
+                for u in health["underlyings"]:
+                    trailing += await _record_trailing_gap_if_any(
+                        db, underlying_name=u["underlying_name"], session_date=now_ist.date()
+                    )
+                if trailing:
+                    await db.commit()
+                    health["trailing_gap_minutes_recorded"] = trailing
+            except Exception as exc:
+                logger.warning("recorder_trailing_gap_failed", error=str(exc))
+                await db.rollback()
         return health
     reasons: list[str] = []
     if health["stalled"]:

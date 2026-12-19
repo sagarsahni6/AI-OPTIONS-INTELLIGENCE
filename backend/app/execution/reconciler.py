@@ -5,22 +5,37 @@ import uuid
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.slippage import compute_fill_slippage
 from app.audit.service import record_audit_log
 from app.backtesting.charges import calculate_option_trade_charges
-from app.brokers.base import BrokerAdapter, BrokerOrderRequest
+from app.brokers.base import (
+    CANONICAL_PENDING_ORDER_STATUSES,
+    BrokerAdapter,
+    BrokerOrderRequest,
+    normalize_broker_order_status,
+)
 from app.core.config import get_settings
 from app.core.exceptions import BrokerError
+from app.core.locks import release_lease, try_acquire_lease
 from app.core.logging import get_logger
 from app.core.time_utils import utc_now
 from app.equity_delivery.risk_manager import calculate_cnc_charges
 from app.journal.service import record_journal_entry
 from app.models.equity_delivery import DeliveryPosition
 from app.models.risk import RiskEvent
-from app.models.trading import BrokerOrder, BrokerOrderEvent, Execution, Position, PositionEvent, TradeProposal
+from app.models.trading import (
+    BrokerOrder,
+    BrokerOrderEvent,
+    Execution,
+    ExecutionIdempotencyClaim,
+    Position,
+    PositionEvent,
+    TradeProposal,
+)
 from app.monitoring.metrics import execution_slippage_bps
 from app.notifications.service import NotificationService, NotificationType
 from app.risk.kill_switch import get_or_create_risk_profile, record_daily_realized_pnl
@@ -66,26 +81,27 @@ def _compute_initial_sl_target(
     return sl_px, tgt_px
 
 
-async def _place_broker_stop_loss(
+
+async def _sync_broker_sl_quantity(
     db: AsyncSession,
     *,
     broker: BrokerAdapter,
     user_id: uuid.UUID,
-    order: BrokerOrder,
     pos: Position,
-    pending_order_events: list[dict[str, Any]] | None = None,
 ) -> str | None:
-    """Place a resting broker-side stop order immediately after a live entry fill.
+    """Keep the resting broker SL quantity equal to the position quantity.
 
-    Order type follows settings.broker_sl_order_type: STOPLOSS_LIMIT (default,
-    limit buffered by broker_sl_limit_buffer_pct beyond the trigger) or
-    STOPLOSS_MARKET (SL-M: fills at market on trigger, bounding gap-through
-    loss to the first available price instead of risking a non-fill)."""
-    if getattr(order, "order_purpose", "ENTRY") != "ENTRY":
+    Returns the SL broker order id when a live SL with the correct
+    quantity exists (after modify/cancel-replace if needed), or None
+    when no live SL exists and the caller should place a fresh one.
+    """
+    sl_row = await db.scalar(
+        select(BrokerOrder).where(BrokerOrder.broker_order_id == pos.sl_broker_order_id)
+    )
+    if sl_row is None or normalize_broker_order_status(sl_row.status) in {"REJECTED", "CANCELLED", "COMPLETE"}:
+        pos.sl_broker_order_id = None
         return None
-    if pos.status != "OPEN" or pos.quantity <= 0 or pos.stop_loss_price <= Decimal("0"):
-        return None
-    if pos.sl_broker_order_id:
+    if sl_row.quantity == pos.quantity:
         return pos.sl_broker_order_id
 
     sl_side = "SELL" if pos.side.upper() == "BUY" else "BUY"
@@ -102,8 +118,98 @@ async def _place_broker_stop_loss(
     if sl_order_type == "STOPLOSS_MARKET":
         limit_px = Decimal("0.00")
 
-    idemp_key = f"sl-{pos.id}-{pos.quantity}"
+    req = BrokerOrderRequest(
+        exchange=pos.exchange,
+        trading_symbol=pos.trading_symbol,
+        symbol_token=pos.symbol_token,
+        side=sl_side,
+        order_type=sl_order_type,
+        product_type=pos.product_type,
+        variety="STOPLOSS",
+        duration="DAY",
+        quantity=pos.quantity,
+        price=limit_px,
+        trigger_price=trigger_px,
+        order_tag=sl_row.order_tag,
+        idempotency_key=sl_row.idempotency_key,
+    )
+    try:
+        res = await broker.modify_order(pos.sl_broker_order_id, req)
+    except Exception:  # noqa: BLE001
+        res = None
+    if res is not None and res.accepted and not res.uncertain:
+        sl_row.quantity = pos.quantity
+        sl_row.limit_price = limit_px
+        sl_row.trigger_price = trigger_px
+        db.add(
+            BrokerOrderEvent(
+                broker_order_id_fk=sl_row.id,
+                event_type="STOPLOSS_QTY_SYNCED",
+                status=sl_row.status,
+                payload={"quantity": pos.quantity},
+            )
+        )
+        return pos.sl_broker_order_id
+
+    # Modify failed/uncertain: cancel the stale SL and let the caller
+    # place a fresh correctly-sized one. An over-sized resting SL would
+    # over-exit/flip the position on trigger (H-22/H-03).
+    with contextlib.suppress(Exception):
+        await broker.cancel_order(pos.sl_broker_order_id, variety="STOPLOSS")
+    sl_row.status = "CANCEL_REQUESTED"
+    pos.sl_broker_order_id = None
+    return None
+
+
+async def _place_broker_stop_loss(
+    db: AsyncSession,
+    *,
+    broker: BrokerAdapter,
+    user_id: uuid.UUID,
+    order: BrokerOrder,
+    pos: Position,
+    pending_order_events: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """Place a resting broker-side stop order immediately after a live entry fill.
+
+    Order type follows settings.broker_sl_order_type: STOPLOSS_LIMIT (default,
+    limit buffered by broker_sl_limit_buffer_pct beyond the trigger) or
+    STOPLOSS_MARKET (SL-M: fills at market on trigger, bounding gap-through
+    loss to the first available price instead of risking a non-fill)."""
+    purpose = getattr(order, "order_purpose", "ENTRY") or "ENTRY"
+    if pos.status != "OPEN" or pos.quantity <= 0 or pos.stop_loss_price <= Decimal("0"):
+        return None
+    if purpose != "ENTRY" and not pos.sl_broker_order_id:
+        # Non-entry fills may only sync an existing broker SL (e.g. after
+        # a partial exit), never create protection from a closing fill.
+        return None
+    if pos.sl_broker_order_id:
+        synced = await _sync_broker_sl_quantity(db, broker=broker, user_id=user_id, pos=pos)
+        if synced is not None:
+            return synced
+        # Existing SL is gone/terminal: fall through and place a fresh one.
+
+    sl_side = "SELL" if pos.side.upper() == "BUY" else "BUY"
+    trigger_px = _round_to_tick(pos.stop_loss_price)
+    _sl_settings = get_settings()
+    sl_order_type = (_sl_settings.broker_sl_order_type or "STOPLOSS_LIMIT").strip().upper()
+    if sl_order_type not in {"STOPLOSS_LIMIT", "STOPLOSS_MARKET"}:
+        sl_order_type = "STOPLOSS_LIMIT"
+    _buffer = _sl_settings.broker_sl_limit_buffer_pct / Decimal("100")
+    if sl_side == "SELL":
+        limit_px = max(Decimal("0.05"), _round_to_tick(trigger_px * (Decimal("1") - _buffer)))
+    else:
+        limit_px = _round_to_tick(trigger_px * (Decimal("1") + _buffer))
+    if sl_order_type == "STOPLOSS_MARKET":
+        limit_px = Decimal("0.00")
+
     order_tag = f"SL_{pos.id.hex[:8]}"[:20]
+    # Version the idempotency key per attempt (H-22): a fixed key made a
+    # retry after a REJECTED SL crash on the unique constraint.
+    prior_attempts = await db.scalar(
+        select(func.count(BrokerOrder.id)).where(BrokerOrder.order_tag == order_tag)
+    )
+    idemp_key = f"sl-{pos.id}-{pos.quantity}-{int(prior_attempts or 0) + 1}"
     sl_order = BrokerOrder(
         user_id=user_id,
         proposal_id=pos.proposal_id,
@@ -192,6 +298,34 @@ async def _place_broker_stop_loss(
             )
         return res.broker_order_id
 
+    if res.uncertain:
+        # Uncertain SL placement may actually rest at the broker: keep it
+        # reconcilable by tag instead of declaring it rejected (H-22).
+        sl_order.status = "UNCERTAIN_RECONCILE"
+        sl_order.rejection_reason = res.message
+        if pending_order_events is not None:
+            pending_order_events.append(
+                {"order_id": sl_order.id, "status": sl_order.status, "trading_symbol": sl_order.trading_symbol}
+            )
+        await _notifier.emit(
+            db,
+            user_id=user_id,
+            event_type=NotificationType.ORDER_REJECTED,
+            severity="CRITICAL",
+            title=f"Broker SL Order Unconfirmed: {pos.trading_symbol}",
+            message=f"Resting broker SL placement outcome uncertain: {res.message}. Tag recovery will confirm.",
+            dedup_key=f"sl-unc-{pos.id}",
+        )
+        if get_settings().live_execution_enabled:
+            await trigger_safety_incident_live_lock(
+                db,
+                user_id=user_id,
+                incident_code="BROKER_SL_UNCONFIRMED",
+                reason=f"Resting SL placement uncertain for {pos.trading_symbol}: {res.message}",
+                details={"position_id": str(pos.id)},
+            )
+        return None
+
     sl_order.status = "REJECTED"
     sl_order.rejection_reason = res.message
     if pending_order_events is not None:
@@ -218,6 +352,197 @@ async def _place_broker_stop_loss(
     return None
 
 
+
+async def _flatten_orphan_excess(
+    db: AsyncSession,
+    *,
+    broker: BrokerAdapter,
+    user_id: uuid.UUID,
+    order: BrokerOrder,
+    trading_symbol: str,
+    excess_side: str,
+    excess_qty: int,
+) -> None:
+    """Immediately flatten an overfilled excess quantity (H-03).
+
+    The excess means the broker account now holds the opposite of
+    ``excess_side``. A PENDING_SUBMIT flatten order is committed before
+    the broker call (commit-before-broker-call invariant); if the
+    flatten cannot be priced/submitted, the row stays
+    UNCERTAIN_RECONCILE under the already-triggered safety lock for
+    manual intervention.
+    """
+    if excess_qty <= 0:
+        return
+    flatten_side = "BUY" if excess_side.upper() == "SELL" else "SELL"
+    idemp_key = f"orphan-flat-{uuid.uuid4().hex[:16]}"
+    order_tag = f"FLAT_{uuid.uuid4().hex[:8]}"[:20]
+    flat_order = BrokerOrder(
+        user_id=user_id,
+        proposal_id=order.proposal_id,
+        basket_id=order.basket_id,
+        idempotency_key=idemp_key,
+        broker_name=order.broker_name,
+        broker_order_id=None,
+        order_tag=order_tag,
+        order_purpose="FLATTEN",
+        exchange=order.exchange,
+        trading_symbol=trading_symbol,
+        symbol_token=order.symbol_token,
+        side=flatten_side,
+        order_type="LIMIT",
+        product_type=order.product_type,
+        limit_price=None,
+        trigger_price=None,
+        quantity=excess_qty,
+        filled_quantity=0,
+        average_fill_price=None,
+        status="PENDING_SUBMIT",
+    )
+    db.add(flat_order)
+    await db.commit()
+    try:
+        from app.execution.smart_executor import execute_marketable_limit_exit
+
+        quote = await broker.get_quote(order.exchange, order.symbol_token, trading_symbol)
+        req = BrokerOrderRequest(
+            exchange=order.exchange,
+            trading_symbol=trading_symbol,
+            symbol_token=order.symbol_token,
+            side=flatten_side,
+            order_type="LIMIT",
+            product_type=order.product_type,
+            variety="NORMAL",
+            duration="DAY",
+            quantity=excess_qty,
+            price=quote.ltp,
+            trigger_price=Decimal("0.00"),
+            order_tag=order_tag,
+            idempotency_key=idemp_key,
+        )
+        res, _audit = await execute_marketable_limit_exit(broker, req, quote=quote)
+        flat_order.broker_order_id = res.broker_order_id
+        flat_order.status = "UNCERTAIN_RECONCILE" if res.uncertain else normalize_broker_order_status(res.status)
+        flat_order.rejection_reason = res.message or None
+        flat_order.raw_response = res.raw_response
+    except Exception as exc:  # noqa: BLE001
+        flat_order.status = "UNCERTAIN_RECONCILE"
+        flat_order.rejection_reason = f"Orphan flatten failed: {exc}"
+        logger.warning("orphan_flatten_failed", symbol=trading_symbol, error=str(exc))
+    await db.commit()
+
+
+_ORPHAN_AGE_SECONDS = 180
+
+
+async def _sweep_orphaned_orders(
+    db: AsyncSession,
+    *,
+    broker: BrokerAdapter,
+    user_id: uuid.UUID,
+    orphan_candidates: list[BrokerOrder],
+) -> int:
+    """Age out never-submitted PENDING_SUBMIT rows (H-07).
+
+    An order with no order-book match older than the threshold is
+    verified against the broker positions book: if a matching broker
+    position exists the order is UNCERTAIN_RECONCILE under a safety
+    lock; if verifiably absent it becomes NOT_SUBMITTED and the owning
+    proposal/position is released for retry.
+    """
+    if not orphan_candidates:
+        return 0
+    now = utc_now()
+    aged = [
+        o
+        for o in orphan_candidates
+        if o.status == "PENDING_SUBMIT" and (now - o.created_at).total_seconds() >= _ORPHAN_AGE_SECONDS
+    ]
+    if not aged:
+        return 0
+    try:
+        broker_positions = await broker.get_positions()
+    except Exception:  # noqa: BLE001 - cannot verify absence; leave for next cycle
+        return 0
+    swept = 0
+    for order in aged:
+        matching_pos = next(
+            (
+                bp
+                for bp in broker_positions
+                if bp.trading_symbol == order.trading_symbol and bp.net_quantity != 0
+            ),
+            None,
+        )
+        if matching_pos is not None:
+            order.status = "UNCERTAIN_RECONCILE"
+            order.rejection_reason = "No order-book match but broker position exists; manual reconciliation required"
+            db.add(
+                RiskEvent(
+                    user_id=user_id,
+                    event_type="ORPHAN_ORDER_UNCERTAIN",
+                    severity="CRITICAL",
+                    message=f"Orphaned {order.order_purpose} order for {order.trading_symbol} may have executed",
+                    metadata_payload={"order_id": str(order.id), "broker_net_qty": matching_pos.net_quantity},
+                )
+            )
+            if get_settings().live_execution_enabled:
+                await trigger_safety_incident_live_lock(
+                    db,
+                    user_id=user_id,
+                    incident_code="ORPHAN_ORDER_UNCERTAIN",
+                    reason=f"Orphaned order for {order.trading_symbol} with live broker position",
+                    details={"order_id": str(order.id)},
+                )
+        else:
+            order.status = "NOT_SUBMITTED"
+            order.rejection_reason = "Verified absent from broker order/positions books; never submitted"
+            db.add(
+                RiskEvent(
+                    user_id=user_id,
+                    event_type="ORPHAN_ORDER_NOT_SUBMITTED",
+                    severity="CRITICAL",
+                    message=f"Orphaned {order.order_purpose} order for {order.trading_symbol} verified not submitted",
+                    metadata_payload={"order_id": str(order.id)},
+                )
+            )
+            purpose = (order.order_purpose or "ENTRY").upper()
+            if purpose in {"EXIT", "STOPLOSS", "FLATTEN"}:
+                stuck_pos = await db.scalar(
+                    select(Position).where(
+                        Position.user_id == user_id,
+                        Position.trading_symbol == order.trading_symbol,
+                        Position.status == "EXIT_PENDING",
+                    )
+                )
+                if stuck_pos is not None:
+                    stuck_pos.status = "EXIT_REJECTED"
+                    db.add(
+                        PositionEvent(
+                            position_id=stuck_pos.id,
+                            event_type="EXIT_ORDER_NOT_SUBMITTED",
+                            price=stuck_pos.current_price,
+                            pnl_inr=stuck_pos.unrealized_pnl_inr,
+                            notes="Exit order verified never submitted; position re-armed for retry.",
+                        )
+                    )
+            elif order.proposal_id is not None:
+                prop = await db.get(TradeProposal, order.proposal_id)
+                if prop is not None and prop.status == "EXECUTING":
+                    prop.status = "APPROVED"
+                    claim = await db.scalar(
+                        select(ExecutionIdempotencyClaim).where(
+                            ExecutionIdempotencyClaim.proposal_id == prop.id
+                        )
+                    )
+                    if claim is not None:
+                        await db.delete(claim)
+        swept += 1
+    if swept:
+        await db.commit()
+    return swept
+
+
 async def _reconcile_delivery_fill(
     db: AsyncSession,
     *,
@@ -238,7 +563,6 @@ async def _reconcile_delivery_fill(
                 (DeliveryPosition.broker_order_id == broker_order_id)
                 | (DeliveryPosition.exit_order_id == broker_order_id)
                 | (DeliveryPosition.broker_order_id == order.idempotency_key)
-                | (DeliveryPosition.trading_symbol == trd.trading_symbol)
             ),
         )
         .order_by(DeliveryPosition.created_at.desc())
@@ -292,6 +616,7 @@ async def _reconcile_delivery_fill(
         profile=profile,
         execution_mode="LIVE",
         realized_delta=net_pnl,
+        basket_id=del_pos.id,
     )
 
     if close_qty >= del_pos.qty:
@@ -332,27 +657,47 @@ async def reconcile_orders_and_trades(
     user_id: uuid.UUID,
 ) -> dict[str, Any]:
     """Reconcile BrokerOrder, Execution, Position, DeliveryPosition, DailyRiskSnapshot, and TradeJournal with broker."""
+    # Serialize reconciliation per user (M-18): monitor, manual API and
+    # startup paths can otherwise race on Execution uniqueness and
+    # mid-loop commits.
+    lease_key = f"reconcile:{user_id}"
+    lease_owner = uuid.uuid4().hex
+    if not await try_acquire_lease(lease_key, lease_owner, ttl_seconds=120):
+        return {"checked": 0, "updated": 0, "fills_recorded": 0, "closed_positions": 0, "skipped": "lease_held"}
+    try:
+        return await _reconcile_orders_and_trades_locked(db, broker=broker, user_id=user_id)
+    finally:
+        await release_lease(lease_key, lease_owner)
+
+
+async def _reconcile_orders_and_trades_locked(
+    db: AsyncSession,
+    *,
+    broker: BrokerAdapter,
+    user_id: uuid.UUID,
+) -> dict[str, Any]:
     pending_orders = (
         await db.scalars(
             select(BrokerOrder).where(
                 BrokerOrder.user_id == user_id,
-                BrokerOrder.status.in_(
-                    [
-                        "PENDING_SUBMIT",
-                        "PENDING_FILL",
-                        "SUBMITTED",
-                        "OPEN",
-                        "PARTIAL",
-                        "TRIGGER_PENDING",
-                        "UNCERTAIN_RECONCILE",
-                        "CANCEL_REQUESTED",
-                    ]
-                ),
+                BrokerOrder.status.in_(sorted(CANONICAL_PENDING_ORDER_STATUSES)),
             )
         )
     ).all()
     if not pending_orders:
         return {"checked": 0, "updated": 0, "fills_recorded": 0, "closed_positions": 0}
+    # Deterministic processing order (M-03): oldest first, ENTRY before
+    # closing purposes within the same instant so an exit fill is never
+    # processed before its entry fill in the same cycle.
+    _purpose_rank = {"ENTRY": 0, "ADJUSTMENT": 1, "STOPLOSS": 2, "EXIT": 3, "FLATTEN": 4}
+    pending_orders = sorted(
+        pending_orders,
+        key=lambda o: (
+            o.created_at,
+            _purpose_rank.get((o.order_purpose or "ENTRY").upper(), 5),
+            str(o.id),
+        ),
+    )
 
     order_book = await broker.get_order_book()
     trade_book = await broker.get_trade_book()
@@ -374,12 +719,23 @@ async def reconcile_orders_and_trades(
             proposal_cache[pid] = await db.get(TradeProposal, pid)
         return proposal_cache[pid]
 
+    orphan_candidates: list[BrokerOrder] = []
     for order in pending_orders:
         matched = by_broker_id.get(order.broker_order_id) if order.broker_order_id else None
         if matched is None and order.order_tag:
             matched = by_tag.get(order.order_tag)
         if matched is None:
+            orphan_candidates.append(order)
             continue
+        # Normalize defensively: adapters normalize, but a raw status
+        # must never be persisted back into the DB (CRIT-01).
+        matched = matched.model_copy(
+            update={
+                "status": normalize_broker_order_status(
+                    matched.status, filled_quantity=matched.filled_quantity, quantity=matched.quantity
+                )
+            }
+        )
 
         order.broker_order_id = matched.broker_order_id
         order.filled_quantity = matched.filled_quantity
@@ -388,6 +744,32 @@ async def reconcile_orders_and_trades(
 
         if order.proposal_id is not None:
             prop = await _get_proposal(order.proposal_id)
+            if (
+                prop is not None
+                and prop.status == "EXECUTED"
+                and matched.status in {"REJECTED", "CANCELLED"}
+                and matched.filled_quantity == 0
+            ):
+                # A proposal marked EXECUTED on mere acceptance whose
+                # entry later terminally rejects must be corrected
+                # (M-01), unless a sibling leg actually filled.
+                sibling_filled = await db.scalar(
+                    select(BrokerOrder.id).where(
+                        BrokerOrder.proposal_id == order.proposal_id,
+                        BrokerOrder.order_purpose == "ENTRY",
+                        BrokerOrder.filled_quantity > 0,
+                    )
+                )
+                sibling_live = await db.scalar(
+                    select(BrokerOrder.id).where(
+                        BrokerOrder.proposal_id == order.proposal_id,
+                        BrokerOrder.id != order.id,
+                        BrokerOrder.order_purpose == "ENTRY",
+                        BrokerOrder.status.in_(sorted(CANONICAL_PENDING_ORDER_STATUSES)),
+                    )
+                )
+                if sibling_filled is None and sibling_live is None:
+                    prop.status = "REJECTED"
             if prop is not None and prop.status == "EXECUTING":
                 if matched.status in {"REJECTED", "CANCELLED"}:
                     prop.status = "PARTIAL_ABORTED"
@@ -411,6 +793,25 @@ async def reconcile_orders_and_trades(
                     )
                     if sibling_open is None:
                         prop.status = "EXECUTED"
+
+        if (order.order_purpose or "").upper() == "STOPLOSS" and matched.status in {
+            "TRIGGER_PENDING",
+            "OPEN",
+            "PARTIAL",
+            "CANCEL_REQUESTED",
+        }:
+            # Tag-recovered resting SL: backfill the position link so the
+            # next fill does not try to place a duplicate SL (H-22).
+            sl_pos = await db.scalar(
+                select(Position).where(
+                    Position.user_id == user_id,
+                    Position.trading_symbol == order.trading_symbol,
+                    Position.status.in_(["OPEN", "EXIT_PENDING", "EXIT_REJECTED", "UNCERTAIN_RECONCILE"]),
+                    Position.sl_broker_order_id.is_(None),
+                )
+            )
+            if sl_pos is not None:
+                sl_pos.sl_broker_order_id = matched.broker_order_id
 
         if matched.status != order.status:
             order.status = matched.status
@@ -445,6 +846,36 @@ async def reconcile_orders_and_trades(
                         elif order.side.upper() == "SELL" and pending_del.status == "EXIT_PENDING":
                             pending_del.status = "OPEN"
                             pending_del.exit_reason = None
+                    elif order.side.upper() == "SELL":
+                        # H-21: a rejected T1 partial sell leaves the position
+                        # OPEN with t1_hit claimed; re-arm T1 so the booking
+                        # is retried instead of silently lost.
+                        t1_del = await db.scalar(
+                            select(DeliveryPosition).where(
+                                DeliveryPosition.user_id == user_id,
+                                DeliveryPosition.status == "OPEN",
+                                DeliveryPosition.exit_order_id == matched.broker_order_id,
+                                DeliveryPosition.t1_hit.is_(True),
+                            )
+                        )
+                        if t1_del is not None:
+                            t1_del.t1_hit = False
+                            t1_del.exit_order_id = None
+                            db.add(
+                                RiskEvent(
+                                    user_id=user_id,
+                                    event_type="CNC_T1_SELL_REJECTED",
+                                    severity="WARNING",
+                                    message=(
+                                        f"T1 partial sell for {t1_del.symbol} was {matched.status} "
+                                        "at broker; T1 booking re-armed"
+                                    ),
+                                    metadata_payload={
+                                        "delivery_position_id": str(t1_del.id),
+                                        "broker_order_id": matched.broker_order_id,
+                                    },
+                                )
+                            )
                 else:
                     pending_pos = await db.scalar(
                         select(Position).where(
@@ -494,21 +925,27 @@ async def reconcile_orders_and_trades(
                 quantity=trd.quantity,
                 arrival_mid=arrival_mid,
             )
-            db.add(
-                Execution(
-                    broker_order_id_fk=order.id,
-                    broker_trade_id=trd.broker_trade_id,
-                    trading_symbol=trd.trading_symbol,
-                    side=trd.side,
-                    quantity=trd.quantity,
-                    fill_price=trd.fill_price,
-                    arrival_mid_price=arrival_mid,
-                    slippage_vs_mid_inr=slip_inr,
-                    slippage_bps=slip_bps,
-                    charges_inr=exec_charges,
-                    executed_at=trd.executed_at_utc,
-                )
-            )
+            try:
+                async with db.begin_nested():
+                    db.add(
+                        Execution(
+                            broker_order_id_fk=order.id,
+                            broker_trade_id=trd.broker_trade_id,
+                            trading_symbol=trd.trading_symbol,
+                            side=trd.side,
+                            quantity=trd.quantity,
+                            fill_price=trd.fill_price,
+                            arrival_mid_price=arrival_mid,
+                            slippage_vs_mid_inr=slip_inr,
+                            slippage_bps=slip_bps,
+                            charges_inr=exec_charges,
+                            executed_at=trd.executed_at_utc,
+                        )
+                    )
+                    await db.flush()
+            except IntegrityError:
+                # Concurrent reconcile recorded this trade first (M-18).
+                continue
             if slip_bps is not None:
                 execution_slippage_bps.labels(
                     side=trd.side.upper(),
@@ -527,16 +964,95 @@ async def reconcile_orders_and_trades(
                 )
                 continue
 
-            pos = await db.scalar(
-                select(Position)
-                .where(
-                    Position.user_id == user_id,
-                    Position.trading_symbol == trd.trading_symbol,
-                    Position.status.in_(["OPEN", "EXIT_PENDING", "EXIT_REJECTED", "UNCERTAIN_RECONCILE"]),
+            pos = None
+            _active_statuses = ["OPEN", "EXIT_PENDING", "EXIT_REJECTED", "UNCERTAIN_RECONCILE"]
+            if order.basket_id is not None:
+                pos = await db.scalar(
+                    select(Position)
+                    .where(
+                        Position.user_id == user_id,
+                        Position.basket_id == order.basket_id,
+                        Position.trading_symbol == trd.trading_symbol,
+                        Position.status.in_(_active_statuses),
+                    )
+                    .order_by(Position.opened_at.asc())
                 )
-                .order_by(Position.opened_at.asc())
-            )
+            if pos is None and order.proposal_id is not None:
+                pos = await db.scalar(
+                    select(Position)
+                    .where(
+                        Position.user_id == user_id,
+                        Position.proposal_id == order.proposal_id,
+                        Position.trading_symbol == trd.trading_symbol,
+                        Position.status.in_(_active_statuses),
+                    )
+                    .order_by(Position.opened_at.asc())
+                )
+            if pos is None:
+                pos = await db.scalar(
+                    select(Position)
+                    .where(
+                        Position.user_id == user_id,
+                        Position.trading_symbol == trd.trading_symbol,
+                        Position.status.in_(_active_statuses),
+                    )
+                    .order_by(Position.opened_at.asc())
+                )
             proposal = await _get_proposal(order.proposal_id)
+
+            if pos is None and (order.order_purpose or "ENTRY").upper() in {"EXIT", "STOPLOSS", "FLATTEN"}:
+                # Closing fill with no open position (H-03): the broker
+                # position is now reversed/oversold. Never silently open
+                # a reverse DB position — escalate, lock live trading,
+                # and flatten the excess immediately.
+                db.add(
+                    RiskEvent(
+                        user_id=user_id,
+                        event_type="OVERFILL_ORPHAN_FILL",
+                        severity="CRITICAL",
+                        message=(
+                            f"{order.order_purpose} fill {trd.side} {trd.quantity} {trd.trading_symbol} "
+                            "has no open position (overfill/double-close)"
+                        ),
+                        metadata_payload={
+                            "rule_code": "OVERFILL_ORPHAN_FILL",
+                            "broker_trade_id": trd.broker_trade_id,
+                            "broker_order_id": matched.broker_order_id,
+                            "quantity": trd.quantity,
+                            "side": trd.side,
+                        },
+                    )
+                )
+                await _notifier.emit(
+                    db,
+                    user_id=user_id,
+                    event_type=NotificationType.ORDER_REJECTED,
+                    severity="CRITICAL",
+                    title=f"Orphan Closing Fill: {trd.trading_symbol}",
+                    message=(
+                        f"{order.order_purpose} fill {trd.side} {trd.quantity} @ ₹{trd.fill_price} matched no open "
+                        "position. Live trading locked; excess flatten attempted."
+                    ),
+                    dedup_key=f"orphan-fill-{trd.broker_trade_id}",
+                )
+                if get_settings().live_execution_enabled:
+                    await trigger_safety_incident_live_lock(
+                        db,
+                        user_id=user_id,
+                        incident_code="OVERFILL_ORPHAN_FILL",
+                        reason=f"Orphan {order.order_purpose} fill for {trd.trading_symbol}",
+                        details={"broker_trade_id": trd.broker_trade_id, "quantity": trd.quantity},
+                    )
+                await _flatten_orphan_excess(
+                    db,
+                    broker=broker,
+                    user_id=user_id,
+                    order=order,
+                    trading_symbol=trd.trading_symbol,
+                    excess_side=trd.side.upper(),
+                    excess_qty=trd.quantity,
+                )
+                continue
 
             if pos is None:
                 sl_px, tgt_px = _compute_initial_sl_target(
@@ -695,9 +1211,46 @@ async def reconcile_orders_and_trades(
                     profile=profile,
                     execution_mode="LIVE",
                     realized_delta=net_pnl,
+                    basket_id=pos.basket_id,
                 )
 
+                excess_qty = trd.quantity - close_qty
                 if close_qty >= pos.quantity:
+                    if excess_qty > 0:
+                        db.add(
+                            RiskEvent(
+                                user_id=user_id,
+                                event_type="OVERFILL_ORPHAN_FILL",
+                                severity="CRITICAL",
+                                message=(
+                                    f"Closing fill exceeded position quantity by {excess_qty} "
+                                    f"for {pos.trading_symbol} (overfill)"
+                                ),
+                                metadata_payload={
+                                    "rule_code": "OVERFILL_ORPHAN_FILL",
+                                    "position_id": str(pos.id),
+                                    "broker_trade_id": trd.broker_trade_id,
+                                    "excess_quantity": excess_qty,
+                                },
+                            )
+                        )
+                        if get_settings().live_execution_enabled:
+                            await trigger_safety_incident_live_lock(
+                                db,
+                                user_id=user_id,
+                                incident_code="OVERFILL_ORPHAN_FILL",
+                                reason=f"Overfill excess {excess_qty} on {pos.trading_symbol}",
+                                details={"position_id": str(pos.id)},
+                            )
+                        await _flatten_orphan_excess(
+                            db,
+                            broker=broker,
+                            user_id=user_id,
+                            order=order,
+                            trading_symbol=pos.trading_symbol,
+                            excess_side=trd.side.upper(),
+                            excess_qty=excess_qty,
+                        )
                     if pos.sl_broker_order_id and getattr(order, "order_purpose", "ENTRY") != "STOPLOSS":
                         with contextlib.suppress(Exception):
                             await broker.cancel_order(pos.sl_broker_order_id, variety="STOPLOSS")
@@ -767,7 +1320,26 @@ async def reconcile_orders_and_trades(
                     )
                 else:
                     pos.quantity -= close_qty
-                    pos.status = "OPEN"
+                    # If the exit order is still working, the position
+                    # must stay EXIT_PENDING so the monitor cannot submit
+                    # a second exit for the remainder (H-07/H-03).
+                    pos.status = (
+                        "EXIT_PENDING"
+                        if normalize_broker_order_status(matched.status)
+                        in {"OPEN", "PARTIAL", "SUBMITTED", "TRIGGER_PENDING", "CANCEL_REQUESTED"}
+                        else "OPEN"
+                    )
+                    # Resize the resting broker SL to the remaining
+                    # quantity; an over-sized SL would over-exit (H-22).
+                    if pos.status == "OPEN":
+                        await _place_broker_stop_loss(
+                            db,
+                            broker=broker,
+                            user_id=user_id,
+                            order=order,
+                            pos=pos,
+                            pending_order_events=pending_order_events,
+                        )
                     db.add(
                         PositionEvent(
                             position_id=pos.id,
@@ -798,6 +1370,12 @@ async def reconcile_orders_and_trades(
                             "mode": "LIVE",
                         },
                     )
+
+    swept = await _sweep_orphaned_orders(
+        db, broker=broker, user_id=user_id, orphan_candidates=orphan_candidates
+    )
+    if swept:
+        updated += swept
 
     for d_code in demote_check_codes:
         await evaluate_and_apply_auto_demotion(db, strategy_code=d_code, user_id=user_id, commit=False)

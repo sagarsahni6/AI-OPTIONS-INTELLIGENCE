@@ -57,6 +57,9 @@ class GreeksSnapshot(Base):
     rho: Mapped[Decimal | None] = mapped_column(MetricNumeric, nullable=True)
     time_to_expiry_years: Mapped[Decimal] = mapped_column(MetricNumeric, nullable=False)
     pricing_model: Mapped[str] = mapped_column(String(32), default="BSM_EUROPEAN", nullable=False)
+    # VALID only when the IV was solved from a two-sided market mid;
+    # anything else means the Greeks columns are NULL (audit H2).
+    iv_status: Mapped[str] = mapped_column(String(32), default="UNKNOWN", nullable=False)
 
 
 class VolatilitySnapshot(Base, UUIDPrimaryKeyMixin, TimestampMixin):

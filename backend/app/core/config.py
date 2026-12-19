@@ -68,7 +68,7 @@ class Settings(BaseSettings):
 
     # Security
     jwt_secret_key: str = ""
-    jwt_algorithm: str = "HS256"
+    jwt_algorithm: Literal["HS256"] = "HS256"  # pinned: no env-typo algorithm switching
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
     encryption_master_key: str = ""
@@ -77,6 +77,17 @@ class Settings(BaseSettings):
     mfa_step_up_ttl_seconds: int = Field(default=300, ge=60, le=900)
     rate_limit_per_minute: int = 1200
     auth_rate_limit_per_minute: int = 20
+    # API docs (/docs, /redoc, /openapi.json): None = auto (enabled in
+    # development/test, disabled in staging/production). Set explicitly only
+    # as a deliberate override.
+    api_docs_enabled: bool | None = None
+    # Optional bearer token for /metrics. When empty, /metrics is served only
+    # to direct private-network scrapes (Prometheus on backend_net).
+    metrics_access_token: str = ""
+    # Local-dev escape hatch ONLY: allow per-process ephemeral JWT/encryption
+    # keys when real keys are missing. Default False = fail closed, because
+    # ephemeral keys make stored MFA/broker secrets undecryptable on restart.
+    allow_ephemeral_dev_secrets: bool = False
 
     # Database & Redis
     database_url: str = "sqlite+aiosqlite:///./ai_options_dev.db"
@@ -119,7 +130,7 @@ class Settings(BaseSettings):
     strategy_shadow_min_days: int = Field(default=28, ge=1, le=365)
     strategy_shadow_min_trades: int = Field(default=30, ge=1, le=500)
     strategy_shadow_max_divergence_pct: float = Field(default=30.0, ge=1.0, le=100.0)
-    strategy_enforce_promotion_gate: bool = False
+    strategy_enforce_promotion_gate: bool = True  # safe default: SHADOW strategies stay out of live until promoted
     enforce_closed_bars_for_signals: bool = True
 
     # Phase 4: Profit machinery (net-expectancy gate, 3-sleeve budgets, IVP/event/Greeks/0DTE/drawdown gates)
@@ -167,7 +178,7 @@ class Settings(BaseSettings):
     )
 
     # Phase 5: Scaling ladder enforcement & safety-incident manual review
-    ladder_enforce_live_gate: bool = False
+    ladder_enforce_live_gate: bool = True  # safe default: PAPER_SHADOW strategies are ladder-blocked from live
     ladder_paper_min_days: int = Field(default=42, ge=1, le=365)
     ladder_paper_min_trades: int = Field(default=50, ge=1, le=1000)
     ladder_paper_max_drawdown_pct: float = Field(default=8.0, gt=0.0, le=50.0)
@@ -256,6 +267,18 @@ class Settings(BaseSettings):
     nse_custom_holidays: str = ""
     nse_holiday_calendar_path: str = ""
 
+    @field_validator("broker_adapter", mode="before")
+    @classmethod
+    def _normalize_broker_adapter(cls, value: Any) -> Any:
+        # Persisted/legacy values may arrive upper-cased ("MOCK"); normalize
+        # instead of failing validation (runtime overrides are now validated).
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("trading_mode", mode="before")
+    @classmethod
+    def _normalize_trading_mode(cls, value: Any) -> Any:
+        return value.strip().upper() if isinstance(value, str) else value
+
     @field_validator("cors_origins")
     @classmethod
     def _clean_cors(cls, value: str) -> str:
@@ -275,11 +298,28 @@ class Settings(BaseSettings):
                 raise ValueError("ENCRYPTION_MASTER_KEY must be configured in staging/production")
             if "*" in self.cors_origin_list:
                 raise ValueError("Wildcard CORS origins are forbidden in staging/production")
-        else:
+        elif self.environment == "test" or self.allow_ephemeral_dev_secrets:
+            # Ephemeral per-process keys are acceptable ONLY in tests or when a
+            # developer explicitly opts in: they make vault-encrypted MFA and
+            # broker secrets undecryptable after any restart or across workers.
             if self.jwt_secret_key in placeholders or len(self.jwt_secret_key) < 32:
                 object.__setattr__(self, "jwt_secret_key", secrets.token_urlsafe(48))
             if self.encryption_master_key in placeholders or len(self.encryption_master_key) < 32:
                 object.__setattr__(self, "encryption_master_key", secrets.token_urlsafe(48))
+        else:
+            missing = []
+            if self.jwt_secret_key in placeholders or len(self.jwt_secret_key) < 32:
+                missing.append("JWT_SECRET_KEY")
+            if self.encryption_master_key in placeholders or len(self.encryption_master_key) < 32:
+                missing.append("ENCRYPTION_MASTER_KEY")
+            if missing:
+                raise ValueError(
+                    f"{' and '.join(missing)} must be set to a strong random value (>= 32 chars) "
+                    "before startup; refusing to generate ephemeral keys that would orphan stored "
+                    "MFA/broker secrets. Generate one with: "
+                    "python -c \"import secrets; print(secrets.token_urlsafe(48))\" "
+                    "and put it in .env (or set ALLOW_EPHEMERAL_DEV_SECRETS=true for throwaway local runs)."
+                )
 
         # Allow seamless local development outside Docker when compose hostnames ("postgres"/"redis") don't resolve
         if self.environment == "development":
@@ -300,6 +340,7 @@ class Settings(BaseSettings):
 
 
 _runtime_overrides: dict[str, Any] = {}
+_validated_runtime_settings: Settings | None = None
 
 
 @lru_cache
@@ -307,16 +348,30 @@ def _base_settings() -> Settings:
     return Settings()
 
 
+def _revalidate_runtime_settings() -> Settings:
+    """Rebuild effective settings from base + overrides through full validation.
+
+    Runtime overrides must never bypass Settings validators (the previous
+    model_copy(update=...) path skipped every safety check), so the merged
+    mapping is round-tripped through Settings.model_validate.
+    """
+    global _validated_runtime_settings
+    merged = {**_base_settings().model_dump(), **_runtime_overrides}
+    _validated_runtime_settings = Settings.model_validate(merged)
+    return _validated_runtime_settings
+
+
 def get_settings() -> Settings:
-    base = _base_settings()
-    if not _runtime_overrides:
-        return base
-    return base.model_copy(update=_runtime_overrides)
+    if _validated_runtime_settings is not None:
+        return _validated_runtime_settings
+    return _base_settings()
 
 
 def cache_clear() -> None:
+    global _validated_runtime_settings
     _base_settings.cache_clear()
     _runtime_overrides.clear()
+    _validated_runtime_settings = None
 
 
 get_settings.cache_clear = cache_clear  # type: ignore[attr-defined]
@@ -327,14 +382,18 @@ def apply_runtime_overrides(**updates: Any) -> Settings:
     for k, v in updates.items():
         if v is not None:
             _runtime_overrides[k] = v
-    return get_settings()
+    return _revalidate_runtime_settings()
 
 
 def clear_broker_runtime_overrides() -> None:
     """Clear runtime Angel One credential overrides so base environment configuration takes effect."""
     for key in ("angel_api_key", "angel_client_id", "angel_password", "angel_totp_secret", "angel_static_ip"):
         _runtime_overrides.pop(key, None)
+    if _validated_runtime_settings is not None:
+        _revalidate_runtime_settings()
 
 
 def clear_runtime_overrides() -> None:
+    global _validated_runtime_settings
     _runtime_overrides.clear()
+    _validated_runtime_settings = None

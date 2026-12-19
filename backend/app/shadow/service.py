@@ -7,8 +7,9 @@ failures (inside a savepoint, so the caller's transaction is never poisoned)
 
 from __future__ import annotations
 
+import hashlib
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -20,12 +21,22 @@ from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.core.time_utils import to_ist, utc_now
 from app.models.shadow import ShadowCandidate
-from app.shadow.settlement import DEFAULT_SLIPPAGE_BPS, settle_candidate
+from app.shadow.settlement import DEFAULT_SLIPPAGE_BPS, EXPIRED_NO_DATA_REASON, settle_candidate
 from app.strategies.registry import STRATEGY_BY_CODE
 
 logger = get_logger(__name__)
 
-MAX_MARK_PATH = 1000
+# H8: ~20k snapshots at the 3-minute tick cadence ≈ 62 trading days of marks.
+# A candidate whose path would exceed the cap is expired as EXPIRED_NO_DATA
+# rather than settled on a silently truncated replay window.
+MAX_MARK_PATH = 20000
+
+# M10: OPEN rows older than this (calendar days ≈ 5 trading days) without a
+# settlement are expired as EXPIRED_NO_DATA so stuck rows cannot starve the
+# settlement queue.
+MAX_OPEN_AGE_DAYS = 7
+
+_CALIBRATOR_LOAD_ATTEMPTED = False
 
 
 def shadow_ledger_enabled() -> bool:
@@ -111,8 +122,12 @@ def extract_features(record: dict[str, Any]) -> dict[str, Any]:
             cost_ratio = None
 
     intel_tags = record.get("intel_tags") or {}
+    # L2: weighted_score is the rank score (quality minus small-account leg
+    # penalty), not a duplicate of quality_score.
+    rank = _dec_or_none(record.get("rank_score"))
+    weighted = rank if rank is not None else quality
     return {
-        "weighted_score": float(quality) if quality is not None else None,
+        "weighted_score": float(weighted) if weighted is not None else None,
         "agreement": agreement,
         "quality_score": float(quality) if quality is not None else None,
         "pop_pct": float(pop) if pop is not None else None,
@@ -133,6 +148,128 @@ def extract_features(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _leg_signature_parts(legs: list[Any]) -> list[str]:
+    parts: list[str] = []
+    for leg in legs or []:
+        if not isinstance(leg, dict):
+            continue
+        parts.append(
+            "|".join(
+                [
+                    str(leg.get("trading_symbol") or "").upper(),
+                    str(leg.get("option_type") or "").upper(),
+                    str(leg.get("strike_price") or ""),
+                    str(leg.get("side") or "").upper(),
+                    str(leg.get("expiry_date") or "")[:10],
+                ]
+            )
+        )
+    return sorted(parts)
+
+
+def setup_signature(
+    *,
+    strategy_code: str,
+    underlying_name: str,
+    legs: list[Any],
+    entry_day_ist: date,
+    decision: str,
+    direction: str,
+    holding_mode: str,
+    veto_reasons: list[Any] | None = None,
+) -> str:
+    """C4: identity of one independent evidence unit.
+
+    Same strategy + same legs + same IST day + same decision-relevant state
+    (decision, direction, holding mode, veto set) = the same setup scanned
+    again, not a new independent trade.
+    """
+    payload = "|".join(
+        [
+            strategy_code.strip().upper(),
+            underlying_name.strip().upper(),
+            entry_day_ist.isoformat(),
+            decision.strip().upper(),
+            direction.strip().upper(),
+            holding_mode.strip().upper(),
+            ",".join(sorted(str(v) for v in (veto_reasons or []))),
+            ";".join(_leg_signature_parts(legs)),
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
+def row_setup_signature(row: ShadowCandidate) -> str:
+    """Setup signature for a persisted row (stored value wins; else recompute)."""
+    stored = (row.features or {}).get("setup_signature")
+    if stored:
+        return str(stored)
+    entry_day = to_ist(row.entry_ts).date() if row.entry_ts is not None else date.min
+    return setup_signature(
+        strategy_code=row.strategy_code,
+        underlying_name=row.underlying_name,
+        legs=list(row.legs or []),
+        entry_day_ist=entry_day,
+        decision=row.decision,
+        direction=row.direction,
+        holding_mode=row.holding_mode,
+        veto_reasons=list(row.veto_reasons or []),
+    )
+
+
+def _is_options_record(record: dict[str, Any]) -> bool:
+    """C2: only option baskets belong in the shadow ledger."""
+    asset_class = str(record.get("asset_class") or "").upper()
+    if asset_class and asset_class != "OPTIONS":
+        return False
+    legs = record.get("legs") or []
+    if legs and any(
+        str(leg.get("option_type") or "").upper() not in {"CE", "PE"}
+        for leg in legs
+        if isinstance(leg, dict)
+    ):
+        return False
+    return True
+
+
+async def _find_setup_duplicate(
+    db: AsyncSession,
+    *,
+    signature: str,
+    source: str,
+    strategy_code: str,
+    underlying_name: str,
+    entry_day_ist: date,
+    user_id: uuid.UUID | None = None,
+) -> ShadowCandidate | None:
+    day_start_ist = datetime.combine(entry_day_ist, time.min, tzinfo=to_ist(utc_now()).tzinfo)
+    day_start_utc = day_start_ist.astimezone(UTC)
+    day_end_utc = day_start_utc + timedelta(days=1)
+    rows = list(
+        (
+            await db.scalars(
+                select(ShadowCandidate)
+                .where(
+                    ShadowCandidate.source == source,
+                    ShadowCandidate.strategy_code == strategy_code,
+                    ShadowCandidate.underlying_name == underlying_name,
+                    ShadowCandidate.entry_ts >= day_start_utc,
+                    ShadowCandidate.entry_ts < day_end_utc,
+                )
+                .order_by(ShadowCandidate.entry_ts.asc())
+            )
+        ).all()
+    )
+    for row in rows:
+        # Per-user isolation (H-17): another user's identical setup is a
+        # distinct ledger fact, never this user's duplicate.
+        if user_id is not None and row.user_id is not None and row.user_id != user_id:
+            continue
+        if row_setup_signature(row) == signature:
+            return row
+    return None
+
+
 async def record_candidate_dict(
     db: AsyncSession,
     record: dict[str, Any],
@@ -145,11 +282,38 @@ async def record_candidate_dict(
     risk_pct: Decimal | None = None,
     entry_ts: datetime | None = None,
 ) -> ShadowCandidate | None:
-    """Persist one generated candidate. Never raises; returns None on failure."""
+    """Persist one generated candidate. Never raises; returns None on failure.
+
+    C2: non-OPTIONS candidates are not recorded. C4: a repeat scan of the
+    same setup on the same IST day updates the existing row (latest
+    decision/features/candidate_ref) instead of creating independent
+    evidence; the first scan's entry_ts and legs are kept.
+    """
     if not shadow_ledger_enabled():
         return None
     try:
+        if not _is_options_record(record):
+            return None
         candidate_ref = str(record.get("candidate_id") or "")
+        eff_entry_ts = entry_ts or utc_now()
+        if eff_entry_ts.tzinfo is None:
+            eff_entry_ts = eff_entry_ts.replace(tzinfo=UTC)
+        decision = decision_for_record(record)
+        strategy_code = str(record.get("strategy_code") or "UNKNOWN").upper()
+        underlying_name = str(record.get("underlying_name") or "NIFTY").upper()
+        holding_mode = str(record.get("holding_mode") or "INTRADAY").upper()
+        signature = setup_signature(
+            strategy_code=strategy_code,
+            underlying_name=underlying_name,
+            legs=list(record.get("legs") or []),
+            entry_day_ist=to_ist(eff_entry_ts).date(),
+            decision=decision,
+            direction=str(record.get("direction") or "NEUTRAL").upper(),
+            holding_mode=holding_mode,
+            veto_reasons=list(record.get("veto_reasons") or []),
+        )
+        features = extract_features(record)
+        features["setup_signature"] = signature
         async with db.begin_nested():
             if candidate_ref:
                 existing = await db.scalar(
@@ -160,15 +324,50 @@ async def record_candidate_dict(
                 )
                 if existing is not None:
                     return existing
+            # C4/H-17: repeated scans of the same setup on the same IST
+            # day are one shadow sample. Dedupe on the setup signature
+            # (scoped to this user), updating the OPEN row with the
+            # latest scan state instead of inserting a duplicate.
+            duplicate = await _find_setup_duplicate(
+                db,
+                signature=signature,
+                source=source,
+                strategy_code=strategy_code,
+                underlying_name=underlying_name,
+                entry_day_ist=to_ist(eff_entry_ts).date(),
+                user_id=user_id,
+            )
+            if duplicate is not None:
+                if duplicate.status == "OPEN":
+                    seen_refs = list((duplicate.features or {}).get("candidate_refs_seen") or [])
+                    if candidate_ref and candidate_ref not in seen_refs:
+                        seen_refs.append(candidate_ref)
+                    features["candidate_refs_seen"] = seen_refs
+                    duplicate.candidate_ref = candidate_ref or duplicate.candidate_ref
+                    duplicate.decision = decision
+                    duplicate.veto_reasons = list(record.get("veto_reasons") or [])
+                    duplicate.entry_rule_failures = list(record.get("entry_rule_failures") or [])
+                    duplicate.quality_score = _dec_or_none(record.get("quality_score"))
+                    duplicate.expected_value_inr = _dec_or_none(record.get("expected_value_inr"))
+                    duplicate.prob_of_profit_pct = _dec_or_none(record.get("prob_of_profit_pct"))
+                    duplicate.max_loss_per_lot_inr = _dec_or_none(record.get("max_loss_per_lot_inr"))
+                    duplicate.max_profit_per_lot_inr = _dec_or_none(record.get("max_profit_per_lot_inr"))
+                    duplicate.reward_to_risk = _dec_or_none(record.get("reward_to_risk"))
+                    duplicate.suggested_lots = int(record.get("suggested_lots") or 0)
+                    duplicate.stop_loss_price = _dec_or_none(record.get("stop_loss_price"))
+                    duplicate.target_price = _dec_or_none(record.get("target_price"))
+                    duplicate.features = features
+                    await db.flush()
+                return duplicate
             row = ShadowCandidate(
                 user_id=user_id,
                 candidate_ref=candidate_ref,
                 source=source,
-                underlying_name=str(record.get("underlying_name") or "NIFTY").upper(),
-                strategy_code=str(record.get("strategy_code") or "UNKNOWN").upper(),
+                underlying_name=underlying_name,
+                strategy_code=strategy_code,
                 market_regime=str(market_regime or record.get("market_regime") or "UNKNOWN").upper(),
                 direction=str(record.get("direction") or "NEUTRAL").upper(),
-                decision=decision_for_record(record),
+                decision=decision,
                 executed=False,
                 veto_reasons=list(record.get("veto_reasons") or []),
                 entry_rule_failures=list(record.get("entry_rule_failures") or []),
@@ -182,12 +381,12 @@ async def record_candidate_dict(
                 capital_inr=capital_inr,
                 risk_pct=risk_pct,
                 spot_price=spot_price,
-                features=extract_features(record),
+                features=features,
                 legs=list(record.get("legs") or []),
                 stop_loss_price=_dec_or_none(record.get("stop_loss_price")),
                 target_price=_dec_or_none(record.get("target_price")),
-                holding_mode=str(record.get("holding_mode") or "INTRADAY").upper(),
-                entry_ts=entry_ts or utc_now(),
+                holding_mode=holding_mode,
+                entry_ts=eff_entry_ts,
                 status="OPEN",
                 settlement_marks={},
                 mark_path=[],
@@ -254,8 +453,18 @@ async def record_generated_candidates(
     return recorded
 
 
-async def mark_executed(db: AsyncSession, candidate_refs: list[str]) -> int:
-    """Flag ledger rows whose candidates were actually executed. Never raises."""
+async def mark_executed(
+    db: AsyncSession,
+    candidate_refs: list[str],
+    *,
+    journal_linkage: dict[str, str] | None = None,
+) -> int:
+    """Flag ledger rows whose candidates were actually executed. Never raises.
+
+    ``journal_linkage`` maps candidate_ref -> paper basket_id (or order id)
+    so validation can join TradeJournal realized PnL to the executed
+    candidate (H4). Stored in ``settlement_marks["journal_basket_id"]``.
+    """
     refs = [r for r in candidate_refs if r]
     if not refs:
         return 0
@@ -266,7 +475,25 @@ async def mark_executed(db: AsyncSession, candidate_refs: list[str]) -> int:
                 .where(ShadowCandidate.candidate_ref.in_(refs), ShadowCandidate.executed.is_(False))
                 .values(executed=True)
             )
-            return int(res.rowcount or 0)
+            updated = int(res.rowcount or 0)
+            if journal_linkage:
+                rows = list(
+                    (
+                        await db.scalars(
+                            select(ShadowCandidate).where(
+                                ShadowCandidate.candidate_ref.in_(list(journal_linkage))
+                            )
+                        )
+                    ).all()
+                )
+                for row in rows:
+                    basket_id = journal_linkage.get(row.candidate_ref)
+                    if basket_id:
+                        marks = dict(row.settlement_marks or {})
+                        marks["journal_basket_id"] = str(basket_id)
+                        row.settlement_marks = marks
+                await db.flush()
+            return updated
     except Exception:
         logger.warning("shadow_mark_executed_failed", exc_info=True)
         return 0
@@ -310,6 +537,63 @@ async def settle_due_candidates(
     counts = {"settled": 0, "expired_no_data": 0, "open": 0}
     if not shadow_ledger_enabled():
         return counts
+    # M6: load the persisted calibrator once per process so a restart does
+    # not silently disable the calibrated gate until a manual retrain.
+    global _CALIBRATOR_LOAD_ATTEMPTED
+    if not _CALIBRATOR_LOAD_ATTEMPTED:
+        _CALIBRATOR_LOAD_ATTEMPTED = True
+        try:
+            from app.shadow.calibration import active_calibrator_state, load_active_calibrator
+
+            if active_calibrator_state() is None:
+                await load_active_calibrator(db)
+        except Exception:
+            logger.warning("shadow_calibrator_lazy_load_failed", exc_info=True)
+    # M10: age-expire stuck OPEN rows first, in their own pass, so they can
+    # never starve the limited settlement queue. A row is stuck when it is
+    # older than MAX_OPEN_AGE_DAYS, has received no mark in the last 2 days,
+    # and can no longer settle: its legs carry no expiry, or its nearest
+    # expiry is already past. Rows with a future expiry stay settleable
+    # (expiry settlement needs only an expiry-day spot).
+    try:
+        age_cutoff = now - timedelta(days=MAX_OPEN_AGE_DAYS)
+        stale_mark_cutoff = now - timedelta(days=2)
+        today_ist = to_ist(now).date()
+        async with db.begin_nested():
+            aged_rows = list(
+                (
+                    await db.scalars(
+                        select(ShadowCandidate).where(
+                            ShadowCandidate.status == "OPEN",
+                            ShadowCandidate.entry_ts < age_cutoff,
+                        )
+                    )
+                ).all()
+            )
+            for aged in aged_rows:
+                expiries = [
+                    str(leg.get("expiry_date") or "")[:10]
+                    for leg in (aged.legs or [])
+                    if isinstance(leg, dict) and leg.get("expiry_date")
+                ]
+                nearest_expiry = min(expiries) if expiries else None
+                if nearest_expiry is not None and nearest_expiry >= today_ist.isoformat():
+                    continue
+                last_mark_ts: datetime | None = None
+                if aged.mark_path:
+                    try:
+                        last_mark_ts = datetime.fromisoformat(str(aged.mark_path[-1].get("ts")))
+                        if last_mark_ts.tzinfo is None:
+                            last_mark_ts = last_mark_ts.replace(tzinfo=UTC)
+                    except (TypeError, ValueError):
+                        last_mark_ts = None
+                if last_mark_ts is None or last_mark_ts < stale_mark_cutoff:
+                    aged.status = "EXPIRED_NO_DATA"
+                    aged.settled_at = now
+                    counts["expired_no_data"] += 1
+            await db.flush()
+    except Exception:
+        logger.warning("shadow_age_expiry_failed", exc_info=True)
     try:
         rows = list(
             (
@@ -332,6 +616,7 @@ async def settle_due_candidates(
                 symbols = [str(leg.get("trading_symbol") or "") for leg in legs]
                 snap_marks = {s: marks_by_symbol[s] for s in symbols if s in marks_by_symbol}
                 spot = spot_by_underlying.get(row.underlying_name)
+                truncated = bool((row.settlement_marks or {}).get("mark_path_truncated"))
                 if snap_marks or spot is not None:
                     path = list(row.mark_path or [])
                     path.append(
@@ -341,7 +626,20 @@ async def settle_due_candidates(
                             "marks": {s: [str(b), str(a)] for s, (b, a) in snap_marks.items()},
                         }
                     )
-                    row.mark_path = path[-MAX_MARK_PATH:]
+                    if len(path) > MAX_MARK_PATH:
+                        truncated = True
+                        path = path[-MAX_MARK_PATH:]
+                        marks_meta = dict(row.settlement_marks or {})
+                        marks_meta["mark_path_truncated"] = True
+                        row.settlement_marks = marks_meta
+                    row.mark_path = path
+                if truncated:
+                    # H8: never settle on a truncated replay window.
+                    row.status = "EXPIRED_NO_DATA"
+                    row.settled_at = now
+                    counts["expired_no_data"] += 1
+                    await db.flush()
+                    continue
                 spec = STRATEGY_BY_CODE.get(row.strategy_code)
                 result = settle_candidate(
                     legs=legs,
@@ -356,7 +654,11 @@ async def settle_due_candidates(
                     max_holding_minutes=int(spec.max_holding_minutes) if spec is not None else None,
                     slippage_bps=slippage_bps,
                 )
-                if result is not None:
+                if result is not None and result.exit_reason == EXPIRED_NO_DATA_REASON:
+                    row.status = "EXPIRED_NO_DATA"
+                    row.settled_at = now
+                    counts["expired_no_data"] += 1
+                elif result is not None:
                     row.status = "SETTLED"
                     row.exit_reason = result.exit_reason
                     row.exit_ts = result.exit_ts
@@ -366,7 +668,13 @@ async def settle_due_candidates(
                     row.net_pnl_inr = result.net_pnl_inr
                     row.r_multiple = result.r_multiple
                     row.settled_at = now
-                    row.settlement_marks = {"lots_settled": result.lots_settled, **result.exit_marks}
+                    prior_marks = dict(row.settlement_marks or {})
+                    row.settlement_marks = {
+                        **prior_marks,
+                        "lots_settled": result.lots_settled,
+                        **result.exit_marks,
+                        "entry_fills": result.entry_marks or {},
+                    }
                     counts["settled"] += 1
                 else:
                     expiries = [
@@ -414,15 +722,25 @@ async def _settled_rows(db: AsyncSession) -> list[ShadowCandidate]:
 
 
 def _group_stats(rows: list[ShadowCandidate]) -> dict[str, Any]:
+    """Group expectancy with explicit denominators (M7).
+
+    ``expectancy_r``/``profit_factor_r`` divide by ``n_with_r``;
+    ``expectancy_inr``/``win_rate`` divide by ``n_with_pnl`` (a win is
+    net PnL > 0, which coincides with R > 0 whenever R exists).
+    ``n_without_r`` surfaces settled rows excluded from R statistics.
+    """
     rs = [float(r.r_multiple) for r in rows if r.r_multiple is not None]
     nets = [float(r.net_pnl_inr) for r in rows if r.net_pnl_inr is not None]
     wins_r = sum(x for x in rs if x > 0)
     losses_r = abs(sum(x for x in rs if x < 0))
     return {
         "n_settled": len(rows),
+        "n_with_r": len(rs),
+        "n_with_pnl": len(nets),
+        "n_without_r": len(rows) - len(rs),
         "expectancy_r": round(sum(rs) / len(rs), 4) if rs else None,
         "expectancy_inr": round(sum(nets) / len(nets), 2) if nets else None,
-        "win_rate": round(sum(1 for x in rs if x > 0) / len(rs), 4) if rs else None,
+        "win_rate": round(sum(1 for x in nets if x > 0) / len(nets), 4) if nets else None,
         "profit_factor_r": round(wins_r / losses_r, 4) if losses_r > 0 else None,
     }
 
@@ -504,18 +822,31 @@ async def compute_veto_precision(
 
 
 async def calibration_dataset(db: AsyncSession) -> list[dict[str, Any]]:
-    """Settled rows as calibration/meta-label training data (label: R > 0)."""
+    """Settled rows as calibration/meta-label training data (label: R > 0).
+
+    C4: rows are deduped by setup signature (earliest entry kept) so legacy
+    scan duplicates cannot inflate the evidence count. H6: ``exit_day``
+    (IST) is carried so meta-label CV can purge by label interval.
+    """
     rows = await _settled_rows(db)
     out: list[dict[str, Any]] = []
+    seen_signatures: set[str] = set()
     for row in rows:
         if row.r_multiple is None:
             continue
+        signature = row_setup_signature(row)
+        if signature in seen_signatures:
+            continue
+        seen_signatures.add(signature)
+        exit_ref = row.exit_ts or row.settled_at or row.entry_ts
         out.append(
             {
                 "features": dict(row.features or {}),
                 "label": 1 if row.r_multiple > Decimal("0") else 0,
                 "r_multiple": float(row.r_multiple),
                 "day": to_ist(row.entry_ts).date().isoformat(),
+                "exit_day": to_ist(exit_ref).date().isoformat() if exit_ref is not None else "",
+                "setup_signature": signature,
                 "decision": row.decision,
                 "strategy_code": row.strategy_code,
                 "market_regime": row.market_regime,
@@ -623,102 +954,190 @@ async def list_shadow_candidates(
     }
 
 
-def compute_validation_block(settled_rows: list[ShadowCandidate]) -> dict[str, Any]:
+def compute_validation_block(
+    settled_rows: list[ShadowCandidate],
+    *,
+    journal_pnl_by_candidate_ref: dict[str, tuple[Decimal, datetime | None]] | None = None,
+    current_capital_inr: Decimal | None = None,
+) -> dict[str, Any]:
     """Shadow-validation gates (>=42 days, >=50 trades, positive expectancy, DD < 8%).
 
-    Definitions (documented, fail-closed):
-    - ``settled_trades`` ("paper trades") = SETTLED rows with ``executed=true``
-      only. The executed flag is set when a paper/live trade was actually
-      placed, so TAKEN-but-never-executed candidates do not inflate the count.
-    - ``shadow_days`` = distinct IST entry dates with at least one SETTLED row.
-    - Expectancy is the mean R / mean net PnL over paper trades.
-    - ``max_drawdown_r`` = peak-to-trough drawdown of the cumulative-R curve
-      (paper trades ordered by exit time). ``max_drawdown_pct`` uses the
-      cumulative-INR-PnL equity proxy ``equity = base_capital + cum_pnl`` where
-      ``base_capital`` is the first ``capital_inr`` recorded on a paper trade;
-      drawdown % is ``(peak_equity - equity) / peak_equity``. Without a known
-      capital base the % is reported as null (never fabricated) and the
-      drawdown gate fails closed.
+    Definitions (documented, fail-closed; H4):
+    - Paper trades = SETTLED rows with ``executed=true`` only.
+    - ``shadow_days`` = distinct IST entry dates of paper trades only
+      (vetoed-only days never count).
+    - Expectancy/drawdown use TradeJournal realized PnL joined on
+      ``candidate_ref`` (``journal_pnl_by_candidate_ref`` maps candidate_ref
+      -> (net_pnl_inr, journal exit_ts)). Executed rows without journal
+      linkage are excluded from PnL statistics and reported in
+      ``journal_unlinked_trades``; the trades gate counts journal-linked
+      paper trades. Shadow-settlement PnL is never substituted.
+    - R per trade = journal PnL / (max_loss_per_lot_inr x suggested_lots)
+      when the denominator is known (``r_denominator_basis``).
+    - ``base_capital`` = ``current_capital_inr`` when supplied, else the
+      capital recorded on the most recent paper trade. Without a capital
+      base the drawdown % is null and the gate fails closed.
+    - Drawdown basis is closed-trade realized PnL ordered by journal exit
+      time; concurrent open-position mark-to-market drawdown is NOT
+      included (``drawdown_basis`` states this limitation explicitly).
     """
     settled = [r for r in settled_rows if r.status == "SETTLED"]
-    shadow_days = len({to_ist(r.entry_ts).date() for r in settled if r.entry_ts is not None})
-
     paper_trades = [r for r in settled if r.executed]
+    shadow_days = len({to_ist(r.entry_ts).date() for r in paper_trades if r.entry_ts is not None})
 
-    def _trade_order_key(r: ShadowCandidate) -> datetime:
-        ts = r.exit_ts or r.settled_at or r.entry_ts
-        if ts is not None and ts.tzinfo is None:
-            ts = ts.replace(tzinfo=UTC)
-        return ts or datetime.min.replace(tzinfo=UTC)
+    journal_map = journal_pnl_by_candidate_ref or {}
 
-    paper_trades.sort(key=_trade_order_key)
+    def _aware(ts: datetime | None) -> datetime:
+        if ts is None:
+            return datetime.min.replace(tzinfo=UTC)
+        return ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
 
-    r_values = [float(r.r_multiple) for r in paper_trades if r.r_multiple is not None]
-    net_values = [float(r.net_pnl_inr) for r in paper_trades if r.net_pnl_inr is not None]
+    linked: list[tuple[ShadowCandidate, Decimal, datetime]] = []
+    unlinked = 0
+    for r in paper_trades:
+        entry = journal_map.get(r.candidate_ref) if r.candidate_ref else None
+        if entry is None:
+            unlinked += 1
+            continue
+        pnl, journal_exit_ts = entry
+        linked.append((r, pnl, _aware(journal_exit_ts or r.exit_ts or r.entry_ts)))
+    linked.sort(key=lambda item: item[2])
+
+    net_values = [float(pnl) for _r, pnl, _ts in linked]
+    r_values: list[float] = []
+    for r, pnl, _ts in linked:
+        lots = max(1, int(r.suggested_lots or 1))
+        if r.max_loss_per_lot_inr is not None and r.max_loss_per_lot_inr > Decimal("0"):
+            r_values.append(float(pnl / (r.max_loss_per_lot_inr * Decimal(lots))))
     net_expectancy_r = round(sum(r_values) / len(r_values), 4) if r_values else None
     net_expectancy_inr = round(sum(net_values) / len(net_values), 2) if net_values else None
 
-    # Cumulative-R drawdown.
     max_drawdown_r: float | None = None
     if r_values:
         cum_r = 0.0
         peak_r = 0.0
         worst_r = 0.0
-        for r in paper_trades:
-            if r.r_multiple is None:
-                continue
-            cum_r += float(r.r_multiple)
+        for value in r_values:
+            cum_r += value
             peak_r = max(peak_r, cum_r)
             worst_r = max(worst_r, peak_r - cum_r)
         max_drawdown_r = round(worst_r, 4)
 
-    # Cumulative-INR equity-proxy drawdown %.
     base_capital: float | None = None
-    for r in paper_trades:
-        if r.capital_inr is not None and r.capital_inr > Decimal("0"):
-            base_capital = float(r.capital_inr)
-            break
+    base_capital_source: str | None = None
+    if current_capital_inr is not None and current_capital_inr > Decimal("0"):
+        base_capital = float(current_capital_inr)
+        base_capital_source = "current_capital"
+    else:
+        by_entry = sorted(paper_trades, key=lambda r: _aware(r.entry_ts), reverse=True)
+        for r in by_entry:
+            if r.capital_inr is not None and r.capital_inr > Decimal("0"):
+                base_capital = float(r.capital_inr)
+                base_capital_source = "latest_paper_trade_capital"
+                break
+
     max_drawdown_pct: float | None = None
     drawdown_note: str | None = None
     if net_values and base_capital is not None:
         equity = base_capital
         peak_equity = base_capital
         worst_pct = 0.0
-        for r in paper_trades:
-            if r.net_pnl_inr is None:
-                continue
-            equity += float(r.net_pnl_inr)
+        for value in net_values:
+            equity += value
             peak_equity = max(peak_equity, equity)
             if peak_equity > 0:
                 worst_pct = max(worst_pct, (peak_equity - equity) / peak_equity * 100.0)
         max_drawdown_pct = round(worst_pct, 4)
     elif net_values:
-        drawdown_note = "capital base unavailable on settled paper trades; drawdown % not computed"
+        drawdown_note = "capital base unavailable; drawdown % not computed"
+    elif paper_trades:
+        drawdown_note = "no journal-linked paper trades yet; shadow PnL is not substituted"
     else:
         drawdown_note = "no settled paper trades yet"
 
-    expectancy_positive = bool(net_expectancy_r is not None and net_expectancy_r > 0)
+    expectancy_positive = bool(net_expectancy_inr is not None and net_expectancy_inr > 0)
     drawdown_ok = bool(max_drawdown_pct is not None and max_drawdown_pct < 8.0)
     gates = {
         "days": {"current": shadow_days, "required": 42, "met": shadow_days >= 42},
-        "trades": {"current": len(paper_trades), "required": 50, "met": len(paper_trades) >= 50},
+        "trades": {"current": len(linked), "required": 50, "met": len(linked) >= 50},
         "expectancy_positive": expectancy_positive,
         "drawdown_ok": drawdown_ok,
     }
     return {
         "shadow_days": shadow_days,
         "settled_trades": len(paper_trades),
+        "journal_linked_trades": len(linked),
+        "journal_unlinked_trades": unlinked,
         "settled_total": len(settled),
         "net_expectancy_r": net_expectancy_r,
         "net_expectancy_inr": net_expectancy_inr,
+        "expectancy_source": "TRADE_JOURNAL",
+        "r_denominator_basis": "max_loss_per_lot_x_suggested_lots",
         "max_drawdown_r": max_drawdown_r,
         "max_drawdown_pct": max_drawdown_pct,
+        "drawdown_basis": "closed_trade_realized_only_concurrent_mtm_excluded",
+        "base_capital_inr": base_capital,
+        "base_capital_source": base_capital_source,
         "drawdown_note": drawdown_note,
         "gates": gates,
         "all_gates_met": bool(
             gates["days"]["met"] and gates["trades"]["met"] and expectancy_positive and drawdown_ok
         ),
     }
+
+
+async def _journal_pnl_by_candidate_ref(
+    db: AsyncSession, paper_rows: list[ShadowCandidate]
+) -> dict[str, tuple[Decimal, datetime | None]]:
+    """Join TradeJournal realized PnL to executed shadow rows (H4).
+
+    Linkage keys, in order: journal ``decision_snapshot`` candidate_id /
+    candidate_ref; else the basket_id recorded on the shadow row at
+    execution time (``settlement_marks.journal_basket_id``) matched against
+    the journal snapshot's basket_id. Multi-leg journal rows are collapsed
+    into logical trades first.
+    """
+    from app.models.trading import TradeJournal
+    from app.risk.profit_gates import group_logical_journal_trades
+
+    if not paper_rows:
+        return {}
+    j_rows = list(
+        (
+            await db.scalars(
+                select(TradeJournal).where(
+                    TradeJournal.outcome_status != "REJECTED",
+                    TradeJournal.exit_ts.is_not(None),
+                )
+            )
+        ).all()
+    )
+    if not j_rows:
+        return {}
+    by_candidate: dict[str, tuple[Decimal, datetime | None]] = {}
+    by_basket: dict[str, tuple[Decimal, datetime | None]] = {}
+    for trade in group_logical_journal_trades(j_rows):
+        pnl = trade["net_pnl_inr"]
+        exit_ts = trade["exit_ts"]
+        for leg_row in trade["legs"]:
+            snap = leg_row.decision_snapshot or {}
+            cand_key = str(snap.get("candidate_id") or snap.get("candidate_ref") or "").strip()
+            if cand_key:
+                by_candidate[cand_key] = (pnl, exit_ts)
+            basket_key = str(snap.get("basket_id") or "").strip()
+            if basket_key:
+                by_basket[basket_key] = (pnl, exit_ts)
+    out: dict[str, tuple[Decimal, datetime | None]] = {}
+    for row in paper_rows:
+        if not row.candidate_ref:
+            continue
+        if row.candidate_ref in by_candidate:
+            out[row.candidate_ref] = by_candidate[row.candidate_ref]
+            continue
+        basket_key = str((row.settlement_marks or {}).get("journal_basket_id") or "").strip()
+        if basket_key and basket_key in by_basket:
+            out[row.candidate_ref] = by_basket[basket_key]
+    return out
 
 
 async def shadow_summary(db: AsyncSession) -> dict[str, Any]:
@@ -750,24 +1169,41 @@ async def shadow_summary(db: AsyncSession) -> dict[str, Any]:
             if (getattr(spec, "category", "") or "").upper() == "SCALPING"
         }
     )
+    # M8: the summary uses the same evidence window as the gate decision
+    # (90-day exit_ts lookback, latest 500) so display and decision agree.
     scalp_gate = []
     for code in gated_codes:
         stats = ledger_expectancy_from_rows(
-            [r for r in all_rows if r.strategy_code == code], strategy_code=code
+            [r for r in all_rows if r.strategy_code == code],
+            strategy_code=code,
+            now_utc=utc_now(),
+            lookback_days=90,
         )
         scalp_gate.append(
             {
                 "strategy_code": code,
                 "settled_samples": stats.sample_count,
                 "required_samples": SCALP_SHADOW_REQUIRED_SAMPLES,
+                "distinct_days": stats.distinct_days,
+                "distinct_setups": stats.distinct_setups,
                 "net_expectancy_per_lot_inr": (
                     str(stats.net_expectancy_per_lot_inr)
                     if stats.net_expectancy_per_lot_inr is not None
                     else None
                 ),
+                "expectancy_ci_lower_per_lot_inr": (
+                    str(stats.expectancy_ci_lower_per_lot_inr)
+                    if stats.expectancy_ci_lower_per_lot_inr is not None
+                    else None
+                ),
                 "proven": stats.shadow_proven,
             }
         )
+
+    settled_rows = [r for r in all_rows if r.status == "SETTLED"]
+    journal_map = await _journal_pnl_by_candidate_ref(
+        db, [r for r in settled_rows if r.executed]
+    )
 
     return {
         "total_candidates": len(all_rows),
@@ -784,5 +1220,7 @@ async def shadow_summary(db: AsyncSession) -> dict[str, Any]:
             "brier_skill": (state or {}).get("brier_skill"),
             "trained_at": (state or {}).get("trained_at"),
         },
-        "validation": compute_validation_block([r for r in all_rows if r.status == "SETTLED"]),
+        "validation": compute_validation_block(
+            settled_rows, journal_pnl_by_candidate_ref=journal_map
+        ),
     }

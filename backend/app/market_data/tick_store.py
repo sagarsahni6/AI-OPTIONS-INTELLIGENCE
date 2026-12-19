@@ -111,8 +111,8 @@ async def persist_normalized_ticks(
     inserted = 0
     for tick in ticks:
         inst_id = id_map.get(tick.token)
-        if inst_id is None or tick.ltp <= Decimal("0"):
-            continue
+        if inst_id is None or tick.ltp <= Decimal("0") or tick.exchange_ts_utc is None:
+            continue  # no exchange timestamp -> cannot place the tick in time (H1)
         db.add(
             MarketTick(
                 tick_ts=to_utc(tick.exchange_ts_utc),
