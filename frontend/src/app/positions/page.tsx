@@ -22,9 +22,14 @@ import {
 import { useKillSwitch, useTerminal } from "@/components/common/TerminalProvider";
 import { useLiveStream } from "@/hooks/useLiveStream";
 import { useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
-import { apiRequest, getStoredAccessToken } from "@/lib/api";
-import { formatInr, formatIstTime } from "@/lib/format";
+import { ApiError, apiRequest, getStoredAccessToken } from "@/lib/api";
+import { PositionsListSchema, apiRequestParsed } from "@/lib/schemas";
+import { formatInr, formatIstTime, orderTypeLabel } from "@/lib/format";
+import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
+import { TickValue } from "@/components/common/ui";
 import { useNow, usePolling } from "@/lib/polling";
+import { reconcileByKey } from "@/lib/reconcile";
+import { isValidTotpCode } from "@/lib/totp";
 
 interface PositionRow {
   id: string;
@@ -40,6 +45,8 @@ interface PositionRow {
   current_price: string;
   initial_stop_loss_price?: string | null;
   stop_loss_price?: string | null;
+  /** Broker-side SL order type when the backend reports it (STOPLOSS_MARKET/LIMIT). */
+  broker_sl_order_type?: string | null;
   target_price?: string | null;
   trailing_sl_pct?: string | null;
   realized_pnl_inr: string;
@@ -55,6 +62,42 @@ interface PositionRow {
   gamma?: number | string | null;
   vega?: number | string | null;
   margin_inr?: string | null;
+  iv_pct?: number | string | null;
+}
+
+interface SquareOffPreviewPosition {
+  id: string;
+  trading_symbol: string;
+  underlying_name?: string | null;
+  quantity: number;
+  side: string;
+  unrealized_pnl_inr: string;
+  holding_mode?: string | null;
+  /** "LIVE" | "PAPER" — paper rows also carry position_holding_mode. */
+  execution_mode?: string | null;
+  position_holding_mode?: string | null;
+}
+
+interface SquareOffPreview {
+  positions: SquareOffPreviewPosition[];
+  count: number;
+  total_unrealized_pnl_inr: string;
+  snapshot_hash: string;
+  generated_at: string;
+}
+
+interface SquareOffResultRow {
+  position_id: string;
+  trading_symbol: string;
+  status: "EXITED" | "FAILED" | "SKIPPED" | string;
+  detail?: string | null;
+  execution_mode?: string | null;
+}
+
+interface SquareOffResponse {
+  results: SquareOffResultRow[];
+  exited_count: number;
+  failed_count: number;
 }
 
 function num(v: string | number | null | undefined): number | null {
@@ -69,10 +112,10 @@ function SignedPnl({ value }: { value: string | number | null | undefined }) {
   if (n === null) return <span className="text-terminal-muted">Unavailable</span>;
   const arrow = n > 0 ? "▲" : n < 0 ? "▼" : "●";
   return (
-    <span className={`font-semibold tabular-nums ${pnlTone(n)}`}>
+    <TickValue value={n} className={`font-semibold tabular-nums ${pnlTone(n)}`}>
       <span aria-hidden="true">{arrow} </span>
       {formatInr(n, 2, { signed: true })}
-    </span>
+    </TickValue>
   );
 }
 
@@ -108,16 +151,55 @@ function ExpiryCountdown({ expiryDate }: { expiryDate?: string | null }) {
   const hrs = Math.floor((diffMs % 86400000) / 3600000);
   const mins = Math.floor((diffMs % 3600000) / 60000);
   const label = days > 0 ? `${days}d ${hrs}h` : hrs > 0 ? `${hrs}h ${mins}m` : `${mins}m`;
+  // DTE chip: text-labelled urgency (never colour-only) at ≤1 day to expiry.
+  const urgent = diffMs <= 86400000;
   return (
-    <span className="tabular-nums">
-      {expiryDate} <span className="text-terminal-muted">({label})</span>
+    <span className="inline-flex flex-wrap items-center gap-1.5 tabular-nums">
+      <span>{expiryDate}</span>
+      {urgent ? (
+        <StatusPill tone="warn">{days >= 1 ? "1d to expiry" : "Expires today"}</StatusPill>
+      ) : (
+        <span className="text-terminal-muted">({label})</span>
+      )}
     </span>
   );
 }
 
 function greekLabel(v: number | string | null | undefined): string {
   const n = num(v);
-  return n === null ? "Unavailable" : n.toFixed(3);
+  if (n === null) return "Unavailable";
+  const abs = Math.abs(n);
+  if (abs >= 100) return n.toFixed(1);
+  if (abs >= 1) return n.toFixed(2);
+  return n.toFixed(3);
+}
+
+function ivLabel(v: number | string | null | undefined): string {
+  const n = num(v);
+  return n === null ? "Unavailable" : `${n.toFixed(1)}%`;
+}
+
+/** Compact per-position Greeks: each Greek labelled; null renders Unavailable. */
+function GreeksCell({ p }: { p: PositionRow }) {
+  const allMissing =
+    num(p.delta) === null && num(p.theta) === null && num(p.gamma) === null && num(p.vega) === null;
+  if (allMissing) return <span className="text-terminal-muted">Unavailable</span>;
+  return (
+    <span className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-data leading-tight">
+      <span>
+        <span className="text-terminal-muted">Δ</span> {greekLabel(p.delta)}
+      </span>
+      <span>
+        <span className="text-terminal-muted">Θ</span> {greekLabel(p.theta)}
+      </span>
+      <span>
+        <span className="text-terminal-muted">Γ</span> {greekLabel(p.gamma)}
+      </span>
+      <span>
+        <span className="text-terminal-muted">ν</span> {greekLabel(p.vega)}
+      </span>
+    </span>
+  );
 }
 
 function statusTone(status: string): "profit" | "loss" | "warn" | "info" | "neutral" {
@@ -126,6 +208,271 @@ function statusTone(status: string): "profit" | "loss" | "warn" | "info" | "neut
   if (status.includes("EXIT") || status.includes("STOP")) return "warn";
   return "neutral";
 }
+
+function RiskStrip({ p }: { p: PositionRow }) {
+  const maxLoss = riskAtSl(p);
+  const maxGain = gainAtTarget(p);
+  const margin = num(p.margin_inr);
+  if (maxLoss === null && maxGain === null && margin === null) {
+    return (
+      <p className="text-data text-terminal-muted">
+        Payoff/risk: <span className="font-semibold text-warn">Unavailable</span> — this
+        position payload carries no stop-loss, target or margin to derive it from.
+      </p>
+    );
+  }
+  return <PayoffRiskStrip maxLossInr={maxLoss} maxGainInr={maxGain} marginInr={margin} />;
+}
+
+/**
+ * Memoized position card (mobile) and table row (D2). With
+ * reconcileByKey preserving unchanged row identity and primitive/stable
+ * props, a poll or WS refresh re-renders only positions whose payload
+ * changed. ExpiryCountdown keeps its own 60s leaf clock inside.
+ */
+const PositionCard = React.memo(function PositionCard({
+  p,
+  isLive,
+  exiting,
+  anyExiting,
+  onExit,
+}: {
+  p: PositionRow;
+  isLive: boolean;
+  exiting: boolean;
+  anyExiting: boolean;
+  onExit: (p: PositionRow) => void;
+}) {
+  const entry = num(p.average_entry_price);
+  const ltp = num(p.current_price);
+  const sl = num(p.stop_loss_price);
+  const tgt = num(p.target_price);
+  return (
+    <article
+      className={`rounded-lg border p-3 space-y-2 ${
+        isLive
+          ? "border-live-border bg-live-bg/40 border-l-4"
+          : "border-paper-border bg-paper-bg/40 border-l-4"
+      }`}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="font-mono font-semibold text-terminal-text break-words">
+            {p.trading_symbol}
+          </div>
+          <div className="text-data text-terminal-muted font-mono">
+            {p.side} × {p.quantity}
+            {p.holding_mode ? ` · ${p.holding_mode}` : ""}
+          </div>
+        </div>
+        <div className="flex flex-col items-end gap-1">
+          <StatusPill tone={isLive ? "live" : "paper"}>{isLive ? "LIVE" : "PAPER"}</StatusPill>
+          <StatusPill tone={statusTone(p.status)}>{p.status}</StatusPill>
+        </div>
+      </div>
+      <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-data font-mono tabular-nums">
+        <dt className="text-terminal-muted">Entry</dt>
+        <dd className="text-right">{entry !== null ? formatInr(entry) : "Unavailable"}</dd>
+        <dt className="text-terminal-muted">LTP</dt>
+        <dd className="text-right">{ltp !== null ? formatInr(ltp) : "Unavailable"}</dd>
+        <dt className="text-terminal-muted">Unrealized</dt>
+        <dd className="text-right">
+          <SignedPnl value={p.unrealized_pnl_inr} />
+        </dd>
+        <dt className="text-terminal-muted">SL</dt>
+        <dd className="text-right">
+          {sl !== null ? `${formatInr(sl)} (${distancePct(sl, ltp)})` : "Unavailable"}
+          {sl !== null && p.broker_sl_order_type && (
+            <span className="block pt-0.5">
+              <StatusPill tone="info">{orderTypeLabel(p.broker_sl_order_type)}</StatusPill>
+            </span>
+          )}
+        </dd>
+        <dt className="text-terminal-muted">Target</dt>
+        <dd className="text-right">
+          {tgt !== null ? `${formatInr(tgt)} (${distancePct(tgt, ltp)})` : "Unavailable"}
+        </dd>
+        <dt className="text-terminal-muted">Expiry</dt>
+        <dd className="text-right">
+          <ExpiryCountdown expiryDate={p.expiry_date} />
+        </dd>
+        <dt className="text-terminal-muted">Greeks Δ/Θ/Γ/ν</dt>
+        <dd className="text-right">
+          <GreeksCell p={p} />
+        </dd>
+        <dt className="text-terminal-muted">Margin</dt>
+        <dd className="text-right">
+          {num(p.margin_inr) !== null ? formatInr(p.margin_inr, 0) : "Unavailable"}
+        </dd>
+        <dt className="text-terminal-muted">IV</dt>
+        <dd className="text-right">{ivLabel(p.iv_pct)}</dd>
+      </dl>
+      <RiskStrip p={p} />
+      {isLive && p.status === "OPEN" && (
+        <Button
+          variant="live"
+          busy={exiting}
+          busyLabel="Exiting…"
+          disabled={anyExiting}
+          onClick={() => onExit(p)}
+          className="w-full"
+        >
+          Exit Live
+        </Button>
+      )}
+    </article>
+  );
+});
+
+const PositionTableRow = React.memo(function PositionTableRow({
+  p,
+  isLive,
+  riskOpen,
+  exiting,
+  anyExiting,
+  colCount,
+  onToggleRisk,
+  onExit,
+}: {
+  p: PositionRow;
+  isLive: boolean;
+  riskOpen: boolean;
+  exiting: boolean;
+  anyExiting: boolean;
+  colCount: number;
+  onToggleRisk: (id: string) => void;
+  onExit: (p: PositionRow) => void;
+}) {
+  const entry = num(p.average_entry_price);
+  const ltp = num(p.current_price);
+  const sl = num(p.stop_loss_price);
+  const tgt = num(p.target_price);
+  const risk = riskAtSl(p);
+  return (
+    <React.Fragment>
+      <Tr
+        className={`hover:bg-terminal-surface/60 transition-colors ${
+          isLive ? "border-l-4 border-l-live-border bg-live-bg/30" : ""
+        }`}
+      >
+        <Th
+          scope="row"
+          className="sticky left-0 z-10 bg-terminal-panel font-semibold text-terminal-text"
+        >
+          <span className="flex flex-wrap items-center gap-1.5">
+            <span>{p.trading_symbol}</span>
+            <StatusPill tone={isLive ? "live" : "paper"}>{isLive ? "LIVE" : "PAPER"}</StatusPill>
+          </span>
+          {(p.strategy_code || p.holding_mode) && (
+            <span className="block text-meta font-normal text-terminal-muted">
+              {[p.strategy_code, p.holding_mode].filter(Boolean).join(" · ")}
+            </span>
+          )}
+        </Th>
+        <Td className="text-terminal-secondary">
+          {p.side} × {p.quantity}
+        </Td>
+        <Td className="text-terminal-secondary">
+          {entry !== null ? formatInr(entry) : "Unavailable"}
+        </Td>
+        <Td className="font-semibold text-terminal-text">
+          {ltp !== null ? formatInr(ltp) : "Unavailable"}
+        </Td>
+        <Td className="">
+          <SignedPnl value={p.unrealized_pnl_inr} />
+        </Td>
+        <Td className="">
+          <SignedPnl value={p.realized_pnl_inr} />
+        </Td>
+        <Td className="text-terminal-secondary">
+          {sl !== null ? (
+            <>
+              {formatInr(sl)} <span className="text-terminal-muted">({distancePct(sl, ltp)})</span>
+              {p.broker_sl_order_type && (
+                <span className="block pt-0.5">
+                  <StatusPill tone="info">{orderTypeLabel(p.broker_sl_order_type)}</StatusPill>
+                </span>
+              )}
+            </>
+          ) : (
+            "Unavailable"
+          )}
+        </Td>
+        <Td className="text-terminal-secondary">
+          {tgt !== null ? (
+            <>
+              {formatInr(tgt)}{" "}
+              <span className="text-terminal-muted">({distancePct(tgt, ltp)})</span>
+            </>
+          ) : (
+            "Unavailable"
+          )}
+        </Td>
+        <Td className="">
+          {risk !== null ? (
+            <span className="font-semibold text-loss">{formatInr(risk, 0)}</span>
+          ) : (
+            <span className="text-terminal-muted">Unavailable</span>
+          )}
+          <Button variant="outline" size="sm" className="ml-2 font-sans" aria-expanded={riskOpen} onClick={() => onToggleRisk(p.id)}>
+            {riskOpen ? "Hide risk" : "Risk"}
+          </Button>
+        </Td>
+        <Td className="text-terminal-secondary">
+          <GreeksCell p={p} />
+        </Td>
+        <Td className="text-terminal-secondary">
+          {num(p.margin_inr) !== null ? formatInr(p.margin_inr, 0) : "Unavailable"}
+        </Td>
+        <Td className="text-terminal-secondary">{ivLabel(p.iv_pct)}</Td>
+        <Td className="text-terminal-secondary">
+          <ExpiryCountdown expiryDate={p.expiry_date} />
+        </Td>
+        <Td className="">
+          <StatusPill tone={statusTone(p.status)}>{p.status}</StatusPill>
+          {p.exit_reason && (
+            <span className="block text-meta text-terminal-muted">{p.exit_reason}</span>
+          )}
+        </Td>
+        {isLive && (
+          <Td className="">
+            {p.status === "OPEN" && (
+              <Button
+                variant="live"
+                busy={exiting}
+                busyLabel="Exiting…"
+                disabled={anyExiting}
+                onClick={() => onExit(p)}
+              >
+                Exit Live
+              </Button>
+            )}
+          </Td>
+        )}
+      </Tr>
+      {riskOpen && (
+        <Tr className="bg-terminal-surface/40">
+          <Td colSpan={colCount} className="">
+            <div className="space-y-1.5">
+              <RiskStrip p={p} />
+              <p className="text-data font-mono tabular-nums text-terminal-secondary">
+                Delta {greekLabel(p.delta)} · Theta {greekLabel(p.theta)} · Gamma{" "}
+                {greekLabel(p.gamma)} · Vega {greekLabel(p.vega)} · IV {ivLabel(p.iv_pct)} ·
+                Margin {num(p.margin_inr) !== null ? formatInr(p.margin_inr, 0) : "Unavailable"} ·
+                Expiry {p.expiry_date ?? "Unavailable"}
+              </p>
+              <p className="text-data font-sans text-terminal-muted">
+                Risk @ SL is |entry − SL| × qty from this row&apos;s payload; it is an estimate at
+                the stop price, not a guaranteed maximum loss (gaps and slippage can exceed it).
+                {p.opened_at ? ` Opened ${p.opened_at}.` : ""}
+              </p>
+            </div>
+          </Td>
+        </Tr>
+      )}
+    </React.Fragment>
+  );
+});
 
 export default function PositionsPage() {
   const { activeProvenance } = useTerminal();
@@ -143,6 +490,15 @@ export default function PositionsPage() {
   const [exitConfirm, setExitConfirm] = useState<PositionRow | null>(null);
   const [exitingId, setExitingId] = useState<string | null>(null);
   const [riskExpandedId, setRiskExpandedId] = useState<string | null>(null);
+  // Square-off-all (C6): preview-bound, MFA-gated bulk live exit.
+  const [sqPreview, setSqPreview] = useState<SquareOffPreview | null>(null);
+  const [sqOpen, setSqOpen] = useState(false);
+  const [sqPreviewLoading, setSqPreviewLoading] = useState(false);
+  const [sqBusy, setSqBusy] = useState(false);
+  const [sqTotp, setSqTotp] = useState("");
+  const [sqError, setSqError] = useState<string | null>(null);
+  const [sqRefreshedNote, setSqRefreshedNote] = useState<string | null>(null);
+  const [sqResults, setSqResults] = useState<SquareOffResponse | null>(null);
 
   const refresh = useCallback(async () => {
     const hasToken = Boolean(getStoredAccessToken());
@@ -152,11 +508,11 @@ export default function PositionsPage() {
       return;
     }
     const [paper, live] = await Promise.allSettled([
-      apiRequest<PositionRow[]>("/paper/positions"),
-      apiRequest<PositionRow[]>("/trading/positions"),
+      apiRequestParsed<PositionRow[]>("/paper/positions", PositionsListSchema),
+      apiRequestParsed<PositionRow[]>("/trading/positions", PositionsListSchema),
     ]);
     if (paper.status === "fulfilled") {
-      setPaperPositions(paper.value);
+      setPaperPositions((prev) => reconcileByKey(prev, paper.value, (row) => row.id));
       setPaperError(null);
     } else {
       setPaperError(
@@ -164,7 +520,7 @@ export default function PositionsPage() {
       );
     }
     if (live.status === "fulfilled") {
-      setLivePositions(live.value);
+      setLivePositions((prev) => reconcileByKey(prev, live.value, (row) => row.id));
       setLiveError(null);
     } else {
       setLiveError(
@@ -188,6 +544,13 @@ export default function PositionsPage() {
   });
 
   usePolling(refresh, 12000);
+
+  const handleToggleRisk = useCallback((id: string) => {
+    setRiskExpandedId((cur) => (cur === id ? null : id));
+  }, []);
+  const handleExitRequest = useCallback((position: PositionRow) => {
+    setExitConfirm(position);
+  }, []);
 
   async function exitLivePosition(position: PositionRow) {
     if (exitingId) return;
@@ -220,254 +583,170 @@ export default function PositionsPage() {
     }
   }
 
-  const liveFirst = livePositions.length > 0;
+  const openLiveCount = livePositions.filter((p) => p.status === "OPEN").length;
+  const openPaperCount = paperPositions.filter((p) => p.status === "OPEN").length;
+  const openCount = openLiveCount + openPaperCount;
+  const sqLiveCount = sqPreview
+    ? sqPreview.positions.filter((p) => (p.execution_mode ?? "LIVE") === "LIVE").length
+    : 0;
+  const sqPaperCount = sqPreview ? sqPreview.positions.length - sqLiveCount : 0;
 
-  function renderRiskStrip(p: PositionRow) {
-    const maxLoss = riskAtSl(p);
-    const maxGain = gainAtTarget(p);
-    const margin = num(p.margin_inr);
-    if (maxLoss === null && maxGain === null && margin === null) {
-      return (
-        <p className="text-[11px] text-terminal-muted">
-          Payoff/risk: <span className="font-semibold text-warn">Unavailable</span> — this
-          position payload carries no stop-loss, target or margin to derive it from.
-        </p>
+  async function fetchSquareOffPreview(): Promise<SquareOffPreview | null> {
+    try {
+      return await apiRequest<SquareOffPreview>("/trading/square-off-all/preview");
+    } catch (e) {
+      setNoticeTone("error");
+      setNotice(
+        `Could not load the square-off preview — no exit orders were placed: ${
+          e instanceof Error ? e.message : "Preview request failed"
+        }`
       );
+      return null;
     }
-    return (
-      <PayoffRiskStrip maxLossInr={maxLoss} maxGainInr={maxGain} marginInr={margin} />
-    );
   }
+
+  async function openSquareOffAll() {
+    if (sqPreviewLoading || sqBusy) return;
+    setSqPreviewLoading(true);
+    setSqError(null);
+    setSqRefreshedNote(null);
+    setSqTotp("");
+    const preview = await fetchSquareOffPreview();
+    setSqPreviewLoading(false);
+    if (!preview) return;
+    if (!preview.snapshot_hash || preview.count === 0 || preview.positions.length === 0) {
+      setNoticeTone("info");
+      setNotice("Square-off preview returned no open positions — nothing to exit.");
+      return;
+    }
+    setSqPreview(preview);
+    setSqOpen(true);
+  }
+
+  async function confirmSquareOffAll() {
+    // Never fire without a preview snapshot hash binding the exact position set.
+    if (sqBusy || !sqPreview?.snapshot_hash) return;
+    if (!isValidTotpCode(sqTotp)) {
+      setSqError("Square-off-all requires a fresh 6-digit TOTP. Enter the code to continue.");
+      return;
+    }
+    setSqBusy(true);
+    setSqError(null);
+    try {
+      const res = await apiRequest<SquareOffResponse>("/trading/square-off-all", {
+        method: "POST",
+        body: JSON.stringify({
+          snapshot_hash: sqPreview.snapshot_hash,
+          mfa_code: sqTotp.trim(),
+          confirm: true,
+        }),
+      });
+      setSqOpen(false);
+      setSqTotp("");
+      setSqPreview(null);
+      setSqResults(res);
+      setNotice(null);
+      await refresh();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        // Positions changed since the preview: close, re-preview, reopen on fresh
+        // facts so the acknowledgement checkbox resets against the new set.
+        setSqOpen(false);
+        setSqTotp("");
+        const preview = await fetchSquareOffPreview();
+        if (preview && preview.snapshot_hash && preview.count > 0) {
+          setSqPreview(preview);
+          setSqRefreshedNote(
+            "Positions changed since the previous preview — no exits were placed. Review the refreshed list below and confirm again."
+          );
+          setSqOpen(true);
+        } else if (preview) {
+          setSqPreview(null);
+          setNoticeTone("info");
+          setNotice(
+            "Positions changed since the preview and no open positions remain — no exits were placed."
+          );
+          await refresh();
+        }
+        return;
+      }
+      setSqError(
+        `Square-off-all failed — no exits were confirmed by this attempt: ${
+          e instanceof Error ? e.message : "Request failed"
+        } The positions below may still be open; verify before retrying.`
+      );
+    } finally {
+      setSqBusy(false);
+    }
+  }
+
+  const liveFirst = livePositions.length > 0;
 
   function renderTable(rows: PositionRow[], kind: "live" | "paper") {
     const isLive = kind === "live";
-    const colCount = isLive ? 12 : 11;
+    const colCount = isLive ? 15 : 14;
     return (
       <>
         {/* Card layout below sm (H37) */}
         <div className="space-y-2 p-3 sm:hidden">
-          {rows.map((p) => {
-            const entry = num(p.average_entry_price);
-            const ltp = num(p.current_price);
-            const sl = num(p.stop_loss_price);
-            const tgt = num(p.target_price);
-            return (
-              <article
-                key={p.id}
-                className={`rounded-lg border p-3 space-y-2 ${
-                  isLive
-                    ? "border-live-border bg-live-bg/40 border-l-4"
-                    : "border-paper-border bg-paper-bg/40 border-l-4"
-                }`}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="font-mono font-semibold text-terminal-text break-words">
-                      {p.trading_symbol}
-                    </div>
-                    <div className="text-[11px] text-terminal-muted font-mono">
-                      {p.side} × {p.quantity}
-                      {p.holding_mode ? ` · ${p.holding_mode}` : ""}
-                    </div>
-                  </div>
-                  <div className="flex flex-col items-end gap-1">
-                    <StatusPill tone={isLive ? "live" : "paper"}>{isLive ? "LIVE" : "PAPER"}</StatusPill>
-                    <StatusPill tone={statusTone(p.status)}>{p.status}</StatusPill>
-                  </div>
-                </div>
-                <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums">
-                  <dt className="text-terminal-muted">Entry</dt>
-                  <dd className="text-right">{entry !== null ? formatInr(entry) : "Unavailable"}</dd>
-                  <dt className="text-terminal-muted">LTP</dt>
-                  <dd className="text-right">{ltp !== null ? formatInr(ltp) : "Unavailable"}</dd>
-                  <dt className="text-terminal-muted">Unrealized</dt>
-                  <dd className="text-right">
-                    <SignedPnl value={p.unrealized_pnl_inr} />
-                  </dd>
-                  <dt className="text-terminal-muted">SL</dt>
-                  <dd className="text-right">
-                    {sl !== null ? `${formatInr(sl)} (${distancePct(sl, ltp)})` : "Unavailable"}
-                  </dd>
-                  <dt className="text-terminal-muted">Target</dt>
-                  <dd className="text-right">
-                    {tgt !== null ? `${formatInr(tgt)} (${distancePct(tgt, ltp)})` : "Unavailable"}
-                  </dd>
-                </dl>
-                {renderRiskStrip(p)}
-                {isLive && p.status === "OPEN" && (
-                  <Button
-                    variant="live"
-                    busy={exitingId === p.id}
-                    busyLabel="Exiting…"
-                    disabled={exitingId !== null}
-                    onClick={() => setExitConfirm(p)}
-                    className="w-full"
-                  >
-                    Exit Live
-                  </Button>
-                )}
-              </article>
-            );
-          })}
+          {rows.map((p) => (
+            <PositionCard
+              key={p.id}
+              p={p}
+              isLive={isLive}
+              exiting={exitingId === p.id}
+              anyExiting={exitingId !== null}
+              onExit={handleExitRequest}
+            />
+          ))}
         </div>
 
-        <div className="hidden overflow-x-auto sm:block">
-          <table className="w-full min-w-[980px] text-left text-xs font-mono tabular-nums">
-            <caption className="sr-only">
-              {isLive
-                ? "Live broker positions with mark-to-market P&L, stop-loss and target distances, risk at stop-loss, Greeks and expiry"
-                : "Paper positions with mark-to-market P&L, stop-loss and target distances and risk at stop-loss"}
-            </caption>
-            <thead className="terminal-table-head">
-              <tr>
-                <th scope="col" className="sticky left-0 z-10 bg-terminal-surface px-3 py-2.5">
+        <div className="hidden sm:block">
+          <Table
+            caption={
+              isLive
+                ? "Live broker positions with mark-to-market P&L, stop-loss and target distances, risk at stop-loss, Greeks, margin, implied volatility and expiry"
+                : "Paper positions with mark-to-market P&L, stop-loss and target distances, risk at stop-loss, Greeks, margin, implied volatility and expiry"
+            }
+            className="min-w-[1240px]"
+          >
+            <TableHead>
+              <Tr>
+                <Th scope="col" className="sticky left-0 z-10 bg-terminal-surface">
                   Symbol
-                </th>
-                <th scope="col" className="px-3 py-2.5">Side / Qty</th>
-                <th scope="col" className="px-3 py-2.5">Entry</th>
-                <th scope="col" className="px-3 py-2.5">LTP</th>
-                <th scope="col" className="px-3 py-2.5">Unrealized P&amp;L</th>
-                <th scope="col" className="px-3 py-2.5">Realized P&amp;L</th>
-                <th scope="col" className="px-3 py-2.5">SL (dist.)</th>
-                <th scope="col" className="px-3 py-2.5">Target (dist.)</th>
-                <th scope="col" className="px-3 py-2.5">Risk @ SL</th>
-                {isLive && <th scope="col" className="px-3 py-2.5">Δ / Θ</th>}
-                <th scope="col" className="px-3 py-2.5">Expiry</th>
-                <th scope="col" className="px-3 py-2.5">Status</th>
-                {isLive && <th scope="col" className="px-3 py-2.5">Action</th>}
-              </tr>
-            </thead>
+                </Th>
+                <Th scope="col" className="">Side / Qty</Th>
+                <Th scope="col" className="">Entry</Th>
+                <Th scope="col" className="">LTP</Th>
+                <Th scope="col" className="">Unrealized P&amp;L</Th>
+                <Th scope="col" className="">Realized P&amp;L</Th>
+                <Th scope="col" className="">SL (dist.)</Th>
+                <Th scope="col" className="">Target (dist.)</Th>
+                <Th scope="col" className="">Risk @ SL</Th>
+                <Th scope="col" className="">Greeks Δ Θ Γ ν</Th>
+                <Th scope="col" className="">Margin</Th>
+                <Th scope="col" className="">IV</Th>
+                <Th scope="col" className="">Expiry</Th>
+                <Th scope="col" className="">Status</Th>
+                {isLive && <Th scope="col" className="">Action</Th>}
+              </Tr>
+            </TableHead>
             <tbody className="divide-y divide-terminal-border">
-              {rows.map((p) => {
-                const entry = num(p.average_entry_price);
-                const ltp = num(p.current_price);
-                const sl = num(p.stop_loss_price);
-                const tgt = num(p.target_price);
-                const risk = riskAtSl(p);
-                const riskOpen = riskExpandedId === p.id;
-                return (
-                  <React.Fragment key={p.id}>
-                    <tr
-                      className={`hover:bg-terminal-surface/60 transition-colors ${
-                        isLive ? "border-l-4 border-l-live-border bg-live-bg/30" : ""
-                      }`}
-                    >
-                      <th
-                        scope="row"
-                        className="sticky left-0 z-10 bg-terminal-panel px-3 py-2 font-semibold text-terminal-text"
-                      >
-                        <span className="flex flex-wrap items-center gap-1.5">
-                          <span>{p.trading_symbol}</span>
-                          <StatusPill tone={isLive ? "live" : "paper"}>
-                            {isLive ? "LIVE" : "PAPER"}
-                          </StatusPill>
-                        </span>
-                        {(p.strategy_code || p.holding_mode) && (
-                          <span className="block text-[10px] font-normal text-terminal-muted">
-                            {[p.strategy_code, p.holding_mode].filter(Boolean).join(" · ")}
-                          </span>
-                        )}
-                      </th>
-                      <td className="px-3 py-2 text-terminal-secondary">
-                        {p.side} × {p.quantity}
-                      </td>
-                      <td className="px-3 py-2 text-terminal-secondary">
-                        {entry !== null ? formatInr(entry) : "Unavailable"}
-                      </td>
-                      <td className="px-3 py-2 font-semibold text-terminal-text">
-                        {ltp !== null ? formatInr(ltp) : "Unavailable"}
-                      </td>
-                      <td className="px-3 py-2">
-                        <SignedPnl value={p.unrealized_pnl_inr} />
-                      </td>
-                      <td className="px-3 py-2">
-                        <SignedPnl value={p.realized_pnl_inr} />
-                      </td>
-                      <td className="px-3 py-2 text-terminal-secondary">
-                        {sl !== null ? (
-                          <>
-                            {formatInr(sl)}{" "}
-                            <span className="text-terminal-muted">({distancePct(sl, ltp)})</span>
-                          </>
-                        ) : (
-                          "Unavailable"
-                        )}
-                      </td>
-                      <td className="px-3 py-2 text-terminal-secondary">
-                        {tgt !== null ? (
-                          <>
-                            {formatInr(tgt)}{" "}
-                            <span className="text-terminal-muted">({distancePct(tgt, ltp)})</span>
-                          </>
-                        ) : (
-                          "Unavailable"
-                        )}
-                      </td>
-                      <td className="px-3 py-2">
-                        {risk !== null ? (
-                          <span className="font-semibold text-loss">{formatInr(risk, 0)}</span>
-                        ) : (
-                          <span className="text-terminal-muted">Unavailable</span>
-                        )}
-                        <button
-                          type="button"
-                          aria-expanded={riskOpen}
-                          onClick={() => setRiskExpandedId(riskOpen ? null : p.id)}
-                          className="ml-2 inline-flex min-h-[40px] items-center rounded border border-terminal-border px-2 text-[11px] font-sans font-semibold text-terminal-secondary hover:bg-terminal-surface"
-                        >
-                          {riskOpen ? "Hide risk" : "Risk"}
-                        </button>
-                      </td>
-                      {isLive && (
-                        <td className="px-3 py-2 text-terminal-secondary">
-                          Δ {greekLabel(p.delta)} / Θ {greekLabel(p.theta)}
-                        </td>
-                      )}
-                      <td className="px-3 py-2 text-terminal-secondary">
-                        <ExpiryCountdown expiryDate={p.expiry_date} />
-                      </td>
-                      <td className="px-3 py-2">
-                        <StatusPill tone={statusTone(p.status)}>{p.status}</StatusPill>
-                        {p.exit_reason && (
-                          <span className="block text-[10px] text-terminal-muted">{p.exit_reason}</span>
-                        )}
-                      </td>
-                      {isLive && (
-                        <td className="px-3 py-2">
-                          {p.status === "OPEN" && (
-                            <Button
-                              variant="live"
-                              busy={exitingId === p.id}
-                              busyLabel="Exiting…"
-                              disabled={exitingId !== null}
-                              onClick={() => setExitConfirm(p)}
-                            >
-                              Exit Live
-                            </Button>
-                          )}
-                        </td>
-                      )}
-                    </tr>
-                    {riskOpen && (
-                      <tr className="bg-terminal-surface/40">
-                        <td colSpan={colCount} className="px-3 py-2.5">
-                          <div className="space-y-1.5">
-                            {renderRiskStrip(p)}
-                            <p className="text-[11px] font-sans text-terminal-muted">
-                              Risk @ SL is |entry − SL| × qty from this row&apos;s payload; it is an
-                              estimate at the stop price, not a guaranteed maximum loss (gaps and
-                              slippage can exceed it).
-                              {p.opened_at ? ` Opened ${p.opened_at}.` : ""}
-                            </p>
-                          </div>
-                        </td>
-                      </tr>
-                    )}
-                  </React.Fragment>
-                );
-              })}
+              {rows.map((p) => (
+                <PositionTableRow
+                  key={p.id}
+                  p={p}
+                  isLive={isLive}
+                  riskOpen={riskExpandedId === p.id}
+                  exiting={exitingId === p.id}
+                  anyExiting={exitingId !== null}
+                  colCount={colCount}
+                  onToggleRisk={handleToggleRisk}
+                  onExit={handleExitRequest}
+                />
+              ))}
             </tbody>
-          </table>
+          </Table>
         </div>
       </>
     );
@@ -498,9 +777,22 @@ export default function PositionsPage() {
               </span>
             }
           />
-          <span className="text-[11px] font-mono text-terminal-muted">
-            Source: {isLive ? "Broker position book" : "Paper ledger"} · as of{" "}
-            {formatIstTime(lastUpdatedMs)}
+          <span className="flex flex-wrap items-center gap-2">
+            <span className="text-data font-mono text-terminal-muted">
+              Source: {isLive ? "Broker position book" : "Paper ledger"} · as of{" "}
+              {formatIstTime(lastUpdatedMs)}
+            </span>
+            {isLive && openCount >= 1 && (
+              <Button
+                variant="danger"
+                busy={sqPreviewLoading}
+                busyLabel="Loading preview…"
+                disabled={sqBusy || exitingId !== null}
+                onClick={() => void openSquareOffAll()}
+              >
+                Square off all ({openCount})
+              </Button>
+            )}
           </span>
         </div>
 
@@ -528,7 +820,7 @@ export default function PositionsPage() {
                 isLive ? undefined : (
                   <Link
                     href="/paper-trading"
-                    className="inline-flex min-h-[40px] items-center rounded-md bg-sky-700 px-3 text-xs font-semibold text-white hover:bg-sky-800"
+                    className="inline-flex min-h-[40px] items-center rounded-md bg-info-solid px-3 text-xs font-semibold text-white hover:bg-info-solid-hover"
                   >
                     Open Paper Trading
                   </Link>
@@ -575,6 +867,17 @@ export default function PositionsPage() {
               <Button variant="outline" onClick={() => void refresh()}>
                 Refresh now
               </Button>
+              {openCount >= 1 && (
+                <Button
+                  variant="danger"
+                  busy={sqPreviewLoading}
+                  busyLabel="Loading preview…"
+                  disabled={sqBusy || exitingId !== null}
+                  onClick={() => void openSquareOffAll()}
+                >
+                  Square off all ({openCount})
+                </Button>
+              )}
             </>
           }
         />
@@ -605,6 +908,76 @@ export default function PositionsPage() {
                 : { label: "Open Order Book", href: "/orders" }
             }
           />
+        )}
+
+        {sqResults && (
+          <section
+            aria-label="Square-off-all results"
+            className={`terminal-card overflow-hidden ring-1 ${
+              sqResults.failed_count > 0 ? "ring-loss-border" : "ring-profit-border"
+            }`}
+          >
+            <div
+              className={`flex flex-wrap items-center justify-between gap-2 border-b border-terminal-border px-4 py-2.5 ${
+                sqResults.failed_count > 0 ? "bg-loss-bg/60" : "bg-profit-bg/60"
+              }`}
+            >
+              <SectionHeader
+                title={
+                  <span className="flex flex-wrap items-center gap-2">
+                    <StatusPill tone={sqResults.failed_count > 0 ? "loss" : "profit"}>
+                      {sqResults.failed_count > 0 ? "PARTIAL SQUARE-OFF" : "SQUARE-OFF COMPLETE"}
+                    </StatusPill>
+                    <span>
+                      {sqResults.exited_count} exited · {sqResults.failed_count} failed
+                      {sqResults.results.filter((r) => r.status === "SKIPPED").length > 0
+                        ? ` · ${sqResults.results.filter((r) => r.status === "SKIPPED").length} skipped`
+                        : ""}
+                    </span>
+                  </span>
+                }
+              />
+              <Button variant="outline" onClick={() => setSqResults(null)}>
+                Dismiss results
+              </Button>
+            </div>
+            {sqResults.failed_count > 0 && (
+              <p role="alert" className="px-4 pt-3 text-xs font-semibold text-loss">
+                {sqResults.failed_count} position(s) FAILED to exit and may still be open — check
+                the tables below and exit them individually or retry square-off-all.
+              </p>
+            )}
+            <ul className="divide-y divide-terminal-border">
+              {sqResults.results.map((r) => (
+                <li
+                  key={r.position_id}
+                  className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 text-xs font-mono tabular-nums"
+                >
+                  <StatusPill
+                    tone={r.status === "EXITED" ? "profit" : r.status === "FAILED" ? "loss" : "warn"}
+                  >
+                    {r.status}
+                  </StatusPill>
+                  {r.execution_mode && (
+                    <StatusPill tone={r.execution_mode === "LIVE" ? "live" : "paper"}>
+                      {r.execution_mode}
+                    </StatusPill>
+                  )}
+                  <span className="font-semibold text-terminal-text">{r.trading_symbol}</span>
+                  {r.detail && (
+                    <span className={r.status === "FAILED" ? "font-semibold text-loss" : "text-terminal-muted"}>
+                      {r.detail}
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+            <p className="px-4 py-2.5 text-data text-terminal-muted">
+              For LIVE positions, EXITED means the exit order was submitted; the position closes
+              only when the exit fills — verify fills in the Order Book. PAPER positions close in
+              the paper ledger. Positions above were refreshed after the square-off.
+            </p>
+          </section>
         )}
 
         {liveFirst ? (
@@ -687,6 +1060,132 @@ export default function PositionsPage() {
                   final P&amp;L can differ from the estimate above. The position closes only
                   when the exit order fills — verify it in the Order Book.
                 </p>
+              </div>
+            ) : null
+          }
+        />
+
+        <ConfirmAction
+          open={sqOpen && sqPreview !== null}
+          tone="live"
+          title={`Square off ALL ${sqPreview?.count ?? 0} positions?`}
+          confirmLabel={`Square off all ${sqPreview?.count ?? 0} positions`}
+          cancelLabel="Keep positions open"
+          busy={sqBusy}
+          requireCheckboxLabel={`I understand this exits ALL ${sqPreview?.count ?? 0} positions listed above${sqLiveCount > 0 ? `, including ${sqLiveCount} LIVE position(s) with real broker exit orders` : " (paper positions only)"}.`}
+          onCancel={() => {
+            setSqOpen(false);
+            setSqTotp("");
+            setSqError(null);
+          }}
+          onConfirm={() => void confirmSquareOffAll()}
+          body={
+            sqPreview ? (
+              <div className="space-y-3">
+                {sqLiveCount > 0 ? (
+                  <div className="rounded-md border border-live-border bg-live-bg px-3 py-2 font-semibold text-live">
+                    LIVE — this exits {sqLiveCount} live position(s) below with real broker
+                    orders{sqPaperCount > 0 ? ` and closes ${sqPaperCount} paper position(s) in the paper ledger` : ""}.
+                    Live exits cannot be undone once filled.
+                  </div>
+                ) : (
+                  <div className="rounded-md border border-paper-border bg-paper-bg px-3 py-2 font-semibold text-terminal-text">
+                    PAPER only — this closes {sqPaperCount} paper position(s) in the paper ledger.
+                    No broker orders are placed.
+                  </div>
+                )}
+                {sqRefreshedNote && (
+                  <p role="alert" className="rounded-md border border-warn-border bg-warn-bg px-3 py-2 font-semibold text-warn">
+                    {sqRefreshedNote}
+                  </p>
+                )}
+                <div className="max-h-56 overflow-y-auto rounded-md border border-terminal-border">
+                  <Table caption="Positions included in this square-off-all preview">
+                    <TableHead>
+                      <Tr>
+                        <Th scope="col" className="">Position</Th>
+                        <Th scope="col" className="">Mode</Th>
+                        <Th scope="col" className="text-right">Unrealized P&amp;L</Th>
+                      </Tr>
+                    </TableHead>
+                    <tbody className="divide-y divide-terminal-border">
+                      {sqPreview.positions.map((p) => (
+                        <Tr key={p.id}>
+                          <Th scope="row" className="font-semibold text-terminal-text">
+                            {p.trading_symbol}
+                            <span className="block font-normal text-terminal-muted">
+                              {p.side} × {p.quantity}
+                              {p.underlying_name ? ` · ${p.underlying_name}` : ""}
+                            </span>
+                          </Th>
+                          <Td className="text-terminal-secondary">
+                            <span className="flex flex-wrap items-center gap-1">
+                              <StatusPill tone={(p.execution_mode ?? "LIVE") === "LIVE" ? "live" : "paper"}>
+                                {p.execution_mode ?? "LIVE"}
+                              </StatusPill>
+                              <span>{p.position_holding_mode ?? p.holding_mode ?? "Unavailable"}</span>
+                            </span>
+                          </Td>
+                          <Td className="text-right">
+                            <SignedPnl value={p.unrealized_pnl_inr} />
+                          </Td>
+                        </Tr>
+                      ))}
+                    </tbody>
+                  </Table>
+                </div>
+                <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono tabular-nums">
+                  <dt className="text-terminal-muted">Positions</dt>
+                  <dd className="font-semibold text-terminal-text text-right">{sqPreview.count}</dd>
+                  <dt className="text-terminal-muted">Total unrealized P&amp;L (est.)</dt>
+                  <dd className="text-right">
+                    <SignedPnl value={sqPreview.total_unrealized_pnl_inr} />
+                  </dd>
+                  <dt className="text-terminal-muted">Preview generated</dt>
+                  <dd className="text-right">{formatIstTime(new Date(sqPreview.generated_at).getTime())}</dd>
+                  {killSwitch.active && (
+                    <>
+                      <dt className="text-terminal-muted">Kill switch</dt>
+                      <dd className="font-semibold text-loss text-right">ACTIVE</dd>
+                    </>
+                  )}
+                </dl>
+                <p>
+                  Live exits use marketable-limit discipline: each exit is priced to cross the
+                  spread within its limit guard, so the final fill price — and final P&amp;L — can
+                  differ from the estimates above. Paper positions close in the paper ledger at
+                  the simulated price. If any position fails to exit, the result panel will name
+                  it; failed positions stay open. If positions change before you confirm, the
+                  server rejects the stale preview and this dialog reloads a fresh one.
+                </p>
+                <div className="space-y-1.5">
+                  <label htmlFor="sq-totp" className="block font-medium text-terminal-text">
+                    6-digit TOTP (fresh MFA step-up, required)
+                  </label>
+                  <input
+                    id="sq-totp"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    pattern="[0-9]*"
+                    maxLength={6}
+                    value={sqTotp}
+                    disabled={sqBusy}
+                    aria-invalid={sqError ? true : undefined}
+                    onChange={(e) => setSqTotp(e.target.value.replace(/[^\d]/g, "").slice(0, 6))}
+                    placeholder="123456"
+                    className="terminal-input w-full font-mono min-h-[44px]"
+                  />
+                  <p className="text-data text-terminal-muted">
+                    The code is verified by the server with this request. A wrong or expired code
+                    places no exit orders.
+                  </p>
+                </div>
+                {sqError && (
+                  <p role="alert" className="font-semibold text-loss">
+                    {sqError}
+                  </p>
+                )}
               </div>
             ) : null
           }

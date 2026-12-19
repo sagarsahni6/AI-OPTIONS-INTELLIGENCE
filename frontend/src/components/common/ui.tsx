@@ -14,23 +14,38 @@ import { useNow } from "@/lib/polling";
  * values render "Unavailable" — never a fabricated default.
  */
 
-export type ButtonVariant = "primary" | "danger" | "live" | "ghost" | "outline";
+export type ButtonVariant = "primary" | "danger" | "live" | "ghost" | "outline" | "tab" | "toggle" | "danger-outline" | "ai" | "success" | "card";
 
 const BUTTON_STYLES: Record<ButtonVariant, string> = {
   primary:
-    "bg-sky-700 text-white border border-sky-700 hover:bg-sky-800 disabled:bg-sky-700/60",
+    "bg-info-solid text-white border border-info-solid hover:bg-info-solid-hover disabled:bg-info/60",
   danger:
-    "bg-rose-700 text-white border border-rose-700 hover:bg-rose-800 disabled:bg-rose-700/60",
+    "bg-loss-solid text-white border border-loss-solid hover:bg-loss-solid-hover disabled:bg-loss/60",
   live:
-    "bg-rose-700 text-white border border-rose-800 ring-1 ring-rose-300 hover:bg-rose-800 disabled:bg-rose-700/60 dark:ring-rose-700/60",
+    "bg-loss-solid text-white border border-loss-solid ring-1 ring-loss-border hover:bg-loss-solid-hover disabled:bg-loss/60 ring-loss/60",
   ghost:
     "bg-transparent text-terminal-secondary border border-transparent hover:bg-terminal-surface hover:text-terminal-text",
   outline:
     "bg-terminal-panel text-terminal-text border border-terminal-border-strong hover:bg-terminal-surface",
+  tab: "bg-transparent text-terminal-secondary border border-transparent hover:bg-terminal-surface hover:text-terminal-text",
+  toggle:
+    "bg-terminal-surface text-terminal-secondary border border-terminal-border hover:bg-terminal-surface hover:text-terminal-text",
+  "danger-outline": "bg-loss-bg text-loss border border-loss-border hover:bg-loss/25",
+  ai: "bg-violet-solid text-white border border-violet-solid hover:bg-violet-solid-hover disabled:bg-violet/60",
+  success:
+    "bg-profit-solid text-white border border-profit-solid hover:bg-profit-solid-hover disabled:bg-profit/60",
+  card: "bg-terminal-panel text-terminal-text border border-terminal-border-strong hover:bg-terminal-surface",
 };
+
+const TAB_ACTIVE = "bg-info-bg text-info border-info-border hover:bg-info-bg hover:text-info";
+const TOGGLE_ACTIVE = "bg-profit-bg text-profit border-profit-border hover:bg-profit-bg hover:text-profit";
 
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
+  /** Toggle state for variant="tab" (renders aria-pressed + active styling). */
+  pressed?: boolean;
+  /** "sm" tightens horizontal padding for dense rows; height stays ≥40px. */
+  size?: "md" | "sm";
   /** Shows a spinner, sets aria-busy and disables the button. */
   busy?: boolean;
   /** Text shown next to the spinner while busy. Defaults to "Working…". */
@@ -41,25 +56,40 @@ export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElemen
  * Standard action button. Minimum height 40px (44px for danger/live) so
  * destructive and live-money actions meet touch-target guidance (H34).
  */
-export function Button({
-  variant = "primary",
-  busy = false,
-  busyLabel = "Working…",
-  disabled,
-  className = "",
-  children,
-  type = "button",
-  ...rest
-}: ButtonProps) {
+export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(function Button(
+  {
+    variant = "primary",
+    pressed,
+    size = "md",
+    busy = false,
+    busyLabel = "Working…",
+    disabled,
+    className = "",
+    children,
+    type = "button",
+    ...rest
+  },
+  ref,
+) {
   const tall = variant === "danger" || variant === "live";
+  const tabActive =
+    pressed ?? (rest["aria-selected"] === true || rest["aria-checked"] === true);
   return (
     <button
+      ref={ref}
       type={type}
       disabled={disabled || busy}
       aria-busy={busy || undefined}
-      className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold shadow-panel transition-colors motion-reduce:transition-none disabled:cursor-not-allowed disabled:opacity-60 ${
-        tall ? "min-h-[44px]" : "min-h-[40px]"
-      } ${BUTTON_STYLES[variant]} ${className}`}
+      aria-pressed={(variant === "tab" || variant === "toggle") && pressed !== undefined ? pressed : undefined}
+      className={`rounded-md text-xs font-semibold shadow-panel transition-colors motion-reduce:transition-none disabled:cursor-not-allowed disabled:opacity-60 ${
+        variant === "card"
+          ? "flex flex-col items-start justify-start gap-1 text-left h-auto"
+          : "inline-flex items-center justify-center gap-1.5"
+      } ${
+        size === "sm" ? "px-2 py-1" : "px-3.5 py-2"
+      } ${tall ? "min-h-[44px]" : "min-h-[40px]"} ${
+        variant === "tab" && tabActive ? TAB_ACTIVE : BUTTON_STYLES[variant]
+      } ${className}`}
       {...rest}
     >
       {busy ? (
@@ -72,9 +102,93 @@ export function Button({
       )}
     </button>
   );
+});
+
+/**
+ * Live value with tick-flash (polish B6): pulses profit/loss tint when the
+ * numeric value changes. The value itself is the signal; the flash only
+ * directs the eye. The global prefers-reduced-motion rule neutralises the
+ * animation. `invert` flips the tint (e.g. loss magnitude growing is bad).
+ */
+export function TickValue({
+  value,
+  invert = false,
+  className = "",
+  children,
+}: {
+  value: number;
+  invert?: boolean;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  const prevRef = React.useRef<number>(value);
+  const [flash, setFlash] = React.useState<"up" | "down" | null>(null);
+  React.useEffect(() => {
+    const prev = prevRef.current;
+    if (Number.isFinite(value) && Number.isFinite(prev) && value !== prev) {
+      const up = invert ? value < prev : value > prev;
+      setFlash(up ? "up" : "down");
+      const t = window.setTimeout(() => setFlash(null), 650);
+      prevRef.current = value;
+      return () => window.clearTimeout(t);
+    }
+    prevRef.current = value;
+  }, [value, invert]);
+  return (
+    <span className={`rounded px-0.5 ${flash === "up" ? "tick-flash-up" : flash === "down" ? "tick-flash-down" : ""} ${className}`}>
+      {children}
+    </span>
+  );
 }
 
 export type PillTone = "profit" | "loss" | "warn" | "info" | "neutral" | "live" | "paper";
+
+/**
+ * Icon-only button (polish B4): fixed 40px touch target, aria-label required.
+ * Use for header toggles, dismiss/close, and row icon actions.
+ */
+export const IconButton = React.forwardRef<
+  HTMLButtonElement,
+  { label: string; variant?: "ghost" | "outline" } & React.ButtonHTMLAttributes<HTMLButtonElement>
+>(function IconButton({ label, variant = "ghost", className = "", children, type = "button", ...rest }, ref) {
+  return (
+    <button
+      ref={ref}
+      type={type}
+      aria-label={label}
+      title={label}
+      className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md transition-colors motion-reduce:transition-none disabled:cursor-not-allowed disabled:opacity-60 ${
+        variant === "outline"
+          ? "border border-terminal-border-strong bg-terminal-panel text-terminal-secondary hover:bg-terminal-surface hover:text-terminal-text"
+          : "text-terminal-secondary hover:bg-terminal-surface hover:text-terminal-text"
+      } ${className}`}
+      {...rest}
+    >
+      {children}
+    </button>
+  );
+});
+
+/**
+ * Full-screen scrim behind drawers/panels (polish B4): a real button so
+ * click-to-dismiss stays keyboard/AT reachable where labelled; pass
+ * aria-hidden + tabIndex={-1} for purely decorative scrims whose panel
+ * provides its own close control.
+ */
+export function Backdrop({
+  label,
+  className = "",
+  ...rest
+}: { label?: string } & React.ButtonHTMLAttributes<HTMLButtonElement>) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      className={`inset-0 bg-scrim/50 backdrop-blur-[1px] cursor-default ${className}`}
+      {...rest}
+    />
+  );
+}
 
 const PILL_STYLES: Record<PillTone, string> = {
   profit: "bg-profit-bg text-profit border-profit-border",
@@ -98,7 +212,7 @@ export function StatusPill({
 }) {
   return (
     <span
-      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] font-mono font-semibold tracking-wide ${PILL_STYLES[tone]} ${className}`}
+      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-data font-mono font-semibold tracking-wide ${PILL_STYLES[tone]} ${className}`}
     >
       {children}
     </span>
@@ -130,14 +244,14 @@ export function StatCard({
 }) {
   return (
     <div className={`terminal-card px-3.5 py-3 min-w-0 ${className}`}>
-      <div className="text-[11px] font-medium text-terminal-muted">{label}</div>
+      <div className="text-data font-medium text-terminal-muted">{label}</div>
       <div
         className={`mt-0.5 text-base font-semibold tabular-nums break-words ${STAT_VALUE_STYLES[tone]}`}
       >
         {value}
       </div>
       {sub !== undefined && sub !== null && (
-        <div className="mt-0.5 text-[11px] text-terminal-muted tabular-nums">{sub}</div>
+        <div className="mt-0.5 text-data text-terminal-muted tabular-nums">{sub}</div>
       )}
     </div>
   );
@@ -173,7 +287,7 @@ export function StaleChip({
   if (updatedAt === null || updatedAt === undefined || !Number.isFinite(updatedAt)) {
     return (
       <span
-        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] font-mono font-semibold bg-warn-bg text-warn border-warn-border ${className}`}
+        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-data font-mono font-semibold bg-warn-bg text-warn border-warn-border ${className}`}
       >
         No data yet
       </span>
@@ -189,7 +303,7 @@ export function StaleChip({
       : "bg-terminal-surface text-terminal-secondary border-terminal-border";
   return (
     <span
-      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] font-mono font-semibold tabular-nums ${toneClass} ${className}`}
+      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-data font-mono font-semibold tabular-nums ${toneClass} ${className}`}
       title={isStale ? "Data is stale — do not trade on it until it refreshes" : undefined}
     >
       <span>
@@ -325,7 +439,7 @@ export function PayoffRiskStrip({
         )}
       </div>
       {shocks && shocks.length > 0 && (
-        <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] tabular-nums">
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-data tabular-nums">
           <span className="text-terminal-muted">Spot shock P&amp;L:</span>
           {shocks.map((s) => (
             <span key={s.label}>

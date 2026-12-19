@@ -25,6 +25,28 @@ async def test_health_readiness_and_security_headers(client: AsyncClient) -> Non
     assert "http_requests_total" in metrics_res.text
 
 
+async def test_setup_status_reflects_bootstrap_state(client: AsyncClient) -> None:
+    # Fresh database: bootstrap is available, no auth required.
+    before = await client.get("/api/v1/auth/setup-status")
+    assert before.status_code == 200
+    assert before.json() == {"initialized": False, "bootstrap_available": True}
+
+    boot_res = await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "admin@aioptions.in",
+            "username": "admin_trader",
+            "full_name": "Primary Admin",
+            "password": "AdminStrongPassword#2026",
+        },
+    )
+    assert boot_res.status_code == 201
+
+    after = await client.get("/api/v1/auth/setup-status")
+    assert after.status_code == 200
+    assert after.json() == {"initialized": True, "bootstrap_available": False}
+
+
 async def test_bootstrap_login_refresh_mfa_and_rbac_flow(client: AsyncClient) -> None:
     # 1. Bootstrap first ADMIN user
     boot_res = await client.post(

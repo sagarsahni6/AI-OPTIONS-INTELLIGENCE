@@ -21,7 +21,7 @@ from app.execution.smart_executor import (
 )
 from app.models.market import Instrument
 from app.models.trading import BrokerOrder, BrokerOrderEvent, Position, PositionEvent, TradeApproval
-from app.websocket.hub import publish_ws_event
+from app.websocket.hub import publish_order_update, publish_ws_event
 
 
 async def submit_live_position_exit(
@@ -242,6 +242,13 @@ async def submit_live_position_exit(
             },
         )
         await db.commit()
+        await publish_order_update(
+            user_id,
+            order_id=exit_order.id,
+            status=exit_order.status,
+            trading_symbol=exit_order.trading_symbol,
+            updated_at=exit_order.updated_at,
+        )
         await publish_ws_event(
             f"user:{user_id}:positions",
             "POSITION_EXIT_SUBMITTED",

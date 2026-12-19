@@ -2,15 +2,33 @@
 
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Activity, BarChart3, LineChart, RefreshCw, X } from "lucide-react";
+import dynamic from "next/dynamic";
 import {
-  CandlestickChart,
+  tokenColor,
   type CandlePoint,
   type ChartPriceLine,
   type OverlayLinePoint,
 } from "@/components/charts/CandlestickChart";
+import { SkeletonRows } from "@/components/common/ui";
+
+// lightweight-charts requires window/DOM: keep it in a lazy chunk even
+// inside the (already lazy) drawer (D1). Fallback reserves the 340px
+// chart height so the drawer does not shift while the chunk loads.
+const CandlestickChart = dynamic(
+  () => import("@/components/charts/CandlestickChart").then((m) => m.CandlestickChart),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="h-[340px]" aria-busy="true">
+        <SkeletonRows rows={5} />
+      </div>
+    ),
+  }
+);
 import { apiRequest } from "@/lib/api";
 import { formatInr } from "@/lib/format";
 import type { BacktestResult, Horizon } from "./types";
+import { Button, IconButton, Backdrop } from "@/components/common/ui";
 
 function computeEmaOverlay(candles: CandlePoint[], period: number): OverlayLinePoint[] {
   if (candles.length === 0) return [];
@@ -144,61 +162,45 @@ export function SignalChartDrawer({
 
   const priceLines = useMemo<ChartPriceLine[]>(() => {
     const lines: ChartPriceLine[] = [];
-    if (stopLoss && stopLoss > 0) lines.push({ price: stopLoss, color: "#e11d48", title: `SL ₹${stopLoss}` });
+    if (stopLoss && stopLoss > 0) lines.push({ price: stopLoss, color: tokenColor("--loss-solid", "#e11d48"), title: `SL ₹${stopLoss}` });
     if (entryPrice && entryPrice > 0) {
-      lines.push({ price: entryPrice, color: "#0284c7", title: `Entry ₹${entryPrice}`, lineStyle: 0 });
+      lines.push({ price: entryPrice, color: tokenColor("--info-solid", "#0284c7"), title: `Entry ₹${entryPrice}`, lineStyle: 0 });
     }
-    if (target1 && target1 > 0) lines.push({ price: target1, color: "#10b981", title: `T1 ₹${target1}` });
-    if (target2 && target2 > 0) lines.push({ price: target2, color: "#059669", title: `T2 ₹${target2}` });
+    if (target1 && target1 > 0) lines.push({ price: target1, color: tokenColor("--profit-solid", "#10b981"), title: `T1 ₹${target1}` });
+    if (target2 && target2 > 0) lines.push({ price: target2, color: tokenColor("--profit-solid", "#059669"), title: `T2 ₹${target2}` });
     return lines;
   }, [entryPrice, stopLoss, target1, target2]);
 
   return (
     <div className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center p-3 sm:p-4" role="presentation">
-      <button
-        type="button"
-        aria-label="Close chart dialog"
-        className="absolute inset-0 bg-slate-950/50 backdrop-blur-[1px] cursor-default"
-        onClick={onClose}
-      />
+      <Backdrop className="absolute" label="Close chart dialog" onClick={onClose} />
       <div
         ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="relative w-full max-w-5xl max-h-[92vh] overflow-y-auto rounded-lg border border-sky-500/40 bg-terminal-panel shadow-panel-md"
+        className="relative w-full max-w-5xl max-h-[92vh] overflow-y-auto rounded-lg border border-info/40 bg-terminal-panel shadow-panel-md"
       >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-terminal-border px-4 py-2.5 bg-terminal-surface/50">
         <div className="flex items-center gap-2">
-          <LineChart className="w-4 h-4 text-sky-500" />
+          <LineChart className="w-4 h-4 text-info" />
           <h2 id={titleId} className="text-sm font-semibold text-terminal-text">
             {symbol} — Daily Candlestick + EMA 9/20 + Risk Levels ({horizon})
           </h2>
         </div>
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleRunBacktest}
-            disabled={runningBt}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-2.5 py-1 text-xs font-semibold text-white"
-          >
+          <Button variant="ai" onClick={handleRunBacktest} disabled={runningBt}>
             {runningBt ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <BarChart3 className="w-3.5 h-3.5" />}
             <span>{runningBt ? "Simulating 90D..." : "Run 90D Backtest"}</span>
-          </button>
-          <button
-            ref={closeRef}
-            type="button"
-            onClick={onClose}
-            className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md border border-terminal-border p-1 text-terminal-muted hover:text-terminal-text"
-            aria-label={`Close chart dialog for ${symbol}`}
-          >
+          </Button>
+          <IconButton label={`Close chart dialog for ${symbol}`} variant="outline" ref={closeRef} onClick={onClose}>
             <X className="w-4 h-4" aria-hidden="true" />
-          </button>
+          </IconButton>
         </div>
       </div>
 
       {error && (
-        <div role="alert" className="px-4 py-2 text-xs text-rose-600 dark:text-rose-400 bg-rose-500/10 border-b border-terminal-border">
+        <div role="alert" className="px-4 py-2 text-xs text-loss bg-loss/10 border-b border-terminal-border">
           {error}
         </div>
       )}
@@ -217,45 +219,40 @@ export function SignalChartDrawer({
         <div className="rounded-lg border border-terminal-border bg-terminal-bg/60 p-3 flex flex-col justify-between space-y-3 text-xs">
           {!backtest ? (
             <div className="space-y-2 my-auto text-center">
-              <Activity className="w-6 h-6 text-indigo-500 mx-auto" />
+              <Activity className="w-6 h-6 text-violet mx-auto" />
               <div className="font-semibold text-terminal-text">Walk-Forward 90D Strategy Test</div>
-              <p className="text-[11px] text-terminal-muted">
+              <p className="text-data text-terminal-muted">
                 Simulates historical {horizon} entries across trailing 90 daily candles with zero look-ahead,
                 staged 50% T1 booking, and ATR Trailing SL.
               </p>
-              <button
-                type="button"
-                onClick={handleRunBacktest}
-                disabled={runningBt}
-                className="rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-white"
-              >
+              <Button variant="ai" onClick={handleRunBacktest} disabled={runningBt}>
                 {runningBt ? "Running..." : `Backtest ${symbol}`}
-              </button>
+              </Button>
             </div>
           ) : (
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-terminal-text">90D Backtest Results</span>
-                <span className="text-[10px] font-mono text-terminal-muted">{backtest.total_trades} trades</span>
+                <span className="text-data font-mono text-terminal-muted">{backtest.total_trades} trades</span>
               </div>
-              <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
+              <div className="grid grid-cols-2 gap-2 font-mono text-data">
                 <div className="rounded border border-terminal-border p-2 bg-terminal-surface/40">
-                  <div className="text-[10px] text-terminal-muted">Win Rate</div>
-                  <div className="text-sm font-bold text-emerald-600 dark:text-emerald-400">
+                  <div className="text-data text-terminal-muted">Win Rate</div>
+                  <div className="text-sm font-bold text-profit">
                     {backtest.win_rate_pct}%
                   </div>
                 </div>
                 <div className="rounded border border-terminal-border p-2 bg-terminal-surface/40">
-                  <div className="text-[10px] text-terminal-muted">Profit Factor</div>
-                  <div className="text-sm font-bold text-sky-600 dark:text-sky-400">{backtest.profit_factor}x</div>
+                  <div className="text-meta text-terminal-muted">Profit Factor</div>
+                  <div className="text-sm font-bold text-info">{backtest.profit_factor}x</div>
                 </div>
                 <div className="rounded border border-terminal-border p-2 bg-terminal-surface/40">
-                  <div className="text-[10px] text-terminal-muted">Expectancy / Trade</div>
+                  <div className="text-meta text-terminal-muted">Expectancy / Trade</div>
                   <div
                     className={`text-sm font-bold ${
                       backtest.expectancy_pct >= 0
-                        ? "text-emerald-600 dark:text-emerald-400"
-                        : "text-rose-600 dark:text-rose-400"
+                        ? "text-profit"
+                        : "text-loss"
                     }`}
                   >
                     {backtest.expectancy_pct >= 0 ? "+" : ""}
@@ -263,7 +260,7 @@ export function SignalChartDrawer({
                   </div>
                 </div>
                 <div className="rounded border border-terminal-border p-2 bg-terminal-surface/40">
-                  <div className="text-[10px] text-terminal-muted">Max DD • Avg Hold</div>
+                  <div className="text-meta text-terminal-muted">Max DD • Avg Hold</div>
                   <div className="text-xs font-bold text-terminal-text">
                     {backtest.max_drawdown_pct}% • {backtest.avg_hold_days}d
                   </div>
@@ -272,11 +269,11 @@ export function SignalChartDrawer({
 
               {backtest.recent_trades.length > 0 ? (
                 <div className="space-y-1 max-h-40 overflow-y-auto pr-1">
-                  <div className="text-[10px] uppercase text-terminal-muted font-semibold">Recent Simulated Trades</div>
+                  <div className="text-meta uppercase text-terminal-muted font-semibold">Recent Simulated Trades</div>
                   {backtest.recent_trades.map((tr, i) => (
                     <div
                       key={i}
-                      className="flex items-center justify-between text-[10px] font-mono border-b border-terminal-border/60 py-1"
+                      className="flex items-center justify-between text-meta font-mono border-b border-terminal-border/60 py-1"
                     >
                       <span className="text-terminal-muted">
                         {tr.entry_date} ({tr.hold_days}d · {tr.exit_reason})
@@ -284,8 +281,8 @@ export function SignalChartDrawer({
                       <span
                         className={
                           tr.return_pct >= 0
-                            ? "text-emerald-600 dark:text-emerald-400 font-semibold"
-                            : "text-rose-600 dark:text-rose-400 font-semibold"
+                            ? "text-profit font-semibold"
+                            : "text-loss font-semibold"
                         }
                       >
                         {tr.return_pct >= 0 ? "+" : ""}
@@ -295,7 +292,7 @@ export function SignalChartDrawer({
                   ))}
                 </div>
               ) : (
-                <p className="text-[11px] text-terminal-muted">{backtest.note || "No historical triggers found."}</p>
+                <p className="text-data text-terminal-muted">{backtest.note || "No historical triggers found."}</p>
               )}
             </div>
           )}

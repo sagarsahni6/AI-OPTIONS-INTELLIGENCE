@@ -14,13 +14,29 @@ import {
   StaleChip,
   StatCard,
   StatusPill,
+  TickValue,
 } from "@/components/common/ui";
+import { GateMeter, ProgressGateMeter, SignedInr, SignedR } from "@/components/shadow/ShadowUI";
+import {
+  fetchShadowStatuses,
+  fetchShadowSummary,
+  type ShadowSummary,
+  type StrategyShadowStatus,
+} from "@/components/shadow/shadowData";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
+import { DashboardOverviewSchema, RiskLimitsSchema, apiRequestParsed } from "@/lib/schemas";
 import { formatBrokerName, formatInr, formatIstTime, formatNumber } from "@/lib/format";
 import { usePolling } from "@/lib/polling";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { isUserPositionsChannel, useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
-import type { DataProvenance, ReadinessStatus, SystemHealth } from "@/types/trading";
+import type { components } from "@/lib/api-types";
+import type { DataProvenance } from "@/types/trading";
+
+// Backend-typed responses use the OpenAPI-generated types (D6); the
+// money-path panels below are runtime-validated by zod schemas instead
+// (their endpoints return untyped dicts server-side today).
+type SystemHealth = components["schemas"]["HealthResponse"];
+type ReadinessStatus = components["schemas"]["ReadinessResponse"];
 import type { PortfolioHeatmapResponse } from "@/types/v2";
 
 interface IndexQuoteItem {
@@ -35,6 +51,7 @@ interface IndexQuoteItem {
 
 interface RiskLimitsSummary {
   capital_inr: string;
+  profile_tier?: string;
   risk_per_trade_pct: string;
   daily_loss_limit_pct: string;
   weekly_loss_limit_pct: string;
@@ -120,12 +137,12 @@ function ProximityMeter({
   const pct = usedPct === null ? null : Math.min(100, Math.max(0, usedPct));
   const barClass =
     pct === null
-      ? "bg-slate-300"
+      ? "bg-terminal-border-strong"
       : pct >= 85
-        ? "bg-rose-600"
+        ? "bg-loss-solid"
         : pct >= 60
-          ? "bg-amber-500"
-          : "bg-emerald-600";
+          ? "bg-warn-solid"
+          : "bg-profit-solid";
   return (
     <div className="space-y-1">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -148,7 +165,7 @@ function ProximityMeter({
           style={{ width: `${pct === null ? 0 : Math.max(2, pct)}%` }}
         />
       </div>
-      <div className="text-[11px] text-terminal-muted">
+      <div className="text-data text-terminal-muted">
         {detail}
         {pct !== null && pct >= 85
           ? " — near limit: new risk may be blocked."
@@ -170,11 +187,11 @@ export default function DashboardPage() {
     true
   );
   const overviewPanel = usePanel<DashboardOverview>(
-    () => apiRequest<DashboardOverview>("/dashboard/overview"),
+    () => apiRequestParsed<DashboardOverview>("/dashboard/overview", DashboardOverviewSchema),
     authed
   );
   const limitsPanel = usePanel<RiskLimitsSummary>(
-    () => apiRequest<RiskLimitsSummary>("/risk/limits"),
+    () => apiRequestParsed<RiskLimitsSummary>("/risk/limits", RiskLimitsSchema),
     authed
   );
   const heatmapPanel = usePanel<PortfolioHeatmapResponse>(
@@ -188,24 +205,41 @@ export default function DashboardPage() {
     },
     authed
   );
+  const shadowPanel = usePanel<ShadowSummary>(fetchShadowSummary, authed);
+  const shadowLadderPanel = usePanel<StrategyShadowStatus[]>(fetchShadowStatuses, authed);
 
-  const refreshAll = useCallback(async () => {
+  // Polling diet (D3): fast panels carry trading state; slow panels are
+  // reference/validation data that changes on minute timescales.
+  // Steady-state dashboard requests: overview 15s + indices 30s (WS
+  // INDEX_QUOTE is primary; REST is the fallback) + 6 slow panels at
+  // 60s = 12 requests/min = 2.0 per 10s. The AppShell kill-switch poll
+  // (10s, safety) is global chrome, not dashboard load.
+  const refreshFast = useCallback(async () => {
+    await overviewPanel.refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authed]);
+  const refreshIndices = useCallback(async () => {
+    await indicesPanel.refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authed]);
+  const refreshSlow = useCallback(async () => {
     await Promise.allSettled([
       health.refresh(),
       readiness.refresh(),
-      overviewPanel.refresh(),
       limitsPanel.refresh(),
       heatmapPanel.refresh(),
-      indicesPanel.refresh(),
+      shadowPanel.refresh(),
+      shadowLadderPanel.refresh(),
     ]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authed]);
-
   useEffect(() => {
     setAuthenticated(Boolean(getStoredAccessToken()));
   }, []);
 
-  usePolling(refreshAll, 15000, { enabled: authenticated !== null, runImmediately: true });
+  usePolling(refreshFast, 15000, { enabled: authenticated !== null, runImmediately: true });
+  usePolling(refreshIndices, 30000, { enabled: authenticated !== null, runImmediately: true });
+  usePolling(refreshSlow, 60000, { enabled: authenticated !== null, runImmediately: true });
 
   const overview = overviewPanel.panel.data;
   const limits = limitsPanel.panel.data;
@@ -301,6 +335,24 @@ export default function DashboardPage() {
   const marginUsedPct = finiteNumber(heatmap?.exposure_utilization_pct);
   const brokerLabel = overview?.broker_status ?? readiness.panel.data?.broker_adapter;
 
+  const shadow = shadowPanel.panel.data;
+  const shadowLadder = shadowLadderPanel.panel.data ?? [];
+  const shadowEligibleCount = shadowLadder.filter((item) => item.eligible === true).length;
+  const closestStrategy = shadowLadder
+    .filter((item) => item.eligible !== true)
+    .map((item) => {
+      const dayPct =
+        item.shadowDays !== null && item.requiredShadowDays
+          ? item.shadowDays / item.requiredShadowDays
+          : 0;
+      const tradePct =
+        item.shadowTrades !== null && item.requiredShadowTrades
+          ? item.shadowTrades / item.requiredShadowTrades
+          : 0;
+      return { item, progress: (dayPct + tradePct) / 2 };
+    })
+    .sort((a, b) => b.progress - a.progress)[0]?.item;
+
   const overviewAsOf = overviewPanel.panel.updatedAt;
   const overviewSource = overview
     ? `Source: account overview · as of ${formatIstTime(overviewAsOf)}`
@@ -329,7 +381,7 @@ export default function DashboardPage() {
         baseCap === null
           ? "Unavailable — waiting for account data"
           : limits?.risk_per_trade_pct
-            ? `Style Risk: S ${limits.scalping_risk_pct ?? limits.risk_per_trade_pct}% · I ${limits.intraday_risk_pct ?? limits.risk_per_trade_pct}% · SW ${limits.swing_risk_pct ?? limits.risk_per_trade_pct}%`
+            ? `${limits.profile_tier === "SMALL_ACCOUNT" ? "Small-account tier · " : limits.profile_tier === "STANDARD" ? "Standard tier · " : ""}Style Risk: S ${limits.scalping_risk_pct ?? limits.risk_per_trade_pct}% · I ${limits.intraday_risk_pct ?? limits.risk_per_trade_pct}% · SW ${limits.swing_risk_pct ?? limits.risk_per_trade_pct}%`
             : "Configured base capital",
       source: overview
         ? overviewSource
@@ -433,6 +485,7 @@ export default function DashboardPage() {
     { href: "/market", label: "Live Market" },
     { href: "/option-chain", label: "Option Chain" },
     { href: "/ai-scanner", label: "AI Scanner" },
+    { href: "/shadow-evidence", label: "Shadow Evidence" },
     {
       href: "/approvals",
       label: "Approvals",
@@ -503,7 +556,7 @@ export default function DashboardPage() {
             </p>
             <Link
               href="/login?next=/dashboard"
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-sky-700 hover:bg-sky-800 px-4 py-2 text-xs font-semibold text-white transition-colors"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-info-solid hover:bg-info-solid-hover px-4 py-2 text-xs font-semibold text-white transition-colors"
             >
               <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
               Sign in to view dashboard
@@ -550,7 +603,7 @@ export default function DashboardPage() {
           ) : (
             <>
               {indicesPanel.panel.error && (
-                <div className="flex flex-wrap items-center gap-2 text-xs text-amber-800">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-warn">
                   <span>
                     Refresh failed — showing last data from{" "}
                     {formatIstTime(indicesPanel.panel.updatedAt)}.
@@ -570,7 +623,7 @@ export default function DashboardPage() {
                     <Link
                       key={idx.underlying_name}
                       href="/market"
-                      className="terminal-card p-3 hover:border-sky-300 transition-colors min-h-[40px]"
+                      className="terminal-card p-3 hover:border-info-border transition-colors min-h-[40px]"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-mono font-semibold text-terminal-text">
@@ -582,17 +635,17 @@ export default function DashboardPage() {
                         </span>
                       </div>
                       <div className="mt-1 flex flex-wrap items-baseline justify-between gap-2 font-mono tabular-nums">
-                        <span className="text-base font-semibold text-terminal-text break-words">
+                        <TickValue value={Number(idx.ltp)} className="text-base font-semibold text-terminal-text break-words">
                           {formatNumber(idx.ltp, 2)}
-                        </span>
+                        </TickValue>
                         <span
-                          className={`text-xs font-semibold ${isPos ? "text-emerald-700" : "text-rose-700"}`}
+                          className={`text-xs font-semibold ${isPos ? "text-profit" : "text-loss"}`}
                         >
                           {isPos ? "▲ +" : "▼ "}
                           {formatNumber(idx.change, 2)} ({formatNumber(idx.change_pct, 2)}%)
                         </span>
                       </div>
-                      <div className="mt-1 text-[11px] text-terminal-muted">
+                      <div className="mt-1 text-data text-terminal-muted">
                         Source: {idx.provenance} quote
                         {tickMs ? ` · as of ${formatIstTime(tickMs)}` : " · timestamp unavailable"}
                       </div>
@@ -620,7 +673,7 @@ export default function DashboardPage() {
           ) : (
             <>
               {overviewStale && (
-                <div className="flex flex-wrap items-center gap-2 text-xs text-amber-800">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-warn">
                   <span>
                     Last updated {formatIstTime(overviewAsOf)} — refresh failed (
                     {overviewPanel.panel.error}). Values below may be stale; do not trade on them
@@ -654,20 +707,200 @@ export default function DashboardPage() {
           )}
         </section>
 
+        {/* Shadow validation progress (Phase C2): honest Unavailable on failure */}
+        <section aria-label="Shadow validation progress" className="space-y-2">
+          <SectionHeader
+            title="Shadow validation"
+            actions={
+              <span className="flex flex-wrap items-center gap-2">
+                <StaleChip updatedAt={shadowPanel.panel.updatedAt} />
+                <Link
+                  href="/shadow-evidence"
+                  className="inline-flex min-h-[40px] items-center gap-1.5 px-3 py-2 rounded-md border border-terminal-border bg-terminal-panel hover:bg-terminal-surface text-xs font-semibold text-terminal-text transition-colors shadow-panel"
+                >
+                  Open Shadow Evidence
+                  <ArrowRight className="w-3 h-3 text-terminal-muted" aria-hidden="true" />
+                </Link>
+              </span>
+            }
+          />
+          {shadowPanel.panel.loading && !shadow && authed ? (
+            <SkeletonRows rows={3} />
+          ) : shadowPanel.panel.error && !shadow ? (
+            <PanelError
+              message={`Shadow validation unavailable: ${shadowPanel.panel.error}`}
+              onRetry={() => void shadowPanel.refresh()}
+            />
+          ) : shadow ? (
+            <div className={`terminal-card p-4 space-y-3 ${shadowPanel.panel.error ? "opacity-60" : ""}`}>
+              {shadowPanel.panel.error && (
+                <div className="flex flex-wrap items-center gap-2 text-xs text-warn">
+                  <span>
+                    Refresh failed ({shadowPanel.panel.error}) — showing last shadow data from{" "}
+                    {formatIstTime(shadowPanel.panel.updatedAt)}.
+                  </span>
+                  <Button variant="outline" onClick={() => void shadowPanel.refresh()}>
+                    Retry
+                  </Button>
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="text-terminal-secondary">
+                  Net expectancy after costs:{" "}
+                  <SignedR value={shadow.validation.netExpectancyR} decimals={3} />
+                  {shadow.validation.netExpectancyInr !== null && (
+                    <>
+                      {" "}
+                      · <SignedInr value={shadow.validation.netExpectancyInr} /> per executed
+                      paper trade
+                    </>
+                  )}
+                  {shadow.validation.settledTrades !== null &&
+                    ` · ${formatNumber(shadow.validation.settledTrades, 0)} paper trades settled`}
+                  {shadow.validation.settledTotal !== null &&
+                    ` · ${formatNumber(shadow.validation.settledTotal, 0)} counterfactual settled`}
+                </span>
+                {shadow.validation.allGatesMet ? (
+                  <StatusPill tone="profit">✓ All scaling gates met</StatusPill>
+                ) : (
+                  <StatusPill tone="warn">Scaling gates not all met yet</StatusPill>
+                )}
+                <StatusPill tone="paper">SHADOW — counterfactual</StatusPill>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <ProgressGateMeter
+                  label="Shadow days"
+                  gate={shadow.validation.gates.days}
+                  unit="days"
+                  compact
+                />
+                <ProgressGateMeter
+                  label="Settled paper trades"
+                  gate={shadow.validation.gates.trades}
+                  unit="trades"
+                  compact
+                />
+                <GateMeter
+                  label="Net expectancy"
+                  valueText={
+                    shadow.validation.netExpectancyR === null
+                      ? "Unavailable"
+                      : `${shadow.validation.netExpectancyR > 0 ? "▲ +" : shadow.validation.netExpectancyR < 0 ? "▼ " : ""}${formatNumber(shadow.validation.netExpectancyR, 3)}R`
+                  }
+                  detail="Requirement: > 0R over executed paper trades, after costs"
+                  pct={
+                    shadow.validation.netExpectancyR === null
+                      ? null
+                      : shadow.validation.netExpectancyR > 0
+                        ? 100
+                        : 0
+                  }
+                  met={shadow.validation.gates.expectancyPositive}
+                  compact
+                />
+                <GateMeter
+                  label="Max drawdown"
+                  valueText={
+                    shadow.validation.maxDrawdownPct === null
+                      ? "Unavailable"
+                      : `${formatNumber(Math.abs(shadow.validation.maxDrawdownPct), 2)}%`
+                  }
+                  detail="Requirement: under 8%"
+                  pct={
+                    shadow.validation.maxDrawdownPct === null
+                      ? null
+                      : (Math.abs(shadow.validation.maxDrawdownPct) / 8) * 100
+                  }
+                  met={shadow.validation.gates.drawdownOk}
+                  compact
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <ProgressGateMeter
+                  label="Calibration settled outcomes"
+                  gate={{
+                    current: shadow.calibration.settledOutcomes,
+                    required: shadow.calibration.minRequired,
+                    met:
+                      shadow.calibration.settledOutcomes === null
+                        ? null
+                        : shadow.calibration.settledOutcomes >= shadow.calibration.minRequired,
+                  }}
+                  unit="outcomes"
+                  compact
+                />
+                <div className="rounded-lg border border-terminal-border bg-terminal-panel px-3 py-2.5 space-y-1.5 min-w-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-data font-medium text-terminal-muted">
+                      Strategy ladder
+                    </span>
+                    {shadow.calibration.active === null ? (
+                      <StatusPill tone="warn">Calibrator state unavailable</StatusPill>
+                    ) : shadow.calibration.active ? (
+                      <StatusPill tone="profit">Calibrator active</StatusPill>
+                    ) : (
+                      <StatusPill tone="warn">Calibrator inactive</StatusPill>
+                    )}
+                  </div>
+                  {shadowLadderPanel.panel.loading && shadowLadder.length === 0 ? (
+                    <p className="text-xs text-terminal-muted">Loading strategy ladder…</p>
+                  ) : shadowLadderPanel.panel.error && shadowLadder.length === 0 ? (
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-warn">
+                      <span>Strategy ladder unavailable: {shadowLadderPanel.panel.error}</span>
+                      <Button variant="outline" onClick={() => void shadowLadderPanel.refresh()}>
+                        Retry
+                      </Button>
+                    </div>
+                  ) : shadowLadder.length === 0 ? (
+                    <p className="text-xs text-terminal-muted">No strategy ladder data yet.</p>
+                  ) : (
+                    <>
+                      <div className="text-sm font-semibold text-terminal-text tabular-nums">
+                        {formatNumber(shadowEligibleCount, 0)} of{" "}
+                        {formatNumber(shadowLadder.length, 0)} strategies live-eligible
+                      </div>
+                      <div className="text-data text-terminal-muted">
+                        {closestStrategy
+                          ? `Closest: ${closestStrategy.strategyCode} — ${closestStrategy.shadowDays !== null ? `${formatNumber(closestStrategy.shadowDays, 0)}${closestStrategy.requiredShadowDays !== null ? `/${formatNumber(closestStrategy.requiredShadowDays, 0)}` : ""} days` : "days unavailable"}, ${closestStrategy.shadowTrades !== null ? `${formatNumber(closestStrategy.shadowTrades, 0)}${closestStrategy.requiredShadowTrades !== null ? `/${formatNumber(closestStrategy.requiredShadowTrades, 0)}` : ""} trades` : "trades unavailable"}`
+                          : "Every listed strategy is live-eligible."}
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+              <p className="text-data text-terminal-muted">
+                Expectancy by strategy × regime, veto quality, calibration and the candidate
+                drill-down are on the{" "}
+                <Link href="/shadow-evidence" className="font-semibold underline underline-offset-2">
+                  Shadow Evidence
+                </Link>{" "}
+                page. Shadow outcomes are counterfactual — no capital is at risk.
+                {shadow.validation.derived &&
+                  " Gates are derived from settled ledger data until the backend validation block ships."}
+              </p>
+            </div>
+          ) : (
+            <div className="terminal-card p-4 text-xs text-terminal-secondary">
+              Shadow validation is <strong>Unavailable</strong> — sign in to load shadow gates,
+              expectancy and calibration progress.
+            </div>
+          )}
+        </section>
+
         {/* Stateful quick links (M1) */}
         <nav aria-label="Quick workflows" className="flex flex-wrap items-center gap-2">
-          <span className="text-[11px] font-mono uppercase tracking-wider text-terminal-muted mr-1">
+          <span className="text-data font-mono uppercase tracking-wider text-terminal-muted mr-1">
             Quick Workflows:
           </span>
           {quickLinks.map((item) => (
             <Link
               key={item.href}
               href={item.href}
-              className="inline-flex min-h-[40px] items-center gap-1.5 px-3 py-2 rounded-md border border-terminal-border bg-terminal-panel hover:bg-terminal-surface hover:border-sky-300 text-xs font-medium text-terminal-secondary hover:text-sky-800 transition-colors shadow-panel"
+              className="inline-flex min-h-[40px] items-center gap-1.5 px-3 py-2 rounded-md border border-terminal-border bg-terminal-panel hover:bg-terminal-surface hover:border-info-border text-xs font-medium text-terminal-secondary hover:text-info transition-colors shadow-panel"
             >
               <span>{item.label}</span>
               {item.count && (
-                <span className="rounded-full bg-sky-100 text-sky-800 px-1.5 py-0.5 text-[10px] font-semibold">
+                <span className="rounded-full bg-info-bg text-info px-1.5 py-0.5 text-meta font-semibold">
                   {item.count}
                 </span>
               )}
@@ -686,12 +919,12 @@ export default function DashboardPage() {
                 <StaleChip updatedAt={overviewAsOf} />
                 <Link
                   href="/risk"
-                  className={`inline-flex min-h-[40px] items-center text-[11px] font-mono font-semibold px-3 py-2 rounded border transition-colors ${
+                  className={`inline-flex min-h-[40px] items-center text-data font-mono font-semibold px-3 py-2 rounded border transition-colors ${
                     overview?.kill_switch_active
-                      ? "bg-rose-50 border-rose-200 text-rose-700 hover:bg-rose-100"
+                      ? "bg-loss-bg border-loss-border text-loss hover:bg-loss-bg"
                       : overview
-                        ? "bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100"
-                        : "bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100"
+                        ? "bg-profit-bg border-profit-border text-profit hover:bg-profit-bg"
+                        : "bg-warn-bg border-warn-border text-warn hover:bg-warn-bg"
                   }`}
                 >
                   {overview
@@ -709,9 +942,9 @@ export default function DashboardPage() {
                   className={`font-mono font-semibold mt-1 ${
                     healthData
                       ? healthData.live_execution_enabled
-                        ? "text-rose-700"
-                        : "text-emerald-700"
-                      : "text-amber-700"
+                        ? "text-loss"
+                        : "text-profit"
+                      : "text-warn"
                   }`}
                 >
                   {healthData
@@ -725,7 +958,7 @@ export default function DashboardPage() {
                 <div className="text-terminal-muted font-medium">
                   Naked Short Options / Averaging
                 </div>
-                <div className="font-mono font-semibold text-emerald-700 mt-1">
+                <div className="font-mono font-semibold text-profit mt-1">
                   DISABLED (platform policy)
                 </div>
               </div>
@@ -738,7 +971,7 @@ export default function DashboardPage() {
                       {formatInr(maxRiskInr, 0)})
                     </>
                   ) : (
-                    <span className="text-amber-700">Unavailable — risk limits not loaded</span>
+                    <span className="text-warn">Unavailable — risk limits not loaded</span>
                   )}
                 </div>
               </div>
@@ -793,7 +1026,7 @@ export default function DashboardPage() {
               Freshness &amp; Services
             </h2>
             <div className="space-y-1">
-              <h3 className="text-[11px] font-semibold text-terminal-secondary">Market data</h3>
+              <h3 className="text-data font-semibold text-terminal-secondary">Market data</h3>
               <div className="space-y-1.5 text-xs font-mono">
                 <div className="flex flex-wrap justify-between gap-2 py-1.5 border-b border-terminal-border">
                   <span className="text-terminal-muted">Quote freshness</span>
@@ -828,7 +1061,7 @@ export default function DashboardPage() {
               </div>
             </div>
             <div className="space-y-1">
-              <h3 className="text-[11px] font-semibold text-terminal-secondary">System</h3>
+              <h3 className="text-data font-semibold text-terminal-secondary">System</h3>
               <div className="space-y-1.5 text-xs font-mono">
                 <div className="flex flex-wrap justify-between gap-2 py-1.5 border-b border-terminal-border">
                   <span className="text-terminal-muted">FastAPI Core</span>

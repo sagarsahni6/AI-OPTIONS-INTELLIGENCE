@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, RefreshCw, X } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
 import { ConfirmAction } from "@/components/common/ConfirmAction";
@@ -19,9 +19,15 @@ import {
   type PillTone,
 } from "@/components/common/TerminalUI";
 import { useTerminal } from "@/components/common/TerminalProvider";
+import { useLiveStream } from "@/hooks/useLiveStream";
+import { useUserOrdersChannelState } from "@/hooks/useUserOrdersChannel";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
-import { formatInr, formatIstTime } from "@/lib/format";
+import { OrdersListSchema, apiRequestParsed } from "@/lib/schemas";
+import { formatInr, formatIstTime, orderTypeLabel } from "@/lib/format";
+import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
+import { IconButton } from "@/components/common/ui";
 import { useNow, usePolling } from "@/lib/polling";
+import { reconcileByKey } from "@/lib/reconcile";
 
 interface OrderRow {
   id: string;
@@ -95,6 +101,150 @@ function orderAnchorId(o: OrderRow): string {
   return `order-${o.broker_order_id || o.id}`;
 }
 
+/**
+ * Memoized order card (mobile) and table row (D2). With reconcileByKey
+ * preserving unchanged row identity and primitive/stable props, a poll
+ * or WS-triggered refresh re-renders only orders whose payload changed
+ * (plus rows whose NEW FILL highlight or deep-link focus flipped).
+ */
+const OrderCard = React.memo(function OrderCard({
+  o,
+  isLive,
+  fresh,
+  focused,
+  cancelling,
+  anyCancelling,
+  onCancel,
+}: {
+  o: OrderRow;
+  isLive: boolean;
+  fresh: boolean;
+  focused: boolean;
+  cancelling: boolean;
+  anyCancelling: boolean;
+  onCancel: (o: OrderRow) => void;
+}) {
+  const anchor = orderAnchorId(o);
+  return (
+    <article
+      id={anchor}
+      className={`rounded-lg border p-3 space-y-2 ${
+        isLive ? "border-live-border bg-live-bg/40 border-l-4" : "border-paper-border bg-paper-bg/40 border-l-4"
+      } ${focused ? "ring-2 ring-info" : ""} ${fresh ? "ring-2 ring-profit-border bg-profit-bg/50" : ""}`}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="font-mono font-semibold text-terminal-text break-words">{o.trading_symbol}</div>
+          <div className="text-data font-mono text-terminal-muted">
+            {o.side} {o.filled_quantity}/{o.quantity}
+            {o.order_type ? ` · ${orderTypeLabel(o.order_type)}` : ""}
+          </div>
+        </div>
+        <div className="flex flex-col items-end gap-1">
+          <StatusPill tone={isLive ? "live" : "paper"}>{isLive ? "LIVE" : "PAPER"}</StatusPill>
+          <StatusPill tone={statusTone(o.status)}>{o.status}</StatusPill>
+          {fresh && <StatusPill tone="profit">NEW FILL</StatusPill>}
+        </div>
+      </div>
+      <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-data font-mono tabular-nums">
+        <dt className="text-terminal-muted">Avg fill</dt>
+        <dd className="text-right">{o.average_fill_price ? formatInr(o.average_fill_price) : "—"}</dd>
+        <dt className="text-terminal-muted">Created</dt>
+        <dd className="text-right">{formatCreatedIst(o.created_at)}</dd>
+        {isLive && (
+          <>
+            <dt className="text-terminal-muted">Broker order</dt>
+            <dd className="text-right break-all">{o.broker_order_id || "—"}</dd>
+          </>
+        )}
+      </dl>
+      <p className="text-data text-terminal-secondary">{statusLabel(o.status)}</p>
+      {isLive && CANCELLABLE_LIVE_STATUSES.has(o.status) && o.broker_order_id && (
+        <Button
+          variant="danger"
+          busy={cancelling}
+          busyLabel="Cancelling…"
+          disabled={anyCancelling}
+          onClick={() => onCancel(o)}
+          className="w-full"
+        >
+          Cancel live order
+        </Button>
+      )}
+    </article>
+  );
+});
+
+const OrderTableRow = React.memo(function OrderTableRow({
+  o,
+  isLive,
+  fresh,
+  focused,
+  cancelling,
+  anyCancelling,
+  onCancel,
+}: {
+  o: OrderRow;
+  isLive: boolean;
+  fresh: boolean;
+  focused: boolean;
+  cancelling: boolean;
+  anyCancelling: boolean;
+  onCancel: (o: OrderRow) => void;
+}) {
+  const anchor = orderAnchorId(o);
+  return (
+    <Tr
+      id={anchor}
+      className={`hover:bg-terminal-surface/60 transition-colors ${
+        isLive ? "border-l-4 border-l-live-border bg-live-bg/30" : ""
+      } ${focused ? "outline outline-2 outline-info-solid" : ""} ${fresh ? "bg-profit-bg/60" : ""}`}
+    >
+      <Th
+        scope="row"
+        className="sticky left-0 z-10 bg-terminal-panel font-semibold text-terminal-text"
+      >
+        <span className="flex flex-wrap items-center gap-1.5">
+          <span>{o.trading_symbol}</span>
+          {fresh && <StatusPill tone="profit">NEW FILL</StatusPill>}
+        </span>
+      </Th>
+      {isLive && <Td className="text-terminal-secondary">{o.broker_order_id || "—"}</Td>}
+      <Td className="text-terminal-secondary">{o.side}</Td>
+      <Td className="text-terminal-secondary">{orderTypeLabel(o.order_type)}</Td>
+      <Td className="text-terminal-secondary">
+        {o.filled_quantity}/{o.quantity}
+      </Td>
+      <Td className="text-terminal-secondary">
+        {o.average_fill_price ? formatInr(o.average_fill_price) : "—"}
+      </Td>
+      <Td className="">
+        <StatusPill tone={statusTone(o.status)}>{o.status}</StatusPill>
+        <span className="block text-meta font-sans text-terminal-muted">{statusLabel(o.status)}</span>
+        {o.rejection_reason && (
+          <span className="block text-meta font-sans text-loss">{o.rejection_reason}</span>
+        )}
+      </Td>
+      <Td className="text-terminal-muted">{formatCreatedIst(o.created_at)}</Td>
+      {isLive && (
+        <Td className="">
+          {CANCELLABLE_LIVE_STATUSES.has(o.status) && o.broker_order_id && (
+            <Button
+              variant="danger"
+              busy={cancelling}
+              busyLabel="Cancelling…"
+              disabled={anyCancelling}
+              onClick={() => onCancel(o)}
+            >
+              Cancel
+            </Button>
+          )}
+        </Td>
+      )}
+    </Tr>
+  );
+});
+
 export default function OrdersPage() {
   const { activeProvenance } = useTerminal();
   const [paperOrders, setPaperOrders] = useState<OrderRow[]>([]);
@@ -125,8 +275,8 @@ export default function OrdersPage() {
       return;
     }
     const [paper, live] = await Promise.allSettled([
-      apiRequest<OrderRow[]>("/paper/orders"),
-      apiRequest<OrderRow[]>("/trading/orders"),
+      apiRequestParsed<OrderRow[]>("/paper/orders", OrdersListSchema),
+      apiRequestParsed<OrderRow[]>("/trading/orders", OrdersListSchema),
     ]);
 
     const nextHighlights: Record<string, number> = {};
@@ -147,7 +297,7 @@ export default function OrdersPage() {
 
     if (paper.status === "fulfilled") {
       track(paper.value);
-      setPaperOrders(paper.value);
+      setPaperOrders((prev) => reconcileByKey(prev, paper.value, (row) => row.id));
       setPaperError(null);
     } else {
       setPaperError(
@@ -156,7 +306,7 @@ export default function OrdersPage() {
     }
     if (live.status === "fulfilled") {
       track(live.value);
-      setLiveOrders(live.value);
+      setLiveOrders((prev) => reconcileByKey(prev, live.value, (row) => row.id));
       setLiveError(null);
     } else {
       setLiveError(
@@ -173,7 +323,39 @@ export default function OrdersPage() {
     setLoading(false);
   }, []);
 
-  usePolling(refresh, 10000);
+  // Live order updates over the user-scoped orders WS channel (C7). Any frame on
+  // this channel (order_update events) schedules a debounced refetch; polling
+  // stays as the fallback and relaxes to 30s while the stream is connected.
+  const ordersChannelState = useUserOrdersChannelState();
+  const ordersChannel = ordersChannelState.channel;
+  const streamChannels = useMemo(
+    () => (ordersChannel ? [ordersChannel] : []),
+    [ordersChannel]
+  );
+  const wsRefetchTimer = useRef<number | null>(null);
+  const handleOrdersStream = useCallback(() => {
+    if (wsRefetchTimer.current !== null) window.clearTimeout(wsRefetchTimer.current);
+    wsRefetchTimer.current = window.setTimeout(() => {
+      wsRefetchTimer.current = null;
+      void refresh();
+    }, 300);
+  }, [refresh]);
+  useEffect(
+    () => () => {
+      if (wsRefetchTimer.current !== null) window.clearTimeout(wsRefetchTimer.current);
+    },
+    []
+  );
+  const { connected: wsConnected } = useLiveStream(streamChannels, {
+    onMessage: handleOrdersStream,
+  });
+  const wsDegraded = ordersChannelState.status === "degraded" && !wsConnected;
+
+  usePolling(refresh, wsConnected ? 30000 : 10000);
+
+  const handleCancelRequest = useCallback((order: OrderRow) => {
+    setCancelConfirm(order);
+  }, []);
 
   // Deep-link focus: /orders#order-<broker_order_id> highlights and scrolls to the row.
   useEffect(() => {
@@ -267,64 +449,6 @@ export default function OrdersPage() {
     return at !== undefined && now - at < 60000;
   }
 
-  function renderOrderCard(o: OrderRow, kind: "live" | "paper") {
-    const isLive = kind === "live";
-    const anchor = orderAnchorId(o);
-    return (
-      <article
-        key={o.id}
-        id={anchor}
-        className={`rounded-lg border p-3 space-y-2 ${
-          isLive ? "border-live-border bg-live-bg/40 border-l-4" : "border-paper-border bg-paper-bg/40 border-l-4"
-        } ${focusAnchor === anchor ? "ring-2 ring-sky-600" : ""} ${
-          isHighlighted(o) ? "ring-2 ring-profit-border bg-profit-bg/50" : ""
-        }`}
-      >
-        <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0">
-            <div className="font-mono font-semibold text-terminal-text break-words">{o.trading_symbol}</div>
-            <div className="text-[11px] font-mono text-terminal-muted">
-              {o.side} {o.filled_quantity}/{o.quantity}
-              {o.order_type ? ` · ${o.order_type}` : ""}
-            </div>
-          </div>
-          <div className="flex flex-col items-end gap-1">
-            <StatusPill tone={isLive ? "live" : "paper"}>{isLive ? "LIVE" : "PAPER"}</StatusPill>
-            <StatusPill tone={statusTone(o.status)}>{o.status}</StatusPill>
-            {isHighlighted(o) && <StatusPill tone="profit">NEW FILL</StatusPill>}
-          </div>
-        </div>
-        <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums">
-          <dt className="text-terminal-muted">Avg fill</dt>
-          <dd className="text-right">
-            {o.average_fill_price ? formatInr(o.average_fill_price) : "—"}
-          </dd>
-          <dt className="text-terminal-muted">Created</dt>
-          <dd className="text-right">{formatCreatedIst(o.created_at)}</dd>
-          {isLive && (
-            <>
-              <dt className="text-terminal-muted">Broker order</dt>
-              <dd className="text-right break-all">{o.broker_order_id || "—"}</dd>
-            </>
-          )}
-        </dl>
-        <p className="text-[11px] text-terminal-secondary">{statusLabel(o.status)}</p>
-        {isLive && CANCELLABLE_LIVE_STATUSES.has(o.status) && o.broker_order_id && (
-          <Button
-            variant="danger"
-            busy={cancellingId === o.id}
-            busyLabel="Cancelling…"
-            disabled={cancellingId !== null}
-            onClick={() => setCancelConfirm(o)}
-            className="w-full"
-          >
-            Cancel live order
-          </Button>
-        )}
-      </article>
-    );
-  }
-
   function renderSection(kind: "live" | "paper") {
     const isLive = kind === "live";
     const rows = isLive ? liveOrders : paperOrders;
@@ -350,7 +474,7 @@ export default function OrdersPage() {
               </span>
             }
           />
-          <span className="text-[11px] font-mono text-terminal-muted">
+          <span className="text-data font-mono text-terminal-muted">
             Source: {isLive ? "Broker order book" : "Paper ledger"} · as of {formatIstTime(lastUpdatedMs)}
           </span>
         </div>
@@ -387,95 +511,61 @@ export default function OrdersPage() {
                 />
               </div>
             )}
-            <div className="space-y-2 p-3 sm:hidden">{rows.map((o) => renderOrderCard(o, kind))}</div>
-            <div className="hidden overflow-x-auto sm:block">
-              <table className="w-full min-w-[860px] text-left text-xs font-mono tabular-nums">
-                <caption className="sr-only">
-                  {isLive
+            <div className="space-y-2 p-3 sm:hidden">
+              {rows.map((o) => (
+                <OrderCard
+                  key={o.id}
+                  o={o}
+                  isLive={isLive}
+                  fresh={isHighlighted(o)}
+                  focused={focusAnchor === orderAnchorId(o)}
+                  cancelling={cancellingId === o.id}
+                  anyCancelling={cancellingId !== null}
+                  onCancel={handleCancelRequest}
+                />
+              ))}
+            </div>
+            <div className="hidden sm:block">
+              <Table
+                caption={
+                  isLive
                     ? "Live broker orders with fill quantity, average fill price, status and cancel actions"
-                    : "Paper orders with fill quantity, average fill price and status"}
-                </caption>
-                <thead className="terminal-table-head">
-                  <tr>
-                    <th scope="col" className="sticky left-0 z-10 bg-terminal-surface px-3 py-2.5">
+                    : "Paper orders with fill quantity, average fill price and status"
+                }
+                className="min-w-[860px]"
+              >
+                <TableHead>
+                  <Tr>
+                    <Th scope="col" className="sticky left-0 z-10 bg-terminal-surface">
                       Symbol
-                    </th>
+                    </Th>
                     {isLive && (
-                      <th scope="col" className="px-3 py-2.5">Broker Order ID</th>
+                      <Th scope="col" className="">Broker Order ID</Th>
                     )}
-                    <th scope="col" className="px-3 py-2.5">Side</th>
-                    <th scope="col" className="px-3 py-2.5">Type</th>
-                    <th scope="col" className="px-3 py-2.5">Filled/Qty</th>
-                    <th scope="col" className="px-3 py-2.5">Avg Fill</th>
-                    <th scope="col" className="px-3 py-2.5">Status</th>
-                    <th scope="col" className="px-3 py-2.5">Created</th>
-                    {isLive && <th scope="col" className="px-3 py-2.5">Action</th>}
-                  </tr>
-                </thead>
+                    <Th scope="col" className="">Side</Th>
+                    <Th scope="col" className="">Type</Th>
+                    <Th scope="col" className="">Filled/Qty</Th>
+                    <Th scope="col" className="">Avg Fill</Th>
+                    <Th scope="col" className="">Status</Th>
+                    <Th scope="col" className="">Created</Th>
+                    {isLive && <Th scope="col" className="">Action</Th>}
+                  </Tr>
+                </TableHead>
                 <tbody className="divide-y divide-terminal-border">
-                  {rows.map((o) => {
-                    const anchor = orderAnchorId(o);
-                    const fresh = isHighlighted(o);
-                    return (
-                      <tr
-                        key={o.id}
-                        id={anchor}
-                        className={`hover:bg-terminal-surface/60 transition-colors ${
-                          isLive ? "border-l-4 border-l-live-border bg-live-bg/30" : ""
-                        } ${focusAnchor === anchor ? "outline outline-2 outline-sky-600" : ""} ${
-                          fresh ? "bg-profit-bg/60" : ""
-                        }`}
-                      >
-                        <th
-                          scope="row"
-                          className="sticky left-0 z-10 bg-terminal-panel px-3 py-2 font-semibold text-terminal-text"
-                        >
-                          <span className="flex flex-wrap items-center gap-1.5">
-                            <span>{o.trading_symbol}</span>
-                            {fresh && <StatusPill tone="profit">NEW FILL</StatusPill>}
-                          </span>
-                        </th>
-                        {isLive && (
-                          <td className="px-3 py-2 text-terminal-secondary">{o.broker_order_id || "—"}</td>
-                        )}
-                        <td className="px-3 py-2 text-terminal-secondary">{o.side}</td>
-                        <td className="px-3 py-2 text-terminal-secondary">{o.order_type || "—"}</td>
-                        <td className="px-3 py-2 text-terminal-secondary">
-                          {o.filled_quantity}/{o.quantity}
-                        </td>
-                        <td className="px-3 py-2 text-terminal-secondary">
-                          {o.average_fill_price ? formatInr(o.average_fill_price) : "—"}
-                        </td>
-                        <td className="px-3 py-2">
-                          <StatusPill tone={statusTone(o.status)}>{o.status}</StatusPill>
-                          <span className="block text-[10px] font-sans text-terminal-muted">
-                            {statusLabel(o.status)}
-                          </span>
-                          {o.rejection_reason && (
-                            <span className="block text-[10px] font-sans text-loss">{o.rejection_reason}</span>
-                          )}
-                        </td>
-                        <td className="px-3 py-2 text-terminal-muted">{formatCreatedIst(o.created_at)}</td>
-                        {isLive && (
-                          <td className="px-3 py-2">
-                            {CANCELLABLE_LIVE_STATUSES.has(o.status) && o.broker_order_id && (
-                              <Button
-                                variant="danger"
-                                busy={cancellingId === o.id}
-                                busyLabel="Cancelling…"
-                                disabled={cancellingId !== null}
-                                onClick={() => setCancelConfirm(o)}
-                              >
-                                Cancel
-                              </Button>
-                            )}
-                          </td>
-                        )}
-                      </tr>
-                    );
-                  })}
+                  {rows.map((o) => (
+                    <OrderTableRow
+                      key={o.id}
+                      o={o}
+                      isLive={isLive}
+                      fresh={isHighlighted(o)}
+                      focused={focusAnchor === orderAnchorId(o)}
+                      cancelling={cancellingId === o.id}
+                      anyCancelling={cancellingId !== null}
+                      onCancel={handleCancelRequest}
+                    />
+                  ))}
                 </tbody>
-              </table>
+              </Table>
             </div>
           </>
         )}
@@ -489,11 +579,24 @@ export default function OrdersPage() {
         <PageHeader
           title="Order Book"
           subtitle="Segregated Paper and Live order lifecycles with broker reconciliation tracking"
-          badge={<ProvenanceBadge label={activeProvenance} />}
+          badge={
+            <>
+              <ProvenanceBadge label={activeProvenance} />
+              <StatusPill tone={wsConnected ? "profit" : wsDegraded ? "warn" : "neutral"}>
+                {wsConnected ? "WS LIVE" : wsDegraded ? "WS DEGRADED · POLLING" : "REST POLLING"}
+              </StatusPill>
+            </>
+          }
           actions={
             <>
-              <StaleChip updatedAt={lastUpdatedMs} staleAfterMs={25000} warnAfterMs={12000} />
-              <span className="text-[11px] font-mono text-terminal-muted">auto-refresh 10s</span>
+              <StaleChip
+                updatedAt={lastUpdatedMs}
+                staleAfterMs={wsConnected ? 45000 : 25000}
+                warnAfterMs={wsConnected ? 35000 : 12000}
+              />
+              <span className="text-data font-mono text-terminal-muted">
+                {wsConnected ? "live order updates · fallback poll 30s" : "auto-refresh 10s"}
+              </span>
               {authenticated && (
                 <Button variant="outline" busy={busy} busyLabel="Reconciling…" onClick={() => void reconcileLive()}>
                   <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
@@ -522,7 +625,7 @@ export default function OrdersPage() {
               {cancelWarningOrderId && (
                 <a
                   href={`#${cancelWarningOrderId}`}
-                  className="inline-flex min-h-[40px] items-center rounded-md border border-loss-border bg-terminal-panel px-2.5 text-[11px] font-semibold text-loss"
+                  className="inline-flex min-h-[40px] items-center rounded-md border border-loss-border bg-terminal-panel px-2.5 text-data font-semibold text-loss"
                 >
                   View order
                 </a>
@@ -531,14 +634,9 @@ export default function OrdersPage() {
                 <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>Reconcile now</span>
               </Button>
-              <button
-                type="button"
-                onClick={() => setCancelWarning(null)}
-                aria-label="Dismiss cancel warning"
-                className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md border border-loss-border bg-terminal-panel text-loss"
-              >
+              <IconButton label="Dismiss cancel warning" variant="outline" className="border-loss-border text-loss hover:text-loss" onClick={() => setCancelWarning(null)}>
                 <X className="w-4 h-4" aria-hidden="true" />
-              </button>
+              </IconButton>
             </div>
           </div>
         )}
@@ -575,7 +673,7 @@ export default function OrdersPage() {
                     {cancelConfirm.side} {cancelConfirm.filled_quantity}/{cancelConfirm.quantity}
                   </dd>
                   <dt className="text-terminal-muted">Type</dt>
-                  <dd className="text-right">{cancelConfirm.order_type || "—"}</dd>
+                  <dd className="text-right">{orderTypeLabel(cancelConfirm.order_type)}</dd>
                   <dt className="text-terminal-muted">Avg fill</dt>
                   <dd className="text-right">
                     {cancelConfirm.average_fill_price

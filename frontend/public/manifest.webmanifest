@@ -1,0 +1,31 @@
+{
+  "background_color": "#0f172a",
+  "description": "Risk-first NSE F&O research and paper/live execution terminal.",
+  "display": "standalone",
+  "icons": [
+    {
+      "src": "/icon",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/maskable",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "name": "AI Options Intelligence",
+  "orientation": "any",
+  "scope": "/",
+  "short_name": "AIOI Terminal",
+  "start_url": "/dashboard",
+  "theme_color": "#0f172a"
+}

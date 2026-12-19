@@ -133,6 +133,46 @@ async def publish_ws_event(channel: str, event_type: str, payload: dict[str, Any
             pass
 
 
+def orders_channel(user_id: Any) -> str:
+    """User-scoped orders channel, mirroring ``user:{user_id}:positions``."""
+    return f"user:{user_id}:orders"
+
+
+async def publish_order_update(
+    user_id: Any,
+    *,
+    order_id: Any,
+    status: str,
+    trading_symbol: str,
+    updated_at: Any = None,
+) -> None:
+    """Best-effort order-status event on the user's orders channel.
+
+    Publishing must never break a trading path: every failure is swallowed.
+    Payload contract: ``{type, order_id, status, trading_symbol, updated_at}``.
+    """
+    try:
+        if hasattr(updated_at, "isoformat"):
+            ts = updated_at.isoformat()
+        elif updated_at:
+            ts = str(updated_at)
+        else:
+            ts = utc_now().isoformat()
+        await publish_ws_event(
+            orders_channel(user_id),
+            "ORDER_UPDATE",
+            {
+                "type": "order_update",
+                "order_id": str(order_id),
+                "status": status,
+                "trading_symbol": trading_symbol,
+                "updated_at": ts,
+            },
+        )
+    except Exception:
+        logger.debug("order_ws_publish_failed", exc_info=True)
+
+
 @router.websocket("/ws/v1/stream")
 async def stream_endpoint(websocket: WebSocket) -> None:
     token = websocket.query_params.get("token")

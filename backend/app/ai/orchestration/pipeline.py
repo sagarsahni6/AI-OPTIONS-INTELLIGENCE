@@ -1597,6 +1597,33 @@ class MultiAgentOrchestrator:
         }
 
     @staticmethod
+    def build_agent_votes(
+        agent_outputs: dict[str, AgentOutputEnvelope],
+    ) -> list[dict[str, Any]]:
+        """Serialize per-agent votes for scanner cards.
+
+        ``recommendation`` is the agent's bias; ``score`` is signed confidence
+        (+ bullish, - bearish, 0 neutral) so the UI can render agreement
+        without re-deriving it. Only agents that actually produced an
+        envelope are listed — absent agents never appear as fake votes.
+        """
+        sign_by_bias = {AIBias.BULLISH: 1.0, AIBias.BEARISH: -1.0, AIBias.NEUTRAL: 0.0}
+        votes: list[dict[str, Any]] = []
+        for key in sorted(agent_outputs):
+            env = agent_outputs[key]
+            confidence = max(0, min(100, int(env.confidence)))
+            votes.append(
+                {
+                    "agent_key": key,
+                    "recommendation": env.bias.value,
+                    "confidence": confidence,
+                    "score": round(confidence * sign_by_bias.get(env.bias, 0.0), 1),
+                    "recommended_strategy_code": env.recommended_strategy_code,
+                }
+            )
+        return votes
+
+    @staticmethod
     def _resolve_agent_vetoes(
         agent_outputs: dict[str, AgentOutputEnvelope],
         val_env: AgentOutputEnvelope,
@@ -1818,6 +1845,9 @@ class MultiAgentOrchestrator:
                 "decision": AIDecision.WAIT.value,
                 "trigger_reason": trigger_reason,
                 "snapshot": snapshot,
+                "agent_votes": [],
+                "effective_independent_votes": None,
+                "consensus": None,
             }
 
         # Hydrate Case-Based RAG Trade Memory before LLM reasoning
@@ -2347,6 +2377,8 @@ class MultiAgentOrchestrator:
             "trigger_reason": trigger_reason,
             "validation_verdict": verdict.value,
             "consensus": consensus_summary,
+            "agent_votes": self.build_agent_votes(agent_outputs),
+            "effective_independent_votes": consensus_summary.get("effective_independent_votes"),
             "gate_diagnostics": gate_diagnostics,
             "opportunity": opportunity_meta,
             "trade_memory": snapshot.get("trade_memory")

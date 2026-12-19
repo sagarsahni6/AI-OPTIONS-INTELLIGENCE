@@ -9,6 +9,7 @@ import { Button, PanelError, SkeletonRows, StaleChip, StatusPill, type PillTone 
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
 import { usePolling } from "@/lib/polling";
 import type { AuditLogEntry, IntegrationHealthItem, MarketSessionStatus, ReadinessStatus } from "@/types/trading";
+import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
 
 function formatIstDateTime(iso: string | null | undefined): string {
   if (!iso) return "Unavailable";
@@ -176,7 +177,7 @@ export default function SystemPage() {
 
         {signedIn === false && (
           <NoticeBanner
-            message="Sign in as TRADER or ADMIN to inspect integration status and audit logs. Readiness and market-session status below are public probes."
+            message="Sign in as TRADER or ADMIN to inspect integration status and audit logs. Readiness market-session below are public probes."
             tone="warning"
             showSignIn
           />
@@ -184,7 +185,7 @@ export default function SystemPage() {
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           <div className="terminal-card p-4 text-xs font-mono space-y-1.5" aria-live="polite">
-            <div className="text-[11px] text-terminal-muted">READINESS</div>
+            <div className="text-data text-terminal-muted">READINESS</div>
             {readinessError && !readiness ? (
               <>
                 <div className="text-base font-semibold text-loss">PROBE FAILED</div>
@@ -240,7 +241,7 @@ export default function SystemPage() {
           )}
           {integrations?.map((item) => (
             <div key={item.service_name} className="terminal-card p-4 text-xs font-mono space-y-1.5">
-              <div className="text-[11px] text-terminal-muted uppercase">{item.service_name}</div>
+              <div className="text-data text-terminal-muted uppercase">{item.service_name}</div>
               <div className="flex flex-wrap items-center gap-2">
                 <StatusPill tone={integrationTone(item.status)}>{item.status}</StatusPill>
                 <span className="text-terminal-muted tabular-nums">
@@ -254,7 +255,7 @@ export default function SystemPage() {
                   <summary className="cursor-pointer min-h-[40px] flex items-center text-terminal-secondary font-semibold">
                     Details
                   </summary>
-                  <pre className="whitespace-pre-wrap break-words text-[11px] bg-terminal-bg border border-terminal-border rounded p-2 mt-1">
+                  <pre className="whitespace-pre-wrap break-words text-data bg-terminal-bg border border-terminal-border rounded p-2 mt-1">
                     {JSON.stringify(item.details, null, 2)}
                   </pre>
                 </details>
@@ -277,7 +278,7 @@ export default function SystemPage() {
           <div className="terminal-card p-4 space-y-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="space-y-0.5">
-                <div className="text-[11px] font-mono uppercase tracking-wider text-terminal-muted">
+                <div className="text-data font-mono uppercase tracking-wider text-terminal-muted">
                   NSE Market Session &amp; Stop-All Guard
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -304,7 +305,7 @@ export default function SystemPage() {
                 After-hours override is locked while live execution is enabled.
               </div>
             )}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 font-mono text-[11px]">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 font-mono text-data">
               <div className="rounded border border-terminal-border bg-terminal-bg/50 p-2.5 space-y-1">
                 <div className="text-terminal-muted">PAUSED SERVICES WHEN CLOSED</div>
                 <div className="text-terminal-secondary">
@@ -373,7 +374,7 @@ export default function SystemPage() {
                 action={
                   <Link
                     href="/login?next=/system"
-                    className="inline-flex items-center min-h-[40px] px-3.5 rounded-md bg-sky-700 hover:bg-sky-800 text-white text-xs font-semibold"
+                    className="inline-flex items-center min-h-[40px] px-3.5 rounded-md bg-info-solid hover:bg-info-solid-hover text-white text-xs font-semibold"
                   >
                     Sign in
                   </Link>
@@ -388,31 +389,31 @@ export default function SystemPage() {
           )}
           {logs !== null && logs.length > 0 && (
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs font-mono tabular-nums">
-                <caption className="sr-only">Recent audit events, newest first. Timestamps shown in IST.</caption>
-                <thead className="terminal-table-head">
-                  <tr>
-                    <th scope="col" className="px-3 py-2.5">Timestamp (IST)</th>
-                    <th scope="col" className="px-3 py-2.5">Action</th>
-                    <th scope="col" className="px-3 py-2.5">Resource</th>
-                    <th scope="col" className="px-3 py-2.5">Correlation ID</th>
-                  </tr>
-                </thead>
+              <Table caption="Recent audit events, newest first. Timestamps shown in IST.">
+                
+                <TableHead>
+                  <Tr>
+                    <Th scope="col" className="">Timestamp (IST)</Th>
+                    <Th scope="col" className="">Action</Th>
+                    <Th scope="col" className="">Resource</Th>
+                    <Th scope="col" className="">Correlation ID</Th>
+                  </Tr>
+                </TableHead>
                 <tbody className="divide-y divide-terminal-border">
                   {logs.map((row) => (
-                    <tr key={row.id} className="hover:bg-terminal-surface/60 transition-colors">
-                      <td className="px-3 py-2 whitespace-nowrap text-terminal-secondary" title={row.occurred_at}>
+                    <Tr key={row.id} className="hover:bg-terminal-surface/60 transition-colors">
+                      <Td className="whitespace-nowrap text-terminal-secondary" title={row.occurred_at}>
                         {formatIstDateTime(row.occurred_at)}
-                      </td>
-                      <th scope="row" className="px-3 py-2 text-sky-700 font-semibold text-left">
+                      </Td>
+                      <Th scope="row" className="text-info font-semibold text-left">
                         {row.action}
-                      </th>
-                      <td className="px-3 py-2 text-terminal-text">{row.resource_type}</td>
-                      <td className="px-3 py-2 text-terminal-muted break-all">{row.correlation_id || "—"}</td>
-                    </tr>
+                      </Th>
+                      <Td className="text-terminal-text">{row.resource_type}</Td>
+                      <Td className="text-terminal-muted break-all">{row.correlation_id || "—"}</Td>
+                    </Tr>
                   ))}
                 </tbody>
-              </table>
+              </Table>
             </div>
           )}
         </div>
@@ -433,7 +434,7 @@ export default function SystemPage() {
           <div className="space-y-2">
             <p>
               {confirmOverride
-                ? "Scanners, monitors and paper auto-trade will keep running outside NSE hours for simulated PAPER testing. Live execution stays governed by the mode switch and compliance gate — this override cannot place real orders."
+                ? "Scanners, monitors and paper auto-trade will keep running outside NSE hours for simulated PAPER testing. Live execution stays governed by the mode switch compliance gate — this override cannot place real orders."
                 : "Strict NSE market-closed stop-all enforcement resumes: streaming, monitors and scanner pause outside market hours."}
             </p>
             <p className="font-mono">

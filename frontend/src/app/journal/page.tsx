@@ -6,9 +6,11 @@ import { BookOpen, LogIn } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
 import { EmptyState, NoticeBanner, PageHeader, pnlTone } from "@/components/common/TerminalUI";
 import { Button, PanelError, SectionHeader, SkeletonRows, StatusPill } from "@/components/common/ui";
+import { ShadowJournalSection } from "@/components/shadow/ShadowJournalSection";
 import { apiRequest, getApiBase, getStoredAccessToken } from "@/lib/api";
 import { formatInr, formatIstTime, formatNumber } from "@/lib/format";
 import type { FnoTaxExportResponse, JournalAnalyticsResponse } from "@/types/v2";
+import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
 
 interface JournalRow {
   id: string;
@@ -68,6 +70,7 @@ export default function JournalPage() {
   const [reviewing, setReviewing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [authenticated, setAuthenticated] = useState<boolean | null>(null);
+  const [activeTab, setActiveTab] = useState<"journal" | "shadow">("journal");
 
   const loadRows = useCallback(async () => {
     if (!getStoredAccessToken()) {
@@ -219,7 +222,7 @@ export default function JournalPage() {
             </p>
             <Link
               href="/login?next=/journal"
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-sky-700 hover:bg-sky-800 px-4 py-2 text-xs font-semibold text-white transition-colors"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-info-solid hover:bg-info-solid-hover px-4 py-2 text-xs font-semibold text-white transition-colors"
             >
               <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
               Sign in to view journal
@@ -229,6 +232,30 @@ export default function JournalPage() {
 
         {notice && <NoticeBanner message={notice} tone="warning" />}
 
+        <div role="group" aria-label="Journal views" className="flex flex-wrap items-center gap-2">
+          <Button
+            variant={activeTab === "journal" ? "primary" : "outline"}
+            aria-pressed={activeTab === "journal"}
+            onClick={() => setActiveTab("journal")}
+          >
+            Trade journal (real trades)
+          </Button>
+          <Button
+            variant={activeTab === "shadow" ? "primary" : "outline"}
+            aria-pressed={activeTab === "shadow"}
+            onClick={() => setActiveTab("shadow")}
+          >
+            Shadow (counterfactual)
+          </Button>
+          <span className="text-data text-terminal-muted">
+            Shadow outcomes are counterfactual — no orders placed, no capital at risk.
+          </span>
+        </div>
+
+        {activeTab === "shadow" && authenticated ? (
+          <ShadowJournalSection />
+        ) : activeTab === "shadow" ? null : (
+          <>
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
           <section aria-label="Expectancy analytics" className="terminal-card p-3.5 space-y-2.5">
             <SectionHeader title="Expectancy analytics (90d)" />
@@ -242,7 +269,7 @@ export default function JournalPage() {
             ) : analytics ? (
               <div className={analyticsPanel.error ? "opacity-60 space-y-2.5" : "space-y-2.5"}>
                 {analyticsPanel.error && (
-                  <p className="text-amber-800">
+                  <p className="text-warn">
                     Refresh failed ({analyticsPanel.error}) — showing last analytics.
                   </p>
                 )}
@@ -255,28 +282,28 @@ export default function JournalPage() {
                     {formatNumber(analytics.cost_ratio_target_pct, 2)}%)
                   </StatusPill>
                 </div>
-                <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums">
+                <div className="grid grid-cols-3 gap-2 font-mono text-data tabular-nums">
                   <div className="rounded border border-terminal-border bg-terminal-bg p-2">
-                    <div className="text-[10px] text-terminal-muted">EXPECTANCY / TRADE</div>
+                    <div className="text-meta text-terminal-muted">EXPECTANCY / TRADE</div>
                     <div className={`font-semibold break-words ${pnlTone(analytics.expectancy_inr)}`}>
                       {signedPnlLabel(analytics.expectancy_inr)}
                     </div>
                   </div>
                   <div className="rounded border border-terminal-border bg-terminal-bg p-2">
-                    <div className="text-[10px] text-terminal-muted">WIN RATE</div>
+                    <div className="text-meta text-terminal-muted">WIN RATE</div>
                     <div className="font-semibold text-terminal-text">
                       {formatNumber(analytics.win_rate_pct, 1)}% (n={analytics.total_trades})
                     </div>
                   </div>
                   <div className="rounded border border-terminal-border bg-terminal-bg p-2">
-                    <div className="text-[10px] text-terminal-muted">TOTAL COSTS</div>
+                    <div className="text-meta text-terminal-muted">TOTAL COSTS</div>
                     <div className="font-semibold text-terminal-text break-words">
                       {formatInr(analytics.total_costs_inr)}
                     </div>
                   </div>
                 </div>
                 {analytics.by_ist_hour.length > 0 && (
-                  <div className="space-y-1 font-mono text-[11px]">
+                  <div className="space-y-1 font-mono text-data">
                     <div className="text-terminal-muted">IST HOUR-OF-DAY EXPECTANCY</div>
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                       {analytics.by_ist_hour.map((h) => (
@@ -308,7 +335,7 @@ export default function JournalPage() {
                     aria-label="Financial Year"
                     value={fy}
                     onChange={(e) => setFy(e.target.value)}
-                    className="terminal-input text-[11px] min-h-[40px]"
+                    className="terminal-input text-data min-h-[40px]"
                   >
                     <option value="2026-27">FY 2026-27</option>
                     <option value="2025-26">FY 2025-26</option>
@@ -329,24 +356,24 @@ export default function JournalPage() {
             ) : taxPack ? (
               <div className={taxPanel.error ? "opacity-60 space-y-2.5" : "space-y-2.5"}>
                 {taxPanel.error && (
-                  <p className="text-amber-800">Refresh failed ({taxPanel.error}) — showing last tax pack.</p>
+                  <p className="text-warn">Refresh failed ({taxPanel.error}) — showing last tax pack.</p>
                 )}
                 <p className="font-mono text-terminal-muted">FY {taxPack.financial_year}</p>
-                <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums">
+                <div className="grid grid-cols-3 gap-2 font-mono text-data tabular-nums">
                   <div className="rounded border border-terminal-border bg-terminal-bg p-2">
-                    <div className="text-[10px] text-terminal-muted">ICAI F&amp;O TURNOVER</div>
+                    <div className="text-meta text-terminal-muted">ICAI F&amp;O TURNOVER</div>
                     <div className="font-semibold text-terminal-text break-words">
                       {formatInr(taxPack.icai_fno_turnover_inr)}
                     </div>
                   </div>
                   <div className="rounded border border-terminal-border bg-terminal-bg p-2">
-                    <div className="text-[10px] text-terminal-muted">NET SEC 43(5) P&amp;L</div>
+                    <div className="text-meta text-terminal-muted">NET SEC 43(5) P&amp;L</div>
                     <div className={`font-semibold break-words ${pnlTone(taxPack.net_non_speculative_business_income_inr)}`}>
                       {signedPnlLabel(taxPack.net_non_speculative_business_income_inr)}
                     </div>
                   </div>
                   <div className="rounded border border-terminal-border bg-terminal-bg p-2">
-                    <div className="text-[10px] text-terminal-muted">CHARGES + SLIPPAGE</div>
+                    <div className="text-meta text-terminal-muted">CHARGES + SLIPPAGE</div>
                     <div className="font-semibold text-terminal-text break-words">
                       {formatInr(taxPack.total_charges_inr)} + {formatInr(taxPack.total_slippage_inr)}
                     </div>
@@ -354,10 +381,10 @@ export default function JournalPage() {
                 </div>
                 {taxPack.broker_reconciliation && (
                   <div
-                    className={`rounded border px-2.5 py-1.5 text-[11px] font-mono ${
+                    className={`rounded border px-2.5 py-1.5 text-data font-mono ${
                       taxPack.broker_reconciliation.reconciled
-                        ? "border-emerald-200 bg-emerald-50 text-emerald-900"
-                        : "border-amber-300 bg-amber-50 text-amber-900"
+                        ? "border-profit-border bg-profit-bg text-profit"
+                        : "border-warn-border bg-warn-bg text-warn"
                     }`}
                   >
                     Broker Reconciliation ({taxPack.broker_reconciliation.status}): Live Fills{" "}
@@ -376,7 +403,7 @@ export default function JournalPage() {
         {review && (
           <section aria-label="Agent 9 performance attribution" className="terminal-card p-4 space-y-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2 font-mono">
-              <span className="font-semibold text-sky-800">
+              <span className="font-semibold text-info">
                 Agent 9 Performance Attribution ({review.metrics.closed_trades} closed trades)
               </span>
               <span className="text-terminal-secondary break-words">
@@ -387,7 +414,7 @@ export default function JournalPage() {
               </span>
             </div>
             {/* M24: run provenance */}
-            <p className="text-[11px] text-terminal-muted font-mono break-words">
+            <p className="text-data text-terminal-muted font-mono break-words">
               Run ID: {review.run_id} · Generated:{" "}
               {review.generated_at
                 ? review.generated_at
@@ -414,16 +441,16 @@ export default function JournalPage() {
                   <p className="text-terminal-muted">No observations returned by Agent 9 for this run.</p>
                 )}
               </div>
-              <div className="rounded border border-amber-300 bg-amber-50 p-3 space-y-1.5">
-                <h3 className="font-semibold text-amber-900">Warnings</h3>
+              <div className="rounded border border-warn-border bg-warn-bg p-3 space-y-1.5">
+                <h3 className="font-semibold text-warn">Warnings</h3>
                 {review.agent_output.warnings && review.agent_output.warnings.length > 0 ? (
-                  <ul className="list-disc pl-4 space-y-1 text-amber-900">
+                  <ul className="list-disc pl-4 space-y-1 text-warn">
                     {review.agent_output.warnings.map((w, i) => (
                       <li key={i}>{w}</li>
                     ))}
                   </ul>
                 ) : (
-                  <p className="text-amber-900">No warnings returned by Agent 9 for this run.</p>
+                  <p className="text-warn">No warnings returned by Agent 9 for this run.</p>
                 )}
               </div>
             </div>
@@ -437,7 +464,7 @@ export default function JournalPage() {
                   >
                     <div>
                       <div className="font-semibold text-terminal-text">{strat}</div>
-                      <div className="text-[11px] text-terminal-muted">
+                      <div className="text-data text-terminal-muted">
                         {st.trades} trades · Win {formatNumber(st.win_rate_pct, 1)}%
                       </div>
                     </div>
@@ -484,7 +511,7 @@ export default function JournalPage() {
           ) : authenticated ? (
             <>
               {rowsPanel.error && (
-                <div className="flex flex-wrap items-center gap-2 text-xs text-amber-800">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-warn">
                   <span>Refresh failed ({rowsPanel.error}) — showing last loaded entries.</span>
                   <Button variant="outline" onClick={() => void loadRows()}>
                     Retry
@@ -492,66 +519,66 @@ export default function JournalPage() {
                 </div>
               )}
               <div className={`terminal-card overflow-x-auto ${rowsPanel.error ? "opacity-60" : ""}`}>
-                <p className="px-3 pt-2 text-[11px] text-terminal-muted sm:hidden">
+                <p className="px-3 pt-2 text-data text-terminal-muted sm:hidden">
                   Scroll horizontally to see all columns →
                 </p>
-                <table className="w-full min-w-[920px] text-left text-xs font-mono tabular-nums">
-                  <caption className="sr-only">
-                    Closed trade journal entries with execution mode, symbol, strategy, outcome,
-                    signed net P&amp;L, charges, exit time and notes. Live rows are marked LIVE.
-                  </caption>
-                  <thead className="terminal-table-head">
-                    <tr>
-                      <th scope="col" className="px-3 py-2.5 sticky left-0 bg-terminal-panel z-10">Mode</th>
-                      <th scope="col" className="px-3 py-2.5">Symbol</th>
-                      <th scope="col" className="px-3 py-2.5">Strategy</th>
-                      <th scope="col" className="px-3 py-2.5">Outcome</th>
-                      <th scope="col" className="px-3 py-2.5">Net P&amp;L</th>
-                      <th scope="col" className="px-3 py-2.5">Charges</th>
-                      <th scope="col" className="px-3 py-2.5">Exit (IST)</th>
-                      <th scope="col" className="px-3 py-2.5">Notes</th>
-                    </tr>
-                  </thead>
+                <Table caption="Closed trade journal entries with execution mode, symbol, strategy, outcome,
+                    signed net P&amp;L, charges, exit time and notes. Live rows are marked LIVE." className="" mobileCards>
+                  
+                  <TableHead>
+                    <Tr>
+                      <Th scope="col" className="sticky left-0 bg-terminal-panel z-10">Mode</Th>
+                      <Th scope="col" className="">Symbol</Th>
+                      <Th scope="col" className="">Strategy</Th>
+                      <Th scope="col" className="">Outcome</Th>
+                      <Th scope="col" className="">Net P&amp;L</Th>
+                      <Th scope="col" className="">Charges</Th>
+                      <Th scope="col" className="">Exit (IST)</Th>
+                      <Th scope="col" className="">Notes</Th>
+                    </Tr>
+                  </TableHead>
                   <tbody className="divide-y divide-terminal-border">
                     {filtered.map((r) => {
                       const isLive = r.execution_mode === "LIVE";
                       const exitMs = r.exit_ts ? Date.parse(r.exit_ts) : NaN;
                       return (
-                        <tr
+                        <Tr
                           key={r.id}
                           className={`hover:bg-terminal-surface/60 transition-colors ${
-                            isLive ? "border-l-4 border-l-rose-600 bg-rose-50/40" : ""
+                            isLive ? "border-l-4 border-l-loss-solid bg-loss/40" : ""
                           }`}
                         >
-                          <td className="px-3 py-2 sticky left-0 bg-terminal-panel">
+                          <Td label="Mode" className="sticky left-0 bg-terminal-panel">
                             {isLive ? (
                               <StatusPill tone="live">LIVE — real money</StatusPill>
                             ) : (
                               <StatusPill tone="paper">{r.execution_mode}</StatusPill>
                             )}
-                          </td>
-                          <th scope="row" className="px-3 py-2 font-semibold text-terminal-text">
+                          </Td>
+                          <Th scope="row" className="font-semibold text-terminal-text">
                             {r.trading_symbol}
-                          </th>
-                          <td className="px-3 py-2 text-terminal-secondary">{r.strategy_code}</td>
-                          <td className="px-3 py-2 text-terminal-secondary">{r.outcome_status}</td>
-                          <td className={`px-3 py-2 font-semibold ${pnlTone(r.net_pnl_inr)}`}>
+                          </Th>
+                          <Td label="Strategy" className="text-terminal-secondary">{r.strategy_code}</Td>
+                          <Td label="Outcome" className="text-terminal-secondary">{r.outcome_status}</Td>
+                          <Td label="Net P&L" className={`font-semibold ${pnlTone(r.net_pnl_inr)}`}>
                             {signedPnlLabel(r.net_pnl_inr)}
-                          </td>
-                          <td className="px-3 py-2 text-terminal-secondary">{formatInr(r.charges_inr)}</td>
-                          <td className="px-3 py-2 text-terminal-secondary">
+                          </Td>
+                          <Td label="Exit (IST)" className="text-terminal-secondary">{formatInr(r.charges_inr)}</Td>
+                          <Td label="Exit (IST)" className="text-terminal-secondary">
                             {Number.isFinite(exitMs) ? formatIstTime(exitMs) : "—"}
-                          </td>
-                          <td className="px-3 py-2 text-terminal-muted font-sans">{r.notes || "—"}</td>
-                        </tr>
+                          </Td>
+                          <Td label="Notes" className="text-terminal-muted font-sans">{r.notes || "—"}</Td>
+                        </Tr>
                       );
                     })}
                   </tbody>
-                </table>
+                </Table>
               </div>
             </>
           ) : null}
         </section>
+          </>
+        )}
       </div>
     </AppShell>
   );

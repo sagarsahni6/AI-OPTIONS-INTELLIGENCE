@@ -468,6 +468,7 @@ class LivePositionMonitor:
         )
         if not decision.should_roll:
             return False
+        tested_short = shorts.get(decision.tested_side or "", {})
         try:
             await stage_adjustment_proposal(
                 db,
@@ -475,6 +476,21 @@ class LivePositionMonitor:
                 user_id=user_id,
                 basket_id=str(basket_id),
                 adjustment_rule="ROLL_TESTED_SIDE",
+                adjustment_decision={
+                    "tested_strike": tested_short.get("strike_price"),
+                    "tested_option_type": decision.tested_side,
+                    "tested_short_delta": decision.tested_short_delta,
+                    "roll_credit_inr": decision.roll_credit_inr,
+                    "original_credit_inr": original_credit,
+                    "original_max_loss_inr": decision.original_max_loss_inr,
+                    "post_roll_max_loss_inr": decision.post_roll_max_loss_inr,
+                    "new_strikes": (
+                        [candidate.get("new_short_strike"), candidate.get("new_long_strike")]
+                        if candidate
+                        else None
+                    ),
+                    "rolls_used": len(prior),
+                },
             )
         except Exception as exc:
             logger.warning("condor_adjustment_stage_failed", basket_id=str(basket_id), error=str(exc))

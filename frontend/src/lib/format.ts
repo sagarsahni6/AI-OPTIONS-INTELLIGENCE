@@ -40,6 +40,30 @@ export function formatBrokerName(raw: string | null | undefined, fallback = "MOC
   return (raw || fallback).replaceAll("_", " ").toUpperCase();
 }
 
+/** Plain-English order-type label (A4): never render raw broker enums. */
+export function orderTypeLabel(raw: string | null | undefined): string {
+  switch ((raw || "").trim().toUpperCase()) {
+    case "STOPLOSS_MARKET":
+    case "SL-M":
+      return "SL-M (market on trigger)";
+    case "STOPLOSS_LIMIT":
+    case "SL":
+    case "SL-L":
+      return "SL-L (limit on trigger)";
+    case "MARKET":
+      return "Market";
+    case "LIMIT":
+      return "Limit";
+    case "":
+      return "—";
+    default:
+      return (raw || "")
+        .replaceAll("_", " ")
+        .toLowerCase()
+        .replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+}
+
 /** "HH:MM:SS IST" for last-updated stamps; "—" when no successful fetch yet. */
 export function formatIstTime(epochMs: number | null | undefined): string {
   if (epochMs === null || epochMs === undefined || !Number.isFinite(epochMs)) return "—";

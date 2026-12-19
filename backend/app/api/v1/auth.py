@@ -83,6 +83,20 @@ async def _create_default_user_profiles(db: AsyncSession, user: User) -> None:
     )
 
 
+@router.get("/setup-status")
+async def setup_status(
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, bool]:
+    """Server truth for first-run setup (A7): whether bootstrap is still open.
+
+    Unauthenticated by design — the login page needs it before sign-in to
+    decide whether to offer the first-run setup tab. Returns only booleans.
+    """
+    existing_count = await db.scalar(select(func.count()).select_from(User))
+    initialized = bool(existing_count and existing_count > 0)
+    return {"initialized": initialized, "bootstrap_available": not initialized}
+
+
 @router.post("/bootstrap", response_model=UserProfileResponse, status_code=status.HTTP_201_CREATED)
 async def bootstrap_admin(
     payload: BootstrapAdminRequest,

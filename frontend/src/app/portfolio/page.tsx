@@ -20,6 +20,7 @@ import { apiRequest, getStoredAccessToken } from "@/lib/api";
 import { formatInr, formatIstTime, formatNumber } from "@/lib/format";
 import { usePolling } from "@/lib/polling";
 import type { PortfolioHeatmapResponse } from "@/types/v2";
+import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
 
 function finiteNumber(value: string | number | null | undefined): number | null {
   if (value === null || value === undefined || value === "") return null;
@@ -40,12 +41,12 @@ function LimitMeter({
   const pct = usedPct === null ? null : Math.min(100, Math.max(0, usedPct));
   const barClass =
     pct === null
-      ? "bg-slate-300"
+      ? "bg-terminal-border-strong"
       : pct >= 85
-        ? "bg-rose-600"
+        ? "bg-loss-solid"
         : pct >= 60
-          ? "bg-amber-500"
-          : "bg-emerald-600";
+          ? "bg-warn-solid"
+          : "bg-profit-solid";
   return (
     <div className="space-y-1">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -68,7 +69,7 @@ function LimitMeter({
           style={{ width: `${pct === null ? 0 : Math.max(2, pct)}%` }}
         />
       </div>
-      <div className="text-[11px] text-terminal-muted">{detail}</div>
+      <div className="text-data text-terminal-muted">{detail}</div>
     </div>
   );
 }
@@ -171,7 +172,7 @@ export default function PortfolioHeatmapPage() {
           }
         />
 
-        <p className="text-[11px] text-terminal-muted">
+        <p className="text-data text-terminal-muted">
           Source: portfolio heatmap API
           {fetchedAt ? ` · fetched ${formatIstTime(fetchedAt)}` : " · not fetched yet"}
           {data ? ` · execution mode reported by payload: ${data.execution_mode}` : ""}
@@ -184,7 +185,7 @@ export default function PortfolioHeatmapPage() {
             </p>
             <Link
               href="/login?next=/portfolio"
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-sky-700 hover:bg-sky-800 px-4 py-2 text-xs font-semibold text-white transition-colors"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-info-solid hover:bg-info-solid-hover px-4 py-2 text-xs font-semibold text-white transition-colors"
             >
               <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
               Sign in to view portfolio
@@ -196,7 +197,7 @@ export default function PortfolioHeatmapPage() {
           <PanelError message={`Portfolio heatmap unavailable: ${error}`} onRetry={() => void refresh()} />
         )}
         {stale && (
-          <div className="flex flex-wrap items-center gap-2 text-xs text-amber-800">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-warn">
             <span>
               Refresh failed ({error}) — showing last data fetched at {formatIstTime(fetchedAt)}.
             </span>
@@ -213,7 +214,7 @@ export default function PortfolioHeatmapPage() {
             {data.correlation_warnings && data.correlation_warnings.length > 0 && (
               <div
                 role="alert"
-                className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-mono text-amber-900"
+                className="rounded-lg border border-warn-border bg-warn-bg px-4 py-2.5 text-xs font-mono text-warn"
               >
                 Correlation Guard Alert:{" "}
                 {data.correlation_warnings
@@ -242,40 +243,40 @@ export default function PortfolioHeatmapPage() {
 
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs font-mono tabular-nums">
               <div className="terminal-card p-3.5">
-                <div className="text-[11px] text-terminal-muted">MODE / LEGS</div>
+                <div className="text-data text-terminal-muted">MODE / LEGS</div>
                 <div className="text-sm font-semibold text-terminal-text mt-1 break-words">
                   {data.execution_mode} ({data.open_legs_count})
                 </div>
               </div>
               <div className="terminal-card p-3.5">
-                <div className="text-[11px] text-terminal-muted">MARGIN UTILIZATION</div>
+                <div className="text-data text-terminal-muted">MARGIN UTILIZATION</div>
                 <div className="text-sm font-semibold text-terminal-text mt-1 break-words">
                   {formatNumber(data.exposure_utilization_pct, 1)}%
                 </div>
-                <div className="text-[11px] text-terminal-muted mt-0.5 break-words">
+                <div className="text-data text-terminal-muted mt-0.5 break-words">
                   {formatInr(data.reserved_margin_inr)} / {formatInr(data.capital_inr)}
                 </div>
               </div>
               <div className="terminal-card p-3.5">
-                <div className="text-[11px] text-terminal-muted">UNREALIZED P&amp;L</div>
+                <div className="text-data text-terminal-muted">UNREALIZED P&amp;L</div>
                 <div className={`text-sm font-semibold mt-1 break-words ${pnlTone(data.total_unrealized_pnl_inr)}`}>
                   {formatInr(data.total_unrealized_pnl_inr, 2, { signed: true })}
                 </div>
               </div>
               <div className="terminal-card p-3.5">
-                <div className="text-[11px] text-terminal-muted">TOTAL RISK @ SL</div>
-                <div className="text-sm font-semibold text-rose-700 mt-1 break-words">
+                <div className="text-data text-terminal-muted">TOTAL RISK @ SL</div>
+                <div className="text-sm font-semibold text-loss mt-1 break-words">
                   {formatInr(data.total_risk_at_sl_inr)}
                 </div>
               </div>
               <div className="terminal-card p-3.5">
-                <div className="text-[11px] text-terminal-muted">NET DELTA / GAMMA</div>
+                <div className="text-data text-terminal-muted">NET DELTA / GAMMA</div>
                 <div className="text-sm font-semibold text-terminal-text mt-1 break-words">
                   Δ {data.net_greeks.delta} · Γ {data.net_greeks.gamma}
                 </div>
               </div>
               <div className="terminal-card p-3.5">
-                <div className="text-[11px] text-terminal-muted">THETA/DAY / VEGA</div>
+                <div className="text-data text-terminal-muted">THETA/DAY / VEGA</div>
                 <div className={`text-sm font-semibold mt-1 break-words ${pnlTone(data.net_greeks.theta_per_day)}`}>
                   θ {formatInr(data.net_greeks.theta_per_day, 2, { signed: true })} · ν {data.net_greeks.vega_per_1pct}
                 </div>
@@ -298,7 +299,7 @@ export default function PortfolioHeatmapPage() {
                   pnlInr: Number(s.estimated_pnl_inr),
                 }))}
               />
-              <p className="text-[11px] text-terminal-muted">
+              <p className="text-data text-terminal-muted">
                 Max loss shown is total risk at stop-loss from the heatmap payload. Portfolio max
                 gain and breakevens are not provided by this payload and are shown as unavailable
                 rather than estimated. Net Γ {data.net_greeks.gamma} · Net ν{" "}
@@ -341,7 +342,7 @@ export default function PortfolioHeatmapPage() {
                   title="Spot shock stress scenarios"
                   actions={<StaleChip updatedAt={fetchedAt} />}
                 />
-                <p className="text-[11px] text-terminal-muted">
+                <p className="text-data text-terminal-muted">
                   Estimated P&amp;L from Δ + 0.5·Γ·ΔS². Bars diverge from the zero line; axis
                   spans {formatInr(-maxAbsStress, 0)} to {formatInr(maxAbsStress, 0)}.
                 </p>
@@ -366,7 +367,7 @@ export default function PortfolioHeatmapPage() {
                         >
                           <div className="absolute left-1/2 top-0 h-full w-px bg-terminal-border-strong" aria-hidden="true" />
                           <div
-                            className={`absolute top-0 h-full ${val >= 0 ? "bg-emerald-500" : "bg-rose-500"}`}
+                            className={`absolute top-0 h-full ${val >= 0 ? "bg-profit-solid" : "bg-loss-solid"}`}
                             style={
                               val >= 0
                                 ? { left: "50%", width: `${Math.max(1, halfPct)}%` }
@@ -377,7 +378,7 @@ export default function PortfolioHeatmapPage() {
                       </div>
                     );
                   })}
-                  <div className="flex justify-between text-[10px] text-terminal-muted" aria-hidden="true">
+                  <div className="flex justify-between text-meta text-terminal-muted" aria-hidden="true">
                     <span>{formatInr(-maxAbsStress, 0)}</span>
                     <span>0</span>
                     <span>{formatInr(maxAbsStress, 0)}</span>
@@ -400,7 +401,7 @@ export default function PortfolioHeatmapPage() {
                           <div className="font-semibold text-terminal-text">
                             {u.underlying_name} ({u.positions} legs)
                           </div>
-                          <div className="text-[11px] text-terminal-muted break-words">
+                          <div className="text-data text-terminal-muted break-words">
                             Δ {u.net_delta} · θ {formatInr(u.net_theta_per_day, 2, { signed: true })} · ν{" "}
                             {u.net_vega_per_1pct} · Risk @ SL {formatInr(u.risk_at_sl_inr)}
                           </div>
@@ -443,7 +444,7 @@ export default function PortfolioHeatmapPage() {
               <EmptyState
                 icon={Flame}
                 title="Portfolio Heat Map Clear"
-                description="No open paper or live legs are currently held. Stage a multi-leg strategy or place a paper order to visualize aggregate Greeks."
+                description="No open paper or live legs are currently held. Stage a multi-leg strategy place order to visualize aggregate Greeks."
               />
             ) : (
               <div className="terminal-card overflow-x-auto">
@@ -453,30 +454,28 @@ export default function PortfolioHeatmapPage() {
                   </span>
                   <StaleChip updatedAt={fetchedAt} />
                 </div>
-                <p className="px-3 pt-2 text-[11px] text-terminal-muted sm:hidden">
+                <p className="px-3 pt-2 text-data text-terminal-muted sm:hidden">
                   Scroll horizontally to see all columns →
                 </p>
-                <table className="w-full min-w-[1080px] text-left text-xs font-mono tabular-nums">
-                  <caption className="sr-only">
-                    Open legs with entry and current price, mark-to-market, risk at stop-loss,
-                    delta, gamma, theta, vega, implied volatility and expiry
-                  </caption>
-                  <thead className="terminal-table-head">
-                    <tr>
-                      <th scope="col" className="px-3 py-2.5 sticky left-0 bg-terminal-panel z-10">Contract</th>
-                      <th scope="col" className="px-3 py-2.5">Style</th>
-                      <th scope="col" className="px-3 py-2.5">Side × Qty</th>
-                      <th scope="col" className="px-3 py-2.5">Entry / LTP</th>
-                      <th scope="col" className="px-3 py-2.5">MTM</th>
-                      <th scope="col" className="px-3 py-2.5">Risk @ SL</th>
-                      <th scope="col" className="px-3 py-2.5">Δ</th>
-                      <th scope="col" className="px-3 py-2.5">Γ</th>
-                      <th scope="col" className="px-3 py-2.5">θ/day</th>
-                      <th scope="col" className="px-3 py-2.5">ν/1%</th>
-                      <th scope="col" className="px-3 py-2.5">IV</th>
-                      <th scope="col" className="px-3 py-2.5">Expiry</th>
-                    </tr>
-                  </thead>
+                <Table caption="Open legs with entry and current price, mark-to-market, risk at stop-loss,
+                    delta, gamma, theta, vega, implied volatility and expiry" className="" mobileCards>
+                  
+                  <TableHead>
+                    <Tr>
+                      <Th scope="col" className="sticky left-0 bg-terminal-panel z-10">Contract</Th>
+                      <Th scope="col" className="">Style</Th>
+                      <Th scope="col" className="">Side × Qty</Th>
+                      <Th scope="col" className="">Entry / LTP</Th>
+                      <Th scope="col" className="">MTM</Th>
+                      <Th scope="col" className="">Risk @ SL</Th>
+                      <Th scope="col" className="">Δ</Th>
+                      <Th scope="col" className="">Γ</Th>
+                      <Th scope="col" className="">θ/day</Th>
+                      <Th scope="col" className="">ν/1%</Th>
+                      <Th scope="col" className="">IV</Th>
+                      <Th scope="col" className="">Expiry</Th>
+                    </Tr>
+                  </TableHead>
                   <tbody className="divide-y divide-terminal-border">
                     {data.positions.map((p) => {
                       const withExtras = p as typeof p & {
@@ -488,56 +487,56 @@ export default function PortfolioHeatmapPage() {
                       const iv = withExtras.iv_pct ?? withExtras.iv ?? null;
                       const expiry = withExtras.expiry_date ?? withExtras.expiry ?? null;
                       return (
-                        <tr
+                        <Tr
                           key={p.id}
-                          className={`hover:bg-terminal-surface/60 transition-colors ${isLive ? "border-l-4 border-l-rose-500" : ""}`}
+                          className={`hover:bg-terminal-surface/60 transition-colors ${isLive ? "border-l-4 border-l-loss-solid" : ""}`}
                         >
-                          <th scope="row" className="px-3 py-2 font-semibold text-terminal-text sticky left-0 bg-terminal-panel">
+                          <Th scope="row" className="font-semibold text-terminal-text sticky left-0 bg-terminal-panel">
                             {p.trading_symbol}
                             {isLive && (
                               <span className="ml-2">
                                 <StatusPill tone="live">LIVE</StatusPill>
                               </span>
                             )}
-                          </th>
-                          <td className="px-3 py-2">
+                          </Th>
+                          <Td label="Style" className="">
                             <StatusPill tone="info">{p.holding_mode}</StatusPill>
-                          </td>
-                          <td className="px-3 py-2 text-terminal-secondary">
+                          </Td>
+                          <Td label="Side × Qty" className="text-terminal-secondary">
                             {p.side} × {p.quantity}
-                          </td>
-                          <td className="px-3 py-2 text-terminal-secondary">
+                          </Td>
+                          <Td label="Entry / LTP" className="text-terminal-secondary">
                             {formatInr(p.average_entry_price)} / {formatInr(p.current_price)}
-                          </td>
-                          <td className={`px-3 py-2 font-semibold ${pnlTone(p.unrealized_pnl_inr)}`}>
+                          </Td>
+                          <Td label="MTM" className={`py-2 font-semibold ${pnlTone(p.unrealized_pnl_inr)}`}>
                             {formatInr(p.unrealized_pnl_inr, 2, { signed: true })}
-                          </td>
-                          <td className="px-3 py-2 text-rose-700">{formatInr(p.risk_at_sl_inr)}</td>
-                          <td className="px-3 py-2 text-terminal-secondary">{p.delta}</td>
-                          <td className="px-3 py-2 text-terminal-secondary">{p.gamma}</td>
-                          <td className={`px-3 py-2 ${pnlTone(p.theta_per_day)}`}>
+                          </Td>
+                          <Td label="Risk @ SL" className="text-loss">{formatInr(p.risk_at_sl_inr)}</Td>
+                          <Td label="Δ" className="text-terminal-secondary">{p.delta}</Td>
+                          <Td label="Γ" className="text-terminal-secondary">{p.gamma}</Td>
+                          <Td label="θ/day" className={`py-2 ${pnlTone(p.theta_per_day)}`}>
                             {formatInr(p.theta_per_day, 2, { signed: true })}
-                          </td>
-                          <td className="px-3 py-2 text-terminal-secondary">{p.vega_per_1pct}</td>
-                          <td className="px-3 py-2">
+                          </Td>
+                          <Td label="ν/1%" className="text-terminal-secondary">{p.vega_per_1pct}</Td>
+                          <Td label="IV" className="">
                             {iv !== null ? (
                               <span className="text-terminal-secondary">{iv}%</span>
                             ) : (
                               <StatusPill tone="warn">Unavailable</StatusPill>
                             )}
-                          </td>
-                          <td className="px-3 py-2">
+                          </Td>
+                          <Td label="Expiry" className="">
                             {expiry ? (
                               <span className="text-terminal-secondary">{expiry}</span>
                             ) : (
                               <StatusPill tone="warn">Unavailable</StatusPill>
                             )}
-                          </td>
-                        </tr>
+                          </Td>
+                        </Tr>
                       );
                     })}
                   </tbody>
-                </table>
+                </Table>
               </div>
             )}
           </div>

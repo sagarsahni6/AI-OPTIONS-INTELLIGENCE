@@ -41,7 +41,7 @@ import {
 } from "@/components/common/TerminalUI";
 import { useKillSwitch } from "@/components/common/TerminalProvider";
 import { PriceLadderBar } from "@/components/equity-delivery/PriceLadderBar";
-import { SignalChartDrawer } from "@/components/equity-delivery/SignalChartDrawer";
+import dynamic from "next/dynamic";
 import type {
   DeliveryAgentCard,
   DeliveryAnalytics,
@@ -57,6 +57,24 @@ import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { isUserPositionsChannel, useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
 import { ApiError, apiRequest, getStoredAccessToken, setStoredTokens, subscribeAuthChanges } from "@/lib/api";
 import { formatInr } from "@/lib/format";
+import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
+import { IconButton } from "@/components/common/ui";
+
+// The chart drawer (and lightweight-charts inside it) loads on first
+// open only, keeping it out of the equity-delivery first-load bundle
+// (D1). ssr:false because the chart requires window/DOM.
+const SignalChartDrawer = dynamic(
+  () =>
+    import("@/components/equity-delivery/SignalChartDrawer").then((m) => m.SignalChartDrawer),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="terminal-card p-4" aria-busy="true">
+        <SkeletonRows rows={5} />
+      </div>
+    ),
+  }
+);
 
 type VerdictFilter = "ALL" | "STRONG_BUY" | "ACCUMULATE" | "WATCH";
 type SignalStatusFilter = "PENDING" | "APPROVED" | "ALL";
@@ -87,14 +105,14 @@ const FACTOR_NAMES: Record<string, string> = {
 function FactorPill({ label, value }: { label: string; value: number }) {
   const tone =
     value >= 75
-      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+      ? "bg-profit/15 text-profit border-profit/30"
       : value >= 55
-        ? "bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30"
-        : "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30";
+        ? "bg-info/15 text-info border-info/30"
+        : "bg-warn/15 text-warn border-warn/30";
   const fullName = FACTOR_NAMES[label] ?? label;
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-mono ${tone}`}
+      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-meta font-mono ${tone}`}
       title={`${fullName}: ${Math.round(value)} / 100`}
       aria-label={`${fullName} factor score ${Math.round(value)} out of 100`}
     >
@@ -981,7 +999,7 @@ export default function EquityDeliveryPage() {
       <div className="space-y-5">
         <PageHeader
           title="AI Equity Delivery (CNC) Pro"
-          subtitle="MTF (1W+1D) • NSE Bhavcopy Delivery% • Live Fundamentals & News/Social • 7-Agent Committee • ATR Trailing SL"
+          subtitle="MTF (1W+1D) • NSE Bhavcopy Delivery% Live Fundamentals & News/Social 7-Agent Committee ATR Trailing SL"
           badge={
             <div className="flex flex-wrap items-center gap-2">
               {provenanceLabel === "MIXED" ? (
@@ -992,9 +1010,9 @@ export default function EquityDeliveryPage() {
                 <StatusPill tone="warn">PROVENANCE UNKNOWN</StatusPill>
               )}
               <StaleChip updatedAt={lastSyncedMs} staleAfterMs={30000} warnAfterMs={15000} />
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-mono text-terminal-muted">
+              <span className="inline-flex items-center gap-1.5 text-data font-mono text-terminal-muted">
                 <span
-                  className={`w-1.5 h-1.5 rounded-full ${wsConnected ? "bg-emerald-500 animate-pulse" : "bg-amber-500"}`}
+                  className={`w-1.5 h-1.5 rounded-full ${wsConnected ? "bg-profit-solid animate-pulse" : "bg-warn-solid"}`}
                 />
                 {wsConnected ? "Real-Time WS" : "Polling"}
                 {lastSyncedIst ? ` · ${lastSyncedIst} IST` : ""}
@@ -1006,32 +1024,27 @@ export default function EquityDeliveryPage() {
               <div className="flex rounded-lg border border-terminal-border bg-terminal-surface p-0.5">
                 {(
                   [
-                    { id: "SWING", label: "Swing (3–15d)", activeCls: "bg-emerald-600 text-white" },
-                    { id: "POSITIONAL", label: "Positional (2–12w)", activeCls: "bg-emerald-600 text-white" },
-                    { id: "BREAKOUT_RADAR", label: "Breakout Radar (10%+)", activeCls: "bg-amber-600 text-white" },
+                    { id: "SWING", label: "Swing (3–15d)" },
+                    { id: "POSITIONAL", label: "Positional (2–12w)" },
+                    { id: "BREAKOUT_RADAR", label: "Breakout Radar (10%+)" },
                   ] as const
                 ).map((h) => (
-                  <button
-                    key={h.id}
-                    onClick={() => {
+                  <Button variant="tab" size="sm" pressed={horizon === h.id} key={h.id} onClick={() => {
                       setHorizon(h.id);
                       setSectorFilter("");
-                    }}
-                    className={`min-h-[40px] px-3 py-1 text-xs font-semibold rounded-md transition ${
-                      horizon === h.id ? h.activeCls : "text-terminal-muted hover:text-terminal-text"
-                    }`}
-                  >
+                    }}>
                     {h.label}
-                  </button>
+                  </Button>
                 ))}
               </div>
 
               <div className="flex rounded-lg border border-terminal-border bg-terminal-surface p-0.5">
                 {(["PAPER", "LIVE"] as ExecutionMode[]).map((m) => (
-                  <button
+                  <Button
+                    variant={mode === m ? (m === "LIVE" ? "live" : "primary") : "tab"}
+                    size="sm"
+                    pressed={mode === m}
                     key={m}
-                    type="button"
-                    aria-pressed={mode === m}
                     onClick={() => {
                       if (m === "LIVE" && mode !== "LIVE") {
                         setLiveMfaError(null);
@@ -1040,28 +1053,16 @@ export default function EquityDeliveryPage() {
                         setMode("PAPER");
                         setNotice({ message: "Paper mode restored. Approvals are simulated again.", tone: "success" });
                       }
-                    }}
-                    className={`px-3 py-1 text-xs font-semibold rounded-md transition ${
-                      mode === m
-                        ? m === "LIVE"
-                          ? "bg-rose-600 text-white"
-                          : "bg-sky-600 text-white"
-                        : "text-terminal-muted hover:text-terminal-text"
-                    }`}
-                  >
+                    }}>
                     {m === "LIVE" ? "Live CNC" : "Paper Mode"}
-                  </button>
+                  </Button>
                 ))}
               </div>
 
-              <button
-                onClick={handleScan}
-                disabled={scanning}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-3.5 py-1.5 text-xs font-semibold text-white transition"
-              >
+              <Button variant="ai" className="transition" onClick={handleScan} disabled={scanning}>
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>{scanning ? "Scanning AI..." : "Run AI Scan"}</span>
-              </button>
+              </Button>
             </div>
           }
         />
@@ -1083,7 +1084,7 @@ export default function EquityDeliveryPage() {
         {killSwitch.active && (
           <NoticeBanner
             tone="error"
-            message="Kill switch is ACTIVE — live CNC approvals are blocked by the risk engine. Paper approvals remain available."
+            message="Kill switch is ACTIVE — live CNC approvals are blocked by the risk engine. Paper remain available."
             action={{ label: "Open Risk Center", href: "/risk" }}
           />
         )}
@@ -1091,20 +1092,20 @@ export default function EquityDeliveryPage() {
         {horizon === "BREAKOUT_RADAR" && (
           <NoticeBanner
             tone="info"
-            message="Breakout Radar Guardrails Active: Scans liquid high-momentum small/mid-caps for MTF + VCP BB-Squeeze + Volume Surge. Risk capped at 0.5%/trade (8% max allocation) with Circuit-Proximity Penalty above +7% intraday move."
+            message="Breakout Radar Guardrails Active: Scans liquid high-momentum small/mid-caps for MTF + VCP BB-Squeeze Volume Surge. Risk capped at 0.5%/trade (8% max allocation) with Circuit-Proximity Penalty above +7% intraday move."
           />
         )}
 
         {/* Macro Regime, Portfolio Utilization & Paper Auto-Pilot Risk Strip */}
         <section className="terminal-card p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex flex-wrap items-center gap-2.5">
-            <span className="rounded bg-terminal-surface border border-terminal-border px-2 py-1 font-mono text-[11px]">
+            <span className="rounded bg-terminal-surface border border-terminal-border px-2 py-1 font-mono text-data">
               NIFTY: <strong>{analytics?.regime?.nifty_regime || "NEUTRAL"}</strong>
             </span>
-            <span className="rounded bg-terminal-surface border border-terminal-border px-2 py-1 font-mono text-[11px]">
+            <span className="rounded bg-terminal-surface border border-terminal-border px-2 py-1 font-mono text-data">
               FII/DII: <strong>{analytics?.regime?.fii_bias || "NEUTRAL"}</strong>
             </span>
-            <span className="rounded bg-terminal-surface border border-terminal-border px-2 py-1 font-mono text-[11px]">
+            <span className="rounded bg-terminal-surface border border-terminal-border px-2 py-1 font-mono text-data">
               NSE Bhavcopy:{" "}
               <strong>
                 {analytics?.regime?.nse_bhav_symbols
@@ -1113,7 +1114,7 @@ export default function EquityDeliveryPage() {
               </strong>
             </span>
             {analytics && analytics.closed_trades > 0 && (
-              <span className="rounded bg-emerald-500/15 px-2 py-1 font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
+              <span className="rounded bg-profit/15 px-2 py-1 font-mono text-data text-profit">
                 Hit Rate: <strong>{analytics.win_rate_pct}%</strong> ({analytics.closed_trades} closed • PF{" "}
                 {analytics.profit_factor}x)
               </span>
@@ -1121,13 +1122,13 @@ export default function EquityDeliveryPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-center gap-1.5 text-[11px] font-mono">
+            <div className="flex items-center gap-1.5 text-data font-mono">
               <span className="text-terminal-muted">Deployed:</span>
               <strong>{analytics?.deployed_pct ?? 0}%</strong>
               <span className="text-terminal-muted">/ {settings.max_deployed_pct}%</span>
             </div>
 
-            <div className="flex items-center gap-1.5 text-[11px]">
+            <div className="flex items-center gap-1.5 text-data">
               <span className="text-terminal-muted">Max Sector %:</span>
               <select
                 aria-label="Max sector percent"
@@ -1136,7 +1137,7 @@ export default function EquityDeliveryPage() {
                 onChange={(e) =>
                   setSettingsDraft((d) => (d ? { ...d, sectorPct: Number(e.target.value) } : d))
                 }
-                className="rounded border border-terminal-border bg-terminal-bg px-1.5 py-0.5 text-[11px] font-mono text-terminal-text min-h-[40px]"
+                className="rounded border border-terminal-border bg-terminal-bg px-1.5 py-0.5 text-data font-mono text-terminal-text min-h-[40px]"
               >
                 {[25, 35, 50, 75, 100].map((v) => (
                   <option key={v} value={v}>
@@ -1147,7 +1148,7 @@ export default function EquityDeliveryPage() {
               <span className="text-terminal-muted">saved: {settings.max_sector_pct}%</span>
             </div>
 
-            <label className="inline-flex min-h-[40px] items-center gap-1.5 rounded border border-terminal-border bg-terminal-surface px-2 py-1 text-[11px] cursor-pointer">
+            <label className="inline-flex min-h-[40px] items-center gap-1.5 rounded border border-terminal-border bg-terminal-surface px-2 py-1 text-data cursor-pointer">
               <input
                 type="checkbox"
                 checked={settingsDraft?.autoPilot ?? settings.auto_trade_paper}
@@ -1160,15 +1161,15 @@ export default function EquityDeliveryPage() {
                     setSettingsDraft((d) => (d ? { ...d, autoPilot: e.target.checked } : d));
                   }
                 }}
-                className="accent-sky-600"
+                className="accent-info"
               />
-              <Zap className={`w-3 h-3 ${(settingsDraft?.autoPilot ?? settings.auto_trade_paper) ? "text-amber-500" : "text-terminal-muted"}`} />
+              <Zap className={`w-3 h-3 ${(settingsDraft?.autoPilot ?? settings.auto_trade_paper) ? "text-warn" : "text-terminal-muted"}`} />
               <span className="font-semibold text-terminal-text">Paper Auto-Pilot</span>
               <span className="text-terminal-muted">
                 (paper only: auto-buys up to 2 STRONG_BUY setups with ≥80% committee agreement and zero vetoes per scan)
               </span>
               {mode === "LIVE" && (
-                <span className="text-[10px] font-mono text-live font-semibold">(Live stays manual)</span>
+                <span className="text-meta font-mono text-live font-semibold">(Live stays manual)</span>
               )}
             </label>
             <Button
@@ -1181,7 +1182,7 @@ export default function EquityDeliveryPage() {
               Save settings
             </Button>
             {settingsDirty && (
-              <span className="text-[11px] font-semibold text-warn" role="status">
+              <span className="text-data font-semibold text-warn" role="status">
                 Unsaved changes — nothing is applied until you save.
               </span>
             )}
@@ -1191,28 +1192,28 @@ export default function EquityDeliveryPage() {
         {/* Summary KPI Strip */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="terminal-card p-3.5">
-            <div className="text-[11px] uppercase text-terminal-muted font-medium">High-Conviction Setups</div>
+            <div className="text-data uppercase text-terminal-muted font-medium">High-Conviction Setups</div>
             <div className="text-xl font-bold text-terminal-text mt-1">{metrics.highConviction}</div>
-            <div className="text-[11px] text-terminal-muted">AI Score ≥ 75 ({horizon})</div>
+            <div className="text-data text-terminal-muted">AI Score ≥ 75 ({horizon})</div>
           </div>
           <div className="terminal-card p-3.5">
-            <div className="text-[11px] uppercase text-terminal-muted font-medium">Open CNC Holdings</div>
+            <div className="text-data uppercase text-terminal-muted font-medium">Open CNC Holdings</div>
             <div className="text-xl font-bold text-terminal-text mt-1">{metrics.openCount}</div>
-            <div className="text-[11px] text-terminal-muted">Deployed {formatInr(metrics.deployedCapital)}</div>
+            <div className="text-data text-terminal-muted">Deployed {formatInr(metrics.deployedCapital)}</div>
           </div>
           <div className="terminal-card p-3.5">
-            <div className="text-[11px] uppercase text-terminal-muted font-medium">Unrealized MTM</div>
+            <div className="text-data uppercase text-terminal-muted font-medium">Unrealized MTM</div>
             <div className={`text-xl font-bold mt-1 font-mono ${pnlTone(metrics.totalUnrealized)}`}>
               {formatInr(metrics.totalUnrealized)}
             </div>
-            <div className="text-[11px] text-terminal-muted">Live Trailing SL Protected</div>
+            <div className="text-data text-terminal-muted">Live Trailing SL Protected</div>
           </div>
           <div className="terminal-card p-3.5">
-            <div className="text-[11px] uppercase text-terminal-muted font-medium">Realized Delivery P&amp;L</div>
+            <div className="text-data uppercase text-terminal-muted font-medium">Realized Delivery P&amp;L</div>
             <div className={`text-xl font-bold mt-1 font-mono ${pnlTone(metrics.totalRealized)}`}>
               {formatInr(metrics.totalRealized)}
             </div>
-            <div className="text-[11px] text-terminal-muted">Includes 50% T1 bookings</div>
+            <div className="text-data text-terminal-muted">Includes 50% T1 bookings</div>
           </div>
         </div>
 
@@ -1286,61 +1287,35 @@ export default function EquityDeliveryPage() {
                 {showSuggestions && suggestions.length > 0 && (
                   <div className="absolute left-0 top-full mt-1 z-30 w-56 rounded-md border border-terminal-border bg-terminal-panel shadow-lg max-h-52 overflow-y-auto">
                     {suggestions.map((opt) => (
-                      <button
-                        key={`${opt.exchange}-${opt.token}`}
-                        type="button"
-                        onMouseDown={(e) => {
+                      <Button variant="ghost" className="w-full text-left justify-between" key={`${opt.exchange}-${opt.token}`} onMouseDown={(e) => {
                           e.preventDefault();
                           setAnalyzeSymbol(opt.symbol);
                           setShowSuggestions(false);
-                        }}
-                        className="w-full px-2.5 py-1.5 text-left text-xs hover:bg-terminal-surface flex items-center justify-between"
-                      >
+                        }}>
                         <span className="font-mono font-semibold text-terminal-text">{opt.symbol}</span>
-                        <span className="text-[10px] text-terminal-muted">{opt.trading_symbol}</span>
-                      </button>
+                        <span className="text-meta text-terminal-muted">{opt.trading_symbol}</span>
+                      </Button>
                     ))}
                   </div>
                 )}
               </div>
-              <button
-                type="submit"
-                disabled={analyzingSym || !analyzeSymbol.trim()}
-                className="inline-flex items-center gap-1 rounded-md bg-sky-600 hover:bg-sky-500 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-white"
-              >
+              <Button variant="primary" type="submit" disabled={analyzingSym || !analyzeSymbol.trim()}>
                 <Bot className="w-3.5 h-3.5" />
                 <span>{analyzingSym ? "Analyzing..." : "Ask 7 Agents"}</span>
-              </button>
+              </Button>
             </form>
           </div>
 
           {sectorBreadth.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-terminal-border/60 text-[11px]">
+            <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-terminal-border/60 text-data">
               <span className="text-terminal-muted mr-1">Sector Breadth:</span>
-              <button
-                type="button"
-                onClick={() => setSectorFilter("")}
-                className={`rounded px-2 py-0.5 font-medium transition ${
-                  sectorFilter === ""
-                    ? "bg-indigo-600 text-white"
-                    : "bg-terminal-surface text-terminal-muted hover:text-terminal-text"
-                }`}
-              >
+              <Button variant="tab" size="sm" pressed={sectorFilter === ""} onClick={() => setSectorFilter("")}>
                 All ({signals.length})
-              </button>
+              </Button>
               {sectorBreadth.map((sb) => (
-                <button
-                  key={sb.sector}
-                  type="button"
-                  onClick={() => setSectorFilter(sectorFilter === sb.sector ? "" : sb.sector)}
-                  className={`rounded px-2 py-0.5 font-mono transition ${
-                    sectorFilter === sb.sector
-                      ? "bg-indigo-600 text-white"
-                      : "bg-terminal-surface text-terminal-muted hover:text-terminal-text"
-                  }`}
-                >
+                <Button variant="tab" size="sm" pressed={sectorFilter === sb.sector} className="font-mono" key={sb.sector} onClick={() => setSectorFilter(sectorFilter === sb.sector ? "" : sb.sector)}>
                   {sb.sector} ({sb.count} · {sb.avgScore})
-                </button>
+                </Button>
               ))}
             </div>
           )}
@@ -1363,17 +1338,13 @@ export default function EquityDeliveryPage() {
         {/* Specialized 7-Agent Equity Delivery Committee */}
         {deliveryAgents.length > 0 && (
           <section className="terminal-card overflow-hidden">
-            <button
-              type="button"
-              onClick={() => setShowCommittee((v) => !v)}
-              className="w-full flex items-center justify-between px-4 py-2.5 border-b border-terminal-border text-left hover:bg-terminal-surface/40 transition-colors"
-            >
+            <Button variant="outline" className="w-full justify-between text-left" onClick={() => setShowCommittee((v) => !v)}>
               <div className="flex items-center gap-2">
-                <Bot className="w-4 h-4 text-emerald-500" />
+                <Bot className="w-4 h-4 text-profit" />
                 <span className="text-xs font-semibold text-terminal-text">
                   Equity Delivery AI Agent Committee ({deliveryAgents.length} Specialists)
                 </span>
-                <span className="text-[11px] text-terminal-muted hidden sm:inline">
+                <span className="text-data text-terminal-muted hidden sm:inline">
                   Trend/VCP • Delivery% • Fundamentals • Live News • Social Buzz • Circuit-Guard • Debate Judge
                 </span>
               </div>
@@ -1382,34 +1353,34 @@ export default function EquityDeliveryPage() {
               ) : (
                 <ChevronDown className="w-4 h-4 text-terminal-muted" />
               )}
-            </button>
+            </Button>
             {showCommittee && (
               <div className="p-3 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-2.5">
                 {deliveryAgents.map((ag) => (
                   <div
                     key={ag.agent_key}
-                    className="rounded-lg border border-terminal-border bg-terminal-bg/60 p-2.5 space-y-1.5 text-[11px]"
+                    className="rounded-lg border border-terminal-border bg-terminal-bg/60 p-2.5 space-y-1.5 text-data"
                   >
                     <div className="flex items-center justify-between gap-1">
                       <span className="font-semibold text-terminal-text truncate">{ag.name}</span>
                       <span
-                        className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-mono font-bold ${
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-meta font-mono font-bold ${
                           ag.latest_used_nim
-                            ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                            : "bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                            ? "bg-profit/15 text-profit"
+                            : "bg-info/15 text-info"
                         }`}
                       >
                         {ag.latest_status}
                       </span>
                     </div>
-                    <div className="text-[10px] text-indigo-600 dark:text-indigo-400 font-medium">{ag.specialty}</div>
-                    <p className="text-[10px] text-terminal-muted line-clamp-2">
+                    <div className="text-meta text-violet font-medium">{ag.specialty}</div>
+                    <p className="text-meta text-terminal-muted line-clamp-2">
                       {ag.latest_output?.summary || ag.role_description}
                     </p>
                     {ag.latest_symbol && ag.latest_output && (
-                      <div className="flex items-center justify-between pt-1 border-t border-terminal-border/60 font-mono text-[10px]">
+                      <div className="flex items-center justify-between pt-1 border-t border-terminal-border/60 font-mono text-meta">
                         <span className="text-terminal-text font-semibold">{ag.latest_symbol}</span>
-                        <span className="text-emerald-600 dark:text-emerald-400">
+                        <span className="text-profit">
                           {ag.latest_output.verdict || ag.latest_output.bias} · {ag.latest_output.confidence}%
                         </span>
                       </div>
@@ -1425,7 +1396,7 @@ export default function EquityDeliveryPage() {
         <section className="terminal-card overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-terminal-border px-4 py-3">
             <div className="flex items-center gap-2">
-              <Brain className="w-4 h-4 text-indigo-500" />
+              <Brain className="w-4 h-4 text-violet" />
               <h2 className="text-sm font-semibold text-terminal-text">
                 AI Delivery Signals ({filteredSignals.length}/{signals.length})
               </h2>
@@ -1434,44 +1405,26 @@ export default function EquityDeliveryPage() {
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <div className="flex rounded border border-terminal-border bg-terminal-bg p-0.5">
                 {(["PENDING", "APPROVED", "ALL"] as SignalStatusFilter[]).map((sf) => (
-                  <button
-                    key={sf}
-                    type="button"
-                    onClick={() => setStatusFilter(sf)}
-                    className={`px-2 py-0.5 text-[10px] font-mono rounded transition ${
-                      statusFilter === sf
-                        ? "bg-sky-600 text-white"
-                        : "text-terminal-muted hover:text-terminal-text"
-                    }`}
-                  >
+                  <Button variant="tab" size="sm" pressed={statusFilter === sf} className="font-mono" key={sf} onClick={() => setStatusFilter(sf)}>
                     {sf === "PENDING" ? "Active" : sf}
-                  </button>
+                  </Button>
                 ))}
               </div>
 
               <div className="flex rounded border border-terminal-border bg-terminal-bg p-0.5">
                 {(["ALL", "STRONG_BUY", "ACCUMULATE", "WATCH"] as VerdictFilter[]).map((vf) => (
-                  <button
-                    key={vf}
-                    type="button"
-                    onClick={() => setVerdictFilter(vf)}
-                    className={`px-2 py-0.5 text-[10px] font-mono rounded transition ${
-                      verdictFilter === vf
-                        ? "bg-indigo-600 text-white"
-                        : "text-terminal-muted hover:text-terminal-text"
-                    }`}
-                  >
+                  <Button variant="tab" size="sm" pressed={verdictFilter === vf} className="font-mono" key={vf} onClick={() => setVerdictFilter(vf)}>
                     {vf}
-                  </button>
+                  </Button>
                 ))}
               </div>
 
-              <label className="inline-flex items-center gap-1 text-[11px] text-terminal-muted cursor-pointer">
+              <label className="inline-flex items-center gap-1 text-data text-terminal-muted cursor-pointer">
                 <input
                   type="checkbox"
                   checked={hideTraps}
                   onChange={(e) => setHideTraps(e.target.checked)}
-                  className="accent-rose-600"
+                  className="accent-loss"
                 />
                 <span>Hide Pump/Veto</span>
               </label>
@@ -1479,7 +1432,8 @@ export default function EquityDeliveryPage() {
               <select
                 value={sortBy}
                 onChange={(e) => setSortBy(e.target.value as SortField)}
-                className="rounded border border-terminal-border bg-terminal-bg px-2 py-1 text-[11px] text-terminal-text"
+                aria-label="Sort signals by"
+                className="min-h-[40px] rounded border border-terminal-border bg-terminal-bg px-2 py-1 text-data text-terminal-text"
               >
                 <option value="ai_score">Sort: AI Score</option>
                 <option value="agreement">Sort: Agreement %</option>
@@ -1489,14 +1443,10 @@ export default function EquityDeliveryPage() {
                 <option value="delivery_pct">Sort: Delivery %</option>
               </select>
 
-              <button
-                onClick={() => void loadData(true)}
-                disabled={loading}
-                className="inline-flex items-center gap-1 rounded-md border border-terminal-border px-2 py-1 text-[11px] text-terminal-muted hover:text-terminal-text"
-              >
+              <Button variant="outline" className="text-data" onClick={() => void loadData(true)} disabled={loading}>
                 <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
                 <span>Refresh</span>
-              </button>
+              </Button>
             </div>
           </div>
 
@@ -1518,25 +1468,41 @@ export default function EquityDeliveryPage() {
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <p className="px-4 pt-2 text-[11px] text-terminal-muted">
+              <p className="px-4 pt-2 text-data text-terminal-muted">
                 Factor scores (0–100): Technical · Delivery % · Sector regime · Fundamentals · News sentiment.
                 Risk line under Qty shows max loss at the stop-loss and reward:risk to T1/T2 at the entered quantity.
               </p>
-              <table className="w-full min-w-[980px] text-left text-xs">
-                <caption className="sr-only">
-                  AI equity delivery signals with factor scores, live price, stop-loss ladder, quantity risk and approval actions
-                </caption>
-                <thead className="bg-terminal-surface/60 text-[11px] uppercase text-terminal-muted border-b border-terminal-border">
-                  <tr>
-                    <th scope="col" className="sticky left-0 z-10 bg-terminal-surface py-2.5 px-4">Stock / Sector</th>
-                    <th scope="col" className="py-2.5 px-3">AI Score</th>
-                    <th scope="col" className="py-2.5 px-3">5-Factor &amp; MTF</th>
-                    <th scope="col" className="py-2.5 px-3">Live / Entry</th>
-                    <th scope="col" className="py-2.5 px-3">SL – T1 – T2 Ladder</th>
-                    <th scope="col" className="py-2.5 px-3">Qty, Risk &amp; Est. Fees</th>
-                    <th scope="col" className="py-2.5 px-4 text-right">Action</th>
-                  </tr>
-                </thead>
+              <Table
+                caption={
+                  <>
+                    AI equity delivery signals with factor scores, live price, stop-loss ladder, quantity risk and approval actions. Sorted by{" "}
+                    {sortBy === "ai_score"
+                      ? "AI score"
+                      : sortBy === "agreement"
+                        ? "agreement percent"
+                        : sortBy === "buzz"
+                          ? "social buzz"
+                          : sortBy === "rr_t2"
+                            ? "reward to risk to target 2"
+                            : sortBy === "daily_chg"
+                              ? "daily percent change"
+                              : "delivery percent"}{" "}
+                    descending.
+                  </>
+                }
+                className="min-w-[980px]"
+              >
+                <TableHead>
+                  <Tr>
+                    <Th scope="col" className="sticky left-0 z-10 bg-terminal-surface">Stock / Sector</Th>
+                    <Th scope="col" className="">AI Score</Th>
+                    <Th scope="col" className="">5-Factor &amp; MTF</Th>
+                    <Th scope="col" className="">Live / Entry</Th>
+                    <Th scope="col" className="">SL – T1 – T2 Ladder</Th>
+                    <Th scope="col" className="">Qty, Risk &amp; Est. Fees</Th>
+                    <Th scope="col" className="text-right">Action</Th>
+                  </Tr>
+                </TableHead>
                 <tbody className="divide-y divide-terminal-border">
                   {filteredSignals.map((sig) => {
                     const isExpanded = expandedId === sig.id;
@@ -1555,23 +1521,17 @@ export default function EquityDeliveryPage() {
                     const socialPosts = sig.ai_thesis?.social_metrics?.social_posts || [];
                     return (
                       <React.Fragment key={sig.id}>
-                        <tr className="hover:bg-terminal-surface/40 transition">
-                          <td className="py-3 px-4">
-                            <button
-                              type="button"
-                              aria-expanded={isExpanded}
-                              aria-label={`${isExpanded ? "Collapse" : "Expand"} AI rationale for ${sig.symbol}`}
-                              onClick={() => setExpandedId(isExpanded ? null : sig.id)}
-                              className="text-left group min-h-[40px]"
-                            >
-                              <div className="font-semibold text-terminal-text group-hover:text-indigo-500 flex items-center gap-1.5">
+                        <Tr className="hover:bg-terminal-surface/40 transition">
+                          <Td className="">
+                            <IconButton label={`${isExpanded ? "Collapse" : "Expand"} AI rationale for ${sig.symbol}`} aria-expanded={isExpanded} onClick={() => setExpandedId(isExpanded ? null : sig.id)}>
+                              <div className="font-semibold text-terminal-text group-hover:text-violet flex items-center gap-1.5">
                                 <span>{sig.symbol}</span>
                                 {typeof sig.ai_thesis?.daily_change_pct === "number" && (
                                   <span
-                                    className={`text-[10px] font-mono ${
+                                    className={`text-meta font-mono ${
                                       sig.ai_thesis.daily_change_pct >= 0
-                                        ? "text-emerald-600 dark:text-emerald-400"
-                                        : "text-rose-600 dark:text-rose-400"
+                                        ? "text-profit"
+                                        : "text-loss"
                                     }`}
                                   >
                                     {sig.ai_thesis.daily_change_pct >= 0 ? "+" : ""}
@@ -1579,72 +1539,72 @@ export default function EquityDeliveryPage() {
                                   </span>
                                 )}
                               </div>
-                              <div className="text-[11px] text-terminal-muted flex flex-wrap items-center gap-1">
+                              <div className="text-data text-terminal-muted flex flex-wrap items-center gap-1">
                                 <span>{sig.sector}</span>
                                 {sig.ai_thesis?.mtf?.alignment_label && (
                                   <span
-                                    className={`rounded px-1 py-0.2 text-[9px] font-mono font-semibold ${
+                                    className={`rounded px-1 py-0.2 text-meta font-mono font-semibold ${
                                       sig.ai_thesis.mtf.alignment_label === "WEEKLY_DAILY_ALIGNED"
-                                        ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                                        : "bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                                        ? "bg-profit/15 text-profit"
+                                        : "bg-info/15 text-info"
                                     }`}
                                   >
                                     {sig.ai_thesis.mtf.weekly_bias === "BULLISH" ? "1W+1D" : "MTF"}
                                   </span>
                                 )}
                                 {sig.ai_thesis?.circuit_guarded && (
-                                  <span className="rounded bg-rose-500/15 px-1 py-0.2 text-[9px] font-semibold text-rose-700 dark:text-rose-300">
+                                  <span className="rounded bg-loss/15 px-1 py-0.2 text-meta font-semibold text-loss">
                                     CIRCUIT GUARD
                                   </span>
                                 )}
                                 {sig.ai_thesis?.social_metrics?.pump_trap_risk && (
-                                  <span className="rounded bg-rose-500/15 px-1 py-0.2 text-[9px] font-semibold text-rose-700 dark:text-rose-300">
+                                  <span className="rounded bg-loss/15 px-1 py-0.2 text-meta font-semibold text-loss">
                                     PUMP TRAP
                                   </span>
                                 )}
                                 {sig.ai_thesis?.social_metrics?.hard_negative_catalyst && (
-                                  <span className="rounded bg-rose-500/15 px-1 py-0.2 text-[9px] font-semibold text-rose-700 dark:text-rose-300">
+                                  <span className="rounded bg-loss/15 px-1 py-0.2 text-meta font-semibold text-loss">
                                     NEWS VETO
                                   </span>
                                 )}
                                 {sig.ai_thesis?.social_metrics?.hard_positive_catalyst && (
-                                  <span className="rounded bg-emerald-500/15 px-1 py-0.2 text-[9px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                  <span className="rounded bg-profit/15 px-1 py-0.2 text-meta font-semibold text-profit">
                                     CATALYST
                                   </span>
                                 )}
                                 {typeof sig.ai_thesis?.social_metrics?.buzz_score === "number" &&
                                   sig.ai_thesis.social_metrics.source_status &&
                                   sig.ai_thesis.social_metrics.source_status !== "UNAVAILABLE" && (
-                                    <span className="rounded bg-sky-500/15 px-1 py-0.2 text-[9px] font-mono text-sky-700 dark:text-sky-300">
+                                    <span className="rounded bg-info/15 px-1 py-0.2 text-meta font-mono text-info">
                                       Buzz {Math.round(sig.ai_thesis.social_metrics.buzz_score)}
                                     </span>
                                   )}
                               </div>
-                            </button>
-                          </td>
-                          <td className="py-3 px-3">
+                            </IconButton>
+                          </Td>
+                          <Td className="">
                             <span
-                              className={`inline-flex items-center px-2 py-0.5 rounded font-bold text-[11px] ${
+                              className={`inline-flex items-center px-2 py-0.5 rounded font-bold text-data ${
                                 sig.ai_score >= 75
-                                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                                  : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                  ? "bg-profit/15 text-profit"
+                                  : "bg-warn/15 text-warn"
                               }`}
                             >
                               {sig.ai_score.toFixed(1)} • {sig.ai_thesis?.ai_verdict || sig.conviction}
                             </span>
                             {typeof sig.ai_thesis?.agreement_pct === "number" && (
-                              <div className="text-[10px] font-mono text-terminal-muted mt-0.5">
+                              <div className="text-meta font-mono text-terminal-muted mt-0.5">
                                 Agree {sig.ai_thesis.agreement_pct.toFixed(0)}%
                                 {sig.ai_thesis?.ml_model_active &&
                                   typeof sig.ai_thesis?.ml_win_prob_pct === "number" && (
-                                    <span className="ml-1.5 text-emerald-700 dark:text-emerald-300 font-semibold">
+                                    <span className="ml-1.5 text-profit font-semibold">
                                       · ML {sig.ai_thesis.ml_win_prob_pct.toFixed(0)}%
                                     </span>
                                   )}
                               </div>
                             )}
-                          </td>
-                          <td className="py-3 px-3 space-y-1">
+                          </Td>
+                          <Td className="space-y-1">
                             <div className="flex flex-wrap gap-1">
                               <FactorPill label="T" value={sig.factor_breakdown.technical || 0} />
                               <FactorPill label="D%" value={sig.factor_breakdown.volume_delivery || 0} />
@@ -1653,21 +1613,21 @@ export default function EquityDeliveryPage() {
                               <FactorPill label="N" value={sig.factor_breakdown.news_sentiment || 0} />
                             </div>
                             {typeof sig.ai_thesis?.delivery_pct === "number" && (
-                              <div className="text-[10px] font-mono text-terminal-muted">
+                              <div className="text-meta font-mono text-terminal-muted">
                                 Del {sig.ai_thesis.delivery_pct.toFixed(1)}% (
                                 {sig.ai_thesis.delivery_source === "NSE_BHAVCOPY" ? "NSE" : "Proxy"})
                               </div>
                             )}
-                          </td>
-                          <td className="py-3 px-3 font-mono">
+                          </Td>
+                          <Td className="font-mono">
                             <div className="text-terminal-text font-semibold">
                               {formatInr(ltpNow)}
                               {typeof sig.live_change_pct === "number" && (
                                 <span
-                                  className={`ml-1 text-[10px] ${
+                                  className={`ml-1 text-meta ${
                                     sig.live_change_pct >= 0
-                                      ? "text-emerald-600 dark:text-emerald-400"
-                                      : "text-rose-600 dark:text-rose-400"
+                                      ? "text-profit"
+                                      : "text-loss"
                                   }`}
                                 >
                                   ({sig.live_change_pct >= 0 ? "+" : ""}
@@ -1675,16 +1635,16 @@ export default function EquityDeliveryPage() {
                                 </span>
                               )}
                             </div>
-                            <div className="text-[10px] text-terminal-muted">
+                            <div className="text-meta text-terminal-muted">
                               Entry {formatInr(sig.entry_price)} • ATR ₹{sig.atr_14}
                             </div>
                             {formatSignalTimeIst(sig.created_at) && (
-                              <div className="text-[9px] text-terminal-muted/80">
+                              <div className="text-meta text-terminal-muted/80">
                                 {formatSignalTimeIst(sig.created_at)}
                               </div>
                             )}
-                          </td>
-                          <td className="py-3 px-3">
+                          </Td>
+                          <Td className="">
                             <PriceLadderBar
                               stopLoss={sig.stop_loss}
                               entry={sig.entry_price}
@@ -1692,8 +1652,8 @@ export default function EquityDeliveryPage() {
                               target1={sig.target_1}
                               target2={sig.target_2}
                             />
-                          </td>
-                          <td className="py-3 px-3">
+                          </Td>
+                          <Td className="">
                             {sig.status === "PENDING" ? (
                               <div className="space-y-1">
                                 <label className="sr-only" htmlFor={`qty-${sig.id}`}>
@@ -1713,11 +1673,11 @@ export default function EquityDeliveryPage() {
                                   className="w-20 rounded border border-terminal-border bg-terminal-bg px-1.5 py-1 font-mono text-xs text-terminal-text min-h-[40px]"
                                 />
                                 {qtyParsed.error ? (
-                                  <div id={`qty-${sig.id}-error`} role="alert" className="text-[10px] font-semibold text-loss max-w-[180px]">
+                                  <div id={`qty-${sig.id}-error`} role="alert" className="text-data font-semibold text-loss max-w-[180px]">
                                     {qtyParsed.error}
                                   </div>
                                 ) : (
-                                  <div className="text-[10px] font-mono text-terminal-secondary max-w-[200px]">
+                                  <div className="text-meta font-mono text-terminal-secondary max-w-[200px]">
                                     Risk{" "}
                                     <span className="font-semibold text-loss">{formatInr(riskInr, 0)}</span>{" "}
                                     ({riskPctCapital.toFixed(2)}% of capital) · R:R T1{" "}
@@ -1725,7 +1685,7 @@ export default function EquityDeliveryPage() {
                                     {rrT2 !== null ? rrT2.toFixed(2) : "—"}
                                   </div>
                                 )}
-                                <div className="text-[10px] font-mono text-terminal-muted">
+                                <div className="text-meta font-mono text-terminal-muted">
                                   Deploys {formatInr(qtyVal * sig.entry_price, 0)}
                                   {scaledCharges > 0 ? ` · Fees ~${formatInr(scaledCharges, 0)}` : ""}
                                 </div>
@@ -1733,13 +1693,10 @@ export default function EquityDeliveryPage() {
                             ) : (
                               <span className="font-mono">{sig.suggested_qty}</span>
                             )}
-                          </td>
-                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                          </Td>
+                          <Td className="text-right whitespace-nowrap">
                             <div className="flex flex-wrap justify-end gap-1.5">
-                            <button
-                              type="button"
-                              aria-label={`Open candlestick chart and 90-day backtest for ${sig.symbol}`}
-                              onClick={() =>
+                            <Button variant="outline" className="text-data" aria-label={`Open candlestick chart and 90-day backtest for ${sig.symbol}`} onClick={() =>
                                 setChartTarget({
                                   symbol: sig.symbol,
                                   entryPrice: sig.entry_price,
@@ -1747,12 +1704,10 @@ export default function EquityDeliveryPage() {
                                   target1: sig.target_1,
                                   target2: sig.target_2,
                                 })
-                              }
-                              className="inline-flex min-h-[40px] items-center gap-1 rounded border border-terminal-border bg-terminal-surface hover:bg-terminal-border/40 px-2 text-[11px] text-info"
-                            >
+                              }>
                               <LineChart className="w-3 h-3" aria-hidden="true" />
                               <span>Chart</span>
-                            </button>
+                            </Button>
                             {sig.status === "PENDING" ? (
                               <>
                                 <Button
@@ -1765,55 +1720,49 @@ export default function EquityDeliveryPage() {
                                   <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
                                   <span>Approve ({mode})</span>
                                 </Button>
-                                <button
-                                  type="button"
-                                  aria-label={`Reject signal for ${sig.symbol}`}
-                                  onClick={() => setRejectConfirm(sig)}
-                                  disabled={busyId !== null}
-                                  className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded border border-terminal-border bg-terminal-surface hover:bg-terminal-border/40 px-2 text-[11px] text-terminal-muted disabled:opacity-50"
-                                >
+                                <IconButton label={`Reject signal for ${sig.symbol}`} variant="outline" onClick={() => setRejectConfirm(sig)} disabled={busyId !== null}>
                                   <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
-                                </button>
+                                </IconButton>
                               </>
                             ) : (
-                              <span className="text-[11px] font-semibold text-terminal-muted">{sig.status}</span>
+                              <span className="text-data font-semibold text-terminal-muted">{sig.status}</span>
                             )}
                             </div>
                             {liveBlocked && sig.status === "PENDING" && (
-                              <p className="mt-1 text-[10px] font-semibold text-loss whitespace-normal max-w-[220px] ml-auto">
+                              <p className="mt-1 text-meta font-semibold text-loss whitespace-normal max-w-[220px] ml-auto">
                                 {killSwitch.active
                                   ? "Kill switch active — live approvals blocked."
                                   : "MFA step-up expired — switch to PAPER and back to LIVE to re-verify."}
                               </p>
                             )}
-                          </td>
-                        </tr>
+                          </Td>
+                        </Tr>
                         {isExpanded && (
-                          <tr className="bg-terminal-surface/30">
-                            <td colSpan={7} className="px-4 py-3 text-xs space-y-2.5">
+                          <Tr className="bg-terminal-surface/30">
+                            <Td colSpan={7} className="text-xs space-y-2.5">
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <div className="flex flex-wrap items-center gap-2">
                                   <span className="font-semibold text-terminal-text">
                                     AI Ensemble Rationale ({sig.ai_thesis?.ai_verdict || sig.conviction})
                                   </span>
                                   {formatSignalTimeIst(sig.created_at) && (
-                                    <span className="rounded bg-terminal-surface px-2 py-0.5 text-[10px] font-mono text-terminal-muted">
+                                    <span className="rounded bg-terminal-surface px-2 py-0.5 text-meta font-mono text-terminal-muted">
                                       Generated {formatSignalTimeIst(sig.created_at)}
                                     </span>
                                   )}
                                   {typeof sig.ai_thesis?.agreement_pct === "number" && (
-                                    <span className="rounded bg-indigo-500/15 px-2 py-0.5 text-[10px] font-mono font-semibold text-indigo-700 dark:text-indigo-300">
+                                    <span className="rounded bg-violet/15 px-2 py-0.5 text-meta font-mono font-semibold text-violet">
                                       Committee Agreement {sig.ai_thesis.agreement_pct.toFixed(0)}%
                                     </span>
                                   )}
                                   {sig.ai_thesis?.mtf?.alignment_label && (
-                                    <span className="rounded bg-sky-500/15 px-2 py-0.5 text-[10px] font-mono font-semibold text-sky-700 dark:text-sky-300">
+                                    <span className="rounded bg-info/15 px-2 py-0.5 text-meta font-mono font-semibold text-info">
                                       MTF: {sig.ai_thesis.mtf.alignment_label} (W-RSI {sig.ai_thesis.mtf.weekly_rsi14})
                                     </span>
                                   )}
                                   {sig.ai_thesis?.ml_model_active &&
                                     typeof sig.ai_thesis?.ml_win_prob_pct === "number" && (
-                                      <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-mono font-semibold text-emerald-700 dark:text-emerald-300">
+                                      <span className="rounded bg-profit/15 px-2 py-0.5 text-meta font-mono font-semibold text-profit">
                                         LightGBM Win Prob {sig.ai_thesis.ml_win_prob_pct.toFixed(1)}%
                                         {(sig.ai_thesis.ml_top_drivers?.length ?? 0) > 0 &&
                                           ` (${sig.ai_thesis.ml_top_drivers!
@@ -1827,19 +1776,19 @@ export default function EquityDeliveryPage() {
                                     )}
                                 </div>
                                 {sig.ai_thesis?.invalidation_rule && (
-                                  <span className="text-[11px] font-mono text-rose-600 dark:text-rose-400">
+                                  <span className="text-data font-mono text-loss">
                                     Invalidation: {sig.ai_thesis.invalidation_rule}
                                   </span>
                                 )}
                               </div>
                               <p className="text-terminal-muted">{sig.rationale}</p>
                               {sig.ai_thesis?.contradictions && sig.ai_thesis.contradictions.length > 0 && (
-                                <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 space-y-1">
-                                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                <div className="rounded-md border border-warn/40 bg-warn/10 p-2 space-y-1">
+                                  <div className="flex items-center gap-1.5 text-data font-semibold text-warn">
                                     <AlertTriangle className="w-3.5 h-3.5" />
                                     <span>Debate Contradictions &amp; Veto Checks</span>
                                   </div>
-                                  <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-amber-900 dark:text-amber-200">
+                                  <ul className="list-disc pl-4 space-y-0.5 text-data text-warn">
                                     {sig.ai_thesis.contradictions.map((c, idx) => (
                                       <li key={idx}>{c}</li>
                                     ))}
@@ -1850,15 +1799,15 @@ export default function EquityDeliveryPage() {
                                 socialPosts.length > 0 ||
                                 (sig.ai_thesis?.social_metrics && sig.ai_thesis.social_metrics.source_status)) && (
                                 <div className="rounded-md border border-terminal-border/80 bg-terminal-bg/60 p-2.5 space-y-2">
-                                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                  <div className="flex flex-wrap items-center justify-between gap-2 text-data">
                                     <div className="flex items-center gap-1.5 font-semibold text-terminal-text">
-                                      <Newspaper className="w-3.5 h-3.5 text-sky-500" />
+                                      <Newspaper className="w-3.5 h-3.5 text-info" />
                                       <span>Live News &amp; Social Sentiment Feeds</span>
-                                      <span className="rounded bg-terminal-surface px-1.5 py-0.5 text-[9px] font-mono text-terminal-muted">
+                                      <span className="rounded bg-terminal-surface px-1.5 py-0.5 text-meta font-mono text-terminal-muted">
                                         {sig.ai_thesis?.social_metrics?.source_status || "LIVE"}
                                       </span>
                                     </div>
-                                    <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-terminal-muted">
+                                    <div className="flex flex-wrap items-center gap-2 font-mono text-meta text-terminal-muted">
                                       <span>
                                         News:{" "}
                                         <strong className="text-terminal-text">
@@ -1867,7 +1816,7 @@ export default function EquityDeliveryPage() {
                                         ({sig.ai_thesis?.social_metrics?.news_count ?? 0})
                                       </span>
                                       <span className="inline-flex items-center gap-1">
-                                        <MessageSquare className="w-3 h-3 text-indigo-400" />
+                                        <MessageSquare className="w-3 h-3 text-violet" />
                                         Social:{" "}
                                         <strong className="text-terminal-text">
                                           {sig.ai_thesis?.social_metrics?.social_score ?? "-"}
@@ -1877,7 +1826,7 @@ export default function EquityDeliveryPage() {
                                       </span>
                                       <span>
                                         Buzz:{" "}
-                                        <strong className="text-sky-600 dark:text-sky-400">
+                                        <strong className="text-info">
                                           {sig.ai_thesis?.social_metrics?.buzz_score ?? 0}/100
                                         </strong>
                                       </span>
@@ -1888,7 +1837,7 @@ export default function EquityDeliveryPage() {
                                       {sig.ai_thesis.live_news.slice(0, 4).map((hl, idx) => (
                                         <div
                                           key={idx}
-                                          className="flex items-start justify-between gap-2 rounded border border-terminal-border/60 bg-terminal-surface/40 px-2 py-1 text-[10px]"
+                                          className="flex items-start justify-between gap-2 rounded border border-terminal-border/60 bg-terminal-surface/40 px-2 py-1 text-meta"
                                         >
                                           <div className="space-y-0.5 min-w-0">
                                             {hl.url && hl.url.startsWith("http") ? (
@@ -1896,7 +1845,7 @@ export default function EquityDeliveryPage() {
                                                 href={hl.url}
                                                 target="_blank"
                                                 rel="noopener noreferrer"
-                                                className="font-medium text-terminal-text hover:text-sky-500 inline-flex items-center gap-1 line-clamp-2"
+                                                className="font-medium text-terminal-text hover:text-info inline-flex items-center gap-1 line-clamp-2"
                                               >
                                                 <span>{hl.title}</span>
                                                 <ExternalLink className="w-2.5 h-2.5 shrink-0" />
@@ -1906,18 +1855,18 @@ export default function EquityDeliveryPage() {
                                                 {hl.title}
                                               </div>
                                             )}
-                                            <div className="text-[9px] text-terminal-muted">
+                                            <div className="text-meta text-terminal-muted">
                                               {hl.source || "News"}
                                               {hl.published_at ? ` • ${hl.published_at}` : ""}
                                             </div>
                                           </div>
                                           {hl.sentiment && (
                                             <span
-                                              className={`shrink-0 rounded px-1 py-0.5 text-[9px] font-mono font-bold ${
+                                              className={`shrink-0 rounded px-1 py-0.5 text-meta font-mono font-bold ${
                                                 hl.sentiment === "BULLISH"
-                                                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                                  ? "bg-profit/15 text-profit"
                                                   : hl.sentiment === "BEARISH"
-                                                    ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                                                    ? "bg-loss/15 text-loss"
                                                     : "bg-terminal-surface text-terminal-muted"
                                               }`}
                                             >
@@ -1933,21 +1882,21 @@ export default function EquityDeliveryPage() {
                                       {socialPosts.slice(0, 4).map((sp, idx) => (
                                         <div
                                           key={idx}
-                                          className="flex items-start justify-between gap-2 rounded border border-terminal-border/50 bg-terminal-surface/30 px-2 py-1 text-[10px]"
+                                          className="flex items-start justify-between gap-2 rounded border border-terminal-border/50 bg-terminal-surface/30 px-2 py-1 text-meta"
                                         >
                                           <div className="space-y-0.5 min-w-0">
-                                            <div className="text-[9px] font-mono text-indigo-500">
+                                            <div className="text-meta font-mono text-violet">
                                               {sp.platform || "Social"} • {sp.community || "Trader Stream"}
                                             </div>
                                             <p className="text-terminal-muted line-clamp-2">{sp.text}</p>
                                           </div>
                                           {sp.sentiment && (
                                             <span
-                                              className={`shrink-0 rounded px-1 py-0.5 text-[9px] font-mono font-bold ${
+                                              className={`shrink-0 rounded px-1 py-0.5 text-meta font-mono font-bold ${
                                                 sp.sentiment === "BULLISH"
-                                                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                                  ? "bg-profit/15 text-profit"
                                                   : sp.sentiment === "BEARISH"
-                                                    ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                                                    ? "bg-loss/15 text-loss"
                                                     : "bg-terminal-surface text-terminal-muted"
                                               }`}
                                             >
@@ -1965,7 +1914,7 @@ export default function EquityDeliveryPage() {
                                   {sig.ai_thesis.supporting_evidence.map((ev, i) => (
                                     <span
                                       key={i}
-                                      className="rounded bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-700 dark:text-emerald-300"
+                                      className="rounded bg-profit/10 px-2 py-0.5 text-data text-profit"
                                     >
                                       ✓ {ev}
                                     </span>
@@ -1977,7 +1926,7 @@ export default function EquityDeliveryPage() {
                                   {sig.ai_thesis.risk_flags.map((rf, i) => (
                                     <span
                                       key={i}
-                                      className="rounded bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-700 dark:text-amber-300"
+                                      className="rounded bg-warn/10 px-2 py-0.5 text-data text-warn"
                                     >
                                       ⚠ {rf}
                                     </span>
@@ -1986,23 +1935,23 @@ export default function EquityDeliveryPage() {
                               )}
                               {sig.ai_thesis?.agent_committee && sig.ai_thesis.agent_committee.length > 0 && (
                                 <div className="pt-2 border-t border-terminal-border/70">
-                                  <div className="text-[11px] font-semibold text-terminal-text mb-2">
+                                  <div className="text-data font-semibold text-terminal-text mb-2">
                                     7-Agent Equity Delivery Committee Breakdown
                                   </div>
                                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-2">
                                     {sig.ai_thesis.agent_committee.map((rep) => (
                                       <div
                                         key={rep.agent_key}
-                                        className="rounded border border-terminal-border bg-terminal-bg/80 p-2 space-y-1 text-[11px]"
+                                        className="rounded border border-terminal-border bg-terminal-bg/80 p-2 space-y-1 text-data"
                                       >
                                         <div className="flex items-center justify-between gap-1">
                                           <span className="font-semibold text-terminal-text truncate">{rep.name}</span>
-                                          <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                                          <span className="font-mono text-meta text-profit">
                                             {rep.verdict || rep.bias} {rep.confidence}%
                                           </span>
                                         </div>
-                                        <p className="text-[10px] text-terminal-muted">{rep.summary}</p>
-                                        <div className="text-[9px] font-mono text-terminal-muted/80">
+                                        <p className="text-meta text-terminal-muted">{rep.summary}</p>
+                                        <div className="text-meta font-mono text-terminal-muted/80">
                                           {rep.model_id || "quant"} • {rep.latency_ms}ms
                                         </div>
                                       </div>
@@ -2010,14 +1959,14 @@ export default function EquityDeliveryPage() {
                                   </div>
                                 </div>
                               )}
-                            </td>
-                          </tr>
+                            </Td>
+                          </Tr>
                         )}
                       </React.Fragment>
                     );
                   })}
                 </tbody>
-              </table>
+              </Table>
             </div>
           )}
         </section>
@@ -2026,19 +1975,15 @@ export default function EquityDeliveryPage() {
         <section className="terminal-card overflow-hidden">
           <div className="flex items-center justify-between border-b border-terminal-border px-4 py-3">
             <div className="flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-emerald-500" />
+              <ShieldCheck className="w-4 h-4 text-profit" />
               <h2 className="text-sm font-semibold text-terminal-text">
                 Delivery Holdings &amp; Trailing Stop-Loss Monitor
               </h2>
             </div>
-            <button
-              onClick={handleMonitorPositions}
-              disabled={monitoring}
-              className="inline-flex items-center gap-1.5 rounded-md border border-terminal-border bg-terminal-surface hover:bg-terminal-border/40 px-2.5 py-1 text-xs font-medium text-terminal-text"
-            >
+            <Button variant="outline" className="font-medium" onClick={handleMonitorPositions} disabled={monitoring}>
               <RefreshCw className={`w-3.5 h-3.5 ${monitoring ? "animate-spin" : ""}`} />
               <span>{monitoring ? "Checking MTM..." : "Refresh MTM & Trail SL"}</span>
-            </button>
+            </Button>
           </div>
 
           {positions.length === 0 ? (
@@ -2051,62 +1996,60 @@ export default function EquityDeliveryPage() {
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[980px] text-left text-xs">
-                <caption className="sr-only">
-                  Equity delivery holdings with trailing stop-loss ladder, P&L, status and management actions
-                </caption>
-                <thead className="bg-terminal-surface/60 text-[11px] uppercase text-terminal-muted border-b border-terminal-border">
-                  <tr>
-                    <th scope="col" className="sticky left-0 z-10 bg-terminal-surface py-2.5 px-4">Symbol</th>
-                    <th scope="col" className="py-2.5 px-3">Mode / Order</th>
-                    <th scope="col" className="py-2.5 px-3">Qty</th>
-                    <th scope="col" className="py-2.5 px-3">Avg / LTP</th>
-                    <th scope="col" className="py-2.5 px-3">SL – T1 – T2 Ladder</th>
-                    <th scope="col" className="py-2.5 px-3">Unrealized / Realized</th>
-                    <th scope="col" className="py-2.5 px-3">Status</th>
-                    <th scope="col" className="py-2.5 px-4 text-right">Manage &amp; AI Re-Check</th>
-                  </tr>
-                </thead>
+              <Table caption="Equity delivery holdings with trailing stop-loss ladder, P&L, status and management actions" className="min-w-[980px]">
+                
+                <TableHead>
+                  <Tr>
+                    <Th scope="col" className="sticky left-0 z-10 bg-terminal-surface">Symbol</Th>
+                    <Th scope="col" className="">Mode / Order</Th>
+                    <Th scope="col" className="">Qty</Th>
+                    <Th scope="col" className="">Avg / LTP</Th>
+                    <Th scope="col" className="">SL – T1 – T2 Ladder</Th>
+                    <Th scope="col" className="">Unrealized / Realized</Th>
+                    <Th scope="col" className="">Status</Th>
+                    <Th scope="col" className="text-right">Manage &amp; AI Re-Check</Th>
+                  </Tr>
+                </TableHead>
                 <tbody className="divide-y divide-terminal-border">
                   {positions.map((pos) => {
                     const isEditing = editingRiskId === pos.id;
                     const recheck = recheckResults[pos.id];
                     return (
                       <React.Fragment key={pos.id}>
-                        <tr className={`hover:bg-terminal-surface/40 ${pos.mode === "LIVE" ? "border-l-4 border-l-live-border bg-live-bg/30" : ""}`}>
-                          <td className="py-3 px-4">
+                        <Tr className={`hover:bg-terminal-surface/40 ${pos.mode === "LIVE" ? "border-l-4 border-l-live-border bg-live-bg/30" : ""}`}>
+                          <Td className="">
                             <div className="font-semibold text-terminal-text">{pos.symbol}</div>
-                            <div className="text-[11px] text-terminal-muted">
+                            <div className="text-data text-terminal-muted">
                               {pos.horizon} • {pos.sector}
                             </div>
-                          </td>
-                          <td className="py-3 px-3">
+                          </Td>
+                          <Td className="">
                             <span
-                              className={`inline-flex rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                              className={`inline-flex rounded px-1.5 py-0.5 text-meta font-bold ${
                                 pos.mode === "LIVE"
-                                  ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
-                                  : "bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                                  ? "bg-loss/15 text-loss"
+                                  : "bg-info/15 text-info"
                               }`}
                             >
                               {pos.mode} {pos.product_type}
                             </span>
                             {pos.broker_order_id && (
-                              <div className="text-[10px] font-mono text-terminal-muted mt-0.5">
+                              <div className="text-meta font-mono text-terminal-muted mt-0.5">
                                 {pos.broker_order_id}
                               </div>
                             )}
-                          </td>
-                          <td className="py-3 px-3 font-mono">
+                          </Td>
+                          <Td className="font-mono">
                             {pos.qty}
                             {pos.qty !== pos.initial_qty && (
-                              <span className="text-[10px] text-terminal-muted"> / {pos.initial_qty}</span>
+                              <span className="text-meta text-terminal-muted"> / {pos.initial_qty}</span>
                             )}
-                          </td>
-                          <td className="py-3 px-3 font-mono">
+                          </Td>
+                          <Td className="font-mono">
                             <div>{formatInr(pos.avg_price)}</div>
-                            <div className="text-[11px] text-terminal-muted">LTP {formatInr(pos.current_price)}</div>
-                          </td>
-                          <td className="py-3 px-3 space-y-1">
+                            <div className="text-data text-terminal-muted">LTP {formatInr(pos.current_price)}</div>
+                          </Td>
+                          <Td className="space-y-1">
                             <PriceLadderBar
                               stopLoss={pos.trailing_sl}
                               entry={pos.avg_price}
@@ -2114,34 +2057,31 @@ export default function EquityDeliveryPage() {
                               target1={pos.target_1}
                               target2={pos.target_2}
                             />
-                            <div className="text-[10px] font-mono text-amber-600 dark:text-amber-300">
+                            <div className="text-meta font-mono text-warn">
                               Trail SL {formatInr(pos.trailing_sl)} {pos.t1_hit ? "· T1 ✓" : ""}
                             </div>
-                          </td>
-                          <td className="py-3 px-3 font-mono">
+                          </Td>
+                          <Td className="font-mono">
                             <SignedPnl value={pos.unrealized_pnl} />
                             {pos.realized_pnl !== 0 && (
-                              <div className="text-[10px]">
+                              <div className="text-meta">
                                 Realized <SignedPnl value={pos.realized_pnl} />
                               </div>
                             )}
-                          </td>
-                          <td className="py-3 px-3">
-                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold">
-                              <Activity className="w-3 h-3 text-emerald-500" />
+                          </Td>
+                          <Td className="">
+                            <span className="inline-flex items-center gap-1 text-data font-semibold">
+                              <Activity className="w-3 h-3 text-profit" />
                               <span>{pos.status}</span>
                             </span>
                             {pos.exit_reason && (
-                              <div className="text-[10px] text-terminal-muted">{pos.exit_reason}</div>
+                              <div className="text-meta text-terminal-muted">{pos.exit_reason}</div>
                             )}
-                          </td>
-                          <td className="py-3 px-4 text-right whitespace-nowrap space-x-1">
+                          </Td>
+                          <Td className="text-right whitespace-nowrap space-x-1">
                             {pos.status === "OPEN" && (
                               <>
-                                <button
-                                  type="button"
-                                  aria-label={`Open chart for ${pos.symbol}`}
-                                  onClick={() =>
+                                <Button variant="outline" className="text-data" aria-label={`Open chart for ${pos.symbol}`} onClick={() =>
                                     setChartTarget({
                                       symbol: pos.symbol,
                                       entryPrice: pos.avg_price,
@@ -2149,16 +2089,10 @@ export default function EquityDeliveryPage() {
                                       target1: pos.target_1,
                                       target2: pos.target_2,
                                     })
-                                  }
-                                  className="inline-flex min-h-[40px] items-center rounded border border-terminal-border bg-terminal-surface px-2 text-[11px] text-info"
-                                >
+                                  }>
                                   Chart
-                                </button>
-                                <button
-                                  type="button"
-                                  aria-expanded={isEditing}
-                                  aria-label={`${isEditing ? "Close" : "Open"} stop-loss editor for ${pos.symbol}`}
-                                  onClick={() => {
+                                </Button>
+                                <Button variant="outline" className="text-data" aria-expanded={isEditing} aria-label={`${isEditing ? "Close" : "Open"} stop-loss editor for ${pos.symbol}`} onClick={() => {
                                     if (isEditing) {
                                       setEditingRiskId(null);
                                     } else {
@@ -2169,12 +2103,10 @@ export default function EquityDeliveryPage() {
                                         target_2: String(pos.target_2),
                                       });
                                     }
-                                  }}
-                                  className="inline-flex min-h-[40px] items-center gap-1 rounded border border-terminal-border bg-terminal-surface px-2 text-[11px] text-terminal-text"
-                                >
+                                  }}>
                                   <Pencil className="w-3 h-3" />
                                   <span>Edit SL</span>
-                                </button>
+                                </Button>
                                 <Button
                                   variant="primary"
                                   busy={recheckingId === pos.id}
@@ -2196,11 +2128,11 @@ export default function EquityDeliveryPage() {
                                 </Button>
                               </>
                             )}
-                          </td>
-                        </tr>
+                          </Td>
+                        </Tr>
                         {isEditing && pos.status === "OPEN" && (
-                          <tr className="bg-terminal-surface/40">
-                            <td colSpan={8} className="px-4 py-2.5">
+                          <Tr className="bg-terminal-surface/40">
+                            <Td colSpan={8} className="">
                               {(() => {
                                 const { payload, errors, warnings } = validateRiskForm(pos);
                                 const oldRiskInr = Math.max(0, pos.avg_price - pos.trailing_sl) * pos.qty;
@@ -2258,7 +2190,7 @@ export default function EquityDeliveryPage() {
                                         Cancel
                                       </Button>
                                     </div>
-                                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-terminal-secondary">
+                                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-data text-terminal-secondary">
                                       <span>
                                         Current risk @ SL:{" "}
                                         <strong className="text-loss">{formatInr(oldRiskInr, 0)}</strong>
@@ -2284,40 +2216,40 @@ export default function EquityDeliveryPage() {
                                       )}
                                     </div>
                                     {errors.map((err) => (
-                                      <p key={err} role="alert" className="text-[11px] font-semibold text-loss font-sans">
+                                      <p key={err} role="alert" className="text-data font-semibold text-loss font-sans">
                                         {err}
                                       </p>
                                     ))}
                                     {warnings.map((w) => (
-                                      <p key={w} className="text-[11px] font-semibold text-warn font-sans">
+                                      <p key={w} className="text-data font-semibold text-warn font-sans">
                                         {w}
                                       </p>
                                     ))}
                                   </div>
                                 );
                               })()}
-                            </td>
-                          </tr>
+                            </Td>
+                          </Tr>
                         )}
                         {recheck && pos.status === "OPEN" && (
-                          <tr className="bg-indigo-500/5">
-                            <td colSpan={8} className="px-4 py-2.5 text-xs space-y-1.5">
+                          <Tr className="bg-violet/5">
+                            <Td colSpan={8} className="text-xs space-y-1.5">
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <div className="flex items-center gap-2">
-                                  <ShieldAlert className="w-4 h-4 text-indigo-500" />
+                                  <ShieldAlert className="w-4 h-4 text-violet" />
                                   <span
-                                    className={`rounded px-2 py-0.5 font-mono text-[11px] font-bold ${
+                                    className={`rounded px-2 py-0.5 font-mono text-data font-bold ${
                                       recheck.recommendation === "EXIT_NOW"
-                                        ? "bg-rose-500/20 text-rose-700 dark:text-rose-300"
+                                        ? "bg-loss/20 text-loss"
                                         : recheck.recommendation === "TRAIL_SL_TIGHTER" ||
                                             recheck.recommendation === "BOOK_PARTIAL"
-                                          ? "bg-amber-500/20 text-amber-700 dark:text-amber-300"
-                                          : "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300"
+                                          ? "bg-warn/20 text-warn"
+                                          : "bg-profit/20 text-profit"
                                     }`}
                                   >
                                     AI Holding Action: {recheck.recommendation}
                                   </span>
-                                  <span className="font-mono text-[11px] text-terminal-muted">
+                                  <span className="font-mono text-data text-terminal-muted">
                                     P&amp;L {recheck.pnl_pct >= 0 ? "+" : ""}
                                     {recheck.pnl_pct}% • Agreement {recheck.agreement_pct.toFixed(0)}%
                                   </span>
@@ -2350,14 +2282,14 @@ export default function EquityDeliveryPage() {
                                 </div>
                               </div>
                               <p className="text-terminal-text">{recheck.headline}</p>
-                            </td>
-                          </tr>
+                            </Td>
+                          </Tr>
                         )}
                       </React.Fragment>
                     );
                   })}
                 </tbody>
-              </table>
+              </Table>
             </div>
           )}
         </section>
@@ -2386,7 +2318,7 @@ export default function EquityDeliveryPage() {
               <p>
                 Capital base for sizing: {formatInr(capitalInr, 0)} · Sector cap{" "}
                 {settings.max_sector_pct}% · Deployed cap {settings.max_deployed_pct}%.
-                {killSwitch.active && " The kill switch is currently ACTIVE — live approvals will be blocked until it is deactivated."}
+                {killSwitch.active && " The kill switch is currently ACTIVE — live approvals will be blocked until it deactivated."}
               </p>
               {mfaActive ? (
                 <p className="font-semibold text-profit">MFA step-up is already active — no code needed.</p>
@@ -2513,7 +2445,7 @@ export default function EquityDeliveryPage() {
           requireCheckboxLabel={
             mode === "LIVE"
               ? undefined
-              : "I understand this overrides the concentration cap for this paper trade and increases sector concentration beyond the configured limit."
+              : "I understand this overrides the concentration cap for paper trade and increases sector beyond configured limit."
           }
           onCancel={() => setCapOverride(null)}
           onConfirm={() => {
@@ -2652,7 +2584,7 @@ export default function EquityDeliveryPage() {
           confirmLabel="Save wider stop-loss"
           cancelLabel="Keep current levels"
           busy={riskConfirm !== null && busyId === riskConfirm.pos.id}
-          requireCheckboxLabel="I understand this increases the maximum loss on this holding."
+          requireCheckboxLabel="I understand this increases the maximum loss on holding."
           onCancel={() => setRiskConfirm(null)}
           onConfirm={() => {
             if (riskConfirm) void saveRiskPayload(riskConfirm.pos, riskConfirm.payload);

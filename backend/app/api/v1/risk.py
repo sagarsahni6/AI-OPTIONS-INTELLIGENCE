@@ -15,6 +15,7 @@ from app.auth.dependencies import get_current_user, require_fresh_mfa, require_r
 from app.brokers.factory import get_broker_adapter
 from app.core.config import UserRole, get_settings
 from app.core.exceptions import SafetyViolationError
+from app.core.logging import get_logger
 from app.core.time_utils import IST, utc_now
 from app.database.session import get_db_session
 from app.intel.event_engine import evaluate_event_engine_decisions
@@ -30,18 +31,21 @@ from app.risk.kill_switch import (
 )
 from app.risk.profit_gates import (
     PROFILE_TIER_SMALL_ACCOUNT,
+    SMALL_ACCOUNT_25K_ALLOWED_CODES,
     apply_due_risk_limit_updates,
     apply_small_account_preset,
     apply_standard_preset,
     compute_drawdown_ladder_state,
     detect_loosened_risk_limits,
     evaluate_portfolio_stress_panel,
+    is_small_account_profile,
     next_nse_trading_date,
 )
 from app.risk.state import compute_live_risk_state
 from app.strategies.scaling_ladder import list_strategy_scaling_ladders
 
 router = APIRouter(prefix="/risk", tags=["Risk"])
+logger = get_logger(__name__)
 
 
 class UpdateRiskLimitsRequest(BaseModel):
@@ -631,6 +635,233 @@ async def get_risk_cockpit(
             "proposal_approval_requires_mfa": True,
             "proposal_rejection_requires_mfa": True,
         },
+    }
+
+
+# Strategy families whose 1-lot max loss is bounded by wing width x lot size.
+_WIDTH_BOUNDED_CODES = frozenset(
+    {
+        "BULL_CALL_SPREAD",
+        "BEAR_PUT_SPREAD",
+        "BULL_PUT_SPREAD",
+        "BEAR_CALL_SPREAD",
+        "IRON_CONDOR",
+        "IRON_BUTTERFLY",
+        "DEFINED_RISK_STRANGLE",
+        "SWING_BULL_CALL_SPREAD",
+        "SWING_BEAR_PUT_SPREAD",
+        "SWING_THETA_CONDOR",
+        "OI_WALL_CREDIT_SPREAD",
+        "MAX_PAIN_IRON_FLY",
+        "EXPIRY_ZERO_DTE_DECAY",
+        "BROKEN_WING_BUTTERFLY",
+        "SKEWED_IV_CREDIT_SPREAD",
+        "MEAN_REVERSION_VWAP_CONDOR",
+    }
+)
+# Long-premium structures priced off the ATM premium estimate.
+_PREMIUM_CODES = frozenset(
+    {
+        "LONG_CALL_MOMENTUM",
+        "LONG_PUT_MOMENTUM",
+        "VWAP_BREAKOUT_SCALP",
+        "ORB_GAMMA_SCALP",
+        "GAMMA_SQUEEZE_MOMENTUM",
+        "EXPIRY_GAMMA_BLAST",
+        "VWAP_CPR_PULLBACK",
+        "LOW_IV_BB_SQUEEZE_STRADDLE",
+        "CALENDAR_IV_TERM_SPREAD",
+        "PAIR_RELATIVE_STRENGTH_SPREAD",
+    }
+)
+
+
+def _fmt_inr(val: Decimal) -> str:
+    return f"₹{val:,.0f}"
+
+
+@router.get("/feasibility")
+async def get_risk_feasibility(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Per-strategy sizing feasibility at the caller's capital/tier.
+
+    ``min_lot_max_loss_inr`` is derived honestly, in priority order:
+    1. median observed engine ``max_loss_per_lot_inr`` from recent generated
+       candidates for that strategy (real generation output);
+    2. a planning estimate — wing width (2 strike steps, capped by the
+       SMALL_ACCOUNT wing cap) x lot size for width-bounded structures, or a
+       BSM ATM-premium estimate from the latest recorded chain (spot + ATM IV)
+       for long-premium structures;
+    3. null with reason "estimate unavailable" when neither source exists.
+    Estimates are labelled via ``estimate_basis``; feasibility fails closed
+    (0 lots) whenever no estimate exists.
+    """
+    import statistics
+
+    from app.greeks.bsm import bsm_price_and_greeks
+    from app.models.market import Instrument, OptionChainSnapshot
+    from app.models.trading import TradeSignal
+    from app.strategies.registry import STRATEGY_CATALOG
+
+    profile = await get_or_create_risk_profile(db, current_user.id)
+    await apply_due_risk_limit_updates(db, profile)
+    await db.commit()
+
+    capital = profile.capital_inr
+    eff_risk_pct = min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct)
+    risk_budget = (capital * eff_risk_pct / Decimal("100")).quantize(Decimal("0.01"))
+    small_account = is_small_account_profile(profile)
+    settings = get_settings()
+
+    # 1) Observed engine max-loss per strategy from recent signals.
+    observed: dict[str, list[Decimal]] = {}
+    signal_rows = (
+        await db.scalars(select(TradeSignal).order_by(desc(TradeSignal.created_at)).limit(500))
+    ).all()
+    for sig in signal_rows:
+        payload = sig.signal_payload or {}
+        code = str(payload.get("strategy_code") or "").upper()
+        raw_loss = payload.get("max_loss_per_lot_inr")
+        if not code or raw_loss is None:
+            continue
+        try:
+            loss = Decimal(str(raw_loss))
+        except Exception:
+            logger.debug("feasibility_signal_loss_parse_failed", strategy_code=code)
+            continue
+        if loss > Decimal("0"):
+            observed.setdefault(code, []).append(loss)
+    observed_median = {
+        code: Decimal(str(statistics.median([float(v) for v in vals]))).quantize(Decimal("0.01"))
+        for code, vals in observed.items()
+        if vals
+    }
+
+    # 2) Planning-estimate inputs from the latest recorded NIFTY chain.
+    lot_size = 25
+    lot_row = await db.scalar(
+        select(Instrument)
+        .where(Instrument.underlying_name == "NIFTY", Instrument.is_active.is_(True), Instrument.lot_size > 1)
+        .order_by(Instrument.lot_size.asc())
+        .limit(1)
+    )
+    if lot_row is not None:
+        lot_size = int(lot_row.lot_size)
+    strike_step = Decimal("50")
+    atm_premium: Decimal | None = None
+    chain_snap = await db.scalar(
+        select(OptionChainSnapshot)
+        .where(OptionChainSnapshot.underlying_name == "NIFTY")
+        .order_by(desc(OptionChainSnapshot.snapshot_ts))
+        .limit(1)
+    )
+    if chain_snap is not None:
+        strikes_raw = (chain_snap.chain_payload or {}).get("strikes") or []
+        strike_vals: list[Decimal] = []
+        for row in strikes_raw:
+            if isinstance(row, dict):
+                raw_strike = row.get("strike_price") or row.get("strike")
+                if raw_strike is not None:
+                    try:
+                        strike_vals.append(Decimal(str(raw_strike)))
+                    except Exception:
+                        pass
+        strike_vals = sorted(set(strike_vals))
+        diffs = [b - a for a, b in zip(strike_vals, strike_vals[1:], strict=False) if b > a]
+        if diffs:
+            strike_step = min(diffs)
+        atm_iv_raw = (chain_snap.chain_payload or {}).get("atm_iv")
+        if atm_iv_raw is not None and chain_snap.spot_price > Decimal("0"):
+            try:
+                today_ist = utc_now().astimezone(IST).date()
+                dte = max(1, (chain_snap.expiry_date - today_ist).days)
+                theo, *_ = bsm_price_and_greeks(
+                    spot=float(chain_snap.spot_price),
+                    strike=float(chain_snap.atm_strike),
+                    t_years=dte / 365.0,
+                    volatility=max(0.02, float(atm_iv_raw) / 100.0),
+                    option_type="CE",
+                )
+                if theo > 0:
+                    atm_premium = Decimal(str(round(theo, 2)))
+            except Exception:
+                atm_premium = None
+
+    wing_pts = strike_step * Decimal("2")
+    if small_account:
+        wing_pts = min(wing_pts, settings.small_account_max_wing_pts)
+    width_estimate = (wing_pts * Decimal(lot_size)).quantize(Decimal("0.01"))
+    premium_estimate = (
+        (atm_premium * Decimal(lot_size)).quantize(Decimal("0.01")) if atm_premium is not None else None
+    )
+
+    items: list[dict[str, Any]] = []
+    for spec in STRATEGY_CATALOG:
+        code = spec.strategy_code
+        min_lot_loss: Decimal | None = None
+        basis: str | None = None
+        if code in observed_median:
+            min_lot_loss = observed_median[code]
+            basis = "observed_engine_max_loss"
+        elif code in _WIDTH_BOUNDED_CODES:
+            min_lot_loss = width_estimate
+            basis = "width_upper_bound_estimate"
+        elif code in _PREMIUM_CODES and premium_estimate is not None:
+            multiplier = Decimal("2") if code == "LOW_IV_BB_SQUEEZE_STRADDLE" else Decimal("1")
+            min_lot_loss = (premium_estimate * multiplier).quantize(Decimal("0.01"))
+            basis = "bsm_atm_premium_estimate"
+
+        tier_blocked = bool(
+            small_account and capital <= Decimal("25000") and code not in SMALL_ACCOUNT_25K_ALLOWED_CODES
+        )
+        if tier_blocked:
+            feasible_lots: int | None = 0
+            feasible = False
+            reason = (
+                "SMALL_ACCOUNT routing at ≤₹25,000 capital allows only calendar, iron-fly and "
+                "gamma-blast structures; this strategy is not routed"
+            )
+        elif min_lot_loss is None or min_lot_loss <= Decimal("0"):
+            feasible_lots = None
+            feasible = False
+            reason = "estimate unavailable — no observed engine max loss and no chain-based planning estimate"
+        else:
+            lots = int(risk_budget // min_lot_loss)
+            feasible_lots = lots
+            feasible = lots >= 1
+            if feasible:
+                reason = (
+                    f"{lots} lot(s) fit the {_fmt_inr(risk_budget)} risk budget "
+                    f"(est. 1-lot max loss {_fmt_inr(min_lot_loss)})"
+                )
+            else:
+                reason = (
+                    f"1-lot max loss {_fmt_inr(min_lot_loss)} exceeds "
+                    f"{eff_risk_pct}% budget {_fmt_inr(risk_budget)}"
+                )
+        items.append(
+            {
+                "strategy_code": code,
+                "display_name": spec.name,
+                "min_lot_max_loss_inr": str(min_lot_loss) if min_lot_loss is not None else None,
+                "feasible_lots": feasible_lots,
+                "feasible": feasible,
+                "reason": reason,
+                "estimate_basis": basis,
+            }
+        )
+
+    return {
+        "capital_inr": str(capital.quantize(Decimal("0.01"))),
+        "profile_tier": profile.profile_tier,
+        "risk_budget_inr": str(risk_budget),
+        "max_risk_per_trade_pct": str(profile.max_risk_per_trade_pct),
+        "risk_per_trade_pct": str(profile.risk_per_trade_pct),
+        "reference_underlying": "NIFTY",
+        "reference_lot_size": lot_size,
+        "items": items,
     }
 
 

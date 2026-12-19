@@ -9,7 +9,20 @@ import { EmptyState, NoticeBanner, PageHeader, pnlTone } from "@/components/comm
 import { Button, SectionHeader, SkeletonRows, StatusPill } from "@/components/common/ui";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
 import { formatInr, formatNumber } from "@/lib/format";
+import { useNow } from "@/lib/polling";
 import type { BacktestCompareResponse } from "@/types/v2";
+import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
+
+/** Elapsed-time leaf for long backtest runs (A5); own 1s clock. */
+function RunElapsedHint({ startedAt }: { startedAt: number }) {
+  const now = useNow(1000);
+  const elapsedSec = Math.max(0, Math.floor((now - startedAt) / 1000));
+  return (
+    <span role="status" className="text-data font-mono text-terminal-muted">
+      Running… {elapsedSec}s elapsed (live-stack backtests typically take 20–45s)
+    </span>
+  );
+}
 
 interface BacktestSummary {
   id: string;
@@ -180,10 +193,10 @@ function EquityCurveChart({
         aria-label={`Equity curve over ${points.length} trades. Equity ranges from ${formatInr(minY, 0)} to ${formatInr(maxY, 0)}, ending at ${formatInr(finalEquity, 0)}. Largest peak-to-trough drawdown ${formatInr(maxDdInr, 0)}, shaded between the running peak and the equity line.`}
       >
         <path d={ddArea} fill="rgba(225,29,72,0.18)" stroke="none" />
-        <path d={peakPath} fill="none" stroke="#94a3b8" strokeWidth="1" strokeDasharray="4 3" />
-        <path d={linePath} fill="none" stroke="#0369a1" strokeWidth="2" />
+        <path d={peakPath} fill="none" className="stroke-terminal-muted" strokeWidth="1" strokeDasharray="4 3" />
+        <path d={linePath} fill="none" className="stroke-info" strokeWidth="2" />
       </svg>
-      <figcaption className="flex flex-wrap justify-between gap-2 text-[11px] text-terminal-muted tabular-nums">
+      <figcaption className="flex flex-wrap justify-between gap-2 text-data text-terminal-muted tabular-nums">
         <span>Low {formatInr(minY, 0)}</span>
         <span>
           Dashed = running peak · rose shading = drawdown (max {formatInr(maxDdInr, 0)})
@@ -222,6 +235,7 @@ export default function BacktestingPage() {
   const [lotSize, setLotSize] = useState("");
   const [lotSizeSource, setLotSizeSource] = useState("lot size lookup pending");
   const [loading, setLoading] = useState(false);
+  const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
   const [listLoading, setListLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [noticeTone, setNoticeTone] = useState<"warning" | "success" | "info">("warning");
@@ -232,6 +246,15 @@ export default function BacktestingPage() {
     setNotice(message);
     setNoticeTone(tone);
   };
+
+  // Elapsed-time hint anchor for long live-stack backtest runs (A5).
+  useEffect(() => {
+    if (loading) {
+      setRunStartedAt((prev) => prev ?? Date.now());
+    } else {
+      setRunStartedAt(null);
+    }
+  }, [loading]);
 
   const loadDetail = useCallback(async (id: string, historical: boolean) => {
     setDetailLoadingId(id);
@@ -461,7 +484,7 @@ export default function BacktestingPage() {
     e.preventDefault();
     const lot = Number(lotSize);
     if (!csvName || !csvText) {
-      setCsvError("Choose a CSV file and a dataset name first.");
+      setCsvError("Choose a CSV file and dataset name first.");
       return;
     }
     if (!Number.isFinite(lot) || lot <= 0) {
@@ -530,7 +553,7 @@ export default function BacktestingPage() {
             </p>
             <Link
               href="/login?next=/backtesting"
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-sky-700 hover:bg-sky-800 px-4 py-2 text-xs font-semibold text-white transition-colors"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-info-solid hover:bg-info-solid-hover px-4 py-2 text-xs font-semibold text-white transition-colors"
             >
               <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
               Sign in to view backtests
@@ -601,7 +624,7 @@ export default function BacktestingPage() {
                 placeholder="e.g. 100000"
                 className="terminal-input w-full min-h-[40px]"
               />
-              <span className="block text-[11px] text-terminal-muted">{capitalSource}</span>
+              <span className="block text-data text-terminal-muted">{capitalSource}</span>
             </label>
             <label className="space-y-1">
               <span className="block font-medium text-terminal-muted">Dataset</span>
@@ -636,7 +659,7 @@ export default function BacktestingPage() {
                 ))}
               </select>
               {historyStatsError && (
-                <span className="block text-[11px] text-amber-800">
+                <span className="block text-data text-warn">
                   Recorded-history bar count unavailable: {historyStatsError}
                 </span>
               )}
@@ -666,17 +689,17 @@ export default function BacktestingPage() {
           </div>
 
           {windowError && (
-            <p role="alert" className="text-xs text-rose-700">
+            <p role="alert" className="text-xs text-loss">
               {windowError}
             </p>
           )}
-          <p className="text-[11px] text-terminal-muted">
+          <p className="text-data text-terminal-muted">
             Window: {startDate || "—"} → {endDate || "—"} · Capital:{" "}
             {capitalInr && Number(capitalInr) > 0 ? formatInr(capitalInr, 0) : "not set"} · Metrics
             below always show this window and the trade count beside them.
           </p>
 
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Button variant="primary" busy={loading} disabled={Boolean(windowError)} onClick={() => void runBacktest()}>
               <BarChart3 className="w-3.5 h-3.5" aria-hidden="true" />
               Run Backtest
@@ -684,6 +707,7 @@ export default function BacktestingPage() {
             <Button variant="outline" busy={loading} onClick={() => void fetchBrokerCandlesDataset()}>
               Capture Broker Candles
             </Button>
+            {loading && runStartedAt !== null && <RunElapsedHint startedAt={runStartedAt} />}
           </div>
 
           <fieldset className="space-y-2">
@@ -696,9 +720,9 @@ export default function BacktestingPage() {
                 return (
                   <label
                     key={s}
-                    className={`inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-2 text-[11px] font-mono ${
+                    className={`inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-2 text-data font-mono ${
                       checked
-                        ? "bg-sky-700 border-sky-700 text-white"
+                        ? "bg-info-solid border-info-solid text-white"
                         : "bg-terminal-panel border-terminal-border text-terminal-secondary"
                     }`}
                   >
@@ -737,57 +761,57 @@ export default function BacktestingPage() {
                 Strategy comparison ({compareResults.underlying_name} · {compareResults.data_source} ·{" "}
                 {startDate} → {endDate} · {formatInr(capitalInr, 0)})
               </span>
-              <span className="text-terminal-muted">Sorted by Expectancy</span>
+              <span className="text-terminal-muted">Sorted by out-of-sample (stitched) expectancy</span>
             </div>
-            <table className="w-full min-w-[820px] text-left text-xs font-mono tabular-nums">
-              <caption className="sr-only">Strategy comparison results sorted by expectancy</caption>
-              <thead className="terminal-table-head">
-                <tr>
-                  <th scope="col" className="px-3 py-2">Strategy</th>
-                  <th scope="col" className="px-3 py-2">Asset / Mode</th>
-                  <th scope="col" className="px-3 py-2">Trades</th>
-                  <th scope="col" className="px-3 py-2">Win %</th>
-                  <th scope="col" className="px-3 py-2">PF</th>
-                  <th scope="col" className="px-3 py-2">Expectancy</th>
-                  <th scope="col" className="px-3 py-2">Max DD</th>
-                  <th scope="col" className="px-3 py-2">Net P&amp;L</th>
-                </tr>
-              </thead>
+            <Table caption="Strategy comparison results sorted by expectancy" className="min-w-[820px]">
+              
+              <TableHead>
+                <Tr>
+                  <Th scope="col" className="">Strategy</Th>
+                  <Th scope="col" className="">Asset / Mode</Th>
+                  <Th scope="col" className="">Trades</Th>
+                  <Th scope="col" className="">Win %</Th>
+                  <Th scope="col" className="">PF</Th>
+                  <Th scope="col" className="">Expectancy (OOS)</Th>
+                  <Th scope="col" className="">Max DD</Th>
+                  <Th scope="col" className="">Net P&amp;L</Th>
+                </Tr>
+              </TableHead>
               <tbody className="divide-y divide-terminal-border">
                 {compareResults.results.map((row) => (
-                  <tr key={row.strategy_code} className="hover:bg-terminal-surface/60">
-                    <th scope="row" className="px-3 py-2 font-semibold text-sky-700">{row.strategy_code}</th>
-                    <td className="px-3 py-2 text-terminal-muted">
+                  <Tr key={row.strategy_code} className="hover:bg-terminal-surface/60">
+                    <Th scope="row" className="font-semibold text-info">{row.strategy_code}</Th>
+                    <Td className="text-terminal-muted">
                       {row.asset_class} · {row.holding_mode}
-                    </td>
-                    <td className="px-3 py-2 text-terminal-secondary">
+                    </Td>
+                    <Td className="text-terminal-secondary">
                       {row.total_trades}
                       {row.total_trades < 30 && (
                         <span className="ml-1.5">
                           <StatusPill tone="warn">n&lt;30 — weak evidence</StatusPill>
                         </span>
                       )}
-                    </td>
-                    <td className="px-3 py-2 text-terminal-secondary">{row.win_rate_pct}%</td>
-                    <td className="px-3 py-2 text-terminal-secondary">{row.profit_factor}</td>
-                    <td className={`px-3 py-2 font-semibold ${pnlTone(row.expectancy_inr)}`}>
+                    </Td>
+                    <Td className="text-terminal-secondary">{row.win_rate_pct}%</Td>
+                    <Td className="text-terminal-secondary">{row.profit_factor}</Td>
+                    <Td className={`py-2 font-semibold ${pnlTone(row.expectancy_inr)}`}>
                       {formatInr(row.expectancy_inr, 2, { signed: true })}
-                    </td>
-                    <td className="px-3 py-2 text-rose-700">{row.max_drawdown_pct}%</td>
-                    <td className={`px-3 py-2 font-semibold ${pnlTone(row.net_pnl_inr)}`}>
+                    </Td>
+                    <Td className="text-loss">{row.max_drawdown_pct}%</Td>
+                    <Td className={`py-2 font-semibold ${pnlTone(row.net_pnl_inr)}`}>
                       {formatInr(row.net_pnl_inr, 2, { signed: true })}
-                    </td>
-                  </tr>
+                    </Td>
+                  </Tr>
                 ))}
               </tbody>
-            </table>
+            </Table>
           </div>
         )}
 
         {/* CSV upload (M20): real file input with parsed preview */}
         <form onSubmit={uploadCsvDataset} className="terminal-card p-3.5 space-y-3 text-xs">
           <SectionHeader title="Upload real NSE historical option CSV" />
-          <p className="text-[11px] text-terminal-muted font-mono">
+          <p className="text-data text-terminal-muted font-mono">
             Expected columns: bar_ts, trading_symbol, expiry_date, strike_price, option_type, open,
             high, low, close, volume, open_interest, spot_price
           </p>
@@ -822,7 +846,7 @@ export default function BacktestingPage() {
                 placeholder="Enter lot size"
                 className="terminal-input w-full min-h-[40px]"
               />
-              <span className="block text-[11px] text-terminal-muted">{lotSizeSource}</span>
+              <span className="block text-data text-terminal-muted">{lotSizeSource}</span>
             </label>
             <div className="flex items-end">
               <Button type="submit" variant="primary" busy={loading} disabled={!csvName || !csvText}>
@@ -831,7 +855,7 @@ export default function BacktestingPage() {
             </div>
           </div>
           {csvError && (
-            <p role="alert" className="text-rose-700">
+            <p role="alert" className="text-loss">
               {csvError}
             </p>
           )}
@@ -842,25 +866,25 @@ export default function BacktestingPage() {
                 {csvPreview.headers.length} columns — preview of first {csvPreview.rows.length} rows:
               </p>
               <div className="overflow-x-auto rounded border border-terminal-border">
-                <table className="w-full min-w-[640px] text-left text-[11px] font-mono tabular-nums">
-                  <caption className="sr-only">Preview of uploaded CSV file {csvFileName}</caption>
-                  <thead className="terminal-table-head">
-                    <tr>
+                <Table caption={<>Preview of uploaded CSV file {csvFileName}</>} className="min-w-[640px] text-data">
+                  
+                  <TableHead>
+                    <Tr>
                       {csvPreview.headers.map((h) => (
-                        <th scope="col" key={h} className="px-2 py-1.5">{h}</th>
+                        <Th scope="col" key={h} className="">{h}</Th>
                       ))}
-                    </tr>
-                  </thead>
+                    </Tr>
+                  </TableHead>
                   <tbody className="divide-y divide-terminal-border">
                     {csvPreview.rows.map((r, i) => (
-                      <tr key={i}>
+                      <Tr key={i}>
                         {csvPreview.headers.map((_, j) => (
-                          <td key={j} className="px-2 py-1 text-terminal-secondary">{r[j] ?? "—"}</td>
+                          <Td key={j} className="text-terminal-secondary">{r[j] ?? "—"}</Td>
                         ))}
-                      </tr>
+                      </Tr>
                     ))}
                   </tbody>
-                </table>
+                </Table>
               </div>
             </div>
           )}
@@ -877,11 +901,11 @@ export default function BacktestingPage() {
               )}
               <span className="text-terminal-muted">
                 Dataset: {selected.data_source} ({selected.dataset_version})
-                {runWindow.fromPayload ? "" : " · window shown is the requested window (payload did not echo it)"}
+                {runWindow.fromPayload ? "" : " · window shown is the requested (payload did not echo it)"}
               </span>
               {selected.is_synthetic && <StatusPill tone="warn">Synthetic replay only</StatusPill>}
               {selected.synthetic_warning && (
-                <span className="text-amber-800">{selected.synthetic_warning}</span>
+                <span className="text-warn">{selected.synthetic_warning}</span>
               )}
             </div>
 
@@ -903,35 +927,40 @@ export default function BacktestingPage() {
               />
             )}
 
+            <NoticeBanner
+              tone="info"
+              message="Headline metrics below are out-of-sample (stitched) — the numbers the live gates consume. In-sample figures appear only in the walk-forward panel for context, never as the headline. The backtest runs the live selection stack with documented equivalents where history is unavailable (no ΔOI/VIX/FII/MTF/order-flow series; ML off)."
+            />
+
             <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 text-xs font-mono tabular-nums">
               <div className="terminal-card p-3">
-                <div className="text-[11px] text-terminal-muted">NET P&amp;L ({selected.metrics.total_trades} trades)</div>
+                <div className="text-data text-terminal-muted">NET P&amp;L ({selected.metrics.total_trades} trades)</div>
                 <div className={`font-semibold mt-0.5 break-words ${pnlTone(selected.metrics.net_pnl_inr)}`}>
                   {formatInr(selected.metrics.net_pnl_inr, 2, { signed: true })}
                 </div>
               </div>
               <div className="terminal-card p-3">
-                <div className="text-[11px] text-terminal-muted">TRADES / WIN%</div>
+                <div className="text-data text-terminal-muted">TRADES / WIN%</div>
                 <div className="text-terminal-text font-semibold mt-0.5">
                   {selected.metrics.total_trades} / {selected.metrics.win_rate_pct}%
                 </div>
               </div>
               <div className="terminal-card p-3">
-                <div className="text-[11px] text-terminal-muted">PROFIT FACTOR</div>
+                <div className="text-data text-terminal-muted">PROFIT FACTOR</div>
                 <div className="text-terminal-text font-semibold mt-0.5">{selected.metrics.profit_factor}</div>
               </div>
               <div className="terminal-card p-3">
-                <div className="text-[11px] text-terminal-muted">EXPECTANCY / TRADE</div>
+                <div className="text-data text-terminal-muted">EXPECTANCY / TRADE</div>
                 <div className={`font-semibold mt-0.5 break-words ${pnlTone(selected.metrics.expectancy_inr)}`}>
                   {formatInr(selected.metrics.expectancy_inr, 2, { signed: true })}
                 </div>
               </div>
               <div className="terminal-card p-3">
-                <div className="text-[11px] text-terminal-muted">MAX DD%</div>
-                <div className="text-rose-700 font-semibold mt-0.5">{selected.metrics.max_drawdown_pct}%</div>
+                <div className="text-data text-terminal-muted">MAX DD%</div>
+                <div className="text-loss font-semibold mt-0.5">{selected.metrics.max_drawdown_pct}%</div>
               </div>
               <div className="terminal-card p-3">
-                <div className="text-[11px] text-terminal-muted">SHARPE / SORTINO</div>
+                <div className="text-data text-terminal-muted">SHARPE / SORTINO</div>
                 <div className="text-terminal-text font-semibold mt-0.5">
                   {selected.metrics.sharpe_ratio} / {selected.metrics.sortino_ratio}
                 </div>
@@ -950,54 +979,54 @@ export default function BacktestingPage() {
                 <div className="px-4 py-2.5 border-b border-terminal-border text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted bg-terminal-bg/60">
                   Regime breakdown
                 </div>
-                <table className="w-full min-w-[560px] text-left text-xs font-mono tabular-nums">
-                  <caption className="sr-only">Backtest performance by market regime</caption>
-                  <thead className="terminal-table-head">
-                    <tr>
-                      <th scope="col" className="px-3 py-2">Regime</th>
-                      <th scope="col" className="px-3 py-2">Trades</th>
-                      <th scope="col" className="px-3 py-2">Win %</th>
-                      <th scope="col" className="px-3 py-2">Net P&amp;L</th>
-                      <th scope="col" className="px-3 py-2">Expectancy / trade</th>
-                    </tr>
-                  </thead>
+                <Table caption="Backtest performance by market regime" className="min-w-[560px]">
+                  
+                  <TableHead>
+                    <Tr>
+                      <Th scope="col" className="">Regime</Th>
+                      <Th scope="col" className="">Trades</Th>
+                      <Th scope="col" className="">Win %</Th>
+                      <Th scope="col" className="">Net P&amp;L</Th>
+                      <Th scope="col" className="">Expectancy / trade</Th>
+                    </Tr>
+                  </TableHead>
                   <tbody className="divide-y divide-terminal-border">
                     {Object.entries(selected.metrics.regime_breakdown).map(([regime, r]) => (
-                      <tr key={regime} className="hover:bg-terminal-surface/60">
-                        <th scope="row" className="px-3 py-2 font-semibold text-terminal-text">
+                      <Tr key={regime} className="hover:bg-terminal-surface/60">
+                        <Th scope="row" className="font-semibold text-terminal-text">
                           {regime.replaceAll("_", " ")}
-                        </th>
-                        <td className="px-3 py-2 text-terminal-secondary">{r.trades}</td>
-                        <td className="px-3 py-2 text-terminal-secondary">{r.win_rate_pct}%</td>
-                        <td className={`px-3 py-2 font-semibold ${pnlTone(r.net_pnl_inr)}`}>
+                        </Th>
+                        <Td className="text-terminal-secondary">{r.trades}</Td>
+                        <Td className="text-terminal-secondary">{r.win_rate_pct}%</Td>
+                        <Td className={`py-2 font-semibold ${pnlTone(r.net_pnl_inr)}`}>
                           {formatInr(r.net_pnl_inr, 2, { signed: true })}
-                        </td>
-                        <td className="px-3 py-2 text-terminal-secondary">
+                        </Td>
+                        <Td className="text-terminal-secondary">
                           {r.trades > 0
                             ? formatInr(Number(r.net_pnl_inr) / r.trades, 2, { signed: true })
                             : "—"}
-                        </td>
-                      </tr>
+                        </Td>
+                      </Tr>
                     ))}
                   </tbody>
-                </table>
+                </Table>
               </section>
             )}
 
             {selected.reports && (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-mono">
                 <div className="terminal-card p-3.5 space-y-1.5 text-terminal-secondary">
-                  <div className="text-[11px] font-semibold text-terminal-muted uppercase">
+                  <div className="text-data font-semibold text-terminal-muted uppercase">
                     Walk-Forward (IS vs OOS)
                   </div>
                   <div>
-                    IS: {selected.reports.walk_forward.in_sample.trades} trades ·{" "}
+                    In-sample (context only): {selected.reports.walk_forward.in_sample.trades} trades ·{" "}
                     {formatInr(selected.reports.walk_forward.in_sample.net_pnl_inr, 2, { signed: true })}
                     {degradation?.isExp != null &&
                       ` (${formatInr(degradation.isExp, 2, { signed: true })}/trade)`}
                   </div>
                   <div>
-                    OOS: {selected.reports.walk_forward.out_of_sample.trades} trades ·{" "}
+                    Out-of-sample (stitched — headline): {selected.reports.walk_forward.out_of_sample.trades} trades ·{" "}
                     {formatInr(selected.reports.walk_forward.out_of_sample.net_pnl_inr, 2, { signed: true })}
                     {degradation?.oosExp != null &&
                       ` (${formatInr(degradation.oosExp, 2, { signed: true })}/trade)`}
@@ -1005,13 +1034,13 @@ export default function BacktestingPage() {
                   <div>
                     IS→OOS expectancy change:{" "}
                     {degradation?.pct != null ? (
-                      <span className={`font-semibold ${degradation.pct < -25 ? "text-rose-700" : degradation.pct < 0 ? "text-amber-700" : "text-emerald-700"}`}>
+                      <span className={`font-semibold ${degradation.pct < -25 ? "text-loss" : degradation.pct < 0 ? "text-warn" : "text-profit"}`}>
                         {degradation.pct >= 0 ? "+" : ""}
                         {formatNumber(degradation.pct, 1)}%
                         {degradation.pct < -25 ? " — heavy degradation, likely overfit" : ""}
                       </span>
                     ) : (
-                      <span className="text-amber-700">unavailable (needs trades in both samples)</span>
+                      <span className="text-warn">unavailable (needs trades in both samples)</span>
                     )}
                   </div>
                   {selected.reports.walk_forward.rolling_folds &&
@@ -1027,7 +1056,7 @@ export default function BacktestingPage() {
                     )}
                 </div>
                 <div className="terminal-card p-3.5 space-y-1.5 text-terminal-secondary">
-                  <div className="text-[11px] font-semibold text-terminal-muted uppercase">
+                  <div className="text-data font-semibold text-terminal-muted uppercase">
                     Monte Carlo ({selected.reports.monte_carlo.iterations} runs)
                   </div>
                   <div>
@@ -1051,7 +1080,7 @@ export default function BacktestingPage() {
                   <div>P95 Max DD: {selected.reports.monte_carlo.p95_max_drawdown_pct}%</div>
                 </div>
                 <div className="terminal-card p-3.5 space-y-1.5 text-terminal-secondary">
-                  <div className="text-[11px] font-semibold text-terminal-muted uppercase">
+                  <div className="text-data font-semibold text-terminal-muted uppercase">
                     Benchmark Comparison
                   </div>
                   <div>Underlying Hold: {selected.reports.benchmark_comparison.underlying_buy_hold_pct}%</div>
@@ -1079,25 +1108,25 @@ export default function BacktestingPage() {
               />
             </div>
           ) : (
-            <table className="w-full min-w-[760px] text-left text-xs font-mono tabular-nums">
-              <caption className="sr-only">Historical backtest runs; use the View button to load a run</caption>
-              <thead className="terminal-table-head">
-                <tr>
-                  <th scope="col" className="px-3 py-2.5">Run</th>
-                  <th scope="col" className="px-3 py-2.5">Underlying</th>
-                  <th scope="col" className="px-3 py-2.5">Period</th>
-                  <th scope="col" className="px-3 py-2.5">Source</th>
-                  <th scope="col" className="px-3 py-2.5">Trades</th>
-                  <th scope="col" className="px-3 py-2.5">Win %</th>
-                  <th scope="col" className="px-3 py-2.5">Net P&amp;L</th>
-                </tr>
-              </thead>
+            <Table caption="Historical backtest runs; use the View button to load a run" className="min-w-[760px]">
+              
+              <TableHead>
+                <Tr>
+                  <Th scope="col" className="">Run</Th>
+                  <Th scope="col" className="">Underlying</Th>
+                  <Th scope="col" className="">Period</Th>
+                  <Th scope="col" className="">Source</Th>
+                  <Th scope="col" className="">Trades</Th>
+                  <Th scope="col" className="">Win %</Th>
+                  <Th scope="col" className="">Net P&amp;L</Th>
+                </Tr>
+              </TableHead>
               <tbody className="divide-y divide-terminal-border">
                 {runs.map((r) => {
                   const isActive = selected?.id === r.id;
                   return (
-                    <tr key={r.id} className={isActive ? "bg-sky-50" : "hover:bg-terminal-surface/60"}>
-                      <td className="px-3 py-2">
+                    <Tr key={r.id} className={isActive ? "bg-info-bg" : "hover:bg-terminal-surface/60"}>
+                      <Td className="">
                         <Button
                           variant={isActive ? "primary" : "outline"}
                           busy={detailLoadingId === r.id}
@@ -1107,29 +1136,29 @@ export default function BacktestingPage() {
                         >
                           {isActive ? "Viewing" : "View run"}
                         </Button>
-                      </td>
-                      <th scope="row" className="px-3 py-2 font-semibold text-terminal-text">{r.underlying_name}</th>
-                      <td className="px-3 py-2 text-terminal-secondary">
+                      </Td>
+                      <Th scope="row" className="font-semibold text-terminal-text">{r.underlying_name}</Th>
+                      <Td className="text-terminal-secondary">
                         {r.start_date} → {r.end_date}
-                      </td>
-                      <td className="px-3 py-2 text-terminal-muted">{r.data_source}</td>
-                      <td className="px-3 py-2 text-terminal-secondary">
+                      </Td>
+                      <Td className="text-terminal-muted">{r.data_source}</Td>
+                      <Td className="text-terminal-secondary">
                         {r.total_trades}
                         {r.total_trades < 30 && (
                           <span className="ml-1.5">
                             <StatusPill tone="warn">n&lt;30</StatusPill>
                           </span>
                         )}
-                      </td>
-                      <td className="px-3 py-2 text-terminal-secondary">{r.win_rate_pct}%</td>
-                      <td className={`px-3 py-2 font-semibold ${pnlTone(r.net_pnl_inr)}`}>
+                      </Td>
+                      <Td className="text-terminal-secondary">{r.win_rate_pct}%</Td>
+                      <Td className={`py-2 font-semibold ${pnlTone(r.net_pnl_inr)}`}>
                         {formatInr(r.net_pnl_inr, 2, { signed: true })}
-                      </td>
-                    </tr>
+                      </Td>
+                    </Tr>
                   );
                 })}
               </tbody>
-            </table>
+            </Table>
           )}
         </section>
       </div>

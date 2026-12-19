@@ -12,6 +12,7 @@ import { apiRequest, getStoredAccessToken } from "@/lib/api";
 import { formatInr, formatIstTime, formatNumber } from "@/lib/format";
 import { usePolling } from "@/lib/polling";
 import type { DataProvenance } from "@/types/trading";
+import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
 
 interface WatchlistRow {
   exchange: string;
@@ -147,7 +148,7 @@ export default function WatchlistPage() {
               </StatusPill>
               <StaleChip updatedAt={newestTickMs} />
               {newestTickMs && (
-                <span className="text-[11px] font-mono text-terminal-muted">
+                <span className="text-data font-mono text-terminal-muted">
                   Newest tick {formatIstTime(newestTickMs)}
                 </span>
               )}
@@ -185,7 +186,7 @@ export default function WatchlistPage() {
             </p>
             <Link
               href="/login?next=/watchlist"
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-sky-700 hover:bg-sky-800 px-4 py-2 text-xs font-semibold text-white transition-colors"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-info-solid hover:bg-info-solid-hover px-4 py-2 text-xs font-semibold text-white transition-colors"
             >
               <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
               Sign in to view watchlist
@@ -197,7 +198,7 @@ export default function WatchlistPage() {
           <PanelError message={`Watchlist unavailable: ${error}`} onRetry={() => void refresh()} />
         )}
         {stale && (
-          <div className="flex flex-wrap items-center gap-2 text-xs text-amber-800">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-warn">
             <span>
               Refresh failed ({error}) — showing last data fetched at {formatIstTime(lastFetchAt)}.
               Per-row ages below show how old each quote is.
@@ -232,81 +233,79 @@ export default function WatchlistPage() {
           />
         ) : authenticated ? (
           <div className={`terminal-card overflow-x-auto ${stale ? "opacity-60" : ""}`}>
-            <p className="px-3 pt-2 text-[11px] text-terminal-muted sm:hidden">
+            <p className="px-3 pt-2 text-data text-terminal-muted sm:hidden">
               Scroll horizontally to see all columns →
             </p>
-            <table className="w-full min-w-[980px] text-left text-xs font-mono tabular-nums">
-              <caption className="sr-only">
-                Eligible F&amp;O instruments with lot sizes, freeze limits, last traded price,
-                bid/ask, spread, volume and per-row quote age
-              </caption>
-              <thead className="terminal-table-head">
-                <tr>
-                  <th scope="col" className="px-3 py-2.5 sticky left-0 bg-terminal-panel z-10">
+            <Table caption="Eligible F&amp;O instruments with lot sizes, freeze limits, last traded price,
+                bid/ask, spread, volume and per-row quote age" className="" mobileCards>
+              
+              <TableHead>
+                <Tr>
+                  <Th scope="col" className="sticky left-0 bg-terminal-panel z-10">
                     Symbol
-                  </th>
-                  <th scope="col" className="px-3 py-2.5">Type</th>
-                  <th scope="col" className="px-3 py-2.5">Lot</th>
-                  <th scope="col" className="px-3 py-2.5">Freeze</th>
-                  <th scope="col" className="px-3 py-2.5">LTP</th>
-                  <th scope="col" className="px-3 py-2.5">Bid / Ask</th>
-                  <th scope="col" className="px-3 py-2.5">Spread %</th>
-                  <th scope="col" className="px-3 py-2.5">Volume</th>
-                  <th scope="col" className="px-3 py-2.5">Quote age</th>
-                  <th scope="col" className="px-3 py-2.5">Provenance</th>
-                </tr>
-              </thead>
+                  </Th>
+                  <Th scope="col" className="">Type</Th>
+                  <Th scope="col" className="">Lot</Th>
+                  <Th scope="col" className="">Freeze</Th>
+                  <Th scope="col" className="">LTP</Th>
+                  <Th scope="col" className="">Bid / Ask</Th>
+                  <Th scope="col" className="">Spread %</Th>
+                  <Th scope="col" className="">Volume</Th>
+                  <Th scope="col" className="">Quote age</Th>
+                  <Th scope="col" className="">Provenance</Th>
+                </Tr>
+              </TableHead>
               <tbody className="divide-y divide-terminal-border">
                 {filtered.map((r) => {
                   const wideSpread = r.spread_pct !== null && Number(r.spread_pct) > 1.5;
                   const rowTs = Date.parse(r.quote_ts_utc);
                   return (
-                    <tr key={r.token} className="hover:bg-terminal-surface/60 transition-colors">
-                      <th
+                    <Tr key={r.token} className="hover:bg-terminal-surface/60 transition-colors">
+                      <Th
                         scope="row"
-                        className="px-3 py-2 font-semibold text-terminal-text sticky left-0 bg-terminal-panel"
+                        className="font-semibold text-terminal-text sticky left-0 bg-terminal-panel"
                       >
                         {r.trading_symbol}
-                      </th>
-                      <td className="px-3 py-2 text-terminal-muted">{r.instrument_type}</td>
-                      <td className="px-3 py-2 text-terminal-secondary">{r.lot_size}</td>
-                      <td className="px-3 py-2 text-terminal-secondary">
+                      </Th>
+                      <Td label="Type" className="text-terminal-muted">{r.instrument_type}</Td>
+                      <Td label="Lot" className="text-terminal-secondary">{r.lot_size}</Td>
+                      <Td label="Freeze" className="text-terminal-secondary">
                         {r.freeze_quantity ?? "—"}
-                      </td>
-                      <td className="px-3 py-2 text-terminal-text font-semibold">
+                      </Td>
+                      <Td label="LTP" className="text-terminal-text font-semibold">
                         {formatInr(r.ltp)}
-                      </td>
-                      <td className="px-3 py-2 text-terminal-secondary">
+                      </Td>
+                      <Td label="Bid / Ask" className="text-terminal-secondary">
                         {formatInr(r.bid_price, 2, { fallback: "—" })} /{" "}
                         {formatInr(r.ask_price, 2, { fallback: "—" })}
-                      </td>
-                      <td className="px-3 py-2">
+                      </Td>
+                      <Td label="Spread %" className="">
                         <span className="inline-flex flex-wrap items-center gap-1.5">
-                          <span className={wideSpread ? "text-amber-700 font-semibold" : "text-terminal-secondary"}>
+                          <span className={wideSpread ? "text-warn font-semibold" : "text-terminal-secondary"}>
                             {r.spread_pct !== null ? `${formatNumber(r.spread_pct, 2)}%` : "—"}
                           </span>
                           {wideSpread && <StatusPill tone="warn">Wide spread</StatusPill>}
                         </span>
-                      </td>
-                      <td className="px-3 py-2 text-terminal-secondary">
+                      </Td>
+                      <Td label="Volume" className="text-terminal-secondary">
                         {formatNumber(r.volume, 0)}
-                      </td>
-                      <td className="px-3 py-2">
+                      </Td>
+                      <Td label="Quote age" className="">
                         <span className="inline-flex flex-col gap-0.5">
                           <StaleChip updatedAt={Number.isFinite(rowTs) ? rowTs : null} />
-                          <span className="text-[10px] text-terminal-muted">
+                          <span className="text-meta text-terminal-muted">
                             {Number.isFinite(rowTs) ? formatIstTime(rowTs) : "timestamp unavailable"}
                           </span>
                         </span>
-                      </td>
-                      <td className="px-3 py-2">
+                      </Td>
+                      <Td label="Provenance" className="">
                         <ProvenanceBadge label={r.provenance} />
-                      </td>
-                    </tr>
+                      </Td>
+                    </Tr>
                   );
                 })}
               </tbody>
-            </table>
+            </Table>
           </div>
         ) : null}
       </div>
