@@ -8,6 +8,7 @@ import time
 from collections import deque
 from typing import Any
 
+from app.core.exceptions import BrokerError
 from app.core.logging import get_logger
 from app.database.redis_client import get_redis, invalidate_redis
 from app.monitoring.metrics import (
@@ -113,22 +114,35 @@ class SharedRedisTokenBucket:
         self.capacity = float(capacity or max(1, int(self.rate)))
         self.redis_key = f"rl:bucket:{name}"
 
+    def _effective_local_rate_capacity(self) -> tuple[float, float]:
+        """M-23: derate the local fallback when Redis is configured but
+        unreachable, so N processes do not each spend the full budget."""
+        if getattr(self, "_redis_degraded", False):
+            return max(0.1, self.rate / 4.0), max(1.0, self.capacity / 4.0)
+        return self.rate, self.capacity
+
     def _try_acquire_local(self) -> float:
         """Consume 1 local shared token or return wait seconds."""
+        rate, capacity = self._effective_local_rate_capacity()
         now = time.monotonic()
         with _LOCAL_LOCK:
-            tokens, updated_at = _LOCAL_BUCKETS.get(self.name, (self.capacity, now))
+            tokens, updated_at = _LOCAL_BUCKETS.get(self.name, (capacity, now))
             elapsed = max(0.0, now - updated_at)
-            tokens = min(self.capacity, tokens + elapsed * self.rate)
+            tokens = min(capacity, tokens + elapsed * rate)
             if tokens >= 1.0:
                 _LOCAL_BUCKETS[self.name] = (tokens - 1.0, now)
                 return 0.0
             _LOCAL_BUCKETS[self.name] = (tokens, now)
-            return max(0.005, (1.0 - tokens) / self.rate)
+            return max(0.005, (1.0 - tokens) / rate)
 
     async def try_acquire_wait_seconds(self) -> float:
         """Consume 1 token globally if available; otherwise return seconds to wait."""
         redis = await get_redis()
+        # M-23: track Redis degradation for local-fallback derating.
+        from app.core.config import get_settings
+
+        _settings = get_settings()
+        self._redis_degraded = redis is None and _settings.environment != "test" and bool(_settings.redis_url)
         if redis is not None and callable(getattr(redis, "eval", None)):
             try:
                 now_ms = int(time.time() * 1000)
@@ -249,3 +263,62 @@ def get_exchange_ops_snapshot(exchanges: tuple[str, ...] = ("NFO", "BFO", "NSE",
                 cnt = 0
             out[exch] = {"current_ops": cnt}
     return out
+
+
+_OPS_BUCKETS: dict[str, SharedRedisTokenBucket] = {}
+
+
+async def acquire_exchange_ops(
+    exchange: str,
+    *,
+    ops_limit: int = 10,
+    max_wait_seconds: float = 2.0,
+) -> None:
+    """M-23: blocking shared per-exchange OPS bucket across ALL brokers.
+
+    One bucket per exchange (not per broker) enforces the SEBI 10 OPS cap
+    globally; order submission waits for a slot and fails closed with
+    OPS_LIMIT_EXCEEDED if none frees up within ``max_wait_seconds``.
+    """
+    exch = (exchange or "NFO").strip().upper() or "NFO"
+    effective_cap = max(1, min(10, int(ops_limit)))
+    bucket = _OPS_BUCKETS.get(exch)
+    if bucket is None or bucket.rate != float(effective_cap):
+        bucket = SharedRedisTokenBucket(
+            f"ops:shared:{exch}", rate_per_second=float(effective_cap), capacity=effective_cap
+        )
+        _OPS_BUCKETS[exch] = bucket
+    deadline = time.monotonic() + max(0.05, max_wait_seconds)
+    while True:
+        wait_seconds = await bucket.try_acquire_wait_seconds()
+        if wait_seconds <= 0.0:
+            return
+        if time.monotonic() + wait_seconds > deadline:
+            raise BrokerError(
+                f"Exchange OPS limit ({effective_cap}/s) reached for {exch}; order not submitted",
+                code="OPS_LIMIT_EXCEEDED",
+            )
+        await asyncio.sleep(wait_seconds)
+
+
+async def set_shared_cooldown(name: str, seconds: float) -> None:
+    """M-23: publish a broker cooldown so other processes slow down too."""
+    redis = await get_redis()
+    if redis is None:
+        return
+    try:
+        await redis.set(f"rl:cooldown:{name}", "1", ex=max(1, int(seconds) + 1))
+    except Exception:
+        invalidate_redis()
+
+
+async def shared_cooldown_remaining(name: str) -> float:
+    redis = await get_redis()
+    if redis is None:
+        return 0.0
+    try:
+        ttl = await redis.ttl(f"rl:cooldown:{name}")
+        return float(ttl) if ttl and ttl > 0 else 0.0
+    except Exception:
+        invalidate_redis()
+        return 0.0

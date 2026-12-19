@@ -587,81 +587,106 @@ async def upsert_fii_dii_snapshot_record(
 
 
 def _parse_nse_cash_payload(payload: Any, *, today_ist: date | None = None) -> dict[str, Any] | None:
+    """Parse NSE FII/DII cash payload; both categories must share one date.
+
+    A missing category is unavailable data, not a flat 0.00 flow: zero-
+    filling fabricated a neutral FII/DII bias from a one-sided payload
+    (audit M5). Rows without a parseable date cannot be paired safely.
+    """
     if not isinstance(payload, list) or not payload:
         return None
     today = today_ist or to_ist(utc_now()).date()
-    fii_cash: Decimal | None = None
-    dii_cash: Decimal | None = None
-    parsed_date: date | None = None
+    by_date: dict[date, dict[str, Decimal]] = {}
     for row in payload:
         if not isinstance(row, dict):
             continue
         cat = str(row.get("category") or "").strip().upper()
         dt_str = str(row.get("date") or "").strip()
         net_raw = str(row.get("netValue") or "").replace(",", "").strip()
-        if not net_raw:
+        if not net_raw or not dt_str:
             continue
         row_date: date | None = None
-        if dt_str:
-            for fmt in ("%d-%b-%Y", "%Y-%m-%d", "%d-%m-%Y"):
-                try:
-                    row_date = datetime.strptime(dt_str, fmt).date()
-                    break
-                except ValueError:
-                    continue
-        if row_date is not None:
-            if row_date > today:
-                logger.warning("nse_fii_dii_future_date_rejected", trade_date=row_date.isoformat())
+        for fmt in ("%d-%b-%Y", "%Y-%m-%d", "%d-%m-%Y"):
+            try:
+                row_date = datetime.strptime(dt_str, fmt).date()
+                break
+            except ValueError:
                 continue
-            if parsed_date is None:
-                parsed_date = row_date
-            elif row_date != parsed_date:
-                continue
+        if row_date is None:
+            continue
+        if row_date > today:
+            logger.warning("nse_fii_dii_future_date_rejected", trade_date=row_date.isoformat())
+            continue
         try:
             value = Decimal(net_raw).quantize(Decimal("0.01"))
             validate_flow_crore(value, field="netValue")
         except Exception:
             logger.warning("nse_fii_dii_implausible_value_skipped", category=cat)
             continue
-        if ("FII" in cat or "FPI" in cat) and fii_cash is None:
-            fii_cash = value
-        elif "DII" in cat and dii_cash is None:
-            dii_cash = value
+        side = "fii" if ("FII" in cat or "FPI" in cat) else ("dii" if "DII" in cat else None)
+        if side is None:
+            continue
+        by_date.setdefault(row_date, {}).setdefault(side, value)
 
-    if parsed_date is None or (fii_cash is None and dii_cash is None):
+    complete = [d for d, sides in by_date.items() if "fii" in sides and "dii" in sides]
+    if not complete:
         return None
+    parsed_date = max(complete)
     return {
         "trade_date": parsed_date,
-        "fii_net_cash_inr": fii_cash or Decimal("0.00"),
-        "dii_net_cash_inr": dii_cash or Decimal("0.00"),
+        "fii_net_cash_inr": by_date[parsed_date]["fii"],
+        "dii_net_cash_inr": by_date[parsed_date]["dii"],
     }
 
 
+_PARTICIPANT_OI_COLUMNS = (
+    "Future Index Long",
+    "Future Index Short",
+    "Option Index Call Long",
+    "Option Index Call Short",
+    "Option Index Put Long",
+    "Option Index Put Short",
+)
+
+
 def _parse_nse_participant_oi_csv(csv_text: str) -> dict[str, int] | None:
+    """Parse FII participant OI; missing columns/values are a parse failure.
+
+    Zero-filling a missing option column fabricated a flat positioning
+    read (audit M5); comma-grouped numbers are stripped before int().
+    """
     lines = [ln for ln in csv_text.splitlines() if ln.strip()]
     hdr_idx = next((idx for idx, ln in enumerate(lines) if "Client Type" in ln), None)
     if hdr_idx is None:
         return None
     reader = csv.DictReader(lines[hdr_idx:])
+    fieldnames = {str(f).strip() for f in (reader.fieldnames or []) if f is not None}
+    if not set(_PARTICIPANT_OI_COLUMNS).issubset(fieldnames):
+        return None
     for raw_row in reader:
         cleaned = {str(k).strip(): str(v).strip() for k, v in raw_row.items() if k is not None}
         if cleaned.get("Client Type", "").upper() != "FII":
             continue
         try:
-            fut_long = int(cleaned.get("Future Index Long") or 0)
-            fut_short = int(cleaned.get("Future Index Short") or 0)
-            opt_ce_long = int(cleaned.get("Option Index Call Long") or 0)
-            opt_ce_short = int(cleaned.get("Option Index Call Short") or 0)
-            opt_pe_long = int(cleaned.get("Option Index Put Long") or 0)
-            opt_pe_short = int(cleaned.get("Option Index Put Short") or 0)
-            return {
-                "fii_idx_fut_long": fut_long,
-                "fii_idx_fut_short": fut_short,
-                "fii_idx_fut_net_contracts": fut_long - fut_short,
-                "fii_idx_opt_net_bullish_contracts": (opt_ce_long - opt_ce_short) - (opt_pe_long - opt_pe_short),
-            }
+            values = {}
+            for col in _PARTICIPANT_OI_COLUMNS:
+                raw_val = cleaned.get(col)
+                if raw_val is None or raw_val == "":
+                    return None
+                values[col] = int(raw_val.replace(",", ""))
         except (TypeError, ValueError):
             return None
+        fut_long = values["Future Index Long"]
+        fut_short = values["Future Index Short"]
+        return {
+            "fii_idx_fut_long": fut_long,
+            "fii_idx_fut_short": fut_short,
+            "fii_idx_fut_net_contracts": fut_long - fut_short,
+            "fii_idx_opt_net_bullish_contracts": (
+                (values["Option Index Call Long"] - values["Option Index Call Short"])
+                - (values["Option Index Put Long"] - values["Option Index Put Short"])
+            ),
+        }
     return None
 
 

@@ -344,7 +344,9 @@ async def test_gamma_blast_strategy_engine_single_leg_vs_debit_spread(db_session
     out_single = await engine.generate_candidates(
         db_session,
         underlying="NIFTY",
-        capital_inr=Decimal("200000.00"),
+        # Track 2A H7/M10: premium-at-risk sizing needs the 1% debit
+        # budget to cover the full premium (~Rs 5.9k), hence Rs 20L (0DTE budget is 0.5%).
+        capital_inr=Decimal("2000000.00"),
         risk_pct=Decimal("2.50"),
         now_ist=now_after,
     )
@@ -361,7 +363,9 @@ async def test_gamma_blast_strategy_engine_single_leg_vs_debit_spread(db_session
     out_spread = await engine.generate_candidates(
         db_session,
         underlying="NIFTY",
-        capital_inr=Decimal("200000.00"),
+        # Track 2A H7/M10: premium-at-risk sizing needs the 1% debit
+        # budget to cover the full premium (~Rs 5.9k), hence Rs 20L (0DTE budget is 0.5%).
+        capital_inr=Decimal("2000000.00"),
         risk_pct=Decimal("2.50"),
         now_ist=now_after,
     )
@@ -379,7 +383,9 @@ async def test_gamma_blast_strategy_engine_single_leg_vs_debit_spread(db_session
     out_5dte = await engine.generate_candidates(
         db_session,
         underlying="NIFTY",
-        capital_inr=Decimal("200000.00"),
+        # Track 2A H7/M10: premium-at-risk sizing needs the 1% debit
+        # budget to cover the full premium (~Rs 5.9k), hence Rs 20L (0DTE budget is 0.5%).
+        capital_inr=Decimal("2000000.00"),
         risk_pct=Decimal("2.50"),
         now_ist=now_after,
     )

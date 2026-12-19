@@ -30,6 +30,12 @@ import { apiRequest, getStoredAccessToken, setStoredTokens } from "@/lib/api";
 import { ApprovalsListSchema, RiskStatusSchema, apiRequestParsed } from "@/lib/schemas";
 import { formatInr, formatIstTime, orderTypeLabel } from "@/lib/format";
 import { useNow, usePolling } from "@/lib/polling";
+import {
+  describeActionFailure,
+  describeLiveOrderResult,
+  isOutcomeUnknownError,
+  type LiveOrderResult,
+} from "@/lib/outcomes";
 import { IconButton } from "@/components/common/ui";
 
 interface ProposalLeg {
@@ -98,7 +104,21 @@ type DecisionAction = "approve" | "reject" | "live";
 
 interface LtpQuote {
   ltp: number;
+  /** Quote timestamp (payload quote_ts_utc when parseable, else receipt time). */
   atMs: number;
+}
+
+/** Live execution needs a quote no older than this (H6). */
+const LTP_MAX_AGE_MS = 30_000;
+
+function quoteAgeMs(quote: LtpQuote | undefined, nowMs: number): number | null {
+  if (!quote) return null;
+  return Math.max(0, nowMs - quote.atMs);
+}
+
+function quoteIsStale(quote: LtpQuote | undefined, nowMs: number): boolean {
+  const age = quoteAgeMs(quote, nowMs);
+  return age === null || age > LTP_MAX_AGE_MS;
 }
 
 function num(v: string | number | null | undefined): number | null {
@@ -142,7 +162,8 @@ function TtlBadge({
 }) {
   const now = useNow(1000);
   const expiresMs = new Date(expiresAt).getTime();
-  const ttlSec = Number.isFinite(expiresMs) ? Math.floor((expiresMs - now) / 1000) : null;
+  const ttlSec =
+    now !== null && Number.isFinite(expiresMs) ? Math.floor((expiresMs - now) / 1000) : null;
   const expired = ttlSec !== null && ttlSec <= 0;
   const firedRef = useRef(false);
 
@@ -155,7 +176,7 @@ function TtlBadge({
   }, [expired, onExpire]);
 
   if (ttlSec === null) {
-    return <StatusPill tone="warn">EXPIRY UNKNOWN</StatusPill>;
+    return <StatusPill tone="warn">Expires {formatExpiryIst(expiresAt)}</StatusPill>;
   }
   if (expired) {
     return <StatusPill tone="loss">EXPIRED {formatExpiryIst(expiresAt)}</StatusPill>;
@@ -172,6 +193,9 @@ function MfaCountdown({ expiresAtMs }: { expiresAtMs: number | null }) {
   const now = useNow(1000);
   if (expiresAtMs === null) {
     return <span>Enter the 6-digit TOTP before approving or rejecting any proposal.</span>;
+  }
+  if (now === null) {
+    return <span>MFA verified (until {formatIstTime(expiresAtMs)})</span>;
   }
   const remainSec = Math.floor((expiresAtMs - now) / 1000);
   if (remainSec <= 0) {
@@ -236,6 +260,7 @@ function ValidationPill({ raw }: { raw?: string }) {
 }
 
 function LtpDriftLine({ proposal, quote }: { proposal: ProposalRow; quote?: LtpQuote }) {
+  const now = useNow(1000);
   const entry = num(proposal.proposed_entry_price);
   if (!quote || entry === null || entry === 0) {
     return (
@@ -247,12 +272,16 @@ function LtpDriftLine({ proposal, quote }: { proposal: ProposalRow; quote?: LtpQ
   }
   const driftPct = ((quote.ltp - entry) / entry) * 100;
   const drifted = Math.abs(driftPct) > 3;
+  const ageMs = now === null ? 0 : (quoteAgeMs(quote, now) ?? 0);
+  const stale = ageMs > LTP_MAX_AGE_MS;
+  const ageLabel = ageMs < 1000 ? "just now" : `${Math.floor(ageMs / 1000)}s old`;
   return (
     <span>
       LTP: <span className="font-semibold text-terminal-text">{formatInr(quote.ltp)}</span>{" "}
-      <span className={drifted ? "font-semibold text-warn" : "text-terminal-muted"}>
+      <span className={drifted || stale ? "font-semibold text-warn" : "text-terminal-muted"}>
         (drift {driftPct >= 0 ? "+" : ""}
-        {driftPct.toFixed(2)}% vs entry{drifted ? " — re-check levels" : ""})
+        {driftPct.toFixed(2)}% vs entry{drifted ? " — re-check levels" : ""} · quote {ageLabel}
+        {stale ? " — STALE, live execution blocked until a fresh quote loads" : ""})
       </span>
     </span>
   );
@@ -265,6 +294,8 @@ interface ProposalCardProps {
   ltpQuote?: LtpQuote;
   mfaActive: boolean;
   killSwitchActive: boolean;
+  /** Kill-switch/risk state could not be verified — live stays blocked (M2). */
+  riskStateUnknown: boolean;
   pendingAction: DecisionAction | null;
   anyDecisionBusy: boolean;
   onApproveOnly: (p: ProposalRow) => void;
@@ -279,6 +310,7 @@ const ProposalCard = memo(function ProposalCard({
   ltpQuote,
   mfaActive,
   killSwitchActive,
+  riskStateUnknown,
   pendingAction,
   anyDecisionBusy,
   onApproveOnly,
@@ -293,18 +325,27 @@ const ProposalCard = memo(function ProposalCard({
   const mfaRequired = p.mobile_review ? p.mobile_review.requires_mfa_step_up : true;
   const isPendingHere = pendingAction !== null;
 
+  const quoteStale = quoteIsStale(ltpQuote, Date.now());
+
   const disabledReason = expired
     ? "EXPIRED — refreshing. Decisions are disabled for this proposal."
     : killSwitchActive
       ? "Kill switch is active — live execution blocked. Approve-only and reject remain available."
-      : mfaRequired && !mfaActive
-        ? "Verify MFA above to enable decisions for this proposal."
-        : anyDecisionBusy && !isPendingHere
-          ? "Another decision is in flight — wait for it to finish."
-          : null;
+      : riskStateUnknown
+        ? "Risk/kill-switch state is unverified — live execution is blocked until it loads. Approve-only and reject remain available."
+        : isSample
+          ? "SAMPLE proposal — live execution is disabled for demo proposals."
+          : quoteStale
+            ? "LTP quote is stale or unavailable — live execution is blocked until a fresh quote loads (refreshes every 8s)."
+            : mfaRequired && !mfaActive
+              ? "Verify MFA above to enable decisions for this proposal."
+              : anyDecisionBusy && !isPendingHere
+                ? "Another decision is in flight — wait for it to finish."
+                : null;
 
   const baseDisabled = expired || anyDecisionBusy || (mfaRequired && !mfaActive);
-  const liveDisabled = baseDisabled || killSwitchActive;
+  const liveDisabled =
+    baseDisabled || killSwitchActive || riskStateUnknown || isSample || quoteStale;
 
   const breakevens = (p.mobile_review?.breakevens ?? [])
     .map((b) => num(b))
@@ -530,11 +571,11 @@ function ConfirmTtlText({
   onExpire: () => void;
 }) {
   const now = useNow(1000);
-  const ttlSec = Math.floor((new Date(expiresAt).getTime() - now) / 1000);
+  const ttlSec = now === null ? null : Math.floor((new Date(expiresAt).getTime() - now) / 1000);
   const firedRef = useRef(false);
 
   useEffect(() => {
-    if (ttlSec <= 0 && !busy && !firedRef.current) {
+    if (ttlSec !== null && ttlSec <= 0 && !busy && !firedRef.current) {
       firedRef.current = true;
       onExpire();
     }
@@ -542,7 +583,8 @@ function ConfirmTtlText({
 
   return (
     <>
-      {formatExpiryIst(expiresAt)} (in {Math.max(0, ttlSec)}s)
+      {formatExpiryIst(expiresAt)}
+      {ttlSec !== null ? ` (in ${Math.max(0, ttlSec)}s)` : ""}
     </>
   );
 }
@@ -553,6 +595,7 @@ function LiveConfirmBody({
   ltpQuote,
   mfaActive,
   killSwitchActive,
+  riskStateUnknown,
   busy,
   onExpire,
 }: {
@@ -560,6 +603,7 @@ function LiveConfirmBody({
   ltpQuote?: LtpQuote;
   mfaActive: boolean;
   killSwitchActive: boolean;
+  riskStateUnknown: boolean;
   busy: boolean;
   onExpire: () => void;
 }) {
@@ -608,8 +652,8 @@ function LiveConfirmBody({
           {mfaActive ? "Active" : "Not active — server will reject"}
         </dd>
         <dt className="text-terminal-muted">Kill switch</dt>
-        <dd className={`text-right font-semibold ${killSwitchActive ? "text-loss" : "text-terminal-text"}`}>
-          {killSwitchActive ? "ACTIVE" : "Inactive"}
+        <dd className={`text-right font-semibold ${killSwitchActive || riskStateUnknown ? "text-loss" : "text-terminal-text"}`}>
+          {killSwitchActive ? "ACTIVE" : riskStateUnknown ? "UNVERIFIED — execution blocked" : "Inactive"}
         </dd>
         <dt className="text-terminal-muted">Expires</dt>
         <dd className="text-right">
@@ -645,6 +689,41 @@ function LiveConfirmBody({
   );
 }
 
+const SAMPLE_STORAGE_KEY = "aioi_sample_proposals";
+
+function loadSampleIds(): Set<string> {
+  if (typeof window === "undefined") return new Set();
+  try {
+    const raw = window.localStorage.getItem(SAMPLE_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as Record<string, number>;
+    const now = Date.now();
+    return new Set(
+      Object.entries(parsed)
+        .filter(([, expiresAtMs]) => typeof expiresAtMs === "number" && expiresAtMs > now)
+        .map(([id]) => id)
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+function persistSampleId(id: string, ttlSeconds: number): void {
+  if (typeof window === "undefined") return;
+  try {
+    const raw = window.localStorage.getItem(SAMPLE_STORAGE_KEY);
+    const parsed = (raw ? JSON.parse(raw) : {}) as Record<string, number>;
+    const now = Date.now();
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v !== "number" || v <= now) delete parsed[k];
+    }
+    parsed[id] = now + ttlSeconds * 1000;
+    window.localStorage.setItem(SAMPLE_STORAGE_KEY, JSON.stringify(parsed));
+  } catch {
+    // Storage unavailable: the in-memory label still applies this session.
+  }
+}
+
 export default function ApprovalsPage() {
   const { activeProvenance } = useTerminal();
   const killSwitch = useKillSwitch();
@@ -671,7 +750,7 @@ export default function ApprovalsPage() {
   } | null>(null);
   const [liveConfirmProposal, setLiveConfirmProposal] = useState<ProposalRow | null>(null);
   const [lastUpdatedMs, setLastUpdatedMs] = useState<number | null>(null);
-  const [sampleIds, setSampleIds] = useState<Set<string>>(new Set());
+  const [sampleIds, setSampleIds] = useState<Set<string>>(() => loadSampleIds());
   const [sampleBusy, setSampleBusy] = useState(false);
   const pendingRef = useRef<{ id: string; action: DecisionAction } | null>(null);
 
@@ -731,14 +810,26 @@ export default function ApprovalsPage() {
       if (symbols.length > 0) {
         const quotes = await Promise.allSettled(
           symbols.map((sym) =>
-            apiRequest<{ ltp?: number | string }>(`/market/quotes?symbol=${encodeURIComponent(sym)}`)
+            apiRequest<{ ltp?: number | string; quote_ts_utc?: string | null }>(
+              `/market/quotes?symbol=${encodeURIComponent(sym)}`
+            )
           )
         );
         const next: Record<string, LtpQuote> = {};
         quotes.forEach((q, i) => {
           if (q.status === "fulfilled") {
             const ltp = num(q.value.ltp);
-            if (ltp !== null && ltp > 0) next[symbols[i]] = { ltp, atMs: Date.now() };
+            if (ltp !== null && ltp > 0) {
+              // Age from the quote's own timestamp, not receipt time, so a
+              // stale broker quote cannot masquerade as fresh (H6).
+              const quoteTsMs = q.value.quote_ts_utc
+                ? new Date(q.value.quote_ts_utc).getTime()
+                : NaN;
+              next[symbols[i]] = {
+                ltp,
+                atMs: Number.isFinite(quoteTsMs) ? quoteTsMs : Date.now(),
+              };
+            }
           }
         });
         if (Object.keys(next).length > 0) {
@@ -806,8 +897,13 @@ export default function ApprovalsPage() {
       }>("/market/options/chain?underlying=NIFTY");
       const atm = chain.strikes.find((s) => s.is_atm);
       const sym = atm?.CE?.trading_symbol;
-      const entry = Number(atm?.CE?.ask_price || atm?.CE?.ltp || 140);
+      const entry = Number(atm?.CE?.ask_price || atm?.CE?.ltp);
       if (!sym) throw new Error("No option contract found");
+      if (!Number.isFinite(entry) || entry <= 0) {
+        throw new Error(
+          "No live ask/LTP for the ATM contract right now — sample not created rather than inventing an entry price."
+        );
+      }
       const stopOffset = entry > 3 ? 2.0 : Math.max(0.15, entry * 0.4);
       const slPrice = Math.max(0.05, Math.round((entry - stopOffset) * 20) / 20);
       const tgtPrice = Math.round((entry + Math.max(5.0, stopOffset * 2.5)) * 20) / 20;
@@ -824,9 +920,13 @@ export default function ApprovalsPage() {
         }),
       });
       if (created?.id) {
+        persistSampleId(created.id as string, 120);
         setSampleIds((prev) => new Set(prev).add(created.id as string));
       }
-      showNotice("SAMPLE proposal generated for demo review. It is labelled on its card.", "warning");
+      showNotice(
+        "SAMPLE proposal generated for demo review. It stays labelled SAMPLE (even after reload) and live execution is disabled for it.",
+        "warning"
+      );
       await refresh();
     } catch (e) {
       showNotice(e instanceof Error ? e.message : "Could not generate sample proposal", "error");
@@ -867,12 +967,24 @@ export default function ApprovalsPage() {
         );
         await refresh();
       } catch (e) {
-        showNotice(
-          `${action === "approve" ? "Approval" : "Rejection"} failed for ${proposal.trading_symbol} — no order was placed: ${
-            e instanceof Error ? e.message : "Action failed"
-          }`,
-          "error"
-        );
+        const label = action === "approve" ? "Approval" : "Rejection";
+        if (isOutcomeUnknownError(e)) {
+          showNotice(
+            `${label} outcome unknown for ${proposal.trading_symbol} — the request did not complete (${
+              e instanceof Error ? e.message : "Action failed"
+            }). The decision may already be recorded; the refreshed list below shows the true state. ${label === "Approval" ? "Approve-only places no order either way." : "Rejecting places no order either way."}`,
+            "warning"
+          );
+          setDecisionConfirm(null);
+          await refresh();
+        } else {
+          showNotice(
+            `${label} failed for ${proposal.trading_symbol} — the server refused it and no order was placed: ${
+              e instanceof Error ? e.message : "Action failed"
+            }`,
+            "error"
+          );
+        }
       } finally {
         pendingRef.current = null;
         setPendingDecision(null);
@@ -884,6 +996,32 @@ export default function ApprovalsPage() {
   const approveAndExecuteLive = useCallback(
     async (proposal: ProposalRow) => {
       if (pendingRef.current) return;
+      // Confirm-time re-checks: the dialog may have sat open while the
+      // quote aged out or risk state went stale (H6/M2/M6).
+      if (sampleIds.has(proposal.id)) {
+        showNotice(
+          `Live execution is disabled for SAMPLE proposal ${proposal.trading_symbol}. No order was placed.`,
+          "warning"
+        );
+        setLiveConfirmProposal(null);
+        return;
+      }
+      if (riskStatus === null || riskStatusError !== null) {
+        showNotice(
+          `Live execution blocked for ${proposal.trading_symbol}: kill-switch/risk state is unverified. No order was placed — wait for risk status to load, then retry.`,
+          "warning"
+        );
+        setLiveConfirmProposal(null);
+        return;
+      }
+      if (quoteIsStale(ltpBySymbol[proposal.trading_symbol], Date.now())) {
+        showNotice(
+          `Live execution blocked for ${proposal.trading_symbol}: the LTP quote is stale or unavailable, so entry drift cannot be verified. No order was placed — wait for the next refresh, then retry.`,
+          "warning"
+        );
+        setLiveConfirmProposal(null);
+        return;
+      }
       const pending = { id: proposal.id, action: "live" } as const;
       pendingRef.current = pending;
       setPendingDecision(pending);
@@ -897,49 +1035,62 @@ export default function ApprovalsPage() {
           }
         );
         try {
-          const order = await apiRequest<{ status: string; broker_order_id?: string | null }>(
-            "/trading/orders",
-            {
-              method: "POST",
-              body: JSON.stringify({
-                proposal_id: approval.proposal_id,
-                approval_id: approval.approval_id,
-                // Stable per proposal+approval so a retry/double-submit cannot
-                // create a second live order for the same approval.
-                idempotency_key: `ui-live-${proposal.id}-${approval.approval_id}`,
-              }),
-            }
-          );
-          showNotice(
-            `Live order placed for ${proposal.trading_symbol} · status ${order.status}${
-              order.broker_order_id ? ` · broker order ${order.broker_order_id}` : ""
-            }. Verify the fill in the Order Book.`,
-            "success"
-          );
+          const order = await apiRequest<LiveOrderResult>("/trading/orders", {
+            method: "POST",
+            body: JSON.stringify({
+              proposal_id: approval.proposal_id,
+              approval_id: approval.approval_id,
+              // Stable per proposal+approval so a retry/double-submit cannot
+              // create a second live order for the same approval.
+              idempotency_key: `ui-live-${proposal.id}-${approval.approval_id}`,
+            }),
+          });
+          // A 200 can still be REJECTED / UNCERTAIN_RECONCILE / aborted —
+          // branch on the backend status, never assume "placed" (C1).
+          const outcome = describeLiveOrderResult(order, proposal.trading_symbol);
+          showNotice(outcome.message, outcome.tone);
         } catch (liveErr) {
+          const outcome = describeActionFailure(liveErr, {
+            actionLabel: "Live order",
+            symbol: proposal.trading_symbol,
+            verifyHint:
+              "check the Order Book and run reconciliation there before any retry. The proposal approval itself was recorded.",
+            fallback: "Live execution unavailable",
+          });
           showNotice(
-            `Proposal approved, but NO live order was placed for ${proposal.trading_symbol}: ${
-              liveErr instanceof Error ? liveErr.message : "Live execution unavailable"
-            }`,
-            "error"
+            outcome.needsReconcile
+              ? `Proposal approved. ${outcome.message}`
+              : `Proposal approved, but ${outcome.message.charAt(0).toLowerCase()}${outcome.message.slice(1)}`,
+            outcome.tone
           );
         }
         setLiveConfirmProposal(null);
         focusProposalCard(proposal.id);
         await refresh();
       } catch (e) {
-        showNotice(
-          `Approval failed for ${proposal.trading_symbol} — no order was placed: ${
-            e instanceof Error ? e.message : "Approval failed"
-          }`,
-          "error"
-        );
+        if (isOutcomeUnknownError(e)) {
+          showNotice(
+            `Approval outcome unknown for ${proposal.trading_symbol} — the request did not complete (${
+              e instanceof Error ? e.message : "Approval failed"
+            }). No live order was submitted by this attempt (execution only starts after approval returns), but the approval itself may be recorded — the refreshed list shows the true state.`,
+            "warning"
+          );
+          setLiveConfirmProposal(null);
+          await refresh();
+        } else {
+          showNotice(
+            `Approval failed for ${proposal.trading_symbol} — the server refused it and no order was placed: ${
+              e instanceof Error ? e.message : "Approval failed"
+            }`,
+            "error"
+          );
+        }
       } finally {
         pendingRef.current = null;
         setPendingDecision(null);
       }
     },
-    [refresh, showNotice, focusProposalCard]
+    [refresh, showNotice, focusProposalCard, sampleIds, riskStatus, riskStatusError, ltpBySymbol]
   );
 
   const onApproveOnly = useCallback((p: ProposalRow) => {
@@ -953,6 +1104,9 @@ export default function ApprovalsPage() {
   }, []);
 
   const killActive = killSwitch.active || Boolean(riskStatus?.kill_switch_active);
+  // Fail closed: until /risk/status has loaded cleanly, kill-switch state
+  // is unverified and live execution stays blocked (M2).
+  const riskStateUnknown = riskStatus === null || riskStatusError !== null;
   const lockoutActive = Boolean(riskStatus?.daily_lockout_triggered || riskStatus?.weekly_lockout_triggered);
 
   return (
@@ -999,7 +1153,7 @@ export default function ApprovalsPage() {
             message={notice}
             tone={noticeTone}
             action={
-              noticeTone === "success" && notice.startsWith("Live order placed")
+              notice.includes("Order Book")
                 ? { label: "Open Order Book", href: "/orders" }
                 : undefined
             }
@@ -1100,6 +1254,7 @@ export default function ApprovalsPage() {
                   ltpQuote={ltpBySymbol[p.trading_symbol]}
                   mfaActive={mfaActive}
                   killSwitchActive={killActive}
+                  riskStateUnknown={riskStateUnknown}
                   pendingAction={pendingDecision?.id === p.id ? pendingDecision.action : null}
                   anyDecisionBusy={pendingDecision !== null}
                   onApproveOnly={onApproveOnly}
@@ -1207,6 +1362,7 @@ export default function ApprovalsPage() {
                 ltpQuote={ltpBySymbol[liveConfirmProposal.trading_symbol]}
                 mfaActive={mfaActive}
                 killSwitchActive={killActive}
+                riskStateUnknown={riskStateUnknown}
                 busy={pendingDecision?.action === "live"}
                 onExpire={() => {
                   setLiveConfirmProposal(null);

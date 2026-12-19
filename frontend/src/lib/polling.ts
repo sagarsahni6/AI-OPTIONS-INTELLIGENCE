@@ -76,8 +76,12 @@ export function usePolling(
  * (default 1000). Pauses while the tab is hidden. Keep consumers tiny and
  * memoized (clock labels, countdowns, staleness ages).
  */
-export function useNow(intervalMs = 1000): number {
-  const [now, setNow] = useState<number>(() => Date.now());
+export function useNow(intervalMs = 1000): number | null {
+  // Start null so server-prerendered HTML and the first client render
+  // agree; the effect ticks immediately after mount (H2 — a Date.now()
+  // initial state baked the build-time clock into static HTML and
+  // failed hydration with React #418 on every AppShell page).
+  const [now, setNow] = useState<number | null>(null);
 
   useEffect(() => {
     if (intervalMs <= 0) return;

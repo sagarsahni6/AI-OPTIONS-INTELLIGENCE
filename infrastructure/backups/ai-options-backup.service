@@ -1,0 +1,14 @@
+[Unit]
+Description=AI Options Intelligence encrypted database backup
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+# Adjust the checkout path if the stack lives elsewhere.
+WorkingDirectory=/opt/ai-options-intelligence
+EnvironmentFile=/opt/ai-options-intelligence/.env
+ExecStart=/usr/bin/docker compose exec -T postgres bash /backups/backup.sh
+
+[Install]
+WantedBy=multi-user.target

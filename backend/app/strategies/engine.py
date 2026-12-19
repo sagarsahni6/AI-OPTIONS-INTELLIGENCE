@@ -16,10 +16,16 @@ from app.analytics.payoff import (
     analyze_strategy_payoff,
     compute_breakeven_pop_pct,
     compute_surface_implied_pop_and_ev,
+    holding_years_act365,
 )
 from app.analytics.sector import compute_sector_rotation_and_correlation
 from app.analytics.service import AnalyticsService
-from app.backtesting.charges import calculate_trade_charges
+from app.backtesting.charges import (
+    LegChargeSpec,
+    calculate_option_exercise_stt,
+    calculate_round_trip_charges,
+    calculate_trade_charges,
+)
 from app.brokers.base import BrokerAdapter, BrokerOrderRequest, MarginLegRequest
 from app.core.cache import shared_cache
 from app.core.config import get_settings
@@ -40,6 +46,7 @@ from app.risk.profit_gates import (
     SCALP_SHADOW_GATE_CODE,
     SMALL_ACCOUNT_25K_ALLOWED_CODES,
     SMALL_ACCOUNT_SCALP_CODES,
+    backtest_baseline_qualification,
     classify_strategy_sleeve,
     compute_regime_conditional_expectancy,
     compute_shadow_ledger_expectancy_stats,
@@ -50,6 +57,7 @@ from app.risk.profit_gates import (
     evaluate_short_vol_event_blackout,
     is_short_vol_strategy,
     is_small_account_profile,
+    normalize_backtest_expectancy,
 )
 from app.risk.sizing import calculate_multi_leg_size
 from app.strategies.base import GeneratedStrategyCandidate, StrategyLegBlueprint, StrategySpec
@@ -113,6 +121,67 @@ class StrategyEngine:
         est = await self.broker.estimate_charges(order)
         await shared_cache.set_json(key, {"total_charges_inr": str(est.total_charges_inr)}, ttl_seconds=60)
         return est.total_charges_inr
+
+    async def _round_trip_charges_for_legs(
+        self,
+        legs: list[StrategyLegBlueprint],
+        *,
+        asset_class: str = "OPTIONS",
+        fast_estimate: bool = False,
+        hold_to_expiry: bool = False,
+        spot_price: Decimal | None = None,
+        strategy_code: str = "",
+    ) -> Decimal:
+        """Single round-trip charge figure for a structure (H1/H2).
+
+        Sums entry and expected-exit charges per leg order, each leg with
+        its own side/price/quantity (brokerage once per leg order, STT
+        only where the side attracts it). Exit orders are priced at the
+        entry mark when no horizon mark is known; expiry holds add
+        exercise STT on long legs' current intrinsic value. This one
+        figure feeds payoff, surface EV, max loss and cost coverage.
+        """
+        if fast_estimate:
+            specs = [
+                LegChargeSpec(
+                    side=leg.side,
+                    entry_price=leg.entry_price,
+                    quantity=leg.lot_size * max(1, leg.lots),
+                    option_type=leg.option_type if leg.option_type in {"CE", "PE"} else None,
+                    strike_price=leg.strike_price,
+                    spot_price=spot_price,
+                    hold_to_expiry=hold_to_expiry,
+                )
+                for leg in legs
+            ]
+            return calculate_round_trip_charges(specs, asset_class=asset_class).total_charges_inr
+        total = Decimal("0.00")
+        for leg in legs:
+            qty = leg.lot_size * max(1, leg.lots)
+            for order_side in (leg.side, "SELL" if leg.side == "BUY" else "BUY"):
+                total += await self._cached_total_charges(
+                    BrokerOrderRequest(
+                        exchange=leg.exchange or "NFO",
+                        trading_symbol=leg.trading_symbol,
+                        symbol_token=leg.token,
+                        side=order_side,
+                        order_type="LIMIT",
+                        quantity=qty,
+                        price=leg.entry_price,
+                        order_tag="STRAT_EST",
+                        idempotency_key=f"est-rt-{strategy_code}-{leg.token}-{order_side}",
+                    ),
+                    asset_class=asset_class,
+                    fast_estimate=False,
+                )
+            if hold_to_expiry and leg.side == "BUY" and leg.option_type in {"CE", "PE"} and spot_price is not None:
+                intrinsic = (
+                    max(Decimal("0.00"), spot_price - leg.strike_price)
+                    if leg.option_type == "CE"
+                    else max(Decimal("0.00"), leg.strike_price - spot_price)
+                )
+                total += calculate_option_exercise_stt(intrinsic_value=intrinsic, quantity=qty)
+        return total.quantize(Decimal("0.01"))
 
     async def _cached_total_margin(
         self,
@@ -764,11 +833,18 @@ class StrategyEngine:
             pf = (wins / losses).quantize(Decimal("0.01")) if losses > Decimal("0") else Decimal("2.50")
             return exp, pf
 
-        # Fallback to latest completed backtest metric matching strategy_code
+        # Fallback to a qualified recorded backtest baseline (C4): synthetic
+        # or model-generated runs, in-sample bases and <30 OOS trades never
+        # supply scoring history or avert the EXPECTANCY_UNAVAILABLE veto.
+        # Expectancy is normalized per lot before use.
         bt_runs = (
             await db.scalars(
                 select(BacktestRun)
-                .where(BacktestRun.underlying_name == underlying_name, BacktestRun.status == "COMPLETED")
+                .where(
+                    BacktestRun.underlying_name == underlying_name,
+                    BacktestRun.status == "COMPLETED",
+                    BacktestRun.is_synthetic.is_(False),
+                )
                 .order_by(desc(BacktestRun.completed_at))
                 .limit(10)
             )
@@ -777,8 +853,22 @@ class StrategyEngine:
             param = await db.scalar(select(BacktestParameter).where(BacktestParameter.backtest_run_id == run.id))
             if param and (param.strategy_params or {}).get("strategy_code") == strategy_code:
                 metric = await db.scalar(select(BacktestMetric).where(BacktestMetric.backtest_run_id == run.id))
-                if metric and metric.total_trades >= 3:
-                    return metric.expectancy_inr, metric.profit_factor
+                if metric is None:
+                    continue
+                qualified, _reason, _oos = backtest_baseline_qualification(
+                    is_synthetic=bool(run.is_synthetic),
+                    data_source=run.data_source,
+                    total_trades=int(metric.total_trades or 0),
+                    validation_config=param.validation_config or {},
+                )
+                if not qualified:
+                    continue
+                vc = param.validation_config or {}
+                per_lot_ev = normalize_backtest_expectancy(
+                    expectancy_per_trade_inr=Decimal(str(metric.expectancy_inr)),
+                    avg_lots_per_trade=vc.get("avg_lots_per_trade"),
+                )
+                return per_lot_ev, metric.profit_factor
         return None, None
 
     @staticmethod
@@ -792,20 +882,43 @@ class StrategyEngine:
         t_expiry_years: float | None = None,
         estimated_charges_inr: Decimal = Decimal("0.00"),
     ) -> tuple[dict[str, str], Decimal | None]:
+        # Per-share Greeks scale by units held: lots * lot_size (H9). Omitting
+        # lot_size understates portfolio Greeks by the lot-size factor (65x
+        # on NIFTY) for every downstream hedge/risk consumer.
         net_delta = sum(
-            ((leg.delta or Decimal("0")) * Decimal(leg.lots) * (1 if leg.side == "BUY" else -1) for leg in legs),
+            (
+                (leg.delta or Decimal("0"))
+                * Decimal(leg.lots * leg.lot_size)
+                * (1 if leg.side == "BUY" else -1)
+                for leg in legs
+            ),
             Decimal("0"),
         )
         net_gamma = sum(
-            ((leg.gamma or Decimal("0")) * Decimal(leg.lots) * (1 if leg.side == "BUY" else -1) for leg in legs),
+            (
+                (leg.gamma or Decimal("0"))
+                * Decimal(leg.lots * leg.lot_size)
+                * (1 if leg.side == "BUY" else -1)
+                for leg in legs
+            ),
             Decimal("0"),
         )
         net_theta = sum(
-            ((leg.theta or Decimal("0")) * Decimal(leg.lots) * (1 if leg.side == "BUY" else -1) for leg in legs),
+            (
+                (leg.theta or Decimal("0"))
+                * Decimal(leg.lots * leg.lot_size)
+                * (1 if leg.side == "BUY" else -1)
+                for leg in legs
+            ),
             Decimal("0"),
         )
         net_vega = sum(
-            ((leg.vega or Decimal("0")) * Decimal(leg.lots) * (1 if leg.side == "BUY" else -1) for leg in legs),
+            (
+                (leg.vega or Decimal("0"))
+                * Decimal(leg.lots * leg.lot_size)
+                * (1 if leg.side == "BUY" else -1)
+                for leg in legs
+            ),
             Decimal("0"),
         )
 
@@ -884,7 +997,25 @@ class StrategyEngine:
         eff_capital = capital_inr or (profile.capital_inr if profile else Decimal("50000.00"))
         _settings_sa = get_settings()
         small_account = is_small_account_profile(profile)
-        small_capital = eff_capital < _settings_sa.small_account_capital_threshold_inr
+        # H-16(b): small-capital determination uses broker/paper equity,
+        # never self-declared capital. Unknown equity fails closed
+        # (gate applies).
+        _gate_equity: Decimal | None = None
+        if profile is not None:
+            try:
+                from app.risk.state import compute_live_risk_state
+
+                _rs = await compute_live_risk_state(
+                    db,
+                    broker=self.broker,
+                    user_id=profile.user_id,
+                    execution_mode=_settings_sa.trading_mode.value,
+                    profile=profile,
+                )
+                _gate_equity = _rs.broker_equity_inr
+            except Exception:
+                _gate_equity = None
+        small_capital = _gate_equity is None or _gate_equity < _settings_sa.small_account_capital_threshold_inr
         max_wing_pts = _settings_sa.small_account_max_wing_pts if small_account else None
         eff_risk_pct = risk_pct or (
             min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct) if profile else Decimal("0.50")
@@ -1140,7 +1271,11 @@ class StrategyEngine:
             direction = regime.bias if regime.bias in {"BULLISH", "BEARISH"} else "NEUTRAL"
             payoff_breakevens: list[Decimal] = []
             margin_total = Decimal("0.00")
+            # Round-trip charges (H1): entry + expected exit (+ exercise STT
+            # on expiry holds), one figure for payoff/EV/max-loss/cost gate.
             total_charges = Decimal("40.00")
+            stop_risk_lot = Decimal("0.00")
+            premium_at_risk_lot = Decimal("0.00")
             max_loss_lot = Decimal("0.00")
             max_profit_lot: Decimal | None = None
             sl_px = Decimal("0.05")
@@ -1193,20 +1328,11 @@ class StrategyEngine:
                         instrument_type=asset_inst.instrument_type,
                     )
                 ]
-                total_charges = await self._cached_total_charges(
-                    BrokerOrderRequest(
-                        exchange=asset_inst.exchange,
-                        trading_symbol=asset_inst.trading_symbol,
-                        symbol_token=asset_inst.token,
-                        side=side,
-                        order_type="LIMIT",
-                        quantity=legs[0].lot_size,
-                        price=entry_px,
-                        order_tag="STRAT_EST",
-                        idempotency_key=f"est-{spec.strategy_code}-{asset_inst.token}",
-                    ),
+                total_charges = await self._round_trip_charges_for_legs(
+                    legs,
                     asset_class=spec.asset_class,
                     fast_estimate=use_fast_cost_estimate,
+                    strategy_code=spec.strategy_code,
                 )
                 margin_total = await self._cached_total_margin(
                     [
@@ -1223,7 +1349,12 @@ class StrategyEngine:
                     fast_estimate=use_fast_cost_estimate,
                 )
                 net_entry = entry_px
+                # Linear assets: stop-based max loss (margin/liquidation
+                # bound), now on round-trip charges. Premium-at-risk is not
+                # defined for futures/equity; report stop risk for both.
                 max_loss_lot = (stop_dist * Decimal(legs[0].lot_size)) + total_charges
+                stop_risk_lot = max_loss_lot
+                premium_at_risk_lot = max_loss_lot
                 max_profit_lot = (tgt_dist * Decimal(legs[0].lot_size)) - total_charges
                 rr = (max_profit_lot / max_loss_lot).quantize(Decimal("0.01")) if max_loss_lot > 0 else Decimal("1.00")
                 payoff_breakevens = [entry_px]
@@ -1241,21 +1372,13 @@ class StrategyEngine:
                     continue
                 legs = [short_leg, long_leg]
                 direction = "NEUTRAL"
-                per_leg_chg = await self._cached_total_charges(
-                    BrokerOrderRequest(
-                        exchange="NFO",
-                        trading_symbol=long_leg.trading_symbol,
-                        symbol_token=long_leg.token,
-                        side="BUY",
-                        order_type="LIMIT",
-                        quantity=long_leg.lot_size,
-                        price=long_leg.entry_price,
-                        order_tag="STRAT_EST",
-                        idempotency_key=f"est-{spec.strategy_code}-{long_leg.token}",
-                    ),
+                total_charges = await self._round_trip_charges_for_legs(
+                    legs,
                     fast_estimate=use_fast_cost_estimate,
+                    hold_to_expiry=(expiry_dt == today_ist),
+                    spot_price=spot_dec,
+                    strategy_code=spec.strategy_code,
                 )
-                total_charges = per_leg_chg * Decimal("2")
                 margin_total = await self._cached_total_margin(
                     [
                         MarginLegRequest(
@@ -1270,11 +1393,19 @@ class StrategyEngine:
                     fast_estimate=use_fast_cost_estimate,
                 )
                 raw_debit = long_leg.entry_price - short_leg.entry_price
+                if raw_debit <= Decimal("0"):
+                    # A calendar priced at a credit is a stale-quote artefact,
+                    # not a tradeable debit structure (M9).
+                    continue
                 net_debit = max(Decimal("1.00"), raw_debit)
                 net_entry = net_debit
                 sl_px = max(Decimal("0.05"), (net_debit * Decimal("0.70")).quantize(Decimal("0.05")))
                 tgt_px = (net_debit * Decimal("1.35")).quantize(Decimal("0.05"))
-                max_loss_lot = (max(Decimal("0.05"), net_debit - sl_px) * Decimal(long_leg.lot_size)) + total_charges
+                # H7: calendar max loss is the full debit at risk, not the
+                # 30% stop distance (the front leg can gap through the stop).
+                stop_risk_lot = (max(Decimal("0.05"), net_debit - sl_px) * Decimal(long_leg.lot_size)) + total_charges
+                premium_at_risk_lot = (net_debit * Decimal(long_leg.lot_size)) + total_charges
+                max_loss_lot = premium_at_risk_lot
                 max_profit_lot = (max(Decimal("0.05"), tgt_px - net_debit) * Decimal(long_leg.lot_size)) - total_charges
                 rr = (max_profit_lot / max_loss_lot).quantize(Decimal("0.01")) if max_loss_lot > 0 else Decimal("0.00")
                 payoff_breakevens = [short_leg.strike_price]
@@ -1332,12 +1463,21 @@ class StrategyEngine:
                 n2 = max(Decimal("1"), l2.entry_price * Decimal(l2.lot_size))
                 l2.lots = max(1, min(3, round(float(n1 / n2))))
                 legs = [l1, l2]
-                total_charges = Decimal("80.00")
+                total_charges = await self._round_trip_charges_for_legs(
+                    legs,
+                    fast_estimate=use_fast_cost_estimate,
+                    spot_price=spot_dec,
+                    strategy_code=spec.strategy_code,
+                )
                 margin_total = n1 + (l2.entry_price * Decimal(l2.lot_size * l2.lots))
                 net_entry = l1.entry_price + l2.entry_price
                 sl_px = max(Decimal("0.05"), (net_entry * Decimal("0.72")).quantize(Decimal("0.05")))
                 tgt_px = (net_entry * Decimal("1.42")).quantize(Decimal("0.05"))
+                # Pair risk percentages remain a documented approximation
+                # (M9 deferred); premium at risk is the full debit paid.
+                premium_at_risk_lot = margin_total + total_charges
                 max_loss_lot = (margin_total * Decimal("0.28")) + total_charges
+                stop_risk_lot = max_loss_lot
                 max_profit_lot = (margin_total * Decimal("0.42")) - total_charges
                 rr = (max_profit_lot / max_loss_lot).quantize(Decimal("0.01")) if max_loss_lot > 0 else Decimal("1.40")
                 payoff_breakevens = [l1.strike_price]
@@ -1360,21 +1500,13 @@ class StrategyEngine:
                     continue
 
                 first_leg = legs[0]
-                per_leg_charges = await self._cached_total_charges(
-                    BrokerOrderRequest(
-                        exchange="NFO",
-                        trading_symbol=first_leg.trading_symbol,
-                        symbol_token=first_leg.token,
-                        side=first_leg.side,
-                        order_type="LIMIT",
-                        quantity=first_leg.lot_size,
-                        price=first_leg.entry_price,
-                        order_tag="STRAT_EST",
-                        idempotency_key=f"est-{spec.strategy_code}-{first_leg.token}",
-                    ),
+                total_charges = await self._round_trip_charges_for_legs(
+                    legs,
                     fast_estimate=use_fast_cost_estimate,
+                    hold_to_expiry=(strat_exp == today_ist),
+                    spot_price=spot_dec,
+                    strategy_code=spec.strategy_code,
                 )
-                total_charges = per_leg_charges * Decimal(sum(max(1, leg.lots) for leg in legs))
 
                 payoff_legs = [
                     OptionLegSpec(
@@ -1466,17 +1598,29 @@ class StrategyEngine:
                             capped_tgt = (first_leg.entry_price + max_opt_gain).quantize(Decimal("0.05"))
                             if capped_tgt < tgt_px:
                                 tgt_px = max(first_leg.entry_price + Decimal("0.10"), capped_tgt)
-                    max_loss_lot = ((first_leg.entry_price - sl_px) * Decimal(first_leg.lot_size)) + total_charges
+                    # H7: size and gate on premium-at-risk (full premium +
+                    # round-trip charges); stop risk is reported alongside.
+                    # RR stays the managed target/stop ratio; sizing and
+                    # the EV hurdle use premium-at-risk (max_loss_lot).
+                    stop_risk_lot = ((first_leg.entry_price - sl_px) * Decimal(first_leg.lot_size)) + total_charges
+                    premium_at_risk_lot = (first_leg.entry_price * Decimal(first_leg.lot_size)) + total_charges
+                    max_loss_lot = premium_at_risk_lot
                     max_profit_lot = ((tgt_px - first_leg.entry_price) * Decimal(first_leg.lot_size)) - total_charges
-                    rr = (max_profit_lot / max_loss_lot).quantize(Decimal("0.01")) if max_loss_lot > 0 else Decimal("0")
+                    rr = (
+                        (max_profit_lot / stop_risk_lot).quantize(Decimal("0.01"))
+                        if stop_risk_lot > 0
+                        else Decimal("0")
+                    )
                 elif spec.strategy_code == "LOW_IV_BB_SQUEEZE_STRADDLE" and net_entry > Decimal("0"):
                     sl_px = max(Decimal("0.05"), (net_entry * Decimal("0.68")).quantize(Decimal("0.05")))
                     tgt_px = (net_entry * Decimal("1.55")).quantize(Decimal("0.05"))
-                    max_loss_lot = ((net_entry - sl_px) * Decimal(first_leg.lot_size)) + total_charges
+                    stop_risk_lot = ((net_entry - sl_px) * Decimal(first_leg.lot_size)) + total_charges
+                    premium_at_risk_lot = (net_entry * Decimal(first_leg.lot_size)) + total_charges
+                    max_loss_lot = premium_at_risk_lot
                     max_profit_lot = ((tgt_px - net_entry) * Decimal(first_leg.lot_size)) - total_charges
                     rr = (
-                        (max_profit_lot / max_loss_lot).quantize(Decimal("0.01"))
-                        if max_loss_lot > 0
+                        (max_profit_lot / stop_risk_lot).quantize(Decimal("0.01"))
+                        if stop_risk_lot > 0
                         else Decimal("1.50")
                     )
                 elif spec.strategy_code == "BROKEN_WING_BUTTERFLY":
@@ -1508,6 +1652,11 @@ class StrategyEngine:
                     max_loss_lot = payoff.max_loss_inr or margin_total
                     max_profit_lot = payoff.max_profit_inr
                     rr = payoff.reward_to_risk or Decimal("1.10")
+
+            if premium_at_risk_lot <= Decimal("0"):
+                premium_at_risk_lot = max_loss_lot
+            if stop_risk_lot <= Decimal("0"):
+                stop_risk_lot = max_loss_lot
 
             # Evaluate concrete entry_rules, DTE, spread & quarantine constraints
             entry_failures: list[str] = []
@@ -1617,7 +1766,10 @@ class StrategyEngine:
                         as_of_utc=eff_now_ist.astimezone(UTC).replace(second=0, microsecond=0),
                     ),
                 )
-            pop_vol_pct = float(atm_iv) if atm_iv is not None else (float(hv_20) if hv_20 is not None else None)
+            # Gating POP/EV requires implied vol (H3): realized HV is a path
+            # input for the lattice, not a substitute IV surface. Missing
+            # IV leaves POP unavailable and the gates veto honestly.
+            pop_vol_pct = float(atm_iv) if atm_iv is not None else None
             net_greeks, pop_pct = self._compute_portfolio_greeks_and_pop(
                 legs,
                 spec.strategy_code,
@@ -1656,6 +1808,29 @@ class StrategyEngine:
             trend_edge_k: float | None = None
             trend_conditional_drift: float | None = None
             tp_target_inr: Decimal | None = None
+            # Gross managed TP/SL caps (before costs) — computed for every
+            # options structure so the calibrated gate and cost coverage
+            # share one gross win/loss definition (M11).
+            sl_cap_inr = max_loss_lot
+            if spec.asset_class == "OPTIONS" and legs:
+                qty_0 = Decimal(legs[0].lot_size * max(1, legs[0].lots))
+                if len(legs) == 1:
+                    tp_target_inr = max(Decimal("1.00"), (tgt_px - legs[0].entry_price) * qty_0)
+                    sl_cap_inr = max(Decimal("1.00"), (legs[0].entry_price - sl_px) * qty_0)
+                elif spec.category == "DEFINED_RISK_SELLING" and net_entry < Decimal("0"):
+                    tp_target_inr = max(Decimal("1.00"), abs(net_entry) * Decimal("0.50") * qty_0)
+                    sl_cap_inr = max(Decimal("1.00"), abs(net_entry) * Decimal("1.00") * qty_0)
+                elif net_entry > Decimal("0"):
+                    raw_tp = (tgt_px - net_entry) * qty_0
+                    raw_sl = (net_entry - sl_px) * qty_0
+                    tp_target_inr = max(
+                        Decimal("1.00"),
+                        min(max_profit_lot, raw_tp) if max_profit_lot is not None else raw_tp,
+                    )
+                    sl_cap_inr = max(Decimal("1.00"), min(max_loss_lot, raw_sl))
+                else:
+                    tp_target_inr = max_profit_lot or (max_loss_lot * max(Decimal("0.50"), rr))
+                    sl_cap_inr = max_loss_lot
             if (
                 spec.asset_class == "OPTIONS"
                 and payoff_legs
@@ -1705,39 +1880,14 @@ class StrategyEngine:
                     if ivs_here and k_s > Decimal("0"):
                         iv_surf[k_s] = sum(ivs_here) / len(ivs_here)
 
-                if len(legs) == 1:
-                    qty_0 = Decimal(legs[0].lot_size * max(1, legs[0].lots))
-                    tp_target_inr = max(Decimal("1.00"), (tgt_px - legs[0].entry_price) * qty_0)
-                    sl_cap_inr = max(Decimal("1.00"), (legs[0].entry_price - sl_px) * qty_0)
-                elif spec.category == "DEFINED_RISK_SELLING" and net_entry < Decimal("0"):
-                    qty_0 = Decimal(legs[0].lot_size * max(1, legs[0].lots))
-                    tp_target_inr = max(Decimal("1.00"), abs(net_entry) * Decimal("0.50") * qty_0)
-                    sl_cap_inr = max(Decimal("1.00"), abs(net_entry) * Decimal("1.00") * qty_0)
-                elif net_entry > Decimal("0"):
-                    qty_0 = Decimal(legs[0].lot_size * max(1, legs[0].lots))
-                    raw_tp = (tgt_px - net_entry) * qty_0
-                    raw_sl = (net_entry - sl_px) * qty_0
-                    tp_target_inr = max(
-                        Decimal("1.00"),
-                        min(max_profit_lot, raw_tp) if max_profit_lot is not None else raw_tp,
-                    )
-                    sl_cap_inr = max(Decimal("1.00"), min(max_loss_lot, raw_sl))
-                else:
-                    tp_target_inr = max_profit_lot or (max_loss_lot * max(Decimal("0.50"), rr))
-                    sl_cap_inr = max_loss_lot
-
                 eff_now_utc = eff_now_ist.astimezone(UTC).replace(second=0, microsecond=0)
-                if active_expiry_dt == today_ist:
-                    close_ist = datetime.combine(active_expiry_dt, NSE_MARKET_CLOSE, tzinfo=IST)
-                    rem_mins = max(10.0, (close_ist - eff_now_ist).total_seconds() / 60.0)
-                    t_exp_yrs = max(1e-4, rem_mins / (252.0 * 375.0))
-                else:
-                    t_exp_yrs = max(1e-4, time_to_expiry_years(active_expiry_dt, as_of_utc=eff_now_utc))
+                # Single ACT/365 clock to the 15:30 expiry (M2), including
+                # on expiry day — no trading-minute basis, no 15:45 close.
+                t_exp_yrs = max(1e-4, time_to_expiry_years(active_expiry_dt, as_of_utc=eff_now_utc))
 
                 hold_mins = int(spec.max_holding_minutes or 180)
-                t_hold_cap = max(1.0 / (252.0 * 375.0), float(hold_mins) / (252.0 * 375.0))
-                t_hold_est = min(t_exp_yrs, max(t_hold_cap, t_exp_yrs * 0.25 if hold_mins >= 240 else t_hold_cap))
-                sigma_atm = max(0.05, float(atm_iv) / 100.0 if atm_iv is not None else 0.15)
+                t_hold_est = min(t_exp_yrs, holding_years_act365(hold_mins))
+                sigma_atm = max(0.05, float(atm_iv) / 100.0) if atm_iv is not None else None
                 # Directional alignment is recorded as a non-gating signal only.
                 # The gating EV below is computed under the risk-neutral drift so
                 # the expectancy hurdle cannot pass trades on assumed trend
@@ -1770,24 +1920,33 @@ class StrategyEngine:
                     )
                     k_edge = max(-0.35, min(0.45, k_edge))
                     trend_edge_k = k_edge
-                    trend_conditional_drift = 0.068 + dir_sign * k_edge * sigma_atm / math.sqrt(max(1e-5, t_hold_est))
+                    trend_conditional_drift = (
+                        0.068 + dir_sign * k_edge * sigma_atm / math.sqrt(max(1e-5, t_hold_est))
+                        if sigma_atm is not None
+                        else None
+                    )
 
                 realized_hv_pct = float(ref_hv) if (ref_hv is not None and ref_hv > Decimal("0")) else None
-                surface_stats = compute_surface_implied_pop_and_ev(
-                    legs=payoff_legs,
-                    spot_price=spot_dec,
-                    t_expiry_years=t_exp_yrs,
-                    surface_iv_by_strike=iv_surf,
-                    fallback_iv_pct=float(atm_iv) if atm_iv is not None else 15.0,
-                    estimated_charges_inr=total_charges,
-                    estimated_slippage_inr=Decimal("0.00"),
-                    stop_loss_inr=sl_cap_inr,
-                    target_profit_inr=tp_target_inr,
-                    max_holding_minutes=hold_mins,
-                    physical_drift_annual=None,
-                    realized_vol_pct=realized_hv_pct,
-                )
-                pop_pct = surface_stats.surface_pop_pct
+                # H3 fail-closed: no IV surface and no ATM IV means no
+                # surface EV (and no fabricated 15% vol). POP stays at the
+                # breakeven estimate (None without IV) and gates veto on
+                # EXPECTANCY_UNAVAILABLE.
+                if iv_surf or atm_iv is not None:
+                    surface_stats = compute_surface_implied_pop_and_ev(
+                        legs=payoff_legs,
+                        spot_price=spot_dec,
+                        t_expiry_years=t_exp_yrs,
+                        surface_iv_by_strike=iv_surf,
+                        fallback_iv_pct=float(atm_iv) if atm_iv is not None else None,
+                        estimated_charges_inr=total_charges,
+                        estimated_slippage_inr=est_slippage_inr,
+                        stop_loss_inr=sl_cap_inr,
+                        target_profit_inr=tp_target_inr,
+                        max_holding_minutes=hold_mins,
+                        physical_drift_annual=None,
+                        realized_vol_pct=realized_hv_pct,
+                    )
+                    pop_pct = surface_stats.surface_pop_pct
             be_dist_pts: Decimal | None = None
             if payoff_breakevens and spot_dec > Decimal("0") and spec.asset_class == "OPTIONS":
                 be_dist_pts = min(abs(be - spot_dec) for be in payoff_breakevens).quantize(Decimal("0.01"))
@@ -1852,8 +2011,12 @@ class StrategyEngine:
                     ml_pred = None
 
             if surface_stats is not None:
-                scoring_ev_inr = surface_stats.managed_ev_inr
-                ev_inr = (surface_stats.managed_ev_inr - est_slippage_inr).quantize(Decimal("0.01"))
+                # Surface EV already nets round-trip charges + round-trip
+                # slippage. scoring_ev re-adds slippage because the scorer
+                # deducts estimated_slippage itself — net effect: slippage
+                # counted exactly once, inside the lattice caps too.
+                ev_inr = surface_stats.managed_ev_inr
+                scoring_ev_inr = (surface_stats.managed_ev_inr + est_slippage_inr).quantize(Decimal("0.01"))
             elif pop_pct is not None:
                 pop_frac = pop_pct / Decimal("100")
                 if spec.category == "DEFINED_RISK_SELLING" and net_entry < Decimal("0") and legs:
@@ -1862,10 +2025,12 @@ class StrategyEngine:
                 else:
                     est_win_inr = max_profit_lot if max_profit_lot is not None else max_loss_lot
                     est_stop_inr = max_loss_lot
+                # Gross-of-slippage for the scorer (it deducts slippage);
+                # ev_inr is the net figure. Slippage counted once.
                 scoring_ev_inr = (
-                    (pop_frac * est_win_inr) - ((Decimal("1") - pop_frac) * est_stop_inr) - est_slippage_inr
+                    (pop_frac * est_win_inr) - ((Decimal("1") - pop_frac) * est_stop_inr)
                 ).quantize(Decimal("0.01"))
-                ev_inr = scoring_ev_inr
+                ev_inr = (scoring_ev_inr - est_slippage_inr).quantize(Decimal("0.01"))
             else:
                 # No honest POP available: expectancy is unavailable, not 50%.
                 # Gates veto on missing expectancy; measured journal/backtest
@@ -1929,10 +2094,17 @@ class StrategyEngine:
             quant_ctx.risk_budget_inr = risk_budget_inr
             quant_ctx.breakeven_distance_pts = be_dist_pts
             quant_ctx.estimated_slippage_inr = est_slippage_inr
+            # C3: the 15% expectancy hurdle applies to true payoff max loss
+            # (incl. round-trip costs; premium-at-risk for long options).
+            # Managed stop risk is recorded separately for reporting and
+            # never dilutes the hurdle denominator.
             managed_risk_lot = max_loss_lot
-            if surface_stats is not None and len(legs) > 1 and sl_cap_inr > Decimal("0"):
+            if len(legs) > 1 and sl_cap_inr > Decimal("0"):
                 managed_risk_lot = min(max_loss_lot, (sl_cap_inr + total_charges).quantize(Decimal("0.01")))
-            quant_ctx.max_loss_per_lot_inr = managed_risk_lot
+            quant_ctx.max_loss_per_lot_inr = max_loss_lot
+            quant_ctx.managed_risk_per_lot_inr = managed_risk_lot
+            quant_ctx.stop_risk_per_lot_inr = stop_risk_lot
+            quant_ctx.premium_at_risk_per_lot_inr = premium_at_risk_lot
             quant_ctx.min_expectancy_ratio = (
                 settings_obj.small_account_expectancy_ratio
                 if (small_account and small_capital)
@@ -1982,14 +2154,27 @@ class StrategyEngine:
                 db,
                 strategy_code=spec.strategy_code,
                 default_slippage_inr=est_slippage_inr,
+                user_id=(profile.user_id if profile is not None else user_id),
+                candidate_max_loss_per_lot_inr=max_loss_lot,
             )
-            if measured_stats.net_expectancy_inr is not None and (
-                measured_stats.sample_count >= 10 or measured_stats.backtest_expectancy_inr is not None
-            ):
+            if measured_stats.net_expectancy_inr is not None and measured_stats.sample_count >= 10:
+                # Measured journal expectancy (hybrid already min()s the
+                # qualified backtest) replaces model EV at n>=10.
                 ev_inr = measured_stats.net_expectancy_inr
                 scoring_ev_inr = (ev_inr + est_slippage_inr).quantize(Decimal("0.01"))
                 quant_ctx.expected_value_inr = scoring_ev_inr
                 ev_source = measured_stats.source
+            elif measured_stats.backtest_expectancy_inr is not None and ev_inr is not None:
+                # C4 haircut-only: a qualified backtest may only lower model
+                # EV, never replace it (and never create EV from nothing).
+                haircut_ev = min(ev_inr, measured_stats.backtest_expectancy_inr)
+                if haircut_ev < ev_inr:
+                    ev_inr = haircut_ev
+                    scoring_ev_inr = (ev_inr + est_slippage_inr).quantize(Decimal("0.01"))
+                    quant_ctx.expected_value_inr = scoring_ev_inr
+                    ev_source = "MODEL_HAIRCUT_BY_BACKTEST"
+                else:
+                    ev_source = "MANAGED_EXIT_DISTRIBUTION"
             else:
                 ev_source = "MANAGED_EXIT_DISTRIBUTION"
             # Regime-conditional expectancy: trusted (strategy x regime) cells
@@ -2017,34 +2202,91 @@ class StrategyEngine:
                 target_profit_inr = max_profit_lot
             else:
                 target_profit_inr = (max_loss_lot * rr).quantize(Decimal("0.01"))
-            round_trip_charges_inr = (total_charges * Decimal("2")).quantize(Decimal("0.01"))
+            # total_charges is already the round-trip figure (H1) — no x2.
+            round_trip_charges_inr = total_charges
             _cost_passed, cost_ratio, _cost_detail = evaluate_cost_coverage_gate(
                 round_trip_charges_inr=round_trip_charges_inr,
                 slippage_estimate_inr=_entry_slip,
                 target_profit_inr=target_profit_inr,
+                round_trip_slippage_inr=est_slippage_inr,
             )
             quant_ctx.round_trip_cost_inr = (round_trip_charges_inr + est_slippage_inr).quantize(Decimal("0.01"))
             quant_ctx.target_profit_inr = target_profit_inr
             quant_ctx.cost_coverage_ratio = cost_ratio
             quant_ctx.cost_coverage_max_ratio = settings_obj.cost_coverage_max_ratio
 
-            # Calibrated-probability gate (S2 module; unavailable until it lands).
+            # Calibrated-probability gate. C1: features MUST come from the
+            # same producer used at ledger record time
+            # (shadow.service.extract_features) keyed by the calibration
+            # FEATURE_NAMES — the previous hand-built dict shared zero keys
+            # with the calibrator, so the gate served a constant probability.
+            # Scoring runs provisionally first (calibration still
+            # UNAVAILABLE) to supply quality/agreement inputs; the final
+            # scoring below re-runs with the gate result applied.
+            # Gross managed win/loss (M11): the gate subtracts round-trip
+            # cost once and hurdles on true max loss.
             _cal_win = target_profit_inr
-            _cal_loss = managed_risk_lot
+            _cal_loss = sl_cap_inr
+            quant_ctx.entry_rule_failures = entry_failures
+            quant_ctx.quarantined = is_quarantined
+            quant_ctx.quarantine_reason = (
+                f"QUARANTINED_{spec.strategy_code}_IN_{regime.regime}" if is_quarantined else None
+            )
+            quant_ctx.ml_win_prob_pct = ml_pred.win_prob_pct if ml_pred is not None else None
+            quant_ctx.ml_quality_delta = ml_pred.quality_delta if ml_pred is not None else 0.0
+            quant_ctx.ml_model_active = bool(ml_pred.model_active) if ml_pred is not None else False
+            quant_ctx.ml_top_drivers = list(ml_pred.top_drivers) if ml_pred is not None else []
+            quant_ctx.ml_min_win_prob_pct = float(settings_obj.ml_min_win_prob_pct)
+            _prov_score = score_strategy_candidate(
+                spec=spec,
+                market_regime=regime.regime,
+                legs=legs,
+                reward_to_risk=rr,
+                atm_iv_pct=atm_iv,
+                hv_20_pct=hv_20,
+                historical_expectancy_inr=hist_exp,
+                historical_profit_factor=hist_pf,
+                mtf_alignment_score=int(mtf.get("alignment_score") or 0),
+                order_flow_ratio=of_ratio,
+                direction=direction,
+                quant_context=quant_ctx,
+            )
+            _prov_rank = (
+                _prov_score.total_score
+                - (
+                    Decimal("5.00")
+                    if (small_account and small_capital and len(legs) >= 4)
+                    else Decimal("0.00")
+                )
+            ).quantize(Decimal("0.01"))
+            from app.shadow.service import extract_features as _shadow_extract_features
+
+            _cal_features = _shadow_extract_features(
+                {
+                    "quality_score": str(_prov_score.total_score),
+                    "rank_score": str(_prov_rank),
+                    "expected_value_inr": str(ev_inr) if ev_inr is not None else None,
+                    "max_loss_per_lot_inr": str(max_loss_lot),
+                    "prob_of_profit_pct": str(pop_pct) if pop_pct is not None else None,
+                    "reward_to_risk": str(rr),
+                    "score_breakdown": dict(_prov_score.breakdown),
+                    "legs": [
+                        {
+                            "trading_symbol": leg.trading_symbol,
+                            "option_type": leg.option_type,
+                            "side": leg.side,
+                            "strike_price": str(leg.strike_price),
+                            "expiry_date": leg.expiry_date.isoformat() if leg.expiry_date else None,
+                            "lot_size": leg.lot_size,
+                            "lots": leg.lots,
+                            "entry_price": str(leg.entry_price),
+                        }
+                        for leg in legs
+                    ],
+                }
+            )
             cal_gate = evaluate_calibrated_expectancy_gate(
-                features={
-                    "strategy_code": spec.strategy_code,
-                    "market_regime": regime.regime,
-                    "direction": direction,
-                    "prob_of_profit_pct": float(pop_pct) if pop_pct is not None else None,
-                    "expected_value_inr": float(scoring_ev_inr) if scoring_ev_inr is not None else None,
-                    "max_loss_per_lot_inr": float(max_loss_lot),
-                    "reward_to_risk": float(rr),
-                    "cost_coverage_ratio": float(cost_ratio) if cost_ratio is not None else None,
-                    "iv_percentile": float(quant_ctx.iv_percentile) if quant_ctx.iv_percentile is not None else None,
-                    "dte_days": strat_dte,
-                    "leg_count": len(legs),
-                },
+                features=_cal_features,
                 win_inr=_cal_win,
                 loss_inr=_cal_loss,
                 round_trip_cost_inr=quant_ctx.round_trip_cost_inr,
@@ -2089,7 +2331,9 @@ class StrategyEngine:
                         shadow_proven = journal_proven
                         if not shadow_proven:
                             ledger_stats = await compute_shadow_ledger_expectancy_stats(
-                                db, strategy_code=spec.strategy_code
+                                db,
+                                strategy_code=spec.strategy_code,
+                                user_id=(profile.user_id if profile is not None else user_id),
                             )
                             shadow_proven = ledger_stats.shadow_proven
                         if not shadow_proven:
@@ -2138,6 +2382,27 @@ class StrategyEngine:
                 if ml_pred is not None
                 else None
             )
+            # Sizing before scoring (M10): CANDIDATE status must reflect
+            # capital feasibility, so the scorer receives lots/exposure.
+            sleeve_cap_pct = settings_obj.premium_risk_per_trade_pct if is_sv else settings_obj.debit_risk_per_trade_pct
+            p4_risk_pct = min(eff_risk_pct, sleeve_cap_pct)
+            if strat_dte == 0 and spec.asset_class == "OPTIONS":
+                p4_risk_pct = min(p4_risk_pct, settings_obj.zero_dte_risk_budget_pct)
+            if iv_gate["allowed"] and Decimal("0.00") < iv_gate["size_multiplier"] < Decimal("1.00"):
+                p4_risk_pct = max(Decimal("0.05"), (p4_risk_pct * iv_gate["size_multiplier"]).quantize(Decimal("0.01")))
+            sizing_eval = calculate_multi_leg_size(
+                capital_inr=eff_capital,
+                risk_pct=p4_risk_pct,
+                max_loss_per_lot_inr=max_loss_lot,
+                lot_size=legs[0].lot_size,
+            )
+            exposure_ok = margin_total <= max_exposure_inr and margin_total <= eff_capital
+            capital_feasible = sizing_eval.lots >= 1 and exposure_ok
+            sizing_reason = sizing_eval.reason
+            if sizing_eval.lots >= 1 and not exposure_ok:
+                sizing_reason = f"MARGIN_{margin_total}_EXCEEDS_EXPOSURE_{max_exposure_inr}"
+            quant_ctx.sizing_lots = sizing_eval.lots
+            quant_ctx.exposure_ok = exposure_ok
             score_res = score_strategy_candidate(
                 spec=spec,
                 market_regime=regime.regime,
@@ -2157,23 +2422,6 @@ class StrategyEngine:
                 if (max_profit_lot is not None and margin_total > Decimal("0"))
                 else None
             )
-            sleeve_cap_pct = settings_obj.premium_risk_per_trade_pct if is_sv else settings_obj.debit_risk_per_trade_pct
-            p4_risk_pct = min(eff_risk_pct, sleeve_cap_pct)
-            if strat_dte == 0 and spec.asset_class == "OPTIONS":
-                p4_risk_pct = min(p4_risk_pct, settings_obj.zero_dte_risk_budget_pct)
-            if iv_gate["allowed"] and Decimal("0.00") < iv_gate["size_multiplier"] < Decimal("1.00"):
-                p4_risk_pct = max(Decimal("0.05"), (p4_risk_pct * iv_gate["size_multiplier"]).quantize(Decimal("0.01")))
-            sizing_eval = calculate_multi_leg_size(
-                capital_inr=eff_capital,
-                risk_pct=p4_risk_pct,
-                max_loss_per_lot_inr=max_loss_lot,
-                lot_size=legs[0].lot_size,
-            )
-            exposure_ok = margin_total <= max_exposure_inr and margin_total <= eff_capital
-            capital_feasible = sizing_eval.lots >= 1 and exposure_ok
-            sizing_reason = sizing_eval.reason
-            if sizing_eval.lots >= 1 and not exposure_ok:
-                sizing_reason = f"MARGIN_{margin_total}_EXCEEDS_EXPOSURE_{max_exposure_inr}"
 
             ev_ratio_dec = (
                 (ev_inr / max_loss_lot).quantize(Decimal("0.0001"))
@@ -2214,6 +2462,12 @@ class StrategyEngine:
                     "iv_regime_band": iv_gate["regime_band"],
                     "iv_size_multiplier": str(iv_gate["size_multiplier"]),
                     "expectancy_source": ev_source,
+                    "round_trip_charges_inr": str(total_charges),
+                    "managed_risk_per_lot_inr": str(managed_risk_lot),
+                    "stop_risk_per_lot_inr": str(stop_risk_lot),
+                    "premium_at_risk_per_lot_inr": str(premium_at_risk_lot),
+                    "backtest_qualification": measured_stats.backtest_qualification,
+                    "backtest_oos_trades": measured_stats.backtest_oos_trades,
                     "profile_tier": "SMALL_ACCOUNT" if small_account else "STANDARD",
                     "small_account_leg_penalty": str(small_account_leg_penalty),
                     "rank_score": str(rank_score),

@@ -57,6 +57,7 @@ from app.execution.smart_executor import (
 )
 from app.market_data.ingestion.service import MarketDataService
 from app.models.market import Instrument, InstrumentExpiry
+from app.models.paper import PaperAccount
 from app.models.risk import RiskProfile
 from app.models.system import AuditLog, NotificationEvent
 from app.models.trading import BrokerOrder, BrokerOrderEvent, Execution, Position
@@ -830,6 +831,13 @@ async def test_scrip_master_sync_lot_alert_holiday_json_elm_and_stt(db_session, 
     ) == Decimal("0.00")
 
     # Verify paper engine runs cleanly with updated Dec 2026 lots/charges
+    _paper_acct = await db_session.scalar(select(PaperAccount).where(PaperAccount.user_id == user.id))
+    if _paper_acct is None:
+        _paper_acct = PaperAccount(user_id=user.id)
+        db_session.add(_paper_acct)
+    _paper_acct.initial_capital_inr = Decimal("3000000.00")
+    _paper_acct.cash_balance_inr = Decimal("3000000.00")
+    await db_session.commit()
     paper_res = await PaperTradingEngine(broker).submit_order(
         db_session,
         user_id=user.id,

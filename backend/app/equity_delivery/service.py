@@ -34,6 +34,7 @@ from app.core.exceptions import (
 )
 from app.core.locks import acquire_position_lock
 from app.core.logging import get_logger
+from app.core.market_session import get_nse_market_status
 from app.core.time_utils import IST, to_ist, to_utc, utc_now
 from app.equity_delivery.backtester import DeliveryBacktester
 from app.equity_delivery.ensemble import DeliveryHorizon
@@ -56,6 +57,7 @@ from app.regimes.classifier import classify_market_regime
 from app.risk.engine import DeterministicRiskEngine, RiskEvaluationInput
 from app.risk.kill_switch import count_open_baskets, get_or_create_risk_profile, list_open_symbols
 from app.risk.state import compute_live_risk_state
+from app.strategies.scaling_ladder import resolve_live_ladder_lot_cap
 
 logger = get_logger(__name__)
 _SCAN_LOCKS: dict[tuple[int, str, str], asyncio.Lock] = {}
@@ -493,6 +495,20 @@ class EquityDeliveryService:
         if sig.status != "PENDING":
             raise ConflictError(f"Delivery signal already {sig.status}")
 
+        # M-29/M-31: expire stale signals inside approval (not only on list).
+        _now_utc = utc_now()
+        _created_utc = to_utc(sig.created_at) if sig.created_at is not None else None
+        if _created_utc is not None and (
+            _created_utc.astimezone(IST).date() < _now_utc.astimezone(IST).date()
+            or _created_utc < _now_utc - timedelta(hours=_SIGNAL_MAX_AGE_HOURS)
+        ):
+            sig.status = "EXPIRED"
+            await db.commit()
+            raise SafetyViolationError(
+                "Delivery signal has expired; regenerate signals before approving",
+                code="SIGNAL_EXPIRED",
+            )
+
         profile = await get_or_create_risk_profile(db, user_id)
         if profile.kill_switch_active:
             raise AuthorizationError("Global kill switch is active — new Equity Delivery orders are blocked")
@@ -534,6 +550,17 @@ class EquityDeliveryService:
                     "Live CNC compliance gate failed: " + "; ".join(comp_blockers),
                     details={"blockers": comp_blockers},
                 )
+            # M-29: explicit market-open check for live CNC entries.
+            if not get_nse_market_status().is_open:
+                raise SafetyViolationError(
+                    "Live CNC approval requires an open NSE market session",
+                    code="MARKET_CLOSED",
+                )
+            # M-29: CNC live obeys the same scaling-ladder/shadow-proof
+            # gate as F&O live (strategy code EQUITY_DELIVERY_CNC).
+            await resolve_live_ladder_lot_cap(
+                db, strategy_code="EQUITY_DELIVERY_CNC", user_id=user_id, requested_lots=1
+            )
 
             inst = await self.market_svc.get_instrument(db, sig.symbol)
             trading_symbol = inst.trading_symbol
@@ -552,6 +579,19 @@ class EquityDeliveryService:
                     f"(age_ms={age_ms}, provenance={quote.provenance.value})"
                 )
             fill_price = quote.ltp
+
+            # M-31: never chase a price that has drifted from the analysed
+            # entry; stale SL/target geometry must not execute.
+            if sig.entry_price and sig.entry_price > Decimal("0"):
+                drift_pct = abs(fill_price - sig.entry_price) / sig.entry_price * Decimal("100")
+                if drift_pct > Decimal("2.00"):
+                    sig.status = "EXPIRED"
+                    await db.commit()
+                    raise SafetyViolationError(
+                        f"Price drift {drift_pct:.2f}% from signal entry ₹{sig.entry_price} "
+                        f"to ₹{fill_price} exceeds 2% tolerance; signal expired",
+                        code="SIGNAL_PRICE_DRIFT",
+                    )
 
             live_state = await compute_live_risk_state(
                 db,
@@ -1009,156 +1049,263 @@ class EquityDeliveryService:
         mtm_updates: list[dict[str, Any]] = []
         live_quotes = await self._resolve_live_quotes_for_symbols(db, [p.symbol for p in positions])
 
-        for pos in positions:
-            ltp = pos.current_price
-            q = live_quotes.get(pos.symbol.upper())
-            if q is not None and q.ltp > Decimal("0"):
-                ltp = q.ltp
-            else:
+        # Capture ids up front: a rollback expires ORM objects, and lazy
+        # attribute access afterwards would raise MissingGreenlet.
+        position_ids = [p.id for p in positions]
+        for position_id in position_ids:
+            # M-33: one position's broker failure must not abort the cycle.
+            pos = await db.get(DeliveryPosition, position_id)
+            if pos is None or pos.status != "OPEN":
+                continue
+            pos_symbol = pos.symbol
+            try:
+                updated += await self._monitor_one_delivery_position(
+                    db, pos, live_quotes, user_id=user_id, closed=closed, mtm_updates=mtm_updates
+                )
+            except Exception as exc:
+                await db.rollback()
+                logger.warning(
+                    "delivery_monitor_position_failed",
+                    position_id=str(position_id),
+                    symbol=pos_symbol,
+                    error=str(exc),
+                )
                 with contextlib.suppress(Exception):
-                    tok = pos.symbol_token
-                    t_sym = pos.trading_symbol or f"{pos.symbol}-EQ"
-                    if not tok:
-                        inst = await self.market_svc.get_instrument(db, pos.symbol)
-                        tok = inst.token
-                        t_sym = inst.trading_symbol
-                    direct_q = await self.broker.get_quote(pos.exchange, tok, t_sym)
-                    if direct_q.ltp > Decimal("0"):
-                        ltp = direct_q.ltp
-
-            pos.current_price = ltp
-            if ltp > pos.highest_price:
-                pos.highest_price = ltp
-
-            # 1. Check stop-loss / trailing SL breach
-            if ltp <= pos.trailing_sl:
-                reason = "TRAILING_SL_TRIGGERED" if pos.trailing_sl > pos.initial_stop_loss else "STOP_LOSS_TRIGGERED"
-                async with acquire_position_lock(user_id, pos.id) as acquired:
-                    if not acquired:
-                        continue
-                    if pos.mode == "LIVE":
-                        cas = await db.execute(
-                            update(DeliveryPosition)
-                            .where(DeliveryPosition.id == pos.id, DeliveryPosition.status == "OPEN")
-                            .values(status="EXIT_PENDING", exit_reason=reason)
-                        )
-                        if (cas.rowcount or 0) == 0:
-                            continue
-                        exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
-                        pos.exit_order_id = exit_id
-                        pos.exit_reason = reason
-                        pos.status = "EXIT_PENDING"
-                    else:
-                        exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
-                        pnl_chunk = ((ltp - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
-                        pos.realized_pnl = (pos.realized_pnl + pnl_chunk).quantize(Decimal("0.01"))
-                        pos.unrealized_pnl = Decimal("0.00")
-                        pos.exit_order_id = exit_id
-                        pos.exit_reason = reason
-                        pos.status = "CLOSED"
-                        pos.closed_at = utc_now()
-                        closed.append(serialize_position(pos))
                     await self.notifier.emit(
                         db,
                         user_id=user_id,
-                        event_type=NotificationType.STOP_LOSS_TRIGGERED,
-                        severity="WARNING",
-                        title=f"Delivery SL Hit: {pos.symbol}",
-                        message=f"{pos.symbol} exit submitted @ ₹{ltp} ({reason}).",
-                        dedup_key=f"delivery-sl-{pos.id}",
+                        event_type=NotificationType.RISK_ALERT,
+                        severity="CRITICAL",
+                        title=f"Delivery Monitor Error: {pos_symbol}",
+                        message=f"Monitor failed for {pos_symbol}: {exc}. Position left untouched this cycle.",
+                        dedup_key=f"delivery-monitor-error-{position_id}-{utc_now().astimezone(IST).date().isoformat()}",
                     )
-                updated += 1
-                continue
+                    await db.commit()
+            continue
 
-            # 2. Check Target 2 full profit exit
-            if ltp >= pos.target_2:
-                async with acquire_position_lock(user_id, pos.id) as acquired:
-                    if not acquired:
-                        continue
-                    if pos.mode == "LIVE":
-                        cas = await db.execute(
-                            update(DeliveryPosition)
-                            .where(DeliveryPosition.id == pos.id, DeliveryPosition.status == "OPEN")
-                            .values(status="EXIT_PENDING", exit_reason="TARGET_2_REACHED")
-                        )
-                        if (cas.rowcount or 0) == 0:
-                            continue
-                        exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
-                        pos.exit_order_id = exit_id
-                        pos.exit_reason = "TARGET_2_REACHED"
-                        pos.status = "EXIT_PENDING"
-                    else:
-                        exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
-                        pnl_chunk = ((ltp - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
-                        pos.realized_pnl = (pos.realized_pnl + pnl_chunk).quantize(Decimal("0.01"))
-                        pos.unrealized_pnl = Decimal("0.00")
-                        pos.exit_order_id = exit_id
-                        pos.exit_reason = "TARGET_2_REACHED"
-                        pos.status = "CLOSED"
-                        pos.closed_at = utc_now()
-                        closed.append(serialize_position(pos))
-                    await self.notifier.emit(
-                        db,
-                        user_id=user_id,
-                        event_type=NotificationType.TARGET_REACHED,
-                        severity="INFO",
-                        title=f"Delivery Target 2 Hit: {pos.symbol}",
-                        message=f"{pos.symbol} target 2 exit submitted @ ₹{ltp}.",
-                        dedup_key=f"delivery-t2-{pos.id}",
+        await db.commit()
+        return {"checked": len(positions), "updated": updated, "closed": closed, "mtm_updates": mtm_updates}
+
+    async def _monitor_one_delivery_position(
+        self,
+        db: AsyncSession,
+        pos: DeliveryPosition,
+        live_quotes: dict[str, BrokerQuote],
+        *,
+        user_id: uuid.UUID,
+        closed: list[dict[str, Any]],
+        mtm_updates: list[dict[str, Any]],
+    ) -> int:
+        """Monitor one CNC position; returns 1 when it was updated."""
+        settings = get_settings()
+        ltp = pos.current_price
+        q = live_quotes.get(pos.symbol.upper())
+        quote_fresh = False
+        if q is not None and q.ltp > Decimal("0"):
+            q_age_ms = max(0, int((utc_now() - to_utc(q.quote_ts_utc)).total_seconds() * 1000))
+            if q_age_ms <= settings.market_data_stale_ms and q.provenance.value != "STALE":
+                ltp = q.ltp
+                quote_fresh = True
+        if not quote_fresh:
+            tok = pos.symbol_token
+            t_sym = pos.trading_symbol or f"{pos.symbol}-EQ"
+            if not tok:
+                inst = await self.market_svc.get_instrument(db, pos.symbol)
+                tok = inst.token
+                t_sym = inst.trading_symbol
+            direct_q = await self.broker.get_quote(pos.exchange, tok, t_sym)
+            dq_age_ms = max(0, int((utc_now() - to_utc(direct_q.quote_ts_utc)).total_seconds() * 1000))
+            if (
+                direct_q.ltp > Decimal("0")
+                and dq_age_ms <= settings.market_data_stale_ms
+                and direct_q.provenance.value != "STALE"
+            ):
+                ltp = direct_q.ltp
+                quote_fresh = True
+        if not quote_fresh:
+            # M-32: never evaluate SL/T1/T2 on a stale last-known price.
+            logger.warning("delivery_monitor_stale_quote", position_id=str(pos.id), symbol=pos.symbol)
+            await self.notifier.emit(
+                db,
+                user_id=user_id,
+                event_type=NotificationType.RISK_ALERT,
+                severity="WARNING",
+                title=f"Delivery Quote Stale: {pos.symbol}",
+                message=f"No fresh quote for {pos.symbol}; SL/target evaluation skipped this cycle.",
+                dedup_key=f"delivery-stale-quote-{pos.id}-{utc_now().astimezone(IST).date().isoformat()}",
+            )
+            await db.commit()
+            return 0
+
+        pos.current_price = ltp
+        if ltp > pos.highest_price:
+            pos.highest_price = ltp
+
+        # 1. Check stop-loss / trailing SL breach
+        if ltp <= pos.trailing_sl:
+            reason = "TRAILING_SL_TRIGGERED" if pos.trailing_sl > pos.initial_stop_loss else "STOP_LOSS_TRIGGERED"
+            async with acquire_position_lock(user_id, pos.id) as acquired:
+                if not acquired:
+                    return 0
+                if pos.mode == "LIVE":
+                    cas = await db.execute(
+                        update(DeliveryPosition)
+                        .where(DeliveryPosition.id == pos.id, DeliveryPosition.status == "OPEN")
+                        .values(status="EXIT_PENDING", exit_reason=reason)
                     )
-                updated += 1
-                continue
+                    if (cas.rowcount or 0) == 0:
+                        return 0
+                    exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
+                    pos.exit_order_id = exit_id
+                    pos.exit_reason = reason
+                    pos.status = "EXIT_PENDING"
+                else:
+                    exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
+                    pnl_chunk = ((ltp - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
+                    pos.realized_pnl = (pos.realized_pnl + pnl_chunk).quantize(Decimal("0.01"))
+                    pos.unrealized_pnl = Decimal("0.00")
+                    pos.exit_order_id = exit_id
+                    pos.exit_reason = reason
+                    pos.status = "CLOSED"
+                    pos.closed_at = utc_now()
+                    closed.append(serialize_position(pos))
+                await self.notifier.emit(
+                    db,
+                    user_id=user_id,
+                    event_type=NotificationType.STOP_LOSS_TRIGGERED,
+                    severity="WARNING",
+                    title=f"Delivery SL Hit: {pos.symbol}",
+                    message=f"{pos.symbol} exit submitted @ ₹{ltp} ({reason}).",
+                    dedup_key=f"delivery-sl-{pos.id}",
+                )
+            await db.commit()
+            return 1
 
-            # 3. Check Target 1 staged 50% booking + breakeven SL lock
-            if not pos.t1_hit and ltp >= pos.target_1:
-                pos.t1_hit = True
-                if pos.qty >= 2:
-                    half_qty = pos.qty // 2
-                    exit_id = await self._submit_exit_order(db, pos, qty=half_qty, price=ltp)
-                    if pos.mode == "LIVE":
-                        pos.exit_order_id = exit_id
-                    else:
-                        partial_pnl = ((ltp - pos.avg_price) * Decimal(half_qty)).quantize(Decimal("0.01"))
-                        pos.realized_pnl = (pos.realized_pnl + partial_pnl).quantize(Decimal("0.01"))
-                        pos.qty = pos.qty - half_qty
+        # 2. Check Target 2 full profit exit
+        if ltp >= pos.target_2:
+            async with acquire_position_lock(user_id, pos.id) as acquired:
+                if not acquired:
+                    return 0
+                if pos.mode == "LIVE":
+                    cas = await db.execute(
+                        update(DeliveryPosition)
+                        .where(DeliveryPosition.id == pos.id, DeliveryPosition.status == "OPEN")
+                        .values(status="EXIT_PENDING", exit_reason="TARGET_2_REACHED")
+                    )
+                    if (cas.rowcount or 0) == 0:
+                        return 0
+                    exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
+                    pos.exit_order_id = exit_id
+                    pos.exit_reason = "TARGET_2_REACHED"
+                    pos.status = "EXIT_PENDING"
+                else:
+                    exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
+                    pnl_chunk = ((ltp - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
+                    pos.realized_pnl = (pos.realized_pnl + pnl_chunk).quantize(Decimal("0.01"))
+                    pos.unrealized_pnl = Decimal("0.00")
+                    pos.exit_order_id = exit_id
+                    pos.exit_reason = "TARGET_2_REACHED"
+                    pos.status = "CLOSED"
+                    pos.closed_at = utc_now()
+                    closed.append(serialize_position(pos))
                 await self.notifier.emit(
                     db,
                     user_id=user_id,
                     event_type=NotificationType.TARGET_REACHED,
                     severity="INFO",
-                    title=f"Delivery T1 Booked: {pos.symbol}",
-                    message=f"{pos.symbol} hit T1 ₹{pos.target_1}. Trailing SL moved to breakeven ₹{pos.avg_price}",
-                    dedup_key=f"delivery-t1-{pos.id}",
+                    title=f"Delivery Target 2 Hit: {pos.symbol}",
+                    message=f"{pos.symbol} target 2 exit submitted @ ₹{ltp}.",
+                    dedup_key=f"delivery-t2-{pos.id}",
                 )
+            await db.commit()
+            return 1
 
-            # 4. Ratchet Trailing SL
-            new_sl, _ = DeliveryRiskManager.update_trailing_stop(
-                entry_price=float(pos.avg_price),
-                current_price=float(ltp),
-                current_trailing_sl=float(pos.trailing_sl),
-                target_1=float(pos.target_1),
-                atr14=float(pos.atr_14),
-                horizon=DeliveryHorizon(pos.horizon),
-            )
-            pos.trailing_sl = _dec(new_sl)
-            pos.unrealized_pnl = ((ltp - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
-            mtm_updates.append(
-                {
-                    "id": str(pos.id),
-                    "symbol": pos.symbol,
-                    "current_price": float(pos.current_price),
-                    "highest_price": float(pos.highest_price),
-                    "trailing_sl": float(pos.trailing_sl),
-                    "unrealized_pnl": float(pos.unrealized_pnl),
-                    "realized_pnl": float(pos.realized_pnl),
-                    "t1_hit": pos.t1_hit,
-                    "qty": pos.qty,
-                }
-            )
-            updated += 1
+        # 3. Check Target 1 staged 50% booking + breakeven SL lock.
+        # H-21: position lock + CAS claim on t1_hit committed BEFORE the
+        # broker call, with a deterministic idempotency key, so concurrent
+        # monitor runs can never submit duplicate T1 sells.
+        if not pos.t1_hit and ltp >= pos.target_1:
+            async with acquire_position_lock(user_id, pos.id) as acquired:
+                if acquired:
+                    cas = await db.execute(
+                        update(DeliveryPosition)
+                        .where(
+                            DeliveryPosition.id == pos.id,
+                            DeliveryPosition.status == "OPEN",
+                            DeliveryPosition.t1_hit.is_(False),
+                        )
+                        .values(t1_hit=True)
+                    )
+                    if (cas.rowcount or 0) == 1:
+                        await db.commit()
+                        pos.t1_hit = True
+                        if pos.qty >= 2:
+                            half_qty = pos.qty // 2
+                            try:
+                                exit_id = await self._submit_exit_order(
+                                    db,
+                                    pos,
+                                    qty=half_qty,
+                                    price=ltp,
+                                    idempotency_key=f"del-sell-t1-{pos.id}",
+                                )
+                            except ValidationError:
+                                # Definite broker rejection: re-arm T1 now.
+                                await db.execute(
+                                    update(DeliveryPosition)
+                                    .where(DeliveryPosition.id == pos.id)
+                                    .values(t1_hit=False)
+                                )
+                                await db.commit()
+                                pos.t1_hit = False
+                                raise
+                            # BrokerError (uncertain) keeps t1_hit claimed;
+                            # the reconciler re-arms on a terminal rejection.
+                            if pos.mode == "LIVE":
+                                pos.exit_order_id = exit_id
+                            else:
+                                partial_pnl = ((ltp - pos.avg_price) * Decimal(half_qty)).quantize(Decimal("0.01"))
+                                pos.realized_pnl = (pos.realized_pnl + partial_pnl).quantize(Decimal("0.01"))
+                                pos.qty = pos.qty - half_qty
+                        await self.notifier.emit(
+                            db,
+                            user_id=user_id,
+                            event_type=NotificationType.TARGET_REACHED,
+                            severity="INFO",
+                            title=f"Delivery T1 Booked: {pos.symbol}",
+                            message=(
+                                f"{pos.symbol} hit T1 ₹{pos.target_1}. "
+                                f"Trailing SL moved to breakeven ₹{pos.avg_price}"
+                            ),
+                            dedup_key=f"delivery-t1-{pos.id}",
+                        )
 
+        # 4. Ratchet Trailing SL
+        new_sl, _ = DeliveryRiskManager.update_trailing_stop(
+            entry_price=float(pos.avg_price),
+            current_price=float(ltp),
+            current_trailing_sl=float(pos.trailing_sl),
+            target_1=float(pos.target_1),
+            atr14=float(pos.atr_14),
+            horizon=DeliveryHorizon(pos.horizon),
+        )
+        pos.trailing_sl = _dec(new_sl)
+        pos.unrealized_pnl = ((ltp - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
+        mtm_updates.append(
+            {
+                "id": str(pos.id),
+                "symbol": pos.symbol,
+                "current_price": float(pos.current_price),
+                "highest_price": float(pos.highest_price),
+                "trailing_sl": float(pos.trailing_sl),
+                "unrealized_pnl": float(pos.unrealized_pnl),
+                "realized_pnl": float(pos.realized_pnl),
+                "t1_hit": pos.t1_hit,
+                "qty": pos.qty,
+            }
+        )
         await db.commit()
-        return {"checked": len(positions), "updated": updated, "closed": closed, "mtm_updates": mtm_updates}
+        return 1
 
     async def _submit_exit_order(
         self,
@@ -1167,36 +1314,57 @@ class EquityDeliveryService:
         *,
         qty: int,
         price: Decimal,
+        idempotency_key: str | None = None,
     ) -> str:
         if pos.mode != "LIVE":
             return f"PAPER-SELL-{uuid.uuid4().hex[:8].upper()}"
 
-        idemp_key = f"del-sell-{pos.id}-{qty}-{uuid.uuid4().hex[:8]}"
+        # H-21: T1 sells pass a deterministic key so a retry after an
+        # uncertain outcome reconciles to the same broker order row.
+        idemp_key = idempotency_key or f"del-sell-{pos.id}-{qty}-{uuid.uuid4().hex[:8]}"
+        existing = await db.scalar(select(BrokerOrder).where(BrokerOrder.idempotency_key == idemp_key))
+        if existing is not None:
+            if existing.broker_order_id:
+                return existing.broker_order_id
+            if existing.status in {"PENDING_SUBMIT", "PENDING_FILL", "UNCERTAIN_RECONCILE"}:
+                raise BrokerError(
+                    f"CNC exit {idemp_key} already submitted (status {existing.status}); reconcile required"
+                )
         order_tag = f"DELX_{pos.id.hex[:6]}_{pos.symbol}"[:20]
         limit_px = ((price * Decimal("0.995") / Decimal("0.05")).quantize(Decimal("1")) * Decimal("0.05")).quantize(
             Decimal("0.01")
         )
         limit_px = max(Decimal("0.05"), limit_px)
-        broker_order = BrokerOrder(
-            user_id=pos.user_id,
-            idempotency_key=idemp_key,
-            broker_name=getattr(self.broker, "adapter_name", "angel_one"),
-            broker_order_id=None,
-            order_tag=order_tag,
-            order_purpose="EXIT",
-            exchange=pos.exchange or "NSE",
-            trading_symbol=pos.trading_symbol or f"{pos.symbol}-EQ",
-            symbol_token=pos.symbol_token,
-            side="SELL",
-            order_type="LIMIT",
-            product_type="DELIVERY",
-            limit_price=limit_px,
-            quantity=qty,
-            filled_quantity=0,
-            average_fill_price=None,
-            status="PENDING_SUBMIT",
-        )
-        db.add(broker_order)
+        if existing is not None:
+            # Definite prior rejection: reuse the deterministic row for the
+            # retry instead of violating the idempotency-key uniqueness.
+            existing.status = "PENDING_SUBMIT"
+            existing.rejection_reason = None
+            existing.quantity = qty
+            existing.limit_price = limit_px
+            existing.order_tag = order_tag
+            broker_order = existing
+        else:
+            broker_order = BrokerOrder(
+                user_id=pos.user_id,
+                idempotency_key=idemp_key,
+                broker_name=getattr(self.broker, "adapter_name", "angel_one"),
+                broker_order_id=None,
+                order_tag=order_tag,
+                order_purpose="EXIT",
+                exchange=pos.exchange or "NSE",
+                trading_symbol=pos.trading_symbol or f"{pos.symbol}-EQ",
+                symbol_token=pos.symbol_token,
+                side="SELL",
+                order_type="LIMIT",
+                product_type="DELIVERY",
+                limit_price=limit_px,
+                quantity=qty,
+                filled_quantity=0,
+                average_fill_price=None,
+                status="PENDING_SUBMIT",
+            )
+            db.add(broker_order)
         await db.commit()
 
         req = BrokerOrderRequest(

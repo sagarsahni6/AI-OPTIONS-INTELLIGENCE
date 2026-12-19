@@ -5,7 +5,7 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-ai_options_intel}
       POSTGRES_USER: ${POSTGRES_USER:-trading_app}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev_postgres_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required - set it in .env}
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./infrastructure/backups:/backups
@@ -20,11 +20,13 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}
+    command: ["sh", "-c", "redis-server --appendonly yes --maxmemory-policy noeviction --requirepass \"$$REDIS_PASSWORD\""]
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -42,6 +44,11 @@ services:
       INPROCESS_MONITORS_ENABLED: "false"
       INPROCESS_SCANNER_ENABLED: "false"
       INPROCESS_WS_STREAMER_ENABLED: "false"
+      # Trust X-Forwarded-For only from loopback and the Caddy (frontend_net) subnet.
+      FORWARDED_ALLOW_IPS: "127.0.0.1,::1,172.28.0.0/24"
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/2
     depends_on:
       postgres:
         condition: service_healthy
@@ -50,7 +57,7 @@ services:
     ports:
       - "${BIND_HOST:-127.0.0.1}:8000:8000"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/system/health')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/system/healthz')"]
       interval: 15s
       timeout: 5s
       retries: 5
@@ -66,6 +73,10 @@ services:
     command: ["celery", "-A", "workers.celery_app:celery_app", "worker", "--loglevel=info", "--concurrency=4"]
     env_file:
       - .env
+    environment:
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/2
     depends_on:
       postgres:
         condition: service_healthy
@@ -82,6 +93,10 @@ services:
     command: ["celery", "-A", "workers.celery_app:celery_app", "beat", "--loglevel=info", "-s", "/tmp/celerybeat-schedule"]
     env_file:
       - .env
+    environment:
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/2
     depends_on:
       redis:
         condition: service_healthy
@@ -96,6 +111,10 @@ services:
     command: ["python", "-m", "workers.market_stream"]
     env_file:
       - .env
+    environment:
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/2
     depends_on:
       postgres:
         condition: service_healthy
@@ -112,6 +131,10 @@ services:
     command: ["celery", "-A", "workers.celery_app:celery_app", "worker", "-Q", "ai,scanner", "--loglevel=info", "--concurrency=2"]
     env_file:
       - .env
+    environment:
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/2
     depends_on:
       postgres:
         condition: service_healthy
@@ -128,6 +151,10 @@ services:
     command: ["python", "-m", "workers.reconciliation_worker"]
     env_file:
       - .env
+    environment:
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required - set it in .env}@redis:6379/2
     depends_on:
       postgres:
         condition: service_healthy
@@ -144,8 +171,8 @@ services:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-}
         NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-}
     restart: unless-stopped
-    env_file:
-      - .env
+    # No env_file: the frontend container must never hold backend secrets.
+    # It only needs the NEXT_PUBLIC_* build args above (baked at build time).
     depends_on:
       backend:
         condition: service_healthy
@@ -171,7 +198,7 @@ services:
     restart: unless-stopped
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin_change_me}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD is required - set it in .env}
       GF_USERS_ALLOW_SIGN_UP: "false"
     volumes:
       - grafana_data:/var/lib/grafana
@@ -192,5 +219,13 @@ volumes:
 networks:
   backend_net:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
   frontend_net:
     driver: bridge
+    ipam:
+      config:
+        # Caddy lives on this network; the backend trusts X-Forwarded-For
+        # only from this subnet (see FORWARDED_ALLOW_IPS above).
+        - subnet: 172.28.0.0/24

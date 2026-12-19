@@ -45,8 +45,10 @@ def _base_input(user_id: uuid.UUID, now_utc: datetime) -> RiskEvaluationInput:
 def _default_profile(user_id: uuid.UUID) -> RiskProfile:
     return RiskProfile(
         user_id=user_id,
-        capital_inr=Decimal("50000.00"),
-        risk_per_trade_pct=Decimal("0.50"),
+        capital_inr=Decimal("1000000.00"),
+        # Premium-at-risk sizing (Track 2A H7): 1 lot = 100*75+25 = 7,525,
+        # so the baseline budget must exceed that (1% of 1,000,000).
+        risk_per_trade_pct=Decimal("1.00"),
         max_risk_per_trade_pct=Decimal("1.00"),
         daily_loss_limit_pct=Decimal("2.00"),
         weekly_loss_limit_pct=Decimal("4.00"),
@@ -66,7 +68,7 @@ def test_all_15_point_safety_rejections() -> None:
     engine = DeterministicRiskEngine()
     profile = _default_profile(uid)
 
-    # 1. Valid baseline passes (stop=3 * 75 + 25 = 250 <= 250 budget -> 1 lot)
+    # 1. Valid baseline passes (premium-at-risk 100*75 + 25 = 7,525 <= 10,000 budget -> 1 lot)
     ok_res = engine.evaluate(profile, _base_input(uid, now))
     assert ok_res.passed is True
     assert ok_res.computed_lots == 1
@@ -96,7 +98,7 @@ def test_all_15_point_safety_rejections() -> None:
 
     # 6. Daily loss lockout rejected
     daily_hit = _base_input(uid, now)
-    daily_hit.today_realized_pnl_inr = Decimal("-900.00")
+    daily_hit.today_realized_pnl_inr = Decimal("-18000.00")
     assert "R10_DAILY_LOSS_LIMIT" in engine.evaluate(profile, daily_hit).failed_rules
 
     # 7. Duplicate / averaging loser position rejected

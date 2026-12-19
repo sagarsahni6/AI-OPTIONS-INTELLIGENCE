@@ -31,10 +31,15 @@ def validate_quote_quality(
     now = to_utc(now_utc or utc_now())
     quote_ts = to_utc(quote.quote_ts_utc)
     age_ms = max(0, int((now - quote_ts).total_seconds() * 1000))
-    is_fresh = age_ms <= max_stale_ms
+    # Epoch-sentinel timestamps mean the broker payload carried no
+    # parseable exchange time: unknown age is not fresh (audit H1).
+    ts_known = quote_ts.year >= 2000
+    is_fresh = ts_known and age_ms <= max_stale_ms
 
     warnings: list[str] = []
     is_valid = True
+    if not ts_known:
+        warnings.append("UNKNOWN_EXCHANGE_TIMESTAMP")
 
     if quote.ltp <= Decimal("0"):
         is_valid = False
@@ -60,7 +65,7 @@ def validate_quote_quality(
         is_valid = False
         warnings.append("MISSING_BID_ASK")
 
-    if not is_fresh:
+    if not is_fresh and ts_known:
         warnings.append(f"STALE_DATA_{age_ms}MS")
 
     provenance = DataProvenance.STALE if not is_fresh else quote.provenance

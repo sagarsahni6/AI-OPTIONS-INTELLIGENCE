@@ -13,7 +13,11 @@ import httpx
 
 from app.backtesting.charges import calculate_option_trade_charges
 from app.brokers.angel_one.margin import compute_expiry_day_elm_inr
-from app.brokers.angel_one.rate_limiter import SharedRedisTokenBucket, record_exchange_ops_and_check_alert
+from app.brokers.angel_one.rate_limiter import (
+    SharedRedisTokenBucket,
+    acquire_exchange_ops,
+    record_exchange_ops_and_check_alert,
+)
 from app.brokers.base import (
     BrokerAdapter,
     BrokerCandle,
@@ -30,6 +34,7 @@ from app.brokers.base import (
     InstrumentSpec,
     MarginEstimate,
     MarginLegRequest,
+    normalize_broker_order_status,
 )
 from app.core.config import DataProvenance, Settings, get_settings
 from app.core.exceptions import BrokerError
@@ -65,9 +70,10 @@ class ZerodhaKiteAdapter(BrokerAdapter):
         self._http_client: httpx.AsyncClient | None = None
         self._http_loop: asyncio.AbstractEventLoop | None = None
         self._session_date_ist: date | None = None
+        # Credentials being configured does not prove the token is valid
+        # today (Kite tokens expire daily); only authenticate() (profile
+        # check) may stamp the session date (M-28).
         self._authenticated = bool(self.settings.zerodha_api_key and self.settings.zerodha_access_token)
-        if self._authenticated:
-            self._session_date_ist = utc_now().astimezone(IST).date()
 
         self._ops_cap = max(1, min(10, int(self.settings.angel_ops_limit_per_second)))
         self._read_limiter = SharedRedisTokenBucket("kite:read", rate_per_second=3.0, capacity=3)
@@ -128,6 +134,9 @@ class ZerodhaKiteAdapter(BrokerAdapter):
         exchange_for_ops: str | None = None,
     ) -> Any:
         if exchange_for_ops:
+            # M-23: shared per-exchange OPS bucket across brokers (the
+            # per-broker kite bucket remains as a secondary limiter).
+            await acquire_exchange_ops(exchange_for_ops, ops_limit=self._ops_cap)
             await self._get_order_limiter(exchange_for_ops).acquire()
             await record_exchange_ops_and_check_alert(
                 exchange=exchange_for_ops,
@@ -153,14 +162,25 @@ class ZerodhaKiteAdapter(BrokerAdapter):
             raise BrokerError(f"Zerodha Kite HTTP failure: {exc}", code="ZERODHA_HTTP_ERROR") from exc
 
         if resp.status_code >= 400:
-            raise BrokerError(
-                f"Zerodha Kite API error HTTP {resp.status_code}: {resp.text[:240]}",
-                code="ZERODHA_API_ERROR",
+            # 5xx/429 may occur after the broker processed the request:
+            # classify via HTTP_<status> so order paths treat them as
+            # uncertain (H-02). Do not embed raw response text (L-13).
+            code = (
+                f"HTTP_{resp.status_code}"
+                if (resp.status_code >= 500 or resp.status_code == 429)
+                else "ZERODHA_API_ERROR"
             )
+            raise BrokerError(f"Zerodha Kite API error HTTP {resp.status_code}", code=code)
         content_type = resp.headers.get("content-type", "")
         if "text/csv" in content_type or path == "/instruments":
             return resp.text
-        payload = resp.json()
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise BrokerError(
+                f"Unexpected Zerodha Kite non-JSON response (HTTP {resp.status_code})",
+                code="INVALID_BROKER_RESPONSE",
+            ) from exc
         if isinstance(payload, dict) and payload.get("status") == "error":
             raise BrokerError(
                 f"Zerodha Kite error: {payload.get('message') or payload}",
@@ -378,7 +398,11 @@ class ZerodhaKiteAdapter(BrokerAdapter):
                 "tradingsymbol": leg.trading_symbol,
                 "transaction_type": leg.side.upper(),
                 "variety": "regular",
-                "product": "NRML" if leg.product_type.upper() == "CARRYFORWARD" else "MIS",
+                "product": (
+                    "CNC"
+                    if leg.product_type.upper() in {"DELIVERY", "CNC"}
+                    else ("NRML" if leg.product_type.upper() == "CARRYFORWARD" else "MIS")
+                ),
                 "order_type": "LIMIT",
                 "quantity": leg.quantity,
                 "price": float(leg.price),
@@ -423,85 +447,146 @@ class ZerodhaKiteAdapter(BrokerAdapter):
             sebi_fee_inr=bd.sebi_fee_inr,
             stamp_duty_inr=bd.stamp_duty_inr,
             gst_inr=bd.gst_inr,
-            is_estimated=False,
+            is_estimated=True,
         )
+
+    @staticmethod
+    def _is_uncertain_error(exc: BrokerError) -> bool:
+        code = str(getattr(exc, "code", "") or "").upper()
+        if code.startswith("HTTP_") or code in {"ZERODHA_HTTP_ERROR", "INVALID_BROKER_RESPONSE", "BROKER_ERROR"}:
+            return True
+        return False
 
     async def place_order(self, order: BrokerOrderRequest) -> BrokerOrderResult:
         otype = order.order_type.strip().upper()
         dur = order.duration.strip().upper()
-        if otype in {"MARKET", "STOPLOSS_MARKET"} or dur == "IOC" or order.product_type.strip().upper() == "IOC":
+        is_protective_sl = order.variety.strip().upper() == "STOPLOSS" and otype in {
+            "STOPLOSS_MARKET",
+            "STOPLOSS_LIMIT",
+        }
+        if (
+            otype == "MARKET"
+            or (otype == "STOPLOSS_MARKET" and not is_protective_sl)
+            or dur == "IOC"
+            or order.product_type.strip().upper() == "IOC"
+        ):
             raise BrokerError(
                 f"Algo {otype}/{dur} orders are forbidden; use LIMIT/SL with DAY validity.",
                 code="ALGO_ORDER_TYPE_FORBIDDEN",
             )
-        kite_type = "SL" if otype in {"STOPLOSS_LIMIT", "SL"} else "LIMIT"
-        kite_product = "CNC" if order.product_type.upper() == "DELIVERY" else (
+        kite_type = "SL-M" if otype == "STOPLOSS_MARKET" else ("SL" if otype in {"STOPLOSS_LIMIT", "SL"} else "LIMIT")
+        kite_product = "CNC" if order.product_type.upper() in {"DELIVERY", "CNC"} else (
             "NRML" if order.product_type.upper() == "CARRYFORWARD" else "MIS"
         )
         variety = "regular"
-        data = await self._request(
-            "POST",
-            f"/orders/{variety}",
-            data={
-                "exchange": order.exchange,
-                "tradingsymbol": order.trading_symbol,
-                "transaction_type": order.side.upper(),
-                "quantity": order.quantity,
-                "product": kite_product,
-                "order_type": kite_type,
-                "price": str(order.price),
-                "trigger_price": str(order.trigger_price) if kite_type == "SL" else "0",
-                "validity": "DAY",
-                "tag": (order.order_tag or "AIOI")[:20],
-            },
-            exchange_for_ops=order.exchange,
-        )
+        try:
+            data = await self._request(
+                "POST",
+                f"/orders/{variety}",
+                data={
+                    "exchange": order.exchange,
+                    "tradingsymbol": order.trading_symbol,
+                    "transaction_type": order.side.upper(),
+                    "quantity": order.quantity,
+                    "product": kite_product,
+                    "order_type": kite_type,
+                    "price": str(order.price),
+                    "trigger_price": str(order.trigger_price) if kite_type in {"SL", "SL-M"} else "0",
+                    "validity": "DAY",
+                    "tag": (order.order_tag or "AIOI")[:20],
+                },
+                exchange_for_ops=order.exchange,
+            )
+        except BrokerError as exc:
+            if exc.code == "ALGO_ORDER_TYPE_FORBIDDEN":
+                raise
+            uncertain = self._is_uncertain_error(exc)
+            return BrokerOrderResult(
+                accepted=False,
+                uncertain=uncertain,
+                broker_order_id=None,
+                status="UNCERTAIN" if uncertain else "REJECTED",
+                message=exc.message,
+            )
         oid = str((data or {}).get("order_id") or "")
+        if not oid:
+            return BrokerOrderResult(
+                accepted=False,
+                uncertain=True,
+                broker_order_id=None,
+                status="UNCERTAIN",
+                message="Zerodha Kite returned no order_id; outcome unknown",
+                raw_response=dict(data or {}),
+            )
         return BrokerOrderResult(
-            accepted=bool(oid),
+            accepted=True,
             uncertain=False,
-            broker_order_id=oid or None,
-            status="SUBMITTED" if oid else "REJECTED",
-            message="Order accepted by Zerodha Kite" if oid else "No order_id returned",
+            broker_order_id=oid,
+            status="SUBMITTED",
+            message="Order accepted by Zerodha Kite",
             raw_response=dict(data or {}),
         )
 
     async def modify_order(self, broker_order_id: str, order: BrokerOrderRequest) -> BrokerOrderResult:
-        kite_type = "SL" if order.order_type.upper() in {"STOPLOSS_LIMIT", "SL"} else "LIMIT"
-        data = await self._request(
-            "PUT",
-            f"/orders/regular/{broker_order_id}",
-            data={
-                "order_type": kite_type,
-                "quantity": order.quantity,
-                "price": str(order.price),
-                "trigger_price": str(order.trigger_price) if kite_type == "SL" else "0",
-                "validity": "DAY",
-            },
-            exchange_for_ops=order.exchange,
+        kite_type = (
+            "SL-M"
+            if order.order_type.upper() == "STOPLOSS_MARKET"
+            else ("SL" if order.order_type.upper() in {"STOPLOSS_LIMIT", "SL"} else "LIMIT")
         )
+        try:
+            data = await self._request(
+                "PUT",
+                f"/orders/regular/{broker_order_id}",
+                data={
+                    "order_type": kite_type,
+                    "quantity": order.quantity,
+                    "price": str(order.price),
+                    "trigger_price": str(order.trigger_price) if kite_type in {"SL", "SL-M"} else "0",
+                    "validity": "DAY",
+                },
+                exchange_for_ops=order.exchange,
+            )
+        except BrokerError as exc:
+            uncertain = self._is_uncertain_error(exc)
+            return BrokerOrderResult(
+                accepted=False,
+                uncertain=uncertain,
+                broker_order_id=broker_order_id,
+                status="UNCERTAIN" if uncertain else "REJECTED",
+                message=exc.message,
+            )
         oid = str((data or {}).get("order_id") or broker_order_id)
         return BrokerOrderResult(
             accepted=True,
             uncertain=False,
             broker_order_id=oid,
-            status="MODIFIED",
+            status="OPEN",
             message="Order modified on Zerodha Kite",
             raw_response=dict(data or {}),
         )
 
     async def cancel_order(self, broker_order_id: str, variety: str = "NORMAL") -> BrokerOrderResult:
         del variety
-        data = await self._request(
-            "DELETE",
-            f"/orders/regular/{broker_order_id}",
-            exchange_for_ops="NFO",
-        )
+        try:
+            data = await self._request(
+                "DELETE",
+                f"/orders/regular/{broker_order_id}",
+                exchange_for_ops="NFO",
+            )
+        except BrokerError as exc:
+            uncertain = self._is_uncertain_error(exc)
+            return BrokerOrderResult(
+                accepted=False,
+                uncertain=uncertain,
+                broker_order_id=broker_order_id,
+                status="UNCERTAIN" if uncertain else "REJECTED",
+                message=exc.message,
+            )
         return BrokerOrderResult(
             accepted=True,
             uncertain=False,
             broker_order_id=str((data or {}).get("order_id") or broker_order_id),
-            status="CANCELLED",
+            status="CANCEL_REQUESTED",
             message="Cancel submitted to Zerodha Kite",
             raw_response=dict(data or {}),
         )
@@ -522,7 +607,11 @@ class ZerodhaKiteAdapter(BrokerAdapter):
                     quantity=int(r.get("quantity") or 0),
                     filled_quantity=int(r.get("filled_quantity") or 0),
                     average_price=Decimal(str(r["average_price"])) if r.get("average_price") else None,
-                    status=str(r.get("status") or "UNKNOWN").upper(),
+                    status=normalize_broker_order_status(
+                        str(r.get("status") or "UNKNOWN"),
+                        filled_quantity=int(r.get("filled_quantity") or 0),
+                        quantity=int(r.get("quantity") or 0),
+                    ),
                     order_tag=r.get("tag"),
                     updated_at_utc=ts,
                     raw_payload=dict(r),

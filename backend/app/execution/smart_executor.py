@@ -6,13 +6,24 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-from app.brokers.base import BrokerAdapter, BrokerOrderRequest, BrokerOrderResult, BrokerQuote
+from app.brokers.base import (
+    BrokerAdapter,
+    BrokerOrderRequest,
+    BrokerOrderResult,
+    BrokerQuote,
+    normalize_broker_order_status,
+)
 from app.core.config import get_settings
 from app.core.exceptions import SafetyViolationError
 from app.core.time_utils import utc_now
 
 _INDEX_UNDERLYINGS = frozenset({"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX"})
 _TERMINAL_ORDER_STATUSES = frozenset({"FILLED", "COMPLETE", "EXECUTED", "REJECTED", "CANCELLED"})
+
+
+def _norm(status: str | None) -> str:
+    """Canonical broker status (CRIT-01 defense in depth)."""
+    return normalize_broker_order_status(status)
 
 
 @dataclass(slots=True)
@@ -183,7 +194,7 @@ async def execute_with_smart_limit_chase(
     res = await broker.place_order(first_req)
     attempts = 1
     current_px = mid_px
-    status_upper = (res.status or "").upper()
+    status_upper = _norm(res.status)
     steps_audit.append(
         {
             "step": 1,
@@ -198,19 +209,51 @@ async def execute_with_smart_limit_chase(
     if res.accepted and res.broker_order_id and status_upper not in _TERMINAL_ORDER_STATUSES and not res.uncertain:
         started_at = time.monotonic()
         interval_s = _step_interval_for_chase(cfg, max_attempts)
-        for attempt_idx in range(2, max(2, max_attempts) + 1):
+        # max_attempts == 1 means a single placement with no modify (L-02).
+        for attempt_idx in range(2, max_attempts + 1):
             if cfg.max_duration_seconds is not None and (time.monotonic() - started_at) >= cfg.max_duration_seconds:
                 break
             await asyncio.sleep(interval_s)
-            st = await broker.get_order_status(res.broker_order_id)
-            if st is not None and st.status.upper() in _TERMINAL_ORDER_STATUSES:
+            try:
+                st = await broker.get_order_status(res.broker_order_id)
+            except Exception as exc:  # noqa: BLE001 - preserve live order id (H-14)
+                steps_audit.append(
+                    {
+                        "step": attempt_idx,
+                        "action": "POLL_ERROR",
+                        "price": str(current_px),
+                        "status": "UNCERTAIN",
+                        "broker_order_id": res.broker_order_id,
+                        "error": str(exc),
+                        "timestamp_utc": utc_now().isoformat(),
+                    }
+                )
+                res = BrokerOrderResult(
+                    accepted=True,
+                    uncertain=True,
+                    broker_order_id=res.broker_order_id,
+                    status="UNCERTAIN",
+                    message=f"Order-status poll failed; order may be live: {exc}",
+                )
+                break
+            if st is not None and _norm(st.status) in _TERMINAL_ORDER_STATUSES:
                 current_px = st.average_price or current_px
+                # Surface the polled terminal status (M-01): a REJECTED/
+                # CANCELLED poll must not be masked by the place result.
+                res = BrokerOrderResult(
+                    accepted=_norm(st.status) not in {"REJECTED", "CANCELLED"},
+                    uncertain=False,
+                    broker_order_id=res.broker_order_id,
+                    status=_norm(st.status),
+                    message=f"Order reached terminal state during chase poll ({_norm(st.status)})",
+                    raw_response=st.raw_payload,
+                )
                 steps_audit.append(
                     {
                         "step": attempt_idx,
                         "action": "POLL_TERMINAL",
                         "price": str(current_px),
-                        "status": st.status.upper(),
+                        "status": _norm(st.status),
                         "broker_order_id": res.broker_order_id,
                         "timestamp_utc": utc_now().isoformat(),
                     }
@@ -221,20 +264,69 @@ async def execute_with_smart_limit_chase(
             next_px = _quantize_tick(step_target)
             next_px = min(cap_px, next_px) if is_buy else max(cap_px, next_px)
             attempts = attempt_idx
-            mod_res = await broker.modify_order(
-                res.broker_order_id,
-                order.model_copy(update={"order_type": "LIMIT", "duration": "DAY", "price": next_px}),
-            )
-            if not mod_res.accepted and not mod_res.uncertain:
-                st_after = await broker.get_order_status(res.broker_order_id)
-                if st_after is not None and st_after.status.upper() in {"FILLED", "COMPLETE", "EXECUTED"}:
+            try:
+                mod_res = await broker.modify_order(
+                    res.broker_order_id,
+                    order.model_copy(update={"order_type": "LIMIT", "duration": "DAY", "price": next_px}),
+                )
+            except Exception as exc:  # noqa: BLE001 - preserve live order id (H-14)
+                steps_audit.append(
+                    {
+                        "step": attempt_idx,
+                        "action": "MODIFY_ERROR",
+                        "price": str(current_px),
+                        "status": "UNCERTAIN",
+                        "broker_order_id": res.broker_order_id,
+                        "error": str(exc),
+                        "timestamp_utc": utc_now().isoformat(),
+                    }
+                )
+                res = BrokerOrderResult(
+                    accepted=True,
+                    uncertain=True,
+                    broker_order_id=res.broker_order_id,
+                    status="UNCERTAIN",
+                    message=f"Modify failed with unknown outcome; original order may be live: {exc}",
+                )
+                break
+            if mod_res.uncertain:
+                steps_audit.append(
+                    {
+                        "step": attempt_idx,
+                        "action": "MODIFY_UNCERTAIN",
+                        "price": str(current_px),
+                        "status": "UNCERTAIN",
+                        "broker_order_id": res.broker_order_id,
+                        "message": mod_res.message,
+                        "timestamp_utc": utc_now().isoformat(),
+                    }
+                )
+                res = BrokerOrderResult(
+                    accepted=True,
+                    uncertain=True,
+                    broker_order_id=mod_res.broker_order_id or res.broker_order_id,
+                    status="UNCERTAIN",
+                    message=mod_res.message or "Modify outcome uncertain; original order may be live",
+                    raw_response=mod_res.raw_response,
+                )
+                break
+            if not mod_res.accepted:
+                # A rejected MODIFY does not kill the original order
+                # (H-01): re-poll and report the original order's live
+                # status. Never overwrite a live order with REJECTED.
+                try:
+                    st_after = await broker.get_order_status(res.broker_order_id)
+                except Exception:  # noqa: BLE001
+                    st_after = None
+                live_status = _norm(st_after.status) if st_after is not None else "OPEN"
+                if st_after is not None and live_status in {"FILLED", "COMPLETE", "EXECUTED"}:
                     current_px = st_after.average_price or current_px
                     res = BrokerOrderResult(
                         accepted=True,
                         uncertain=False,
                         broker_order_id=res.broker_order_id,
-                        status=st_after.status.upper(),
-                        message=f"Filled before modify ({st_after.status.upper()})",
+                        status=live_status,
+                        message=f"Filled before modify ({live_status})",
                         raw_response=st_after.raw_payload,
                     )
                     steps_audit.append(
@@ -242,12 +334,52 @@ async def execute_with_smart_limit_chase(
                             "step": attempt_idx,
                             "action": "POLL_FILLED_ON_MODIFY",
                             "price": str(current_px),
-                            "status": st_after.status.upper(),
+                            "status": live_status,
                             "broker_order_id": res.broker_order_id,
                             "timestamp_utc": utc_now().isoformat(),
                         }
                     )
                     break
+                if st_after is not None and live_status in {"REJECTED", "CANCELLED"}:
+                    res = BrokerOrderResult(
+                        accepted=False,
+                        uncertain=False,
+                        broker_order_id=res.broker_order_id,
+                        status=live_status,
+                        message=f"Original order is {live_status} (confirmed by poll after modify rejection)",
+                        raw_response=st_after.raw_payload,
+                    )
+                    steps_audit.append(
+                        {
+                            "step": attempt_idx,
+                            "action": "POLL_TERMINAL_ON_MODIFY",
+                            "price": str(current_px),
+                            "status": live_status,
+                            "broker_order_id": res.broker_order_id,
+                            "timestamp_utc": utc_now().isoformat(),
+                        }
+                    )
+                    break
+                steps_audit.append(
+                    {
+                        "step": attempt_idx,
+                        "action": "MODIFY_REJECTED_ORDER_LIVE",
+                        "price": str(current_px),
+                        "status": live_status,
+                        "broker_order_id": res.broker_order_id,
+                        "message": mod_res.message,
+                        "timestamp_utc": utc_now().isoformat(),
+                    }
+                )
+                res = BrokerOrderResult(
+                    accepted=True,
+                    uncertain=False,
+                    broker_order_id=res.broker_order_id,
+                    status=live_status,
+                    message=f"Modify rejected ({mod_res.message}); original order remains live",
+                    raw_response=st_after.raw_payload if st_after is not None else {},
+                )
+                break
             current_px = next_px
             res = mod_res
             steps_audit.append(
@@ -260,7 +392,7 @@ async def execute_with_smart_limit_chase(
                     "timestamp_utc": utc_now().isoformat(),
                 }
             )
-            if (res.status or "").upper() in _TERMINAL_ORDER_STATUSES or res.uncertain:
+            if _norm(res.status) in _TERMINAL_ORDER_STATUSES or res.uncertain:
                 break
 
     saved_pts = max(Decimal("0.00"), aggressive_px - current_px if is_buy else current_px - aggressive_px)
@@ -296,7 +428,37 @@ async def execute_marketable_limit_exit(
     is_buy = order.side.upper() == "BUY"
     opp_quote = (quote.ask_price if is_buy else quote.bid_price) or quote.ltp
     if opp_quote <= Decimal("0"):
-        opp_quote = max(Decimal("0.05"), quote.ltp)
+        # Never price an exit at the tick floor on a dead quote (L-02):
+        # a BUY-to-cover at ₹0.05 rests forever and strands the position.
+        # Report UNCERTAIN so the caller escalates instead of submitting.
+        return BrokerOrderResult(
+            accepted=False,
+            uncertain=True,
+            broker_order_id=None,
+            status="UNCERTAIN",
+            message="Exit quote unavailable (non-positive opposite quote/LTP); exit not submitted",
+        ), {
+            "engine": "MARKETABLE_LIMIT_EXIT",
+            "order_type": "LIMIT",
+            "duration": "DAY",
+            "band_pct": str(band_pct),
+            "arrival_mid": None,
+            "opposite_quote": str(opp_quote),
+            "worst_cap_price": None,
+            "initial_price": None,
+            "final_price": None,
+            "steps_executed": 0,
+            "max_steps": max_steps,
+            "max_duration_seconds": max_duration_s,
+            "steps": [
+                {
+                    "step": 0,
+                    "action": "ABORT_NO_QUOTE",
+                    "status": "UNCERTAIN",
+                    "timestamp_utc": utc_now().isoformat(),
+                }
+            ],
+        }
     arrival_mid = compute_arrival_mid(quote, fallback=opp_quote)
 
     worst_cap = (
@@ -342,7 +504,7 @@ async def execute_marketable_limit_exit(
         else min(25.0, max_duration_s / float(max(1, max_steps)))
     )
 
-    status_upper = (res.status or "").upper()
+    status_upper = _norm(res.status)
     if (
         res.accepted
         and res.broker_order_id
@@ -356,15 +518,37 @@ async def execute_marketable_limit_exit(
             if remaining_s <= 0.0:
                 break
             await asyncio.sleep(min(interval_s, remaining_s))
-            st = await broker.get_order_status(broker_order_id)
-            if st is not None and st.status.upper() in _TERMINAL_ORDER_STATUSES:
+            try:
+                st = await broker.get_order_status(broker_order_id)
+            except Exception as exc:  # noqa: BLE001 - preserve live order id (H-14)
+                steps_audit.append(
+                    {
+                        "step": step_idx,
+                        "action": "POLL_ERROR",
+                        "price": str(current_px),
+                        "worst_cap": str(worst_cap),
+                        "status": "UNCERTAIN",
+                        "broker_order_id": broker_order_id,
+                        "error": str(exc),
+                        "timestamp_utc": utc_now().isoformat(),
+                    }
+                )
+                res = BrokerOrderResult(
+                    accepted=True,
+                    uncertain=True,
+                    broker_order_id=broker_order_id,
+                    status="UNCERTAIN",
+                    message=f"Exit order-status poll failed; exit order may be live: {exc}",
+                )
+                break
+            if st is not None and _norm(st.status) in _TERMINAL_ORDER_STATUSES:
                 current_px = st.average_price or current_px
                 res = BrokerOrderResult(
-                    accepted=st.status.upper() not in {"REJECTED", "CANCELLED"},
+                    accepted=_norm(st.status) not in {"REJECTED", "CANCELLED"},
                     uncertain=False,
                     broker_order_id=broker_order_id,
-                    status=st.status.upper(),
-                    message=f"Filled/closed during marketable-limit poll ({st.status.upper()})",
+                    status=_norm(st.status),
+                    message=f"Filled/closed during marketable-limit poll ({_norm(st.status)})",
                     raw_response=st.raw_payload,
                 )
                 steps_audit.append(
@@ -373,7 +557,7 @@ async def execute_marketable_limit_exit(
                         "action": "POLL_TERMINAL",
                         "price": str(current_px),
                         "worst_cap": str(worst_cap),
-                        "status": st.status.upper(),
+                        "status": _norm(st.status),
                         "broker_order_id": broker_order_id,
                         "timestamp_utc": utc_now().isoformat(),
                     }
@@ -382,17 +566,67 @@ async def execute_marketable_limit_exit(
 
             next_px = _price_for_fraction(step_fractions[step_idx - 1])
             mod_req = order.model_copy(update={"order_type": "LIMIT", "duration": "DAY", "price": next_px})
-            mod_res = await broker.modify_order(broker_order_id, mod_req)
-            if not mod_res.accepted and not mod_res.uncertain:
-                st_after = await broker.get_order_status(broker_order_id)
-                if st_after is not None and st_after.status.upper() in {"FILLED", "COMPLETE", "EXECUTED"}:
+            try:
+                mod_res = await broker.modify_order(broker_order_id, mod_req)
+            except Exception as exc:  # noqa: BLE001 - preserve live order id (H-14)
+                steps_audit.append(
+                    {
+                        "step": step_idx,
+                        "action": "MODIFY_ERROR",
+                        "price": str(current_px),
+                        "worst_cap": str(worst_cap),
+                        "status": "UNCERTAIN",
+                        "broker_order_id": broker_order_id,
+                        "error": str(exc),
+                        "timestamp_utc": utc_now().isoformat(),
+                    }
+                )
+                res = BrokerOrderResult(
+                    accepted=True,
+                    uncertain=True,
+                    broker_order_id=broker_order_id,
+                    status="UNCERTAIN",
+                    message=f"Exit modify failed with unknown outcome; exit order may be live: {exc}",
+                )
+                break
+            if mod_res.uncertain:
+                steps_audit.append(
+                    {
+                        "step": step_idx,
+                        "action": "MODIFY_UNCERTAIN",
+                        "price": str(current_px),
+                        "worst_cap": str(worst_cap),
+                        "status": "UNCERTAIN",
+                        "broker_order_id": broker_order_id,
+                        "message": mod_res.message,
+                        "timestamp_utc": utc_now().isoformat(),
+                    }
+                )
+                res = BrokerOrderResult(
+                    accepted=True,
+                    uncertain=True,
+                    broker_order_id=mod_res.broker_order_id or broker_order_id,
+                    status="UNCERTAIN",
+                    message=mod_res.message or "Exit modify outcome uncertain; exit order may be live",
+                    raw_response=mod_res.raw_response,
+                )
+                break
+            if not mod_res.accepted:
+                # Rejected modify != dead exit order (H-01): report the
+                # original exit order's live status, never REJECTED.
+                try:
+                    st_after = await broker.get_order_status(broker_order_id)
+                except Exception:  # noqa: BLE001
+                    st_after = None
+                live_status = _norm(st_after.status) if st_after is not None else "OPEN"
+                if st_after is not None and live_status in {"FILLED", "COMPLETE", "EXECUTED"}:
                     current_px = st_after.average_price or current_px
                     res = BrokerOrderResult(
                         accepted=True,
                         uncertain=False,
                         broker_order_id=broker_order_id,
-                        status=st_after.status.upper(),
-                        message=f"Filled before modify ({st_after.status.upper()})",
+                        status=live_status,
+                        message=f"Filled before modify ({live_status})",
                         raw_response=st_after.raw_payload,
                     )
                     steps_audit.append(
@@ -401,12 +635,54 @@ async def execute_marketable_limit_exit(
                             "action": "POLL_FILLED_ON_MODIFY",
                             "price": str(current_px),
                             "worst_cap": str(worst_cap),
-                            "status": st_after.status.upper(),
+                            "status": live_status,
                             "broker_order_id": broker_order_id,
                             "timestamp_utc": utc_now().isoformat(),
                         }
                     )
                     break
+                if st_after is not None and live_status in {"REJECTED", "CANCELLED"}:
+                    res = BrokerOrderResult(
+                        accepted=False,
+                        uncertain=False,
+                        broker_order_id=broker_order_id,
+                        status=live_status,
+                        message=f"Exit order is {live_status} (confirmed by poll after modify rejection)",
+                        raw_response=st_after.raw_payload,
+                    )
+                    steps_audit.append(
+                        {
+                            "step": step_idx,
+                            "action": "POLL_TERMINAL_ON_MODIFY",
+                            "price": str(current_px),
+                            "worst_cap": str(worst_cap),
+                            "status": live_status,
+                            "broker_order_id": broker_order_id,
+                            "timestamp_utc": utc_now().isoformat(),
+                        }
+                    )
+                    break
+                steps_audit.append(
+                    {
+                        "step": step_idx,
+                        "action": "MODIFY_REJECTED_ORDER_LIVE",
+                        "price": str(current_px),
+                        "worst_cap": str(worst_cap),
+                        "status": live_status,
+                        "broker_order_id": broker_order_id,
+                        "message": mod_res.message,
+                        "timestamp_utc": utc_now().isoformat(),
+                    }
+                )
+                res = BrokerOrderResult(
+                    accepted=True,
+                    uncertain=False,
+                    broker_order_id=broker_order_id,
+                    status=live_status,
+                    message=f"Exit modify rejected ({mod_res.message}); original exit order remains live",
+                    raw_response=st_after.raw_payload if st_after is not None else {},
+                )
+                break
             current_px = next_px
             res = mod_res
             steps_audit.append(
@@ -422,7 +698,7 @@ async def execute_marketable_limit_exit(
                     "timestamp_utc": utc_now().isoformat(),
                 }
             )
-            if (res.status or "").upper() in _TERMINAL_ORDER_STATUSES or res.uncertain or not res.accepted:
+            if _norm(res.status) in _TERMINAL_ORDER_STATUSES or res.uncertain or not res.accepted:
                 break
 
     return res, {

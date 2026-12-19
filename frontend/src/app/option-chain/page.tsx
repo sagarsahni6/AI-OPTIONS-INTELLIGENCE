@@ -8,13 +8,13 @@ import { ConfirmAction } from "@/components/common/ConfirmAction";
 import { GammaBlastRadarPanel } from "@/components/common/GammaBlastBadge";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { EmptyState, NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
-import { Button, PanelError, PayoffRiskStrip, SectionHeader, SkeletonRows, StaleChip, StatCard, StatusPill, IconButton,
+import { Button, PanelError, PayoffRiskStrip, SectionHeader, SkeletonRows, StaleChip, StatCard, StatusPill,
   TickValue,
 } from "@/components/common/ui";
 import { useTerminal } from "@/components/common/TerminalProvider";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { ApiError, apiRequest, getStoredAccessToken } from "@/lib/api";
-import { formatInr, formatNumber } from "@/lib/format";
+import { formatInr, formatIstTime, formatNumber } from "@/lib/format";
 import { usePolling } from "@/lib/polling";
 import { humaniseCode } from "@/lib/veto-copy";
 import type { DataProvenance } from "@/types/trading";
@@ -407,6 +407,9 @@ export default function OptionChainPage() {
     });
   }, [wsConnected, underlying, expiry, sendJson]);
 
+  const chainSeqRef = useRef(0);
+  const analyticsSeqRef = useRef(0);
+
   const loadChain = useCallback(async () => {
     if (!getStoredAccessToken()) {
       setAuthenticated(false);
@@ -414,38 +417,50 @@ export default function OptionChainPage() {
       return;
     }
     setAuthenticated(true);
-    const qs = new URLSearchParams({ underlying: underlyingRef.current });
+    const seq = ++chainSeqRef.current;
+    const requestedUnderlying = underlyingRef.current;
+    const qs = new URLSearchParams({ underlying: requestedUnderlying });
     if (expiryRef.current) qs.set("expiry_date", expiryRef.current);
     try {
       const res = await apiRequest<OptionChainData>(`/market/options/chain?${qs.toString()}`);
+      // A slow response for the previous underlying must never land
+      // under the new header (S7).
+      if (chainSeqRef.current !== seq || underlyingRef.current !== requestedUnderlying) return;
+      if (res.underlying_name && res.underlying_name !== requestedUnderlying) return;
       setChain((prev) => mergeChain(prev, res));
       setNotice(null);
       if (!expiryRef.current && res.expiry_date) setExpiry(res.expiry_date);
     } catch (e) {
+      if (chainSeqRef.current !== seq) return;
       if (!(e instanceof ApiError && e.code === "ABORTED")) {
         setNotice(e instanceof Error ? e.message : "Failed to load option chain");
       }
     } finally {
-      setLoading(false);
+      if (chainSeqRef.current === seq) setLoading(false);
     }
   }, []);
 
   const loadAnalytics = useCallback(async () => {
     if (!getStoredAccessToken()) return;
+    const seq = ++analyticsSeqRef.current;
     const q = new URLSearchParams({ symbol: underlyingRef.current });
     if (expiryRef.current) q.set("expiry_date", expiryRef.current);
     try {
       const res = await apiRequest<VrpSviDashboardResponse>(`/analytics/vrp-dashboard?${q.toString()}`);
+      if (analyticsSeqRef.current !== seq) return;
       setVrpDash(res);
       setVrpError(null);
     } catch (e) {
+      if (analyticsSeqRef.current !== seq) return;
       setVrpError(e instanceof Error ? e.message : "VRP dashboard unavailable");
     }
     try {
       const res = await apiRequest<GexV2ProfileResponse>(`/analytics/gex-v2?${q.toString()}`);
+      if (analyticsSeqRef.current !== seq) return;
       setGexV2(res);
       setGexError(null);
     } catch (e) {
+      if (analyticsSeqRef.current !== seq) return;
       setGexError(e instanceof Error ? e.message : "GEX v2 profile unavailable");
     }
   }, []);
@@ -508,12 +523,31 @@ export default function OptionChainPage() {
     return visibleStrikes.findIndex((s) => Number(s.strike_price) > spotValue);
   }, [visibleStrikes, spotValue]);
 
+  // Re-resolve the selected leg from the latest chain snapshot so the
+  // ticket prices from live values, not the click-time freeze (M7).
+  const liveLeg = useMemo(() => {
+    if (!selected || !chain) return null;
+    const row = chain.strikes.find(
+      (r) => Number(r.strike_price) === Number(selected.strike)
+    );
+    const leg = row ? (selected.optionType === "CE" ? row.CE : row.PE) : null;
+    return leg && leg.token === selected.leg.token ? leg : null;
+  }, [selected, chain]);
+  const ticketLeg = liveLeg ?? selected?.leg ?? null;
+  const legStale = selected !== null && chain !== null && liveLeg === null;
+
+  const lotsValue = Number(ticketLots);
+  const lotsError =
+    ticketLots.trim() === "" || !Number.isInteger(lotsValue) || lotsValue < 1 || lotsValue > 50
+      ? "Lots must be a whole number between 1 and 50."
+      : null;
+
   // ---- Order ticket payoff (single leg, expiry payoff) ----
   const ticket = useMemo(() => {
-    if (!selected || !chain) return null;
-    const premium = Number(selected.leg.ltp);
+    if (!selected || !chain || !ticketLeg) return null;
+    const premium = Number(ticketLeg.ltp);
     const strike = Number(selected.strike);
-    const lots = Math.max(1, Math.floor(Number(ticketLots) || 1));
+    const lots = lotsError === null ? lotsValue : 1;
     const lot = Number(lotSize);
     const qty = Number.isFinite(lot) && lot > 0 ? lots * lot : null;
     const breakeven =
@@ -543,10 +577,10 @@ export default function OptionChainPage() {
           }))
         : [];
     return { premium, strike, lots, qty, breakeven, debit, maxLoss, maxGain, margin, shocks };
-  }, [selected, chain, ticketSide, ticketLots, lotSize, spotValue]);
+  }, [selected, chain, ticketLeg, ticketSide, lotsValue, lotsError, lotSize, spotValue]);
 
   async function stageForApproval() {
-    if (!selected || !ticket) return;
+    if (!selected || !ticket || !ticketLeg || legStale || lotsError !== null) return;
     setStaging(true);
     setStageError(null);
     try {
@@ -555,18 +589,28 @@ export default function OptionChainPage() {
         // CreateProposalRequest forbids extra fields: quantity travels in
         // the leg payload; the risk engine sizes the final proposal.
         body: JSON.stringify({
-          trading_symbol: selected.leg.trading_symbol,
-          strategy_code: selected.optionType === "CE" ? "LONG_CALL_MOMENTUM" : "LONG_PUT_MOMENTUM",
+          trading_symbol: ticketLeg.trading_symbol,
+          // Short legs stage under the short-side spread codes, never the
+          // long-momentum codes (M7). The leg payload carries the true
+          // single-leg SELL; naked-short gates apply at approval.
+          strategy_code:
+            ticketSide === "SELL"
+              ? selected.optionType === "CE"
+                ? "BEAR_CALL_SPREAD"
+                : "BULL_PUT_SPREAD"
+              : selected.optionType === "CE"
+                ? "LONG_CALL_MOMENTUM"
+                : "LONG_PUT_MOMENTUM",
           side: ticketSide,
           order_type: "LIMIT",
           ttl_seconds: 120,
           legs: [
             {
-              trading_symbol: selected.leg.trading_symbol,
+              trading_symbol: ticketLeg.trading_symbol,
               side: ticketSide,
               option_type: selected.optionType,
               strike_price: selected.strike,
-              premium: selected.leg.ltp,
+              premium: ticketLeg.ltp,
               quantity: ticket.qty ?? 1,
             },
           ],
@@ -612,6 +656,7 @@ export default function OptionChainPage() {
   }, []);
 
   const chainStale = notice !== null && chain !== null;
+  const displayLeg = ticketLeg ?? selected?.leg ?? null;
 
   const thClass = "sticky top-0 bg-terminal-panel z-20";
   const strikeThClass = `${thClass} left-0 z-30 text-center border-x border-terminal-border text-terminal-text font-bold`;
@@ -886,13 +931,23 @@ export default function OptionChainPage() {
                   tabIndex={-1}
                   className="text-sm font-semibold text-terminal-text focus-visible:outline focus-visible:outline-2 focus-visible:outline-info-solid"
                 >
-                  Order ticket — {selected.leg.trading_symbol}
+                  Order ticket — {displayLeg?.trading_symbol}
                 </h2>
                 <p className="text-data text-terminal-muted">
                   {underlying} {selected.strike} {selected.optionType} · expiry {chain.expiry_date} ·
-                  LTP {formatInr(selected.leg.ltp)} · Bid/Ask {formatInr(selected.leg.bid_price, 2, { fallback: "—" })}/
-                  {formatInr(selected.leg.ask_price, 2, { fallback: "—" })} · IV {selected.leg.iv ?? "—"}% · Δ{" "}
-                  {selected.leg.delta} · Γ {selected.leg.gamma} · Vega {selected.leg.vega} · θ {selected.leg.theta}
+                  LTP {formatInr(displayLeg?.ltp)} · Bid/Ask {formatInr(displayLeg?.bid_price, 2, { fallback: "—" })}/
+                  {formatInr(displayLeg?.ask_price, 2, { fallback: "—" })} · IV {displayLeg?.iv ?? "—"}% · Δ{" "}
+                  {displayLeg?.delta} · Γ {displayLeg?.gamma} · Vega {displayLeg?.vega} · θ {displayLeg?.theta}
+                </p>
+                <p className="text-data text-terminal-muted">
+                  Ticket prices track the live chain · snapshot {formatIstTime(snapshotMs)}
+                  {legStale && (
+                    <span className="font-semibold text-warn">
+                      {" "}
+                      — this leg is no longer in the chain; values shown are from selection time and
+                      staging is disabled. Re-select the leg.
+                    </span>
+                  )}
                 </p>
               </div>
               <Button
@@ -932,9 +987,16 @@ export default function OptionChainPage() {
                   min={1}
                   max={50}
                   value={ticketLots}
+                  aria-invalid={lotsError ? true : undefined}
+                  aria-describedby={lotsError ? "ticket-lots-error" : undefined}
                   onChange={(e) => setTicketLots(e.target.value)}
                   className="terminal-input w-20 min-h-[40px]"
                 />
+                {lotsError && (
+                  <span id="ticket-lots-error" role="alert" className="block text-data font-semibold text-loss">
+                    {lotsError}
+                  </span>
+                )}
               </label>
               <label className="space-y-1">
                 <span className="block text-data font-medium text-terminal-muted">
@@ -991,12 +1053,20 @@ export default function OptionChainPage() {
             ) : (
               <div className="flex flex-wrap gap-2">
                 <Link
-                  href={`/paper-trading?symbol=${encodeURIComponent(selected.leg.trading_symbol)}&side=${ticketSide}&lots=${ticket.lots}&option_type=${selected.optionType}&strike=${encodeURIComponent(selected.strike)}`}
-                  className="inline-flex min-h-[40px] items-center rounded-md border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface px-4 py-2 text-xs font-semibold text-terminal-text"
+                  href={`/paper-trading?symbol=${encodeURIComponent(displayLeg?.trading_symbol ?? "")}&side=${ticketSide}&lots=${ticket.lots}&option_type=${selected.optionType}&strike=${encodeURIComponent(selected.strike)}`}
+                  aria-disabled={lotsError !== null || legStale}
+                  className={`inline-flex min-h-[40px] items-center rounded-md border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface px-4 py-2 text-xs font-semibold text-terminal-text ${
+                    lotsError !== null || legStale ? "pointer-events-none opacity-50" : ""
+                  }`}
                 >
                   Open in Paper Trading (no real money)
                 </Link>
-                <Button variant="live" busy={staging} onClick={() => setStageConfirmOpen(true)}>
+                <Button
+                  variant="live"
+                  busy={staging}
+                  disabled={lotsError !== null || legStale}
+                  onClick={() => setStageConfirmOpen(true)}
+                >
                   Stage for Approval (can go LIVE)
                 </Button>
               </div>
@@ -1103,11 +1173,18 @@ export default function OptionChainPage() {
                   <strong>
                     {ticketSide} {ticket.lots} lot(s)
                     {ticket.qty !== null ? ` (${formatNumber(ticket.qty, 0)} units)` : ""} of{" "}
-                    {selected.leg.trading_symbol}
+                    {displayLeg?.trading_symbol}
                   </strong>{" "}
                   ({underlying} {selected.strike} {selected.optionType}, expiry {chain?.expiry_date}) at
-                  LTP {formatInr(selected.leg.ltp)}.
+                  LTP {formatInr(displayLeg?.ltp)} (chain snapshot {formatIstTime(snapshotMs)}).
                 </p>
+                {ticketSide === "SELL" && (
+                  <p className="font-semibold text-warn">
+                    Single short leg: staged under the{" "}
+                    {selected.optionType === "CE" ? "BEAR_CALL_SPREAD" : "BULL_PUT_SPREAD"} code with
+                    one SELL leg. Naked-short risk gates and SPAN margin apply at approval/execution.
+                  </p>
+                )}
                 <ul className="list-disc pl-4 space-y-1">
                   <li>
                     Max loss:{" "}

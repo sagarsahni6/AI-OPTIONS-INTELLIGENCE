@@ -7,7 +7,7 @@ from typing import Any
 
 from app.brokers.base import BrokerCandle, DepthLevel
 from app.core.config import DataProvenance
-from app.core.time_utils import IST, UTC, to_ist, utc_now
+from app.core.time_utils import IST, UTC, to_ist
 
 EXCHANGE_TYPE_MAP = {
     1: "NSE",
@@ -27,7 +27,10 @@ class NormalizedTick:
     open_interest: int | None
     bid_price: Decimal | None
     ask_price: Decimal | None
-    exchange_ts_utc: datetime
+    # None when the tick carried no parseable exchange timestamp: such a
+    # tick cannot be ordered or bucketed honestly and is dropped by the
+    # dedup filter / aggregator instead of being stamped "now" (H1).
+    exchange_ts_utc: datetime | None
     sequence_no: int | None
     bid_qty: int | None = None
     ask_qty: int | None = None
@@ -46,6 +49,8 @@ class DuplicateTickFilter:
         self._last_seen: dict[str, tuple[datetime, Decimal, int | None]] = {}
 
     def accept(self, tick: NormalizedTick) -> bool:
+        if tick.exchange_ts_utc is None:
+            return False  # unorderable tick: no exchange timestamp (H1)
         prev = self._last_seen.get(tick.token)
         if prev is not None:
             prev_ts, prev_ltp, prev_vol = prev
@@ -104,7 +109,12 @@ def normalize_smartapi_tick(raw: dict[str, Any]) -> NormalizedTick:
     ask_qty = asks[0].quantity if asks else None
 
     exch_ts_ms = raw.get("exchange_timestamp")
-    ts_utc = datetime.fromtimestamp(int(exch_ts_ms) / 1000.0, tz=UTC) if exch_ts_ms else utc_now()
+    ts_utc: datetime | None = None
+    if exch_ts_ms:
+        try:
+            ts_utc = datetime.fromtimestamp(int(exch_ts_ms) / 1000.0, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            ts_utc = None
     return NormalizedTick(
         exchange=exchange,
         token=token,
@@ -147,7 +157,7 @@ class TickCandleAggregator:
 
     def ingest(self, tick: NormalizedTick) -> BrokerCandle | None:
         """Update active bar with tick; returns newly closed BrokerCandle when a bar rolls over."""
-        if tick.ltp <= Decimal("0"):
+        if tick.ltp <= Decimal("0") or tick.exchange_ts_utc is None:
             return None
         bucket = self._bucket_start_utc(tick.exchange_ts_utc)
         cur = self._active.get(tick.token)

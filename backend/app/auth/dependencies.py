@@ -10,10 +10,11 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth.mfa_guard import verify_user_totp
 from app.core.config import UserRole, get_settings
 from app.core.exceptions import AuthenticationError, AuthorizationError
 from app.core.logging import user_id_ctx
-from app.core.security import CryptoVault, JWTManager, RefreshTokenFamilyStore, TOTPManager
+from app.core.security import CryptoVault, JWTManager, RefreshTokenFamilyStore
 from app.core.time_utils import to_utc, utc_now
 from app.database.redis_client import get_redis
 from app.database.session import get_db_session
@@ -64,6 +65,12 @@ async def get_current_user(
     user_session = await db.scalar(select(UserSession).where(UserSession.id == session_uuid))
     if user_session is None or user_session.revoked_at is not None:
         raise AuthenticationError("Session has been revoked", code="SESSION_REVOKED")
+    # L-07: the session must belong to the token subject.
+    if user_session.user_id != user_uuid:
+        raise AuthenticationError("Session does not belong to token subject", code="SESSION_USER_MISMATCH")
+    # M-13: absolute session expiry is enforced on every request.
+    if to_utc(user_session.expires_at) <= utc_now():
+        raise AuthenticationError("Session has expired; please sign in again", code="SESSION_EXPIRED")
 
     jwt_mfa = bool(payload.get("mfa", False))
     if user.mfa_enabled and (not jwt_mfa or not user_session.mfa_verified):
@@ -113,14 +120,23 @@ async def verify_fresh_mfa_step_up(
     if code:
         vault = CryptoVault(settings.encryption_master_key)
         secret_data = vault.decrypt_dict(current_user.mfa_secret_encrypted, aad=str(current_user.id))
-        if not TOTPManager.verify(secret_data["secret"], code):
-            raise AuthenticationError("Invalid MFA verification code", code="INVALID_MFA_CODE")
+        # M-11/M-12: replay-guarded, lockout-counted verification. The
+        # returned consumption time does not extend freshness on
+        # idempotent same-session reuse.
+        consumed_at = await verify_user_totp(
+            db,
+            current_user,
+            secret_data["secret"],
+            code,
+            purpose="step_up",
+            session_id=str(user_session.id) if user_session is not None else None,
+        )
         if user_session is not None:
             user_session.mfa_verified = True
-            user_session.mfa_verified_at = now
+            user_session.mfa_verified_at = consumed_at
             await db.flush()
         request.state.jwt_mfa = True
-        request.state.jwt_mfa_at = int(now.timestamp())
+        request.state.jwt_mfa_at = int(consumed_at.timestamp())
         return
 
     jwt_mfa = bool(getattr(request.state, "jwt_mfa", False))

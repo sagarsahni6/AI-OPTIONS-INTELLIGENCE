@@ -12,12 +12,14 @@ from sqlalchemy import select
 from app.brokers.angel_one.mock_adapter import MockBrokerAdapter
 from app.brokers.base import BrokerOrderRequest, BrokerOrderResult
 from app.compliance.service import REQUIRED_COMPLIANCE_CHECKS, attest_compliance_check
-from app.core.config import Settings, TradingMode
+from app.core.config import Settings, TradingMode, get_settings
 from app.core.exceptions import ConflictError, SafetyViolationError
+from app.core.security import CryptoVault
 from app.execution.approval_service import ProposalApprovalService
 from app.execution.live_executor import LiveOrderExecutor
 from app.execution.reconciler import reconcile_orders_and_trades
 from app.models.trading import BrokerOrder, TradeProposal
+from app.models.user import EncryptedBrokerCredential
 
 
 class _UncertainBroker(MockBrokerAdapter):
@@ -62,6 +64,32 @@ async def test_proposal_approval_expiry_tamper_and_compliance_block(client: Asyn
     assert mfa_login.status_code == 200
     headers = {"Authorization": f"Bearer {mfa_login.json()['access_token']}"}
 
+    # M-08 premium-floor sizing needs a risk budget that can carry 1 lot
+    from app.models.risk import RiskProfile
+    from app.models.user import User
+
+    _user = await db_session.scalar(select(User).where(User.username == "live_trader"))
+    _profile = await db_session.scalar(select(RiskProfile).where(RiskProfile.user_id == _user.id))
+    if _profile is None:
+        _profile = RiskProfile(user_id=_user.id)
+        db_session.add(_profile)
+    _profile.capital_inr = Decimal("2000000.00")
+    _profile.risk_per_trade_pct = Decimal("1.00")
+    _profile.max_risk_per_trade_pct = Decimal("1.50")
+    _profile.intraday_risk_pct = Decimal("1.00")
+    from app.models.paper import PaperAccount
+
+    _acc = await db_session.scalar(select(PaperAccount).where(PaperAccount.user_id == _user.id))
+    if _acc is None:
+        _acc = PaperAccount(
+            user_id=_user.id, initial_capital_inr=Decimal("2000000.00"), cash_balance_inr=Decimal("2000000.00")
+        )
+        db_session.add(_acc)
+    else:
+        _acc.initial_capital_inr = Decimal("2000000.00")
+        _acc.cash_balance_inr = Decimal("2000000.00")
+    await db_session.commit()
+
     chain = await client.get("/api/v1/market/options/chain?underlying=NIFTY", headers=headers)
     atm = next(s for s in chain.json()["strikes"] if s["is_atm"])
     ce = atm["CE"]
@@ -100,7 +128,9 @@ async def test_proposal_approval_expiry_tamper_and_compliance_block(client: Asyn
         },
     )
     assert submit_blocked.status_code == 422
-    assert submit_blocked.json()["error"]["code"] == "COMPLIANCE_GATE_BLOCKED"
+    # H-10: a PAPER-mode proposal can never execute live; the mode
+    # mismatch blocks before the compliance gate is even reached.
+    assert submit_blocked.json()["error"]["code"] == "EXECUTION_MODE_MISMATCH"
 
     # 4. Save encrypted broker credentials and verify secret never comes back
     cred_put = await client.put(
@@ -124,9 +154,9 @@ async def test_proposal_approval_expiry_tamper_and_compliance_block(client: Asyn
 
 
 async def test_expired_and_tampered_proposal_and_duplicate_idempotency(db_session) -> None:
-    broker = MockBrokerAdapter()
+    broker = MockBrokerAdapter(initial_cash_inr=Decimal("2000000.00"))
     svc = ProposalApprovalService(broker)
-    from app.core.security import hash_password
+    from app.core.security import CryptoVault, hash_password
     from app.models.user import User
 
     user = User(
@@ -137,6 +167,29 @@ async def test_expired_and_tampered_proposal_and_duplicate_idempotency(db_sessio
         role="ADMIN",
     )
     db_session.add(user)
+    await db_session.commit()
+    from app.models.risk import RiskProfile
+
+    db_session.add(
+        RiskProfile(
+            user_id=user.id,
+            capital_inr=Decimal("2000000.00"),
+            risk_per_trade_pct=Decimal("1.00"),
+            max_risk_per_trade_pct=Decimal("1.50"),
+            intraday_risk_pct=Decimal("1.00"),
+            daily_loss_limit_pct=Decimal("10.00"),
+            weekly_loss_limit_pct=Decimal("20.00"),
+        )
+    )
+    from app.models.paper import PaperAccount
+
+    db_session.add(
+        PaperAccount(
+            user_id=user.id,
+            initial_capital_inr=Decimal("2000000.00"),
+            cash_balance_inr=Decimal("2000000.00"),
+        )
+    )
     await db_session.commit()
 
     await svc.market_svc.sync_instruments(db_session)
@@ -184,38 +237,79 @@ async def test_expired_and_tampered_proposal_and_duplicate_idempotency(db_sessio
         live_execution_enabled=True,
         broker_adapter="angel_one",
         angel_static_ip="203.0.113.10",
+        strategy_enforce_promotion_gate=False,
+        ladder_enforce_live_gate=False,
     )
+    _existing_cred = await db_session.scalar(
+        select(EncryptedBrokerCredential).where(
+            EncryptedBrokerCredential.user_id == user.id,
+            EncryptedBrokerCredential.broker_name == "angel_one",
+        )
+    )
+    if _existing_cred is None:
+        db_session.add(
+            EncryptedBrokerCredential(
+                user_id=user.id,
+                broker_name="angel_one",
+                encrypted_payload=CryptoVault(get_settings().encryption_master_key).encrypt_dict(
+                    {"api_key": "k", "client_id": "A1", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"},
+                    aad=f"{user.id}:angel_one",
+                ),
+                static_ip_registered="203.0.113.10",
+                is_active=True,
+            )
+        )
+        await db_session.flush()
     for code, _ in REQUIRED_COMPLIANCE_CHECKS:
         await attest_compliance_check(
             db_session, user_id=user.id, check_code=code, is_satisfied=True, evidence_note="Test verified"
         )
 
-    valid_prop = await svc.create_proposal(
-        db_session,
-        user_id=user.id,
-        trading_symbol=ce["trading_symbol"],
-        stop_loss_price=ltp - Decimal("2.50"),
-        target_price=ltp + Decimal("5.00"),
-        ttl_seconds=120,
-    )
-    approval = await svc.approve_proposal(db_session, user_id=user.id, proposal_id=valid_prop.id)
-
-    # Override margin estimation flag for live path test using monkeypatched settings
+    # H-10: the executable proposal must be created in LIVE mode.
     from app.compliance import service as comp_mod
+    from app.execution import approval_service as app_svc_mod
     from app.execution import live_executor as le_mod
 
+    uncertain_broker = _UncertainBroker(initial_cash_inr=Decimal("2000000.00"))
+
+    async def _confirmed_margin(legs):
+        m = await MockBrokerAdapter.get_margin(uncertain_broker, legs)
+        m.is_estimated = False
+        return m
+
+    uncertain_broker.get_margin = _confirmed_margin  # type: ignore[method-assign]
+    from app.strategies import promotion as promo_mod
+    from app.strategies import scaling_ladder as ladder_mod
+
+    app_svc_mod.get_settings = lambda: live_settings  # type: ignore[assignment]
+    promo_mod.get_settings = lambda: live_settings  # type: ignore[assignment]
+    ladder_mod.get_settings = lambda: live_settings  # type: ignore[assignment]
+    try:
+        live_svc = ProposalApprovalService(uncertain_broker)
+        valid_prop = await live_svc.create_proposal(
+            db_session,
+            user_id=user.id,
+            trading_symbol=ce["trading_symbol"],
+            stop_loss_price=ltp - Decimal("2.50"),
+            target_price=ltp + Decimal("5.00"),
+            ttl_seconds=120,
+            analysis_snapshot={"expected_value_inr": "5000.00"},
+        )
+        approval = await live_svc.approve_proposal(db_session, user_id=user.id, proposal_id=valid_prop.id)
+    finally:
+        app_svc_mod.get_settings = orig_get_settings
+        promo_mod.get_settings = orig_get_settings
+        ladder_mod.get_settings = orig_get_settings
+        promo_mod.get_settings = orig_get_settings
+        ladder_mod.get_settings = orig_get_settings
+        promo_mod.get_settings = orig_get_settings
+        ladder_mod.get_settings = orig_get_settings
+
     le_mod.get_settings = lambda: live_settings  # type: ignore[assignment]
+    promo_mod.get_settings = lambda: live_settings  # type: ignore[assignment]
+    ladder_mod.get_settings = lambda: live_settings  # type: ignore[assignment]
     comp_mod.get_settings = lambda: live_settings  # type: ignore[assignment]
     try:
-        # Mock margin returns is_estimated=True by default; set is_estimated=False on broker mock for live gate test
-        uncertain_broker = _UncertainBroker()
-
-        async def _confirmed_margin(legs):
-            m = await MockBrokerAdapter.get_margin(uncertain_broker, legs)
-            m.is_estimated = False
-            return m
-
-        uncertain_broker.get_margin = _confirmed_margin  # type: ignore[method-assign]
         executor = LiveOrderExecutor(uncertain_broker)
         idem_key = f"live-idem-{uuid.uuid4().hex}"
         exec_res = await executor.execute_approved_proposal(
@@ -287,6 +381,8 @@ async def test_expired_and_tampered_proposal_and_duplicate_idempotency(db_sessio
     finally:
         le_mod.get_settings = orig_get_settings
         comp_mod.get_settings = orig_get_settings
+        promo_mod.get_settings = orig_get_settings
+        ladder_mod.get_settings = orig_get_settings
 
 
 async def test_live_mode_proposal_uses_confirmed_margin_and_compliance_gate(db_session) -> None:
@@ -305,8 +401,31 @@ async def test_live_mode_proposal_uses_confirmed_margin_and_compliance_gate(db_s
     )
     db_session.add(user)
     await db_session.commit()
+    from app.models.risk import RiskProfile
 
-    broker = MockBrokerAdapter()
+    db_session.add(
+        RiskProfile(
+            user_id=user.id,
+            capital_inr=Decimal("2000000.00"),
+            risk_per_trade_pct=Decimal("1.00"),
+            max_risk_per_trade_pct=Decimal("1.50"),
+            intraday_risk_pct=Decimal("1.00"),
+            daily_loss_limit_pct=Decimal("10.00"),
+            weekly_loss_limit_pct=Decimal("20.00"),
+        )
+    )
+    from app.models.paper import PaperAccount
+
+    db_session.add(
+        PaperAccount(
+            user_id=user.id,
+            initial_capital_inr=Decimal("2000000.00"),
+            cash_balance_inr=Decimal("2000000.00"),
+        )
+    )
+    await db_session.commit()
+
+    broker = MockBrokerAdapter(initial_cash_inr=Decimal("2000000.00"))
 
     async def _confirmed_margin(legs):
         m = await MockBrokerAdapter.get_margin(broker, legs)
@@ -327,9 +446,16 @@ async def test_live_mode_proposal_uses_confirmed_margin_and_compliance_gate(db_s
         live_execution_enabled=True,
         broker_adapter="angel_one",
         angel_static_ip="203.0.113.10",
+        strategy_enforce_promotion_gate=False,
+        ladder_enforce_live_gate=False,
     )
     orig_get_settings = cfg_mod.get_settings
+    from app.strategies import promotion as promo_mod
+    from app.strategies import scaling_ladder as ladder_mod
+
     app_svc_mod.get_settings = lambda: live_settings  # type: ignore[assignment]
+    promo_mod.get_settings = lambda: live_settings  # type: ignore[assignment]
+    ladder_mod.get_settings = lambda: live_settings  # type: ignore[assignment]
     try:
         # 1. With unverified compliance, R15 blocks while R09 passes (confirmed margin fetched)
         with pytest.raises(SafetyViolationError) as exc_unverified:
@@ -344,6 +470,26 @@ async def test_live_mode_proposal_uses_confirmed_margin_and_compliance_gate(db_s
         assert "R09_MARGIN_CHECK" not in str(exc_unverified.value)
 
         # 2. Attest compliance, then activate kill switch -> fails specifically on R15 with Kill Switch hint
+        _existing_cred = await db_session.scalar(
+            select(EncryptedBrokerCredential).where(
+                EncryptedBrokerCredential.user_id == user.id,
+                EncryptedBrokerCredential.broker_name == "angel_one",
+            )
+        )
+        if _existing_cred is None:
+            db_session.add(
+                EncryptedBrokerCredential(
+                    user_id=user.id,
+                    broker_name="angel_one",
+                    encrypted_payload=CryptoVault(get_settings().encryption_master_key).encrypt_dict(
+                        {"api_key": "k", "client_id": "A1", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"},
+                        aad=f"{user.id}:angel_one",
+                    ),
+                    static_ip_registered="203.0.113.10",
+                    is_active=True,
+                )
+            )
+            await db_session.flush()
         for code, _ in REQUIRED_COMPLIANCE_CHECKS:
             await attest_compliance_check(
                 db_session, user_id=user.id, check_code=code, is_satisfied=True, evidence_note="Verified"
@@ -369,9 +515,12 @@ async def test_live_mode_proposal_uses_confirmed_margin_and_compliance_gate(db_s
             trading_symbol=ce["trading_symbol"],
             stop_loss_price=ltp - Decimal("2.50"),
             target_price=ltp + Decimal("5.00"),
+            analysis_snapshot={"expected_value_inr": "5000.00"},
         )
         assert prop.execution_mode == TradingMode.LIVE_APPROVAL_REQUIRED.value
         assert prop.margin_is_estimated is False
         assert prop.estimated_margin_inr > Decimal("0")
     finally:
         app_svc_mod.get_settings = orig_get_settings
+        promo_mod.get_settings = orig_get_settings
+        ladder_mod.get_settings = orig_get_settings

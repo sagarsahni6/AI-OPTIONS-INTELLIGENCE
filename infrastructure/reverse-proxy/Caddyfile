@@ -1,9 +1,40 @@
-# Set DOMAIN=yourdomain.com in .env for automatic Let's Encrypt HTTPS,
-# or leave DOMAIN=:80 for HTTP-only testing by IP.
+# Set DOMAIN=yourdomain.com in .env for automatic Let's Encrypt HTTPS.
+# The caddy compose overlay refuses to start without DOMAIN (no plaintext
+# HTTP default). /docs, /redoc and /openapi.json are intentionally NOT
+# proxied: API docs are disabled in staging/production and must never be
+# part of the public surface. /metrics is internal-only (Prometheus scrapes
+# backend:8000 directly on backend_net).
 {$DOMAIN} {
 	encode zstd gzip
 
-	@backend path /api/* /ws/* /docs /docs/* /redoc /openapi.json
+	header {
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		Permissions-Policy "geolocation=(), microphone=(), camera=()"
+		-Server
+	}
+
+	# Access logs must never retain credentials: strip Authorization and
+	# redact any token= query parameter (WebSocket auth uses ?token=).
+	log {
+		output stderr
+		format filter {
+			wrap json
+			fields {
+				request>headers>Authorization delete
+				request>uri regexp "token=[^&]*" "token=REDACTED"
+			}
+		}
+	}
+
+	@metrics path /metrics
+	handle @metrics {
+		respond "Not Found" 404
+	}
+
+	@backend path /api/* /ws/*
 	handle @backend {
 		reverse_proxy backend:8000
 	}

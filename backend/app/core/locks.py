@@ -67,8 +67,21 @@ def clear_local_locks() -> None:
         _LOCAL_LEASES.clear()
 
 
-async def try_acquire_lease(key: str, owner: str, ttl_seconds: int = 30) -> bool:
-    """Acquire an exclusive short-lived lease in Redis (with process-local fallback)."""
+def _redis_expected() -> bool:
+    """True when a real Redis is configured (not the test-env stub)."""
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    return settings.environment != "test" and bool((settings.redis_url or "").strip())
+
+
+async def try_acquire_lease(key: str, owner: str, ttl_seconds: int = 30, *, fail_closed: bool = False) -> bool:
+    """Acquire an exclusive short-lived lease in Redis (with process-local fallback).
+
+    M-21: with ``fail_closed=True`` (LIVE position locks), a configured but
+    unreachable Redis refuses the lease instead of silently degrading to a
+    process-local lock that other processes cannot see.
+    """
     redis = await get_redis()
     if redis is not None:
         try:
@@ -76,6 +89,10 @@ async def try_acquire_lease(key: str, owner: str, ttl_seconds: int = 30) -> bool
             return bool(ok)
         except Exception:
             invalidate_redis()
+            if fail_closed:
+                return False
+    elif fail_closed and _redis_expected():
+        return False
     return _local_try_acquire(key, owner, ttl_seconds)
 
 
@@ -123,9 +140,14 @@ async def acquire_position_lock(
     ttl_seconds: int = 30,
 ) -> AsyncIterator[bool]:
     """Non-blocking exclusive per-(user, position) lock preventing concurrent exit races."""
+    from app.core.config import TradingMode, get_settings
+
     key = f"lock:pos:{user_id}:{position_id}"
     owner = uuid.uuid4().hex
-    acquired = await try_acquire_lease(key, owner, ttl_seconds=ttl_seconds)
+    # M-21: in LIVE mode, exit exclusivity must not silently degrade to a
+    # process-local lock when Redis is configured but down.
+    fail_closed = get_settings().trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED
+    acquired = await try_acquire_lease(key, owner, ttl_seconds=ttl_seconds, fail_closed=fail_closed)
     try:
         yield acquired
     finally:
@@ -150,3 +172,21 @@ async def mark_worker_monitor_active(owner: str, ttl_seconds: int = 30) -> None:
 
 async def is_worker_monitor_active() -> bool:
     return await is_lease_active("monitor:worker:active")
+
+
+async def mark_delivery_worker_active(owner: str, ttl_seconds: int = 120) -> None:
+    """H-20: heartbeat for the Celery CNC delivery monitor."""
+    redis: Any | None = await get_redis()
+    key = "monitor:delivery-worker:active"
+    if redis is not None:
+        try:
+            await redis.set(key, owner, ex=max(5, ttl_seconds))
+            return
+        except Exception:
+            invalidate_redis()
+    with _LOCAL_THREAD_LOCK:
+        _LOCAL_LEASES[key] = (owner, time.monotonic() + max(5, ttl_seconds))
+
+
+async def is_delivery_worker_active() -> bool:
+    return await is_lease_active("monitor:delivery-worker:active")

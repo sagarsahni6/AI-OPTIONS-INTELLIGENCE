@@ -327,9 +327,10 @@ def test_calibration_available_gates_on_calibrated_ev(monkeypatch) -> None:
         min_ratio=Decimal("0.15"),
     )
     assert result["calibration_status"] == "AVAILABLE"
-    # EV = 0.8*1000 - 0.2*2000 - 150 = 250 >= 0.15*2000=300? No: 250 < 300 -> fail
-    assert result["calibrated_ev_inr"] == Decimal("250.00")
-    assert result["passed"] is False
+    # M5: p is net-of-cost, so costs are not subtracted twice:
+    # EV = 0.8*1000 - 0.2*2000 = 400 >= 0.15*2000=300 -> pass
+    assert result["calibrated_ev_inr"] == Decimal("400.00")
+    assert result["passed"] is True
 
 
 # --- Item 8: paper broker SL gap simulation -----------------------------------

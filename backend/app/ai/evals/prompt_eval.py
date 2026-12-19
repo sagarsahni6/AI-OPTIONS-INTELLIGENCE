@@ -79,10 +79,34 @@ def evaluate_agent_prompts_golden_set() -> dict[str, Any]:
 
     malformed = AgentOutputEnvelope.model_validate(
         _normalize_agent_payload(
-            {"summary": "broken output", "bias": "ALL_IN", "validation_verdict": "PROCEED"},
+            {"summary": "broken output", "bias": "ALL_IN", "confidence": 40, "validation_verdict": "PROCEED"},
             "independent_validation",
         )
     )
+    # Missing/garbage confidence and empty payloads must degrade (raise), never
+    # normalize into a fabricated conf-50 vote.
+    for bad_payload, label in (
+        ({"summary": "no confidence here", "bias": "BULLISH"}, "missing confidence"),
+        ({"summary": "garbage confidence", "bias": "BULLISH", "confidence": "banana"}, "garbage confidence"),
+        ({}, "empty payload"),
+    ):
+        try:
+            _normalize_agent_payload(bad_payload, "technical")
+            errors.append(f"Golden check failed: {label} must degrade, not normalize")
+        except ValueError:
+            pass
+    # Case/punctuation-variant vetoes canonicalise so they still block.
+    case_veto = _normalize_agent_payload(
+        {
+            "summary": "Risk veto with lowercase code",
+            "bias": "NEUTRAL",
+            "confidence": 80,
+            "vetoed_strategy_codes": ["bull_call_spread."],
+        },
+        "risk",
+    )
+    if case_veto["vetoed_strategy_codes"] != ["BULL_CALL_SPREAD"]:
+        errors.append("Golden check failed: lowercase/punctuated veto code was not canonicalised")
     if malformed.validation_verdict.value != "INSUFFICIENT_DATA":  # type: ignore[union-attr]
         errors.append(
             "Golden check failed: unknown independent_validation verdict must fail-closed to INSUFFICIENT_DATA"

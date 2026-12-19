@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
+import re
+import secrets
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -23,7 +26,7 @@ from app.brokers.angel_one.client import AngelOneAdapter
 from app.brokers.factory import get_broker_adapter, prime_broker_credentials_from_db, reset_broker_adapter
 from app.core.config import TradingMode, apply_runtime_overrides, get_settings
 from app.core.exceptions import AppError
-from app.core.locks import is_worker_monitor_active
+from app.core.locks import is_delivery_worker_active, is_worker_monitor_active, renew_lease, try_acquire_lease
 from app.core.logging import configure_logging, correlation_id_ctx, get_logger, user_id_ctx
 from app.core.market_session import get_nse_market_status
 from app.core.security import SlidingWindowRateLimiter
@@ -44,11 +47,13 @@ from app.monitoring.metrics import http_request_duration_seconds, http_requests_
 from app.notifications.scanner import run_trade_suggestion_scan
 from app.paper_trading.auto_trader import manage_open_auto_positions
 from app.paper_trading.engine import PaperTradingEngine
-from app.websocket.hub import publish_ws_event, ws_hub
+from app.websocket.hub import publish_ws_event, should_relay_ws_message, ws_hub
 from app.websocket.hub import router as ws_router
 
 logger = get_logger(__name__)
 _fallback_limiter = SlidingWindowRateLimiter(redis_client=None)
+# M-21: per-process owner id for in-process loop leader leases.
+_PROCESS_OWNER = f"backend:{uuid.uuid4().hex[:12]}"
 
 
 async def _relay_redis_ws_events() -> None:
@@ -64,7 +69,12 @@ async def _relay_redis_ws_events() -> None:
             if msg and isinstance(msg.get("data"), (str, bytes)):
                 try:
                     data = json.loads(msg["data"])
-                    await ws_hub.broadcast(
+                    # M-27: skip messages this process originated (already
+                    # delivered locally by hub.broadcast); deliver foreign
+                    # ones locally without re-publishing.
+                    if not should_relay_ws_message(data):
+                        continue
+                    await ws_hub.broadcast_local(
                         str(data["channel"]),
                         str(data["event_type"]),
                         dict(data.get("payload") or {}),
@@ -107,6 +117,11 @@ async def _inprocess_quotes_loop() -> None:
                 # E10: keep near-ATM option contracts subscribed for tick bars.
                 if loop_count % 150 == 1:
                     await live_streamer.refresh_option_subscriptions()
+
+            # M-21: only the lease holder broadcasts quotes (multi-process safe).
+            if not await try_acquire_lease("loop:quotes", _PROCESS_OWNER, ttl_seconds=5):
+                await asyncio.sleep(2.0)
+                continue
 
             need_quotes = ws_hub.has_subscribers("market:quotes")
             need_options = ws_hub.has_subscribers("market:options")
@@ -189,6 +204,11 @@ async def _inprocess_position_monitor_loop() -> None:
                 was_paused = False
                 logger.info("inprocess_monitor_resumed", state=mkt_status.state)
 
+            # M-21: one backend process runs the monitor cycle at a time.
+            if not await try_acquire_lease("loop:monitor", _PROCESS_OWNER, ttl_seconds=30):
+                await asyncio.sleep(5.0)
+                continue
+
             broker = get_broker_adapter()
             async with session_factory() as db:
                 paper_eng = PaperTradingEngine(broker)
@@ -200,6 +220,8 @@ async def _inprocess_position_monitor_loop() -> None:
                 active_triggers: dict[str, tuple[Any, Any]] = {}
                 per_user_events: list[tuple[uuid.UUID, dict[str, Any]]] = []
                 for uid in user_ids:
+                    # M-21: keep the monitor leader lease alive across long cycles.
+                    await renew_lease("loop:monitor", _PROCESS_OWNER, ttl_seconds=30)
                     u_paper_closed: list[dict[str, Any]] = []
                     u_live_closed: list[dict[str, Any]] = []
                     u_live_checked = 0
@@ -217,7 +239,12 @@ async def _inprocess_position_monitor_loop() -> None:
                         res = await live_mon.monitor_user_positions(db, user_id=uid)
                         u_live_closed.extend(list(res.get("exited") or []))
                         u_live_checked += int(res.get("checked_positions") or 0)
-                    del_mon = await delivery_svc.monitor_open_positions(db, user_id=uid)
+                    # H-20: the Celery delivery monitor owns CNC monitoring
+                    # when its heartbeat is live; avoid double-monitoring.
+                    if await is_delivery_worker_active():
+                        del_mon = {"checked": 0, "closed": [], "mtm_updates": []}
+                    else:
+                        del_mon = await delivery_svc.monitor_open_positions(db, user_id=uid)
                     if del_mon.get("closed"):
                         u_live_closed.extend(del_mon["closed"])
                     if del_mon.get("mtm_updates"):
@@ -315,6 +342,10 @@ async def _inprocess_opportunity_scanner_loop() -> None:
                 was_paused = False
                 logger.info("inprocess_scanner_resumed", state=mkt_status.state)
 
+            # M-21: only the lease holder scans (multi-process safe).
+            if not await try_acquire_lease("loop:scanner", _PROCESS_OWNER, ttl_seconds=200):
+                await asyncio.sleep(180)
+                continue
             out = await run_trade_suggestion_scan(timeframe="5m", force=False)
             await ws_hub.broadcast(
                 "ai:status",
@@ -381,6 +412,10 @@ async def _inprocess_fii_dii_sync_loop() -> None:
     last_calendar_sync_date: date | None = None
     while True:
         try:
+            # M-21: only the lease holder syncs FII/DII + calendars.
+            if not await try_acquire_lease("loop:fii", _PROCESS_OWNER, ttl_seconds=3500):
+                await asyncio.sleep(3600)
+                continue
             async with session_factory() as db:
                 out = await sync_nse_fii_dii(db, overwrite_manual=False)
                 if out.get("synced"):
@@ -444,6 +479,11 @@ async def _inprocess_notification_alerts_loop() -> None:
     while True:
         tick += 1
         try:
+            # M-21: one process runs the notification tick at a time
+            # (delivery rows are additionally CAS-claimed in the dispatcher).
+            if not await try_acquire_lease("loop:notifications", _PROCESS_OWNER, ttl_seconds=8):
+                await asyncio.sleep(2.0)
+                continue
             async with session_factory() as db:
                 await deliver_due(db)
                 if tick % 3 == 0:  # ~6s
@@ -489,14 +529,28 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
                 )
                 if saved_mode and isinstance(saved_mode.setting_value, dict):
                     mode_val = saved_mode.setting_value
-                    apply_runtime_overrides(
-                        trading_mode=TradingMode(str(mode_val["trading_mode"]))
-                        if mode_val.get("trading_mode")
-                        else None,
-                        broker_adapter=mode_val.get("broker_adapter"),
-                        live_execution_enabled=bool(mode_val.get("live_execution_enabled", False)),
-                    )
-                    reset_broker_adapter()
+                    if mode_val.get("live_execution_enabled"):
+                        logger.warning(
+                            "persisted_live_execution_not_restored",
+                            detail=(
+                                "A persisted runtime_execution_mode row had live_execution_enabled=true. "
+                                "Live execution is never re-armed at startup; re-enable it explicitly "
+                                "through the MFA-gated mode switch after restart."
+                            ),
+                        )
+                    try:
+                        apply_runtime_overrides(
+                            trading_mode=TradingMode(str(mode_val["trading_mode"]))
+                            if mode_val.get("trading_mode")
+                            else None,
+                            broker_adapter=mode_val.get("broker_adapter"),
+                            # Startup re-validation: live stays locked until an
+                            # operator re-enables it with MFA step-up.
+                            live_execution_enabled=False,
+                        )
+                        reset_broker_adapter()
+                    except Exception as exc:
+                        logger.warning("persisted_mode_restore_failed", error=str(exc))
                 saved_adv = await db.scalar(
                     select(SystemSetting).where(SystemSetting.setting_key == "advanced_integrations")
                 )
@@ -521,6 +575,57 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
                         after_hours_testing_override=bool(mkt_val.get("after_hours_testing_override", False)),
                         nse_custom_holidays=",".join(str(x) for x in raw_hols) if isinstance(raw_hols, list) else "",
                     )
+
+                # L-16: LIVE mode at startup must re-pass the compliance
+                # gate (modulo the startup live_execution lock, which an
+                # operator re-arms via the MFA-gated mode switch). If no
+                # active user passes, drop to PAPER with a CRITICAL event.
+                if get_settings().trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED:
+                    from app.audit.service import record_audit_log
+                    from app.compliance.service import evaluate_live_compliance_gate
+                    from app.models.risk import RiskEvent
+
+                    live_ready = False
+                    gate_blockers: list[str] = []
+                    active_users = (await db.scalars(select(User).where(User.is_active.is_(True)))).all()
+                    for _u in active_users:
+                        _ok, _blockers, _rows = await evaluate_live_compliance_gate(db, _u.id)
+                        _real_blockers = [b for b in _blockers if "LIVE_EXECUTION_ENABLED" not in b]
+                        if not _real_blockers:
+                            live_ready = True
+                            break
+                        gate_blockers = _real_blockers
+                    if not live_ready:
+                        apply_runtime_overrides(
+                            trading_mode=TradingMode.PAPER,
+                            live_execution_enabled=False,
+                        )
+                        reset_broker_adapter()
+                        logger.critical(
+                            "live_mode_dropped_at_startup",
+                            blockers=gate_blockers,
+                            detail="Startup compliance re-validation failed; mode dropped to PAPER",
+                        )
+                        db.add(
+                            RiskEvent(
+                                user_id=None,
+                                event_type="LIVE_MODE_DROPPED_AT_STARTUP",
+                                severity="CRITICAL",
+                                message=(
+                                    "LIVE mode dropped to PAPER at startup: compliance "
+                                    f"re-validation failed ({'; '.join(gate_blockers) or 'no active user passes'})"
+                                ),
+                                metadata_payload={"blockers": gate_blockers},
+                            )
+                        )
+                        await record_audit_log(
+                            db,
+                            action="LIVE_MODE_DROPPED_AT_STARTUP",
+                            resource_type="system",
+                            actor_user_id=None,
+                            details={"blockers": gate_blockers},
+                        )
+                        await db.commit()
 
     redis = await get_redis()
     bg_tasks: list[asyncio.Task[None]] = []
@@ -564,30 +669,75 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
                     detail="telegram_enabled is true but bot token/chat id are missing; alerts will not be delivered",
                 )
     yield
-    await live_streamer.stop()
-    await close_shared_llm_clients()
-    if settings.environment != "test":
-        active_broker = get_broker_adapter()
-        aclose_fn = getattr(active_broker, "aclose", None)
-        if aclose_fn is not None:
-            with contextlib.suppress(Exception):
-                await aclose_fn()
+    # L-14: stop background loops first so nothing uses the broker/Redis
+    # while they are being torn down; close Redis last.
     for t in bg_tasks:
         t.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await t
+    await live_streamer.stop()
+    if settings.environment != "test":
+        active_broker = get_broker_adapter()
+        with contextlib.suppress(Exception):
+            await active_broker.logout()
+        aclose_fn = getattr(active_broker, "aclose", None)
+        if aclose_fn is not None:
+            with contextlib.suppress(Exception):
+                await aclose_fn()
+    await close_shared_llm_clients()
     await close_redis()
     logger.info("application_stopped")
 
 
+_METRIC_ID_SEGMENT = re.compile(r"^(?:[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}|[0-9a-fA-F]{16,}|\d+)$")
+
+
+def _normalize_metric_path(path: str) -> str:
+    """Collapse ID-like path segments so metric label cardinality stays bounded."""
+    return "/".join("{id}" if _METRIC_ID_SEGMENT.match(seg) else seg for seg in path.split("/"))
+
+
+def _metrics_authorized(request: Request, settings: Any) -> bool:
+    """Gate /metrics: bearer token when configured, else direct private scrapes only.
+
+    Prometheus scrapes backend:8000 directly on the internal Docker network,
+    so a direct (no X-Forwarded-For) private/loopback source is allowed. Any
+    request arriving through the public proxy carries X-Forwarded-For and is
+    rejected; set METRICS_ACCESS_TOKEN to require a token everywhere instead.
+    """
+    token = (settings.metrics_access_token or "").strip()
+    if token:
+        auth = request.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            presented = auth[7:].strip()
+        else:
+            presented = request.headers.get("x-metrics-token", "")
+        return bool(presented) and secrets.compare_digest(presented, token)
+    if settings.environment == "test":
+        return True
+    if request.headers.get("x-forwarded-for"):
+        return False
+    host = request.client.host if request.client else ""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
+    docs_enabled = (
+        settings.api_docs_enabled
+        if settings.api_docs_enabled is not None
+        else settings.environment not in {"staging", "production"}
+    )
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
-        docs_url="/docs",
-        redoc_url="/redoc",
-        openapi_url="/openapi.json",
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
         lifespan=lifespan,
     )
 
@@ -603,16 +753,20 @@ def create_app() -> FastAPI:
 
         # Rate limiting (skip CORS preflights; restrict strict bucket to credential/MFA endpoints)
         is_auth_path = request.url.path.startswith("/api/v1/auth/")
+        # M-12: step-up and every X-MFA-Code-bearing request belong in the
+        # strict bucket (TOTP guessing must not ride the general limit).
         is_sensitive_auth = request.url.path in {
             "/api/v1/auth/login",
             "/api/v1/auth/refresh",
             "/api/v1/auth/bootstrap",
             "/api/v1/auth/mfa/verify",
             "/api/v1/auth/mfa/setup",
-        }
+            "/api/v1/auth/mfa/step-up",
+        } or bool(request.headers.get("x-mfa-code"))
         is_health_probe = request.url.path in {
             "/api/v1/system/health",
-            "/api/v1/system/metrics",
+            "/api/v1/system/healthz",
+            "/api/v1/system/readiness",
             "/health",
             "/ready",
         }
@@ -661,6 +815,8 @@ def create_app() -> FastAPI:
             user_id_ctx.reset(user_token)
 
         response.headers["X-Correlation-ID"] = corr_id
+        if not request.url.path.startswith(("/docs", "/redoc")):
+            response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -670,8 +826,10 @@ def create_app() -> FastAPI:
         if settings.environment == "production":
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
 
-        http_requests_total.labels(request.method, request.url.path, str(response.status_code)).inc()
-        http_request_duration_seconds.labels(request.method, request.url.path).observe(elapsed)
+        route = request.scope.get("route")
+        path_label = getattr(route, "path", None) or _normalize_metric_path(request.url.path)
+        http_requests_total.labels(request.method, path_label, str(response.status_code)).inc()
+        http_request_duration_seconds.labels(request.method, path_label).observe(elapsed)
         return response
 
     # Register CORSMiddleware AFTER http middleware so CORS headers apply outermost even on 429/500 responses.
@@ -712,7 +870,12 @@ def create_app() -> FastAPI:
         )
 
     @app.get("/metrics", include_in_schema=False)
-    async def metrics() -> PlainTextResponse:
+    async def metrics(request: Request) -> Response:
+        if not _metrics_authorized(request, settings):
+            return JSONResponse(
+                status_code=403,
+                content={"error": {"code": "METRICS_FORBIDDEN", "message": "Metrics are internal only"}},
+            )
         return PlainTextResponse(generate_latest().decode("utf-8"), media_type=CONTENT_TYPE_LATEST)
 
     app.include_router(api_v1_router)

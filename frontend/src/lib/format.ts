@@ -9,7 +9,7 @@ export function formatNumber(
 ): string {
   if (value === null || value === undefined || value === "") return fallback;
   const num = Number(value);
-  if (!Number.isFinite(num)) return String(value);
+  if (!Number.isFinite(num)) return fallback;
   return new Intl.NumberFormat("en-IN", {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
@@ -26,7 +26,10 @@ export function formatInr(
 ): string {
   if (value === null || value === undefined || value === "") return fallback;
   const num = Number(value);
-  if (!Number.isFinite(num)) return String(value);
+  // Non-numeric strings pass through (e.g. "N/A"); non-finite numbers
+  // ("Infinity", Infinity, NaN) fall back instead of rendering ₹∞ (L1).
+  if (Number.isNaN(num)) return typeof value === "string" ? value : fallback;
+  if (!Number.isFinite(num)) return fallback;
   const absFormatted = new Intl.NumberFormat("en-IN", {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
@@ -92,7 +95,43 @@ export function formatRelativeAge(epochMs: number | null | undefined, nowMs: num
 export function formatSignedPnl(value: string | number | null | undefined, decimals = 2): string {
   if (value === null || value === undefined || value === "") return "-";
   const num = Number(value);
-  if (!Number.isFinite(num)) return String(value);
+  if (!Number.isFinite(num)) return "-";
   if (num === 0) return formatInr(0, decimals);
   return `${num > 0 ? "▲ " : "▼ "}${formatInr(num, decimals, { signed: true })}`;
+}
+
+/** "19 Dec 2026, 15:45:12 IST" for an ISO timestamp; "—" when unparseable. */
+export function formatIstDateTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const ms = new Date(iso).getTime();
+  if (!Number.isFinite(ms)) return "—";
+  const formatted = new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(new Date(ms));
+  return `${formatted} IST`;
+}
+
+/**
+ * FII/DII flow values are denominated in ₹ crore, not rupees — render
+ * the unit explicitly so ₹1,234 cr never reads as ₹1,234 (M5).
+ */
+export function formatCroreInr(
+  value: string | number | null | undefined,
+  decimals = 0
+): string {
+  if (value === null || value === undefined || value === "") return "—";
+  const num = Number(value);
+  if (!Number.isFinite(num)) return "—";
+  const absFormatted = new Intl.NumberFormat("en-IN", {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  }).format(Math.abs(num));
+  return `${num < 0 ? "-" : ""}₹${absFormatted} cr`;
 }

@@ -33,6 +33,10 @@ class SimulatedBacktestTrade:
     elm_margin_inr: Decimal = Decimal("0.00")
     margin_required_inr: Decimal = Decimal("0.00")
     exercise_stt_inr: Decimal = Decimal("0.00")
+    # Sizing basis for per-lot / per-unit-max-loss expectancy
+    # normalization at the gates (C4/H12).
+    lots: int = 0
+    max_loss_per_lot_inr: Decimal = Decimal("0.00")
 
 
 def compute_deflated_sharpe_ratio(

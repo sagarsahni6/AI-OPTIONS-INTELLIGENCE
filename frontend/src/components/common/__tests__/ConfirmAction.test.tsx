@@ -108,4 +108,19 @@ describe("ConfirmAction (safety-critical dialog)", () => {
     renderDialog({ open: false });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
+
+  it("one-shot latch: a double-click fires onConfirm only once (S6)", () => {
+    const { onConfirm } = renderDialog();
+    const confirm = screen.getByRole("button", { name: "Place LIVE order" });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("panel is height-bounded with a scrollable body (M11)", () => {
+    renderDialog();
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.className).toContain("max-h-[calc(100dvh-1.5rem)]");
+    expect(dialog.querySelector(".overflow-y-auto")).not.toBeNull();
+  });
 });

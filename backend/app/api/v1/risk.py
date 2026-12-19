@@ -31,6 +31,7 @@ from app.risk.kill_switch import (
 )
 from app.risk.profit_gates import (
     PROFILE_TIER_SMALL_ACCOUNT,
+    PROFILE_TIER_STANDARD,
     SMALL_ACCOUNT_25K_ALLOWED_CODES,
     apply_due_risk_limit_updates,
     apply_small_account_preset,
@@ -263,6 +264,17 @@ async def update_risk_limits(
     # effective session. Queued next-session values for preset fields are
     # superseded by the new preset.
     tier_change: dict[str, str] | None = None
+    # H-16(a): SMALL -> STANDARD removes selectivity (scalp gate, credit
+    # floors, routing) and is therefore a loosening: the flag change is
+    # deferred to the next session (and requires MFA below), while the
+    # tighter STANDARD numerics apply immediately. STANDARD -> SMALL
+    # adds selectivity, so the flag applies immediately and only its
+    # looser numerics defer.
+    selectivity_removing = (
+        payload.profile_tier is not None
+        and (profile.profile_tier or "").upper() == PROFILE_TIER_SMALL_ACCOUNT
+        and payload.profile_tier.upper() == PROFILE_TIER_STANDARD
+    )
     if payload.profile_tier is not None and payload.profile_tier != profile.profile_tier:
         preset = RiskProfile(user_id=current_user.id)
         if payload.profile_tier == PROFILE_TIER_SMALL_ACCOUNT:
@@ -272,7 +284,8 @@ async def update_risk_limits(
         for field_name in _TIER_PRESET_FIELDS:
             setattr(payload, field_name, getattr(preset, field_name))
         tier_change = {"from": profile.profile_tier, "to": payload.profile_tier}
-        profile.profile_tier = payload.profile_tier
+        if not selectivity_removing:
+            profile.profile_tier = payload.profile_tier
         if profile.pending_risk_limits:
             remaining_pending = {
                 k: v for k, v in profile.pending_risk_limits.items() if k not in _TIER_PRESET_FIELDS
@@ -288,6 +301,7 @@ async def update_risk_limits(
 
     is_raise = any(
         [
+            selectivity_removing,
             payload.capital_inr > profile.capital_inr,
             payload.risk_per_trade_pct > profile.risk_per_trade_pct,
             payload.max_risk_per_trade_pct > profile.max_risk_per_trade_pct,
@@ -322,11 +336,19 @@ async def update_risk_limits(
         max_bid_ask_spread_pct=payload.max_bid_ask_spread_pct,
         allow_naked_short=payload.allow_naked_short,
         allow_averaging_losers=payload.allow_averaging_losers,
+        capital_inr=payload.capital_inr,
+        profile_tier=payload.profile_tier,
     )
     defer_loosening = get_settings().risk_loosening_next_session_only and bool(loosened_fields)
+    if selectivity_removing and not defer_loosening:
+        # Deferral disabled by config: flag applies now (MFA already done).
+        profile.profile_tier = payload.profile_tier
 
     old_capital = profile.capital_inr
-    profile.capital_inr = payload.capital_inr
+    # M-06: capital raises defer like other loosenings; decreases apply now.
+    capital_deferred = defer_loosening and "capital_inr" in loosened_fields
+    if not capital_deferred:
+        profile.capital_inr = payload.capital_inr
     if "risk_per_trade_pct" not in loosened_fields or not defer_loosening:
         profile.risk_per_trade_pct = payload.risk_per_trade_pct
     if "max_risk_per_trade_pct" not in loosened_fields or not defer_loosening:
@@ -355,6 +377,50 @@ async def update_risk_limits(
     if "allow_averaging_losers" not in loosened_fields or not defer_loosening:
         profile.allow_averaging_losers = payload.allow_averaging_losers
 
+    # M-06: a tightening submission cancels queued loosenings for the
+    # fields it tightens (new value <= current effective value).
+    if profile.pending_risk_limits:
+        submitted: dict[str, Any] = {
+            "capital_inr": payload.capital_inr,
+            "risk_per_trade_pct": payload.risk_per_trade_pct,
+            "max_risk_per_trade_pct": payload.max_risk_per_trade_pct,
+            "scalping_risk_pct": payload.scalping_risk_pct,
+            "intraday_risk_pct": payload.intraday_risk_pct,
+            "swing_risk_pct": payload.swing_risk_pct,
+            "daily_loss_limit_pct": payload.daily_loss_limit_pct,
+            "weekly_loss_limit_pct": payload.weekly_loss_limit_pct,
+            "max_simultaneous_positions": payload.max_simultaneous_positions,
+            "consecutive_loss_pause_count": payload.consecutive_loss_pause_count,
+            "max_open_exposure_pct": payload.max_open_exposure_pct,
+            "max_bid_ask_spread_pct": payload.max_bid_ask_spread_pct,
+            "allow_naked_short": payload.allow_naked_short,
+            "allow_averaging_losers": payload.allow_averaging_losers,
+            "profile_tier": payload.profile_tier,
+        }
+        kept_pending: dict[str, Any] = {}
+        for field_name, pending_val in profile.pending_risk_limits.items():
+            new_val = submitted.get(field_name)
+            if new_val is None:
+                kept_pending[field_name] = pending_val
+                continue
+            if field_name == "profile_tier":
+                if str(new_val).upper() == PROFILE_TIER_SMALL_ACCOUNT:
+                    continue  # re-selecting SMALL cancels a queued STANDARD switch
+                kept_pending[field_name] = pending_val
+                continue
+            if isinstance(new_val, bool):
+                if new_val is False:
+                    continue
+                kept_pending[field_name] = pending_val
+                continue
+            effective_now = getattr(profile, field_name, None)
+            if effective_now is not None and Decimal(str(new_val)) <= Decimal(str(effective_now)):
+                continue
+            kept_pending[field_name] = pending_val
+        profile.pending_risk_limits = kept_pending or None
+        if not kept_pending:
+            profile.pending_limits_effective_date = None
+
     if defer_loosening:
         eff_date = next_nse_trading_date(utc_now().astimezone(IST).date())
         merged_pending = dict(profile.pending_risk_limits or {})
@@ -363,7 +429,7 @@ async def update_risk_limits(
         profile.pending_limits_effective_date = eff_date
 
     paper_acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == current_user.id))
-    if paper_acc is not None and payload.capital_inr != old_capital:
+    if paper_acc is not None and not capital_deferred and payload.capital_inr != old_capital:
         delta = (payload.capital_inr - old_capital).quantize(Decimal("0.01"))
         paper_acc.initial_capital_inr = payload.capital_inr
         paper_acc.cash_balance_inr = max(

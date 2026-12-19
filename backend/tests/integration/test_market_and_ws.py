@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime
 from decimal import Decimal
 
 from httpx import AsyncClient
 from starlette.testclient import TestClient
 
-from app.core.security import JWTManager
 from app.core.time_utils import UTC
 from app.main import create_app
 from app.websocket.hub import ws_hub
@@ -63,14 +61,28 @@ async def test_market_indices_watchlist_candles_and_option_chain(client: AsyncCl
     assert overview.json()["live_execution_enabled"] is False
 
 
-def test_authenticated_websocket_isolation() -> None:
+async def test_authenticated_websocket_isolation(client: AsyncClient, db_session) -> None:
+    headers = await _auth_headers(client)
+    token = headers["Authorization"].split(" ", 1)[1]
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.database.session import get_db_session
+    from app.models.user import User
+
+    ws_user = await db_session.scalar(select(User).where(User.username == "trader_one"))
+    assert ws_user is not None
+    own_channel = f"user:{ws_user.id}:orders"
+    other_channel = "user:00000000-0000-0000-0000-000000000001:orders"
+
     app = create_app()
-    jwt_mgr = JWTManager()
-    token, _ = jwt_mgr.create_access_token(
-        user_id="user-alpha",
-        role="TRADER",
-        session_id="sess-1",
-    )
+    _factory = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+
+    async def _override_db():
+        async with _factory() as _s:
+            yield _s
+
+    app.dependency_overrides[get_db_session] = _override_db
 
     with TestClient(app) as tc:
         # Unauthenticated websocket must fail
@@ -87,15 +99,15 @@ def test_authenticated_websocket_isolation() -> None:
             ws.send_json(
                 {
                     "action": "subscribe",
-                    "channels": ["market:quotes", "user:user-alpha:orders", "user:user-beta:orders"],
+                    "channels": ["market:quotes", own_channel, other_channel],
                 }
             )
             sub_ack = ws.receive_json()
             assert sub_ack["event_type"] == "SUBSCRIBED"
             assert "market:quotes" in sub_ack["accepted"]
-            assert "user:user-alpha:orders" in sub_ack["accepted"]
+            assert own_channel in sub_ack["accepted"]
             # Must block subscribing to another user's private channel
-            assert "user:user-beta:orders" in sub_ack["rejected"]
+            assert other_channel in sub_ack["rejected"]
 
             ws.send_json({"action": "ping"})
             pong = ws.receive_json()
@@ -108,16 +120,14 @@ def test_authenticated_websocket_isolation() -> None:
             assert ("NIFTY", "2026-12-08") in ws_hub.get_subscribed_option_targets()
 
             # Decimal + datetime payloads must serialize cleanly without stalling writer_loop
-            asyncio.run(
-                ws_hub.broadcast(
-                    "market:quotes",
-                    "INDEX_QUOTE",
-                    {
-                        "underlying_name": "NIFTY",
-                        "ltp": Decimal("25890.25"),
-                        "quote_ts_utc": datetime(2026, 12, 1, 7, 30, tzinfo=UTC),
-                    },
-                )
+            await ws_hub.broadcast(
+                "market:quotes",
+                "INDEX_QUOTE",
+                {
+                    "underlying_name": "NIFTY",
+                    "ltp": Decimal("25890.25"),
+                    "quote_ts_utc": datetime(2026, 12, 1, 7, 30, tzinfo=UTC),
+                },
             )
             pushed = ws.receive_json()
             assert pushed["channel"] == "market:quotes"

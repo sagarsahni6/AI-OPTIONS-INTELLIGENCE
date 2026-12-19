@@ -14,7 +14,10 @@ from app.brokers.angel_one.margin import compute_expiry_day_elm_inr
 from app.brokers.angel_one.rate_limiter import (
     AsyncTokenBucketLimiter,
     SharedRedisTokenBucket,
+    acquire_exchange_ops,
     record_exchange_ops_and_check_alert,
+    set_shared_cooldown,
+    shared_cooldown_remaining,
 )
 from app.brokers.base import (
     BrokerAdapter,
@@ -32,11 +35,18 @@ from app.brokers.base import (
     InstrumentSpec,
     MarginEstimate,
     MarginLegRequest,
+    normalize_broker_order_status,
 )
 from app.core.config import DataProvenance, Settings, get_settings
 from app.core.exceptions import BrokerError
 from app.core.logging import get_logger
-from app.core.time_utils import IST, to_ist, to_utc, utc_now
+from app.core.time_utils import IST, UTC, to_ist, to_utc, utc_now
+
+# Sentinel for "broker payload carried no parseable exchange timestamp".
+# BrokerQuote.quote_ts_utc is a required datetime, so an unknown exchange
+# time is represented by the epoch and STALE provenance — never by
+# wall-clock now, which would fabricate a fresh quote (audit H1).
+UNKNOWN_EXCHANGE_TS = datetime(1970, 1, 1, tzinfo=UTC)
 
 logger = get_logger(__name__)
 
@@ -169,6 +179,20 @@ class AngelOneAdapter(BrokerAdapter):
             headers["Authorization"] = f"Bearer {self._jwt_token}"
         return headers
 
+    async def _refresh_session_single_flight(self, stale_token: str | None, *, full_reauth: bool = False) -> None:
+        """M-22: coalesce concurrent 401/token-expiry refreshes.
+
+        Only the first coroutine to take the auth lock rotates tokens;
+        waiters that find a different (fresh) token simply retry.
+        """
+        async with self._auth_lock:
+            if self._jwt_token and self._jwt_token != stale_token:
+                return
+            if full_reauth:
+                await self.authenticate()
+            else:
+                await self.refresh_session()
+
     async def _request(
         self,
         method: str,
@@ -195,8 +219,17 @@ class AngelOneAdapter(BrokerAdapter):
                 if cooldown_rem <= 0:
                     break
                 await asyncio.sleep(cooldown_rem)
+            # M-23: honour cooldowns published by other processes.
+            shared_rem = await shared_cooldown_remaining("angel:hist" if is_hist_path else "angel:global")
+            if shared_rem > 0:
+                await asyncio.sleep(min(shared_rem, 5.0))
             await limiter.acquire()
             if is_order_op:
+                # M-23: blocking shared OPS bucket (all brokers, per exchange).
+                await acquire_exchange_ops(
+                    exchange or "NFO",
+                    ops_limit=self.settings.angel_ops_limit_per_second,
+                )
                 await record_exchange_ops_and_check_alert(
                     exchange or "NFO",
                     ops_limit=self.settings.angel_ops_limit_per_second,
@@ -210,23 +243,29 @@ class AngelOneAdapter(BrokerAdapter):
                 if cooldown_rem <= 0:
                     break
                 await asyncio.sleep(cooldown_rem)
+            token_before_request = self._jwt_token
             try:
                 client = self._get_http_client()
                 response = await client.request(method, path, headers=self._headers(), json=json_body)
                 if response.status_code == 401 and requires_auth and retry_safe and not refreshed_auth:
                     refreshed_auth = True
-                    await self.refresh_session()
+                    await self._refresh_session_single_flight(token_before_request)
                     continue
                 if response.status_code == 403:
-                    body_preview = response.text[:160]
+                    lower_body = response.text[:160].lower()
                     logger.warning(
                         "smartapi_http_error",
                         status_code=403,
                         path=path,
                         attempt=attempt,
-                        body_preview=body_preview,
+                        body_class=(
+                            "token"
+                            if any(tok in lower_body for tok in ("token", "jwt", "ag800"))
+                            else "rate_limit"
+                            if "exceeding access rate" in lower_body
+                            else "other"
+                        ),
                     )
-                    lower_body = body_preview.lower()
                     if (
                         requires_auth
                         and retry_safe
@@ -234,7 +273,7 @@ class AngelOneAdapter(BrokerAdapter):
                         and any(tok in lower_body for tok in ("token", "jwt", "ag800"))
                     ):
                         refreshed_auth = True
-                        await self.refresh_session()
+                        await self._refresh_session_single_flight(token_before_request)
                         continue
                     is_rate_limit_403 = "exceeding access rate" in lower_body
                     max_attempt_for_403 = 1 if (is_hist_path and is_rate_limit_403) else (attempts - 1)
@@ -244,6 +283,7 @@ class AngelOneAdapter(BrokerAdapter):
                             self._hist_cooldown_until = max(self._hist_cooldown_until, time.monotonic() + wait_s)
                         else:
                             self._cooldown_until = max(self._cooldown_until, time.monotonic() + wait_s)
+                        await set_shared_cooldown("angel:hist" if is_hist_path else "angel:global", wait_s)
                         await asyncio.sleep(wait_s)
                         continue
                     if is_hist_path and is_rate_limit_403:
@@ -257,6 +297,7 @@ class AngelOneAdapter(BrokerAdapter):
                                 self._hist_cooldown_until = max(self._hist_cooldown_until, time.monotonic() + wait_s)
                             else:
                                 self._cooldown_until = max(self._cooldown_until, time.monotonic() + wait_s)
+                            await set_shared_cooldown("angel:hist" if is_hist_path else "angel:global", wait_s)
                         await asyncio.sleep(wait_s)
                         continue
                     raise BrokerError(f"SmartAPI HTTP {response.status_code}", code=f"HTTP_{response.status_code}")
@@ -279,7 +320,7 @@ class AngelOneAdapter(BrokerAdapter):
                     is_token_expired = err_code in {"AG8001", "AG8002", "AB1010"}
                     if is_token_expired and requires_auth and retry_safe and not refreshed_auth:
                         refreshed_auth = True
-                        await self.authenticate()
+                        await self._refresh_session_single_flight(token_before_request, full_reauth=True)
                         continue
                     if err_code in {"AB1021", "AB1004"} and retry_safe and attempt < attempts - 1:
                         await asyncio.sleep(1.2 * (2**attempt))
@@ -395,23 +436,30 @@ class AngelOneAdapter(BrokerAdapter):
         return parse_scrip_master_records(records)
 
     @staticmethod
-    def _parse_exchange_timestamp(q: dict[str, Any]) -> datetime:
-        """Parse SmartAPI exchange timestamp (IST string or epoch) into UTC for accurate staleness detection."""
+    def _parse_exchange_timestamp(q: dict[str, Any]) -> datetime | None:
+        """Parse SmartAPI exchange timestamp (IST string or epoch) into UTC.
+
+        Returns ``None`` when no field parses — the caller marks the quote
+        STALE with the epoch sentinel. Substituting wall-clock now here
+        would fabricate freshness and defeat every staleness gate (H1).
+        """
         for key in ("exchFeedTime", "exchTradeTime", "lastTradeTime", "exchange_timestamp"):
             raw = q.get(key)
             if raw is None or raw == "":
                 continue
-            if isinstance(raw, (int, float)):
-                epoch = float(raw)
-                if epoch > 1e12:
-                    epoch /= 1000.0
-                return datetime.fromtimestamp(epoch, tz=utc_now().tzinfo)
+            if isinstance(raw, (int, float)) or (isinstance(raw, str) and raw.strip().isdigit()):
+                try:
+                    epoch = float(raw)
+                    if epoch > 1e15:  # microseconds
+                        epoch /= 1e6
+                    elif epoch > 1e12:  # milliseconds
+                        epoch /= 1000.0
+                    if epoch <= 0:
+                        continue
+                    return datetime.fromtimestamp(epoch, tz=UTC)
+                except (OverflowError, OSError, ValueError):
+                    continue
             text = str(raw).strip()
-            if text.isdigit():
-                epoch = float(text)
-                if epoch > 1e12:
-                    epoch /= 1000.0
-                return datetime.fromtimestamp(epoch, tz=utc_now().tzinfo)
             try:
                 parsed = datetime.fromisoformat(text)
                 if parsed.tzinfo is None:
@@ -424,7 +472,7 @@ class AngelOneAdapter(BrokerAdapter):
                     return to_utc(datetime.strptime(text, fmt).replace(tzinfo=IST))
                 except ValueError:
                     continue
-        return utc_now()
+        return None
 
     @classmethod
     def _parse_quote_item(cls, exchange: str, token: str, trading_symbol: str, q: dict[str, Any]) -> BrokerQuote:
@@ -456,6 +504,7 @@ class AngelOneAdapter(BrokerAdapter):
             if isinstance(lvl, dict) and lvl.get("price") is not None
         ]
 
+        exchange_ts = cls._parse_exchange_timestamp(q)
         return BrokerQuote(
             exchange=exchange,
             token=token,
@@ -471,8 +520,8 @@ class AngelOneAdapter(BrokerAdapter):
             ask_qty=ask_q,
             volume=int(q.get("tradeVolume", 0) or 0),
             open_interest=int(q["opnInterest"]) if q.get("opnInterest") is not None else None,
-            quote_ts_utc=cls._parse_exchange_timestamp(q),
-            provenance=DataProvenance.LIVE,
+            quote_ts_utc=exchange_ts if exchange_ts is not None else UNKNOWN_EXCHANGE_TS,
+            provenance=DataProvenance.LIVE if exchange_ts is not None else DataProvenance.STALE,
             bids=bids,
             asks=asks,
         )
@@ -702,11 +751,39 @@ class AngelOneAdapter(BrokerAdapter):
 
     @staticmethod
     def _validate_algo_order(order: BrokerOrderRequest) -> str | None:
-        if order.order_type.upper() in {"MARKET", "STOPLOSS_MARKET"}:
-            return f"Algo {order.order_type.upper()} orders are prohibited; use marketable LIMIT orders."
+        ot = order.order_type.upper()
+        # Protective broker-side stop-loss orders (STOPLOSS variety) are
+        # risk-reducing, not algo entry orders: SL-M must remain placeable
+        # or the broker_sl_order_type=STOPLOSS_MARKET option is a trap
+        # that strips gap protection (H-13).
+        is_protective_sl = order.variety.upper() == "STOPLOSS" and ot in {"STOPLOSS_MARKET", "STOPLOSS_LIMIT"}
+        if ot == "MARKET" or (ot == "STOPLOSS_MARKET" and not is_protective_sl):
+            return f"Algo {ot} orders are prohibited; use marketable LIMIT orders."
         if order.duration.upper() == "IOC":
             return "IOC duration is prohibited on algo orders; use DAY marketable-limit orders."
         return None
+
+    @staticmethod
+    def _is_uncertain_error(exc: BrokerError) -> bool:
+        """Classify a broker failure by phase (H-02).
+
+        Failures where request bytes may already have reached the broker
+        (transport, timeout, gateway 5xx/403/429, non-JSON body) are
+        UNCERTAIN: the order may be live. Only explicit broker rejection
+        payloads (SmartAPI errorcode responses) and pre-send validation
+        failures are definite rejections.
+        """
+        code = str(getattr(exc, "code", "") or "").upper()
+        if code.startswith("HTTP_") or code in {"INVALID_BROKER_RESPONSE", "BROKER_ERROR"}:
+            return True
+        if code in {"BROKER_NOT_CONFIGURED", "BROKER_CREDS_MISSING"}:
+            return False
+        msg = str(getattr(exc, "message", "") or "").lower()
+        if any(tok in msg for tok in ("transport failure", "timeout", "non-json", "non-object", "exhausted retries")):
+            return True
+        # Explicit SmartAPI errorcode payload (e.g. AB1019, AG8001): the
+        # broker processed and rejected the request — definite.
+        return False
 
     async def place_order(self, order: BrokerOrderRequest) -> BrokerOrderResult:
         """Submit order ONCE. Never auto-retries on timeout/uncertain outcome."""
@@ -754,16 +831,29 @@ class AngelOneAdapter(BrokerAdapter):
                 exchange=order.exchange,
             )
             data = payload.get("data") or {}
+            order_id = data.get("orderid")
+            if not order_id:
+                # Broker said OK but gave no order id: outcome is not
+                # trackable by id — treat as uncertain (tag recovery),
+                # never as a clean acceptance (L-12).
+                return BrokerOrderResult(
+                    accepted=False,
+                    uncertain=True,
+                    broker_order_id=None,
+                    status="UNCERTAIN",
+                    message="SmartAPI accepted order without returning an order id",
+                    raw_response=payload,
+                )
             return BrokerOrderResult(
                 accepted=True,
                 uncertain=False,
-                broker_order_id=data.get("orderid"),
+                broker_order_id=str(order_id),
                 status="SUBMITTED",
                 message=str(payload.get("message", "Order submitted")),
                 raw_response=payload,
             )
         except BrokerError as exc:
-            uncertain = "transport failure" in exc.message.lower() or "timeout" in exc.message.lower()
+            uncertain = self._is_uncertain_error(exc)
             return BrokerOrderResult(
                 accepted=False,
                 uncertain=uncertain,
@@ -788,31 +878,45 @@ class AngelOneAdapter(BrokerAdapter):
                 status="REJECTED",
                 message=forbidden_reason,
             )
-        payload = await self._request(
-            "POST",
-            "/rest/secure/angelbroking/order/v1/modifyOrder",
-            limiter=self._get_order_limiter(order.exchange),
-            json_body={
-                "variety": order.variety,
-                "orderid": broker_order_id,
-                "ordertype": order.order_type,
-                "producttype": order.product_type,
-                "duration": order.duration,
-                "price": str(order.price),
-                "triggerprice": str(order.trigger_price),
-                "quantity": str(order.quantity),
-                "tradingsymbol": order.trading_symbol,
-                "symboltoken": order.symbol_token,
-                "exchange": order.exchange,
-            },
-            retry_safe=False,
-            is_order_op=True,
-            exchange=order.exchange,
-        )
+        normalized_product = "DELIVERY" if order.product_type.upper() == "CNC" else order.product_type.upper()
+        try:
+            payload = await self._request(
+                "POST",
+                "/rest/secure/angelbroking/order/v1/modifyOrder",
+                limiter=self._get_order_limiter(order.exchange),
+                json_body={
+                    "variety": order.variety,
+                    "orderid": broker_order_id,
+                    "ordertype": order.order_type,
+                    "producttype": normalized_product,
+                    "duration": order.duration,
+                    "price": str(order.price),
+                    "triggerprice": str(order.trigger_price),
+                    "quantity": str(order.quantity),
+                    "tradingsymbol": order.trading_symbol,
+                    "symboltoken": order.symbol_token,
+                    "exchange": order.exchange,
+                },
+                retry_safe=False,
+                is_order_op=True,
+                exchange=order.exchange,
+            )
+        except BrokerError as exc:
+            uncertain = self._is_uncertain_error(exc)
+            return BrokerOrderResult(
+                accepted=False,
+                uncertain=uncertain,
+                broker_order_id=broker_order_id,
+                status="UNCERTAIN" if uncertain else "REJECTED",
+                message=exc.message,
+            )
+        # A successful modify means the order is live at the new terms;
+        # report canonical OPEN, never raw "MODIFIED" (CRIT-01).
         return BrokerOrderResult(
             accepted=True,
             broker_order_id=broker_order_id,
-            status="MODIFIED",
+            status="OPEN",
+            message="Order modified",
             raw_response=payload,
         )
 
@@ -823,15 +927,25 @@ class AngelOneAdapter(BrokerAdapter):
         *,
         exchange: str = "NFO",
     ) -> BrokerOrderResult:
-        payload = await self._request(
-            "POST",
-            "/rest/secure/angelbroking/order/v1/cancelOrder",
-            limiter=self._get_order_limiter(exchange),
-            json_body={"variety": variety, "orderid": broker_order_id},
-            retry_safe=False,
-            is_order_op=True,
-            exchange=exchange,
-        )
+        try:
+            payload = await self._request(
+                "POST",
+                "/rest/secure/angelbroking/order/v1/cancelOrder",
+                limiter=self._get_order_limiter(exchange),
+                json_body={"variety": variety, "orderid": broker_order_id},
+                retry_safe=False,
+                is_order_op=True,
+                exchange=exchange,
+            )
+        except BrokerError as exc:
+            uncertain = self._is_uncertain_error(exc)
+            return BrokerOrderResult(
+                accepted=False,
+                uncertain=uncertain,
+                broker_order_id=broker_order_id,
+                status="UNCERTAIN" if uncertain else "REJECTED",
+                message=exc.message,
+            )
         return BrokerOrderResult(
             accepted=True,
             broker_order_id=broker_order_id,
@@ -847,6 +961,8 @@ class AngelOneAdapter(BrokerAdapter):
         )
         items: list[BrokerOrderStatusItem] = []
         for row in payload.get("data") or []:
+            qty = int(row.get("quantity", 0) or 0)
+            filled = int(row.get("filledshares", 0) or 0)
             items.append(
                 BrokerOrderStatusItem(
                     broker_order_id=str(row.get("orderid", "")),
@@ -854,10 +970,12 @@ class AngelOneAdapter(BrokerAdapter):
                     symbol_token=str(row.get("symboltoken", "")),
                     side=str(row.get("transactiontype", "")),
                     order_type=str(row.get("ordertype", "")),
-                    quantity=int(row.get("quantity", 0) or 0),
-                    filled_quantity=int(row.get("filledshares", 0) or 0),
+                    quantity=qty,
+                    filled_quantity=filled,
                     average_price=Decimal(str(row.get("averageprice", "0"))) if row.get("averageprice") else None,
-                    status=str(row.get("orderstatus", "UNKNOWN")).upper(),
+                    status=normalize_broker_order_status(
+                        str(row.get("orderstatus", "UNKNOWN")), filled_quantity=filled, quantity=qty
+                    ),
                     order_tag=row.get("ordertag"),
                     updated_at_utc=utc_now(),
                     raw_payload=row,

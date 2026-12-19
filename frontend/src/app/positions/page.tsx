@@ -28,6 +28,12 @@ import { formatInr, formatIstTime, orderTypeLabel } from "@/lib/format";
 import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
 import { TickValue } from "@/components/common/ui";
 import { useNow, usePolling } from "@/lib/polling";
+import {
+  describeActionFailure,
+  describeLiveExitResult,
+  isOutcomeUnknownError,
+  type LiveExitResult,
+} from "@/lib/outcomes";
 import { reconcileByKey } from "@/lib/reconcile";
 import { isValidTotpCode } from "@/lib/totp";
 
@@ -145,6 +151,7 @@ function ExpiryCountdown({ expiryDate }: { expiryDate?: string | null }) {
   if (!expiryDate) return <span className="text-terminal-muted">Unavailable</span>;
   const expMs = new Date(`${expiryDate}T15:30:00+05:30`).getTime();
   if (!Number.isFinite(expMs)) return <span className="text-terminal-muted">Unavailable</span>;
+  if (now === null) return <span>{expiryDate}</span>;
   const diffMs = expMs - now;
   if (diffMs <= 0) return <span className="font-semibold text-loss">Expired {expiryDate}</span>;
   const days = Math.floor(diffMs / 86400000);
@@ -308,7 +315,7 @@ const PositionCard = React.memo(function PositionCard({
         <dd className="text-right">{ivLabel(p.iv_pct)}</dd>
       </dl>
       <RiskStrip p={p} />
-      {isLive && p.status === "OPEN" && (
+      {isLive && (p.status === "OPEN" || p.status === "EXIT_REJECTED") && (
         <Button
           variant="live"
           busy={exiting}
@@ -317,7 +324,7 @@ const PositionCard = React.memo(function PositionCard({
           onClick={() => onExit(p)}
           className="w-full"
         >
-          Exit Live
+          {p.status === "EXIT_REJECTED" ? "Retry exit" : "Exit Live"}
         </Button>
       )}
     </article>
@@ -436,7 +443,7 @@ const PositionTableRow = React.memo(function PositionTableRow({
         </Td>
         {isLive && (
           <Td className="">
-            {p.status === "OPEN" && (
+            {(p.status === "OPEN" || p.status === "EXIT_REJECTED") && (
               <Button
                 variant="live"
                 busy={exiting}
@@ -444,7 +451,7 @@ const PositionTableRow = React.memo(function PositionTableRow({
                 disabled={anyExiting}
                 onClick={() => onExit(p)}
               >
-                Exit Live
+                {p.status === "EXIT_REJECTED" ? "Retry exit" : "Exit Live"}
               </Button>
             )}
           </Td>
@@ -483,7 +490,8 @@ export default function PositionsPage() {
   const [loading, setLoading] = useState(true);
   const [paperError, setPaperError] = useState<string | null>(null);
   const [liveError, setLiveError] = useState<string | null>(null);
-  const [lastUpdatedMs, setLastUpdatedMs] = useState<number | null>(null);
+  const [liveUpdatedMs, setLiveUpdatedMs] = useState<number | null>(null);
+  const [paperUpdatedMs, setPaperUpdatedMs] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [noticeTone, setNoticeTone] = useState<NoticeTone>("info");
   const [exitOrderId, setExitOrderId] = useState<string | null>(null);
@@ -514,6 +522,7 @@ export default function PositionsPage() {
     if (paper.status === "fulfilled") {
       setPaperPositions((prev) => reconcileByKey(prev, paper.value, (row) => row.id));
       setPaperError(null);
+      setPaperUpdatedMs(Date.now());
     } else {
       setPaperError(
         paper.reason instanceof Error ? paper.reason.message : "Failed to load paper positions"
@@ -522,13 +531,11 @@ export default function PositionsPage() {
     if (live.status === "fulfilled") {
       setLivePositions((prev) => reconcileByKey(prev, live.value, (row) => row.id));
       setLiveError(null);
+      setLiveUpdatedMs(Date.now());
     } else {
       setLiveError(
         live.reason instanceof Error ? live.reason.message : "Failed to load live positions"
       );
-    }
-    if (paper.status === "fulfilled" || live.status === "fulfilled") {
-      setLastUpdatedMs(Date.now());
     }
     setLoading(false);
   }, []);
@@ -558,32 +565,43 @@ export default function PositionsPage() {
     setNotice(null);
     setExitOrderId(null);
     try {
-      const res = await apiRequest<{ status: string; broker_order_id?: string | null }>(
-        `/trading/positions/${position.id}/exit`,
-        { method: "POST" }
-      );
+      const res = await apiRequest<LiveExitResult>(`/trading/positions/${position.id}/exit`, {
+        method: "POST",
+      });
       setExitConfirm(null);
-      setNoticeTone("success");
+      // A 200 can be a rejected or uncertain exit — branch on the
+      // backend's broker_accepted/uncertain fields (C1).
+      const outcome = describeLiveExitResult(res, position.trading_symbol);
+      setNoticeTone(outcome.tone);
       setExitOrderId(res.broker_order_id ?? null);
-      setNotice(
-        `Exit order placed for ${position.trading_symbol} · status ${res.status}${
-          res.broker_order_id ? ` · broker order ${res.broker_order_id}` : ""
-        }. The position closes only when the exit fills.`
-      );
+      setNotice(outcome.message);
       await refresh();
     } catch (e) {
-      setNoticeTone("error");
+      const outcome = describeActionFailure(e, {
+        actionLabel: "Exit order",
+        symbol: position.trading_symbol,
+        verifyHint:
+          "check the Order Book and this position's status (refreshed below) before retrying the exit.",
+        fallback: "Failed to exit live position",
+      });
+      setNoticeTone(outcome.tone);
       setNotice(
-        `No exit order was placed for ${position.trading_symbol}: ${
-          e instanceof Error ? e.message : "Failed to exit live position"
-        } The position may still be open.`
+        outcome.needsReconcile
+          ? outcome.message
+          : `${outcome.message} The position may still be open.`
       );
+      setExitConfirm(null);
+      await refresh();
     } finally {
       setExitingId(null);
     }
   }
 
-  const openLiveCount = livePositions.filter((p) => p.status === "OPEN").length;
+  // EXIT_REJECTED live positions are still exitable (H1) — they count
+  // toward square-off-all and keep its button visible.
+  const openLiveCount = livePositions.filter(
+    (p) => p.status === "OPEN" || p.status === "EXIT_REJECTED"
+  ).length;
   const openPaperCount = paperPositions.filter((p) => p.status === "OPEN").length;
   const openCount = openLiveCount + openPaperCount;
   const sqLiveCount = sqPreview
@@ -597,7 +615,7 @@ export default function PositionsPage() {
     } catch (e) {
       setNoticeTone("error");
       setNotice(
-        `Could not load the square-off preview — no exit orders were placed: ${
+        `Could not load the square-off preview, so nothing was exited: ${
           e instanceof Error ? e.message : "Preview request failed"
         }`
       );
@@ -670,11 +688,23 @@ export default function PositionsPage() {
         }
         return;
       }
-      setSqError(
-        `Square-off-all failed — no exits were confirmed by this attempt: ${
-          e instanceof Error ? e.message : "Request failed"
-        } The positions below may still be open; verify before retrying.`
-      );
+      if (isOutcomeUnknownError(e)) {
+        setSqError(
+          `Square-off-all outcome UNKNOWN — the request did not complete (${
+            e instanceof Error ? e.message : "Request failed"
+          }), so some or all exits may already have been placed. Positions below have been refreshed: verify each one in the Order Book before retrying.`
+        );
+        setSqOpen(false);
+        setSqTotp("");
+        setSqPreview(null);
+        await refresh();
+      } else {
+        setSqError(
+          `Square-off-all was refused before execution — no exits were placed by this attempt: ${
+            e instanceof Error ? e.message : "Request failed"
+          } The positions below may still be open; verify before retrying.`
+        );
+      }
     } finally {
       setSqBusy(false);
     }
@@ -756,6 +786,7 @@ export default function PositionsPage() {
     const isLive = kind === "live";
     const rows = isLive ? livePositions : paperPositions;
     const error = isLive ? liveError : paperError;
+    const updatedMs = isLive ? liveUpdatedMs : paperUpdatedMs;
     return (
       <section
         key={kind}
@@ -780,7 +811,7 @@ export default function PositionsPage() {
           <span className="flex flex-wrap items-center gap-2">
             <span className="text-data font-mono text-terminal-muted">
               Source: {isLive ? "Broker position book" : "Paper ledger"} · as of{" "}
-              {formatIstTime(lastUpdatedMs)}
+              {formatIstTime(updatedMs)}
             </span>
             {isLive && openCount >= 1 && (
               <Button
@@ -833,7 +864,7 @@ export default function PositionsPage() {
             {error && (
               <div className="px-4 pt-3">
                 <PanelError
-                  message={`Refresh failed — showing last loaded ${isLive ? "live" : "paper"} positions as of ${formatIstTime(lastUpdatedMs)}. ${error}`}
+                  message={`Refresh failed — showing last loaded ${isLive ? "live" : "paper"} positions as of ${formatIstTime(updatedMs)}. ${error}`}
                   onRetry={() => void refresh()}
                 />
               </div>
@@ -863,7 +894,7 @@ export default function PositionsPage() {
           }
           actions={
             <>
-              <StaleChip updatedAt={lastUpdatedMs} staleAfterMs={30000} warnAfterMs={15000} />
+              <StaleChip updatedAt={liveUpdatedMs ?? paperUpdatedMs} staleAfterMs={30000} warnAfterMs={15000} />
               <Button variant="outline" onClick={() => void refresh()}>
                 Refresh now
               </Button>
@@ -1026,7 +1057,7 @@ export default function PositionsPage() {
                       ? formatInr(exitConfirm.average_entry_price)
                       : "Unavailable"}
                   </dd>
-                  <dt className="text-terminal-muted">LTP (as of {formatIstTime(lastUpdatedMs)})</dt>
+                  <dt className="text-terminal-muted">LTP (as of {formatIstTime(liveUpdatedMs)})</dt>
                   <dd className="text-right">
                     {num(exitConfirm.current_price) !== null
                       ? formatInr(exitConfirm.current_price)
@@ -1055,6 +1086,12 @@ export default function PositionsPage() {
                     </>
                   )}
                 </dl>
+                {exitConfirm.status === "EXIT_REJECTED" && (
+                  <div className="rounded-md border border-warn-border bg-warn-bg px-3 py-2 font-semibold text-warn">
+                    A previous exit for this position was REJECTED by the broker. This submits a
+                    fresh exit order.
+                  </div>
+                )}
                 <p>
                   The exit executes at the live market price when the broker accepts it; the
                   final P&amp;L can differ from the estimate above. The position closes only

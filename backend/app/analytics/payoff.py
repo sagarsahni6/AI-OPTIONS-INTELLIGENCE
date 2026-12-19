@@ -237,13 +237,24 @@ def _vec_bsm_price(
     return np.maximum(0.0, strike * disc * (1.0 - nd2) - spots * (1.0 - nd1))
 
 
+def holding_years_act365(max_holding_minutes: int) -> float:
+    """Holding horizon in ACT/365 years (single clock with expiry time).
+
+    Market IVs are quoted on ACT/365 and ``time_to_expiry_years`` measures
+    to the 15:30 IST expiry on the same basis, so the managed-exit lattice
+    must advance on calendar time too — not on a 252x375 trading-minute
+    basis that overstates intraday diffusion/theta by ~8x on expiry day.
+    """
+    return max(0, int(max_holding_minutes)) / (365.0 * 24.0 * 60.0)
+
+
 def compute_surface_implied_pop_and_ev(
     *,
     legs: list[OptionLegSpec],
     spot_price: Decimal,
     t_expiry_years: float,
     surface_iv_by_strike: dict[Decimal, float] | None = None,
-    fallback_iv_pct: float = 15.0,
+    fallback_iv_pct: float | None = None,
     estimated_charges_inr: Decimal = Decimal("0.00"),
     estimated_slippage_inr: Decimal = Decimal("0.00"),
     stop_loss_inr: Decimal | None = None,
@@ -254,10 +265,26 @@ def compute_surface_implied_pop_and_ev(
     physical_drift_annual: float | None = None,
     realized_vol_pct: float | None = None,
 ) -> SurfacePopEvResult:
-    """Compute payoff-breakeven POP from implied vol surface density & EV from managed TP/SL lattice."""
+    """Compute payoff-breakeven POP from implied vol surface density & EV from managed TP/SL lattice.
+
+    Fail-closed on missing volatility (H3): with neither a usable IV surface
+    nor an explicit ATM-IV fallback there is no honest EV, so raise instead
+    of fabricating a 15% surface. Callers in the gating path must treat the
+    raise (or pre-check the inputs) as EXPECTANCY_UNAVAILABLE.
+
+    Managed-exit MTM is anchored to the premiums actually paid/received
+    (C1): ``mtm = current model value - actual net premium paid``. Anchoring
+    to the BSM model entry value instead makes EV blind to the credit/debit
+    actually traded — a well-priced structure and an overpaid one would
+    score identically.
+    """
     s0 = max(1.0, float(spot_price))
     t_exp = max(1.0 / (365.0 * 24.0), float(t_expiry_years))
-    base_vol = max(0.05, min(1.50, float(fallback_iv_pct) / 100.0))
+    has_surface = bool(surface_iv_by_strike)
+    has_fallback = fallback_iv_pct is not None and float(fallback_iv_pct) > 0
+    if not has_surface and not has_fallback:
+        raise ValueError("IV_UNAVAILABLE: surface EV requires an IV surface or ATM IV")
+    base_vol = max(0.05, min(1.50, float(fallback_iv_pct) / 100.0)) if has_fallback else 0.15
 
     # Build monotonic strike -> vol surface interpolator (linear interpolation, flat wings)
     surf_items = sorted(
@@ -265,6 +292,10 @@ def compute_surface_implied_pop_and_ev(
     )
     surf_strikes = np.array([k for k, _ in surf_items], dtype=float) if surf_items else np.array([s0], dtype=float)
     surf_vols = np.array([v for _, v in surf_items], dtype=float) if surf_items else np.array([base_vol], dtype=float)
+    if surf_items and not has_fallback:
+        # No ATM fallback supplied: the flat-wing level comes from the
+        # surface itself (ATM-nearest strike), never an invented constant.
+        base_vol = float(surf_vols[int(np.argmin(np.abs(surf_strikes - s0)))])
 
     def _vol_at(k_val: float) -> float:
         return float(np.interp(k_val, surf_strikes, surf_vols))
@@ -331,9 +362,10 @@ def compute_surface_implied_pop_and_ev(
     surface_pop_pct = Decimal(str(round(min(99.5, max(0.5, raw_surface_pop)), 2))).quantize(Decimal("0.01"))
 
     # 2. Managed-Exit Outcome Distribution via Multi-Step Binomial MTM Barrier Lattice
-    # Convert trading minutes (375 NSE mins/day) into ACT/365 expiry-consistent holding fraction
-    t_hold_cap = max(1.0 / (252.0 * 375.0), float(max_holding_minutes) / (252.0 * 375.0))
-    t_hold = min(t_exp, max(t_hold_cap, t_exp * 0.25 if max_holding_minutes >= 240 else t_hold_cap))
+    # Single ACT/365 clock (M2): holding horizon is calendar time capped at
+    # expiry, with no 25%-of-expiry floor inflating theta capture.
+    t_hold = min(t_exp, holding_years_act365(max_holding_minutes))
+    t_hold = max(t_hold, min(t_exp, 1.0 / (365.0 * 24.0 * 60.0)))
     steps = max(8, min(24, int(num_steps)))
     dt = max(1e-6, t_hold / float(steps))
     lattice_vol = (
@@ -357,12 +389,11 @@ def compute_surface_implied_pop_and_ev(
     horizon_total_prob = 0.0
 
     leg_vols = [_vol_at(float(leg.strike)) for leg in legs]
-    s0_arr = np.array([s0], dtype=float)
-    model_entry_val = 0.0
-    for leg, l_vol in zip(legs, leg_vols, strict=True):
-        v0_leg = float(_vec_bsm_price(s0_arr, float(leg.strike), t_exp, l_vol, leg.option_type, rate)[0])
-        sign = 1.0 if leg.side.upper() == "BUY" else -1.0
-        model_entry_val += sign * v0_leg * float(leg.quantity)
+    # C1 anchor: MTM is measured against the net premium actually
+    # paid/received (net_entry_paid, +ve = debit paid), so the model-vs-
+    # market basis at entry (model value minus traded premiums) is carried
+    # in every lattice node instead of being assumed away.
+    actual_net_paid = float(net_entry_paid)
 
     for step_idx in range(1, steps + 1):
         # Propagate binomial probabilities to step_idx nodes
@@ -374,7 +405,7 @@ def compute_surface_implied_pop_and_ev(
         spots_k = s0 * (u ** j_arr) * (d ** (step_idx - j_arr))
         t_rem = max(1e-5, t_exp - step_idx * dt)
 
-        mtm_val = np.full(step_idx + 1, -model_entry_val, dtype=float)
+        mtm_val = np.full(step_idx + 1, -actual_net_paid, dtype=float)
         for leg, l_vol in zip(legs, leg_vols, strict=True):
             leg_px = _vec_bsm_price(spots_k, float(leg.strike), t_rem, l_vol, leg.option_type, rate)
             sign = 1.0 if leg.side.upper() == "BUY" else -1.0

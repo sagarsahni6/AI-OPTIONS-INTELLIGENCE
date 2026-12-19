@@ -7,18 +7,47 @@ from httpx import AsyncClient
 
 
 async def test_health_readiness_and_security_headers(client: AsyncClient) -> None:
+    # Unauthenticated health is minimal liveness only: no trading-mode or
+    # recorder reconnaissance detail (Track 4 H2).
     health_res = await client.get("/api/v1/system/health")
     assert health_res.status_code == 200
     body = health_res.json()
-    assert body["status"] == "ok"
-    assert body["live_execution_enabled"] is False
+    assert body == {"status": "ok"}
     assert health_res.headers["X-Content-Type-Options"] == "nosniff"
     assert health_res.headers["X-Frame-Options"] == "DENY"
+    assert "Content-Security-Policy" in health_res.headers
     assert "X-Correlation-ID" in health_res.headers
+
+    healthz_res = await client.get("/api/v1/system/healthz")
+    assert healthz_res.status_code == 200
+    assert healthz_res.json() == {"status": "ok"}
 
     ready_res = await client.get("/api/v1/system/readiness")
     assert ready_res.status_code == 200
-    assert ready_res.json()["database"] == "ok"
+    assert ready_res.json() == {"ready": True}
+
+    # Detailed payloads require a valid session.
+    await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "health_admin@aioptions.in",
+            "username": "health_admin",
+            "full_name": "Health Admin",
+            "password": "AdminStrongPassword#2026",
+        },
+    )
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "health_admin", "password": "AdminStrongPassword#2026"},
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    detailed = await client.get("/api/v1/system/health", headers=headers)
+    assert detailed.status_code == 200
+    assert detailed.json()["live_execution_enabled"] is False
+    assert "market_session" in detailed.json()
+    detailed_ready = await client.get("/api/v1/system/readiness", headers=headers)
+    assert detailed_ready.status_code == 200
+    assert detailed_ready.json()["database"] == "ok"
 
     metrics_res = await client.get("/metrics")
     assert metrics_res.status_code == 200
@@ -218,10 +247,10 @@ async def test_market_status_controls_and_health_session_payload(client: AsyncCl
     orig_ovr = orig.after_hours_testing_override
     orig_hol = orig.nse_custom_holidays
     try:
+        # Unauthenticated health no longer carries the session payload.
         health = await client.get("/api/v1/system/health")
         assert health.status_code == 200
-        assert "market_session" in health.json()
-        assert health.json()["market_session"]["state"] in {"OPEN", "PRE_OPEN", "CLOSED", "WEEKEND", "HOLIDAY"}
+        assert health.json() == {"status": "ok"}
 
         await client.post(
             "/api/v1/auth/bootstrap",
@@ -252,7 +281,20 @@ async def test_market_status_controls_and_health_session_payload(client: AsyncCl
         assert data["custom_holidays"] == ["2026-12-31", "2027-01-01"]
         assert data["workers_active"] is True
 
-        status_res = await client.get("/api/v1/system/market-status")
+        detailed_health = await client.get("/api/v1/system/health", headers=headers)
+        assert detailed_health.status_code == 200
+        assert "market_session" in detailed_health.json()
+        assert detailed_health.json()["market_session"]["state"] in {
+            "OPEN",
+            "PRE_OPEN",
+            "CLOSED",
+            "WEEKEND",
+            "HOLIDAY",
+        }
+
+        unauth_status = await client.get("/api/v1/system/market-status")
+        assert unauth_status.status_code == 401
+        status_res = await client.get("/api/v1/system/market-status", headers=headers)
         assert status_res.status_code == 200
         assert status_res.json()["after_hours_override"] is True
     finally:

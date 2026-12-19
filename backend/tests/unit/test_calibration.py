@@ -168,12 +168,17 @@ def _candidate_record(ref: str) -> dict:
 
 
 async def test_calibrator_persistence_round_trip(db_session) -> None:
-    from datetime import UTC, datetime
+    from datetime import UTC, datetime, timedelta
 
-    entry = datetime(2026, 10, 26, 4, 0, tzinfo=UTC)
+    # C4: distinct IST entry days -> 25 independent evidence rows (same-day
+    # rescans of one setup would dedupe to a single row).
+    base_entry = datetime(2026, 10, 1, 4, 0, tzinfo=UTC)
     for i in range(25):
         row = await record_candidate_dict(
-            db_session, _candidate_record(f"cand-{i}"), source="PAPER", entry_ts=entry
+            db_session,
+            _candidate_record(f"cand-{i}"),
+            source="PAPER",
+            entry_ts=base_entry + timedelta(days=i),
         )
         assert row is not None
     await db_session.commit()

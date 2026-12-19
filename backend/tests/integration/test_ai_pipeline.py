@@ -397,12 +397,16 @@ async def test_ai_monitor_overview_toggle_guardian_and_basket_attribution(
     mon_user = await db_session.scalar(sa_select(User).where(User.username == "mon_admin"))
     assert mon_user is not None
     prof = await get_or_create_risk_profile(db_session, mon_user.id)
-    prof.capital_inr = Decimal("300000.00")
-    prof.risk_per_trade_pct = Decimal("2.00")
+    # Track 2A H7: long options size on premium-at-risk (1 lot ~7,015)
+    # and the debit sleeve cap is 1% of capital, so the fixture needs
+    # >= ~702k capital for the guardian-attribution order to size 1 lot.
+    prof.capital_inr = Decimal("1000000.00")
+    prof.risk_per_trade_pct = Decimal("1.00")
+    prof.max_risk_per_trade_pct = Decimal("1.00")
     prof.max_open_exposure_pct = Decimal("80.00")
     p_acc = await PaperTradingEngine(MockBrokerAdapter()).get_or_create_account(db_session, mon_user.id)
     assert isinstance(p_acc, PaperAccount)
-    p_acc.cash_balance_inr = Decimal("300000.00")
+    p_acc.cash_balance_inr = Decimal("1000000.00")
     await db_session.commit()
     order_res = await client.post(
         "/api/v1/paper/orders",

@@ -99,10 +99,14 @@ async def test_small_account_tier_switch_defers_loosening_and_revert_supersedes(
     )
     assert reverted.status_code == 200
     reverted_body = reverted.json()
-    assert reverted_body["profile_tier"] == "STANDARD"
+    # H-16(a): SMALL -> STANDARD removes selectivity, so the tier flag
+    # itself is deferred to the next session; tighter STANDARD numerics
+    # apply immediately and the queued preset loosening is superseded.
+    assert reverted_body["profile_tier"] == "SMALL_ACCOUNT"
     assert reverted_body["tier_change"] == {"from": "SMALL_ACCOUNT", "to": "STANDARD"}
     assert reverted_body["risk_per_trade_pct"].startswith("0.50")
     pending = reverted_body["pending_risk_limits"] or {}
+    assert pending.get("profile_tier") == "STANDARD"
     assert "risk_per_trade_pct" not in pending
     assert "daily_loss_limit_pct" not in pending
 

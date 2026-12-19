@@ -7,7 +7,7 @@ from httpx import AsyncClient
 from app.core.time_utils import IST, utc_now
 
 
-async def test_intel_event_blocking_screener_heatmap_and_compare(client: AsyncClient) -> None:
+async def test_intel_event_blocking_screener_heatmap_and_compare(client: AsyncClient, db_session) -> None:
     await client.post(
         "/api/v1/auth/bootstrap",
         json={
@@ -22,6 +22,29 @@ async def test_intel_event_blocking_screener_heatmap_and_compare(client: AsyncCl
         json={"identifier": "v2_trader", "password": "StrongPassword#2026"},
     )
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    from decimal import Decimal
+
+    from sqlalchemy import select
+
+    # Premium-at-risk sizing: fund paper capital so 1 lot fits.
+    from app.models.paper import PaperAccount
+    from app.models.user import User
+    from app.risk.kill_switch import get_or_create_risk_profile
+
+    _fund_user = await db_session.scalar(select(User).where(User.username == "v2_trader"))
+    _fund_profile = await get_or_create_risk_profile(db_session, _fund_user.id)
+    _fund_profile.capital_inr = Decimal("2000000.00")
+    _fund_profile.risk_per_trade_pct = Decimal("1.00")
+    _fund_profile.max_risk_per_trade_pct = Decimal("1.00")
+    _fund_profile.intraday_risk_pct = Decimal("1.00")
+    _fund_acc = await db_session.scalar(select(PaperAccount).where(PaperAccount.user_id == _fund_user.id))
+    if _fund_acc is None:
+        _fund_acc = PaperAccount(user_id=_fund_user.id)
+        db_session.add(_fund_acc)
+    _fund_acc.initial_capital_inr = Decimal("2000000.00")
+    _fund_acc.cash_balance_inr = Decimal("2000000.00")
+    await db_session.commit()
+
     today_ist = utc_now().astimezone(IST).date()
 
     # 1. Manual FII/DII persistence

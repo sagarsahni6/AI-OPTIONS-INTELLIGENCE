@@ -38,7 +38,6 @@ const BUTTON_STYLES: Record<ButtonVariant, string> = {
 };
 
 const TAB_ACTIVE = "bg-info-bg text-info border-info-border hover:bg-info-bg hover:text-info";
-const TOGGLE_ACTIVE = "bg-profit-bg text-profit border-profit-border hover:bg-profit-bg hover:text-profit";
 
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
@@ -293,7 +292,7 @@ export function StaleChip({
       </span>
     );
   }
-  const ageMs = Math.max(0, now - updatedAt);
+  const ageMs = now === null ? 0 : Math.max(0, now - updatedAt);
   const isStale = ageMs > staleAfterMs;
   const isWarn = !isStale && ageMs > warnAfterMs;
   const toneClass = isStale

@@ -135,11 +135,19 @@ def _nearest_strike(rows: list[tuple[float, dict[str, Any]]], target: float) -> 
     return min((k for k, _row in rows), key=lambda k: abs(k - target))
 
 
+def _apply_slippage(price: float, side: str, *, entry: bool, slippage_bps: float) -> float:
+    """M2: labels carry the same 15bps execution slippage as shadow settlement."""
+    factor = slippage_bps / 10000.0
+    adverse_up = (side == "BUY") == entry  # buy entry / sell exit pay more
+    return price * (1.0 + factor) if adverse_up else price * (1.0 - factor)
+
+
 def _candidate_structures(
     rows: list[tuple[float, dict[str, Any]]],
     *,
     spot: float,
     atm_strike: float,
+    slippage_bps: float = 15.0,
 ) -> list[dict[str, Any]]:
     """Defined-risk candidate structures constructible from one recorded chain."""
     strikes = [k for k, _row in rows]
@@ -156,9 +164,10 @@ def _candidate_structures(
         built: list[dict[str, Any]] = []
         for opt_type, strike, side in legs:
             leg = _leg_at(rows, strike, opt_type)
-            price = _leg_price(leg, side, entry=True)
-            if leg is None or price is None:
+            raw_price = _leg_price(leg, side, entry=True)
+            if leg is None or raw_price is None:
                 return
+            price = _apply_slippage(raw_price, side, entry=True, slippage_bps=slippage_bps)
             built.append({"option_type": opt_type, "strike": strike, "side": side, "entry_price": price})
         candidates.append(
             {"name": name, "direction": direction, "category": category, "legs": built}
@@ -235,15 +244,17 @@ def _exit_value_inr(
     fut_rows: list[tuple[float, dict[str, Any]]],
     *,
     lot_size: int,
+    slippage_bps: float = 15.0,
 ) -> tuple[float, float] | None:
     """Net P&L and exit charges if the structure is closed on a future chain."""
     pnl = 0.0
     exit_charges = 0.0
     for leg in candidate["legs"]:
         fut_leg = _leg_at(fut_rows, float(leg["strike"]), str(leg["option_type"]))
-        exit_price = _leg_price(fut_leg, str(leg["side"]), entry=False)
-        if exit_price is None:
+        raw_exit = _leg_price(fut_leg, str(leg["side"]), entry=False)
+        if raw_exit is None:
             return None
+        exit_price = _apply_slippage(raw_exit, str(leg["side"]), entry=False, slippage_bps=slippage_bps)
         entry_price = float(leg["entry_price"])
         if leg["side"] == "BUY":
             pnl += (exit_price - entry_price) * lot_size
@@ -265,6 +276,7 @@ def _managed_exit(
     future_snaps: list[OptionChainSnapshot],
     *,
     lot_size: int,
+    slippage_bps: float = 15.0,
 ) -> tuple[float, str] | None:
     """Walk future snapshots applying 50% TP / 1x-credit stop / strike-touch / time exits."""
     net_entry = economics["net_entry"]
@@ -274,7 +286,7 @@ def _managed_exit(
     for snap in future_snaps:
         payload = snap.chain_payload if isinstance(snap.chain_payload, dict) else {}
         fut_rows = _strike_rows(payload)
-        result = _exit_value_inr(candidate, fut_rows, lot_size=lot_size)
+        result = _exit_value_inr(candidate, fut_rows, lot_size=lot_size, slippage_bps=slippage_bps)
         if result is None:
             continue
         gross_pnl, exit_charges = result
@@ -307,6 +319,32 @@ def _managed_exit(
     return last_result[0], "TIME_EXIT"
 
 
+def _remaining_session_em_pts(
+    *,
+    spot: float,
+    atm_iv_pct: float | None,
+    full_em_pts: float | None,
+    as_of_utc: datetime,
+) -> float | None:
+    """Remaining-session expected move — identical definition to serving.
+
+    Mirrors ``strategies/engine.py``: one-day EM = spot x IV / sqrt(252),
+    capped by the recorded full expected move; during the session it is
+    scaled by sqrt(remaining fraction of the 390-minute session).
+    """
+    if atm_iv_pct is None or spot <= 0:
+        return None
+    one_day_em = spot * (atm_iv_pct / 100.0) / math.sqrt(252.0)
+    base_em = min(one_day_em, full_em_pts) if (full_em_pts is not None and full_em_pts > 0) else one_day_em
+    now_ist = to_ist(as_of_utc)
+    if now_ist.weekday() < 5 and time(9, 15) <= now_ist.time() <= time(15, 30):
+        close_dt = datetime.combine(now_ist.date(), time(15, 30), tzinfo=now_ist.tzinfo)
+        rem_mins = max(15.0, (close_dt - now_ist).total_seconds() / 60.0)
+        rem_frac = max(0.22, min(1.0, rem_mins / 390.0))
+        return base_em * math.sqrt(rem_frac)
+    return base_em
+
+
 async def build_option_chain_outcome_dataset(
     db: AsyncSession,
     *,
@@ -329,7 +367,8 @@ async def build_option_chain_outcome_dataset(
     Snapshots load by date range with keyset pagination (E7) instead of a
     full-table select.
     """
-    del target_return_pct, slippage_bps  # superseded by bid/ask + full-cost accounting
+    del target_return_pct  # superseded by bid/ask + full-cost accounting
+    # M2: slippage_bps is applied to label fills (same 15bps as settlement).
     allowed_provenance = ("LIVE", "PAPER") if include_paper else ("LIVE",)
     provenance_mix: dict[str, int] = {}
     snaps: list[OptionChainSnapshot] = []
@@ -419,7 +458,9 @@ async def build_option_chain_outcome_dataset(
             ]
             if future:
                 rows = _strike_rows(payload)
-                candidates = _candidate_structures(rows, spot=spot, atm_strike=float(cur.atm_strike))
+                candidates = _candidate_structures(
+                    rows, spot=spot, atm_strike=float(cur.atm_strike), slippage_bps=slippage_bps
+                )
                 lot_size = lot_by_instrument.get(cur.underlying_instrument_id, 65)
 
                 # IVP from prior ATM IV observations only (min 20).
@@ -451,15 +492,27 @@ async def build_option_chain_outcome_dataset(
                     as_of_epoch=float(cur_ts.timestamp()),
                 )
                 dte_days = max(0, (exp_dt - to_ist(cur_ts).date()).days)
-                remaining_em = payload.get("expected_move_points")
-                if remaining_em is None and atm_iv is not None:
-                    remaining_em = spot * float(atm_iv) / 100.0 * math.sqrt(max(dte_days, 1) / 365.0)
+                # H2: remaining-session expected move with the SAME definition
+                # serving uses (one-day EM x sqrt(remaining session fraction),
+                # capped by the full expected move when recorded).
+                remaining_em = _remaining_session_em_pts(
+                    spot=spot,
+                    atm_iv_pct=float(atm_iv) if atm_iv is not None else None,
+                    full_em_pts=(
+                        float(payload["expected_move_points"])
+                        if payload.get("expected_move_points") is not None
+                        else None
+                    ),
+                    as_of_utc=cur_ts,
+                )
 
                 for candidate in candidates:
                     economics = _structure_economics(candidate, lot_size=lot_size)
                     if economics is None:
                         continue
-                    managed = _managed_exit(candidate, economics, future, lot_size=lot_size)
+                    managed = _managed_exit(
+                        candidate, economics, future, lot_size=lot_size, slippage_bps=slippage_bps
+                    )
                     if managed is None:
                         continue
                     net_pnl, exit_reason = managed
@@ -517,8 +570,8 @@ async def build_option_chain_outcome_dataset(
 
     label_definition = (
         f"Recorded-chain defined-risk strategy-leg outcomes over {horizon_minutes}m with managed exits "
-        "(50% credit TP / 1x-credit stop / short-strike touch / time), bid/ask fills, full statutory costs; "
-        "label = net R > 0"
+        "(50% credit TP / 1x-credit stop / short-strike touch / time), bid/ask fills, "
+        f"{slippage_bps:.0f}bps slippage, full statutory costs; label = net R > 0"
     )
     if not x_rows:
         return (
@@ -554,44 +607,145 @@ async def build_option_chain_outcome_dataset(
 
 
 
+def _current_artifact_version(artifact_name: str) -> tuple[str | None, float | None]:
+    """(model_version, decision_threshold) of the artifact on disk, if any."""
+    try:
+        model = get_options_meta_model() if artifact_name == "options_meta_lgbm" else get_delivery_meta_model()
+        meta = model.get_metadata()
+        version = str(meta.get("version") or "") or None
+        threshold = (
+            float(meta["decision_threshold"]) if meta.get("decision_threshold") is not None else None
+        )
+        return version, threshold
+    except Exception:
+        return None, None
+
+
 async def evaluate_shadow_model_performance(
     db: AsyncSession,
     *,
     artifact_name: str = "options_meta_lgbm",
     horizon_minutes: int = 30,
+    model_version: str | None = None,
+    decision_threshold: float | None = None,
 ) -> dict[str, Any]:
-    """Settle & compute shadow-mode duration (days) and expectancy delta vs baseline."""
-    rows = (
+    """Settle & compute shadow-mode duration (days) and expectancy delta vs baseline.
+
+    H3 honesty structure:
+    - predictions are filtered to ONE model_version (the artifact's current
+      version by default); other versions never contaminate the evidence;
+    - the filtered expectancy uses the artifact's ``decision_threshold``,
+      not the static config floor;
+    - entry snapshots are searched at/after the prediction timestamp
+      (entry fills can never precede the prediction);
+    - predictions linked to a settled shadow-ledger candidate are settled
+      against the ACTUAL candidate structure (its counterfactual net PnL);
+      unlinked predictions fall back to the long-ATM proxy, clearly labeled
+      ``PROXY_LONG_ATM``. Proxy-only evidence reports
+      ``expectancy_delta_inr=None`` and is never promotion-eligible.
+    """
+    all_rows = (
         await db.scalars(
             select(MLShadowPrediction)
             .where(MLShadowPrediction.artifact_name == artifact_name)
             .order_by(MLShadowPrediction.feature_ts.asc())
         )
     ).all()
-    if not rows:
+    if model_version is None or decision_threshold is None:
+        disk_version, disk_threshold = _current_artifact_version(artifact_name)
+        if model_version is None:
+            model_version = disk_version
+        if decision_threshold is None:
+            decision_threshold = disk_threshold
+    if model_version is None and all_rows:
+        # No artifact metadata: evaluate only the most recent version.
+        model_version = str(all_rows[-1].model_version)
+    rows = [r for r in all_rows if model_version is None or str(r.model_version) == model_version]
+    excluded_other_version = len(all_rows) - len(rows)
+    threshold_pct = (
+        decision_threshold * 100.0
+        if decision_threshold is not None
+        else float(get_settings().ml_min_win_prob_pct)
+    )
+    threshold_source = "artifact_decision_threshold" if decision_threshold is not None else "config_fallback"
+
+    def _empty_result() -> dict[str, Any]:
         return {
             "artifact_name": artifact_name,
-            "total_predictions": 0,
+            "model_version": model_version,
+            "total_predictions": len(rows),
+            "excluded_other_version_predictions": excluded_other_version,
             "evaluated_predictions": 0,
+            "candidate_settled_predictions": 0,
+            "proxy_predictions": 0,
+            "evaluation_basis": "NONE",
+            "decision_threshold_pct": round(threshold_pct, 2),
+            "threshold_source": threshold_source,
             "shadow_days": 0,
             "baseline_expectancy_inr": 0.0,
             "filtered_expectancy_inr": 0.0,
-            "expectancy_delta_inr": 0.0,
+            "expectancy_delta_inr": None,
             "promotion_eligible": False,
         }
 
-    # Attempt settlement against recorded OptionChainSnapshot rows for unevaluated rows
+    if not rows:
+        return _empty_result()
+
+    # Candidate-structure settlement linkage: settled shadow candidates for
+    # the same strategy/underlying generated in the same scan window.
+    from app.models.shadow import ShadowCandidate
+
+    settled_candidates = list(
+        (
+            await db.scalars(
+                select(ShadowCandidate).where(
+                    ShadowCandidate.status == "SETTLED",
+                    ShadowCandidate.net_pnl_inr.is_not(None),
+                )
+            )
+        ).all()
+    )
+
+    def _candidate_pnl_for(r: MLShadowPrediction) -> float | None:
+        ts_utc = to_utc(r.feature_ts)
+        best: ShadowCandidate | None = None
+        best_delta: float | None = None
+        for cand in settled_candidates:
+            if cand.underlying_name != r.underlying_name:
+                continue
+            if r.strategy_code and cand.strategy_code != r.strategy_code:
+                continue
+            cand_ts = to_utc(cand.entry_ts)
+            delta = abs((cand_ts - ts_utc).total_seconds())
+            if delta <= 180.0 and (best_delta is None or delta < best_delta):
+                best = cand
+                best_delta = delta
+        return float(best.net_pnl_inr) if best is not None else None
+
+    # Attempt settlement for unevaluated rows: candidate structure first,
+    # long-ATM proxy second (labeled; entry snapshot never before prediction).
     horizon_delta = timedelta(minutes=horizon_minutes)
     settled_new = 0
     for r in rows:
         if r.outcome_evaluated:
+            continue
+        candidate_pnl = _candidate_pnl_for(r)
+        if candidate_pnl is not None:
+            r.realized_pnl_inr = round(candidate_pnl, 2)  # type: ignore[assignment]
+            r.realized_label = 1 if candidate_pnl > 0 else 0
+            r.outcome_evaluated = True
+            r.evaluated_at = utc_now()
+            payload = dict(r.features_payload or {})
+            payload["evaluation_basis"] = "CANDIDATE_STRUCTURES"
+            r.features_payload = payload
+            settled_new += 1
             continue
         ts_utc = to_utc(r.feature_ts)
         entry_snap = await db.scalar(
             select(OptionChainSnapshot)
             .where(
                 OptionChainSnapshot.underlying_name == r.underlying_name,
-                OptionChainSnapshot.snapshot_ts >= ts_utc - timedelta(minutes=2),
+                OptionChainSnapshot.snapshot_ts >= ts_utc,
                 OptionChainSnapshot.snapshot_ts <= ts_utc + timedelta(minutes=2),
             )
             .order_by(OptionChainSnapshot.snapshot_ts.asc())
@@ -619,6 +773,9 @@ async def evaluate_shadow_model_performance(
             entry_px = _leg_price(e_leg, "BUY", entry=True)
             exit_px = _leg_price(x_leg, "BUY", entry=False)
             if entry_px is not None and exit_px is not None:
+                # Proxy settlement carries the same 15bps slippage as labels.
+                entry_px = _apply_slippage(entry_px, "BUY", entry=True, slippage_bps=15.0)
+                exit_px = _apply_slippage(exit_px, "BUY", entry=False, slippage_bps=15.0)
                 lot_size = int((e_leg or {}).get("lot_size") or 65)
                 inst = await db.get(Instrument, entry_snap.underlying_instrument_id)
                 if inst is not None and inst.lot_size:
@@ -640,46 +797,65 @@ async def evaluate_shadow_model_performance(
                 r.realized_label = 1 if net_pnl > 0 else 0
                 r.outcome_evaluated = True
                 r.evaluated_at = utc_now()
+                payload = dict(r.features_payload or {})
+                payload["evaluation_basis"] = "PROXY_LONG_ATM"
+                r.features_payload = payload
                 settled_new += 1
 
     if settled_new > 0:
         await db.commit()
 
     evaluated = [r for r in rows if r.outcome_evaluated and r.realized_pnl_inr is not None]
-    first_ts = to_utc(rows[0].feature_ts)
-    last_ts = to_utc(rows[-1].feature_ts)
-    shadow_days = max(0, (last_ts - first_ts).days)
 
-    if not evaluated:
-        return {
-            "artifact_name": artifact_name,
-            "total_predictions": len(rows),
-            "evaluated_predictions": 0,
-            "shadow_days": shadow_days,
-            "baseline_expectancy_inr": 0.0,
-            "filtered_expectancy_inr": 0.0,
-            "expectancy_delta_inr": 0.0,
-            "promotion_eligible": False,
-        }
+    def _basis_of(r: MLShadowPrediction) -> str:
+        return str((r.features_payload or {}).get("evaluation_basis") or "PROXY_LONG_ATM")
 
-    all_pnls = [float(r.realized_pnl_inr) for r in evaluated]
-    min_prob = float(get_settings().ml_min_win_prob_pct)
-    filt_pnls = [float(r.realized_pnl_inr) for r in evaluated if float(r.predicted_prob_pct) >= min_prob]
+    candidate_evaluated = [r for r in evaluated if _basis_of(r) == "CANDIDATE_STRUCTURES"]
+    proxy_evaluated = [r for r in evaluated if _basis_of(r) != "CANDIDATE_STRUCTURES"]
+    # Promotion-grade evidence is candidate-settled only; proxy rows are
+    # reported separately and never feed the delta.
+    evidence = candidate_evaluated
+    shadow_days = len({to_ist(to_utc(r.feature_ts)).date() for r in evidence})
+    last_prediction_ts = to_utc(rows[-1].feature_ts).isoformat() if rows else None
+
+    if not evidence:
+        result = _empty_result()
+        result.update(
+            {
+                "evaluated_predictions": len(evaluated),
+                "candidate_settled_predictions": 0,
+                "proxy_predictions": len(proxy_evaluated),
+                "evaluation_basis": "PROXY_LONG_ATM" if proxy_evaluated else "NONE",
+                "last_prediction_ts": last_prediction_ts,
+            }
+        )
+        return result
+
+    all_pnls = [float(r.realized_pnl_inr) for r in evidence]
+    filt_pnls = [float(r.realized_pnl_inr) for r in evidence if float(r.predicted_prob_pct) >= threshold_pct]
     base_exp = sum(all_pnls) / len(all_pnls)
     filt_exp = (sum(filt_pnls) / len(filt_pnls)) if filt_pnls else base_exp
     delta_exp = filt_exp - base_exp
     min_days = int(get_settings().ml_min_shadow_days)
     return {
         "artifact_name": artifact_name,
+        "model_version": model_version,
         "total_predictions": len(rows),
-        "evaluated_predictions": len(evaluated),
+        "excluded_other_version_predictions": excluded_other_version,
+        "evaluated_predictions": len(evidence),
+        "candidate_settled_predictions": len(candidate_evaluated),
+        "proxy_predictions": len(proxy_evaluated),
+        "evaluation_basis": "CANDIDATE_STRUCTURES",
+        "decision_threshold_pct": round(threshold_pct, 2),
+        "threshold_source": threshold_source,
         "shadow_days": shadow_days,
+        "last_prediction_ts": last_prediction_ts,
         "baseline_expectancy_inr": round(base_exp, 2),
         "filtered_expectancy_inr": round(filt_exp, 2),
         "expectancy_delta_inr": round(delta_exp, 2),
         "promotion_eligible": shadow_days >= min_days
         and delta_exp > 0.0
-        and len(evaluated) >= int(get_settings().ml_min_evaluated_predictions),
+        and len(evidence) >= int(get_settings().ml_min_evaluated_predictions),
     }
 
 
@@ -709,7 +885,9 @@ def _fit_calibrator(raw: np.ndarray, y: np.ndarray) -> LogisticRegression:
 
 
 def _calibrated_probs(calibrator: LogisticRegression, raw: np.ndarray) -> np.ndarray:
-    return np.clip(calibrator.predict_proba(raw.reshape(-1, 1))[:, 1], 0.01, 0.99)
+    # L5: clip matches serving (models.py clips to [0.05, 0.95]) so reported
+    # Brier describes the probabilities actually served.
+    return np.clip(calibrator.predict_proba(raw.reshape(-1, 1))[:, 1], 0.05, 0.95)
 
 
 def _select_threshold(probs: np.ndarray, y: np.ndarray, r: np.ndarray) -> float:
@@ -749,6 +927,7 @@ def _purged_walk_forward_train(
     label_definition: str = "Triple-barrier candle return label",
     shadow_eval: dict[str, Any] | None = None,
     label_horizon_days: int = 1,
+    artifact_version: str | None = None,
 ) -> dict[str, Any]:
     """Day-grouped purged CV with nested calibration; metrics on untouched outer folds."""
     del purge_gap_samples  # superseded by day-grouped purge + embargo
@@ -830,10 +1009,24 @@ def _purged_walk_forward_train(
             continue
 
         inner_clf = _fit_lgbm(x_s[fit_mask], y_s[fit_mask], lgb_params)
-        cal_raw = _raw_scores(inner_clf, x_s[cal_mask])
-        calibrator = _fit_calibrator(cal_raw, y_s[cal_mask])
-        cal_probs = _calibrated_probs(calibrator, cal_raw)
-        thresh = _select_threshold(cal_probs, y_s[cal_mask], r_s[cal_mask])
+        # M3: split the calibration fold by day — the calibrator is fit on
+        # the first part and the decision threshold is selected on the
+        # second, so threshold choice is not in-sample w.r.t. calibration.
+        cal_day_positions = sorted({int(d) for d in day_pos[cal_mask]})
+        if len(cal_day_positions) >= 2:
+            split_at = max(1, len(cal_day_positions) // 2)
+            cal_fit_mask = _mask_for_days(cal_day_positions[:split_at])
+            cal_sel_mask = _mask_for_days(cal_day_positions[split_at:])
+            if len(np.unique(y_s[cal_fit_mask])) < 2 or int(np.sum(cal_sel_mask)) < 10:
+                cal_fit_mask = cal_mask
+                cal_sel_mask = cal_mask
+        else:
+            cal_fit_mask = cal_mask
+            cal_sel_mask = cal_mask
+        cal_fit_raw = _raw_scores(inner_clf, x_s[cal_fit_mask])
+        calibrator = _fit_calibrator(cal_fit_raw, y_s[cal_fit_mask])
+        cal_sel_probs = _calibrated_probs(calibrator, _raw_scores(inner_clf, x_s[cal_sel_mask]))
+        thresh = _select_threshold(cal_sel_probs, y_s[cal_sel_mask], r_s[cal_sel_mask])
         fold_thresholds.append(thresh)
 
         test_raw = _raw_scores(inner_clf, x_s[test_mask])
@@ -858,8 +1051,6 @@ def _purged_walk_forward_train(
     outer_y_arr = np.asarray(outer_y, dtype=int)
     outer_r_arr = np.asarray(outer_r, dtype=float)
     selected_mask = np.asarray(outer_selected, dtype=bool)
-    if int(np.sum(selected_mask)) < 25:
-        selected_mask = outer_probs_arr >= float(np.quantile(outer_probs_arr, 0.60))
 
     oos_auc = float(roc_auc_score(outer_y_arr, outer_probs_arr))
     oos_brier = float(brier_score_loss(outer_y_arr, outer_probs_arr))
@@ -868,13 +1059,24 @@ def _purged_walk_forward_train(
     sel_y = outer_y_arr[selected_mask]
     gross_win = float(np.sum(sel_r[sel_r > 0]))
     gross_loss = abs(float(np.sum(sel_r[sel_r < 0])))
-    oos_pf = round(gross_win / gross_loss, 3) if gross_loss > 0 else round(max(1.0, gross_win), 3)
+    # M3: no quantile fallback — when the deployed threshold selects too few
+    # OOS trades, PF is reported unavailable (None) and promotion blocks,
+    # instead of silently switching to a test-derived selection rule.
+    if int(np.sum(selected_mask)) < 25:
+        oos_pf: float | None = None
+    elif gross_loss > 0:
+        oos_pf = round(gross_win / gross_loss, 3)
+    else:
+        oos_pf = round(max(1.0, gross_win), 3)
     sel_wr = round(float(np.mean(sel_y) * 100.0), 2) if len(sel_y) > 0 else base_wr
     final_threshold = round(float(np.median(np.asarray(fold_thresholds))), 4)
 
     final_clf = _fit_lgbm(x_s, y_s, lgb_params)
-    # Final calibrator is fit on outer-fold raw scores after metrics are fixed;
-    # reported metrics above come only from nested-calibrated outer folds.
+    # Final calibrator is fit on pooled outer-fold raw scores after metrics
+    # are fixed, then applied to the final all-data model at serve time.
+    # Reported metrics come only from nested-calibrated outer folds; the
+    # calibrator/final-model pairing is an approximation, labeled in
+    # metadata (calibrator_basis) rather than presented as exact.
     final_calibrator = _fit_calibrator(np.asarray(outer_raw, dtype=np.float64), outer_y_arr)
 
     importances = [
@@ -896,7 +1098,7 @@ def _purged_walk_forward_train(
 
     metadata: dict[str, Any] = {
         "artifact": artifact_name,
-        "version": f"lgbm-{utc_now().strftime('%Y%m%d%H%M')}",
+        "version": artifact_version or f"lgbm-{utc_now().strftime('%Y%m%d%H%M')}",
         "trained_at_utc": utc_now().isoformat(),
         "promoted": True,
         "shadow_only": False,
@@ -919,6 +1121,8 @@ def _purged_walk_forward_train(
         "oos_profit_factor": oos_pf,
         "filtered_trades_count": int(len(sel_r)),
         "decision_threshold": final_threshold,
+        "calibrator_basis": "pooled_oof_fold_scores_applied_to_final_model",
+        "threshold_selection_basis": "calibration_fold_second_half_days",
         "cv_method": "day_grouped_purged_nested_calibration",
         "cv_trading_days": len(unique_days),
         "cv_outer_folds": len(fold_thresholds),
@@ -983,7 +1187,12 @@ async def _load_candles_by_symbol(
                 MarketCandle.volume,
             )
             .join(Instrument, MarketCandle.instrument_id == Instrument.id)
-            .where(MarketCandle.timeframe == timeframe)
+            .where(
+                MarketCandle.timeframe == timeframe,
+                # M11: provisional recorder bars (spot-sample OHLC, zero
+                # volume) are not broker-authoritative training data.
+                MarketCandle.provenance != "RECORDER_PROVISIONAL",
+            )
             .order_by(Instrument.underlying_name, MarketCandle.candle_ts.asc())
         )
     ).all()
@@ -1008,6 +1217,40 @@ async def _load_candles_by_symbol(
     }
 
 
+async def _promote_incumbent_if_earned(
+    db: AsyncSession, *, artifact_name: str, model_dir: Path
+) -> dict[str, Any] | None:
+    """H3/M4: refresh the incumbent artifact's shadow evidence and promote
+    it in place when its OWN version's candidate-settled evidence now
+    passes the full gate. Returns the refreshed metadata when promoted."""
+    meta_path = model_dir / f"{artifact_name}.meta.json"
+    if not meta_path.exists():
+        return None
+    try:
+        meta = dict(json.loads(meta_path.read_text(encoding="utf-8")))
+    except Exception:
+        return None
+    version = str(meta.get("version") or "") or None
+    if not version:
+        return None
+    shadow_eval = await evaluate_shadow_model_performance(
+        db, artifact_name=artifact_name, model_version=version
+    )
+    meta["shadow_eval"] = shadow_eval
+    meta["shadow_eval_refreshed_at"] = utc_now().isoformat()
+    # Re-sign after refreshing shadow_eval (signature covers it), then gate.
+    meta = sign_artifact_metadata(meta)
+    gate_ok, blockers = evaluate_promotion_gate(meta)
+    meta["promoted"] = gate_ok
+    meta["shadow_only"] = not gate_ok
+    meta["promotion_blockers"] = blockers
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    if gate_ok:
+        logger.info("ml_incumbent_promoted_on_refreshed_shadow_evidence", artifact=artifact_name, version=version)
+        return meta
+    return None
+
+
 async def train_options_model_from_recorded_chains(
     db: AsyncSession,
     *,
@@ -1016,8 +1259,22 @@ async def train_options_model_from_recorded_chains(
     """Train Options Meta-Model strictly from recorded OptionChainSnapshot outcomes + shadow gate."""
     settings = get_settings()
     out_dir = Path(model_dir or settings.ml_model_dir)
+
+    # H3: an incumbent that has earned promotion on its own version's
+    # shadow evidence is promoted in place; retraining would discard the
+    # very evidence that earned it.
+    promoted_incumbent = await _promote_incumbent_if_earned(
+        db, artifact_name="options_meta_lgbm", model_dir=out_dir
+    )
+    if promoted_incumbent is not None:
+        get_options_meta_model().invalidate()
+        return promoted_incumbent
+
     x, y, ts, net_r, prov_info = await build_option_chain_outcome_dataset(db)
-    shadow_eval = await evaluate_shadow_model_performance(db, artifact_name="options_meta_lgbm")
+    new_version = f"lgbm-{utc_now().strftime('%Y%m%d%H%M')}"
+    shadow_eval = await evaluate_shadow_model_performance(
+        db, artifact_name="options_meta_lgbm", model_version=new_version
+    )
 
     if len(y) == 0:
         return {
@@ -1046,6 +1303,7 @@ async def train_options_model_from_recorded_chains(
         label_definition=str(prov_info["label_definition"]),
         shadow_eval=shadow_eval,
         label_horizon_days=1,
+        artifact_version=new_version,
     )
     get_options_meta_model().invalidate()
     return meta
@@ -1088,7 +1346,10 @@ async def train_and_validate_meta_models(
             r1_list.append(r_m)
 
     if x1_list:
-        del_shadow = await evaluate_shadow_model_performance(db, artifact_name="delivery_meta_lgbm")
+        del_version = f"lgbm-{utc_now().strftime('%Y%m%d%H%M')}"
+        del_shadow = await evaluate_shadow_model_performance(
+            db, artifact_name="delivery_meta_lgbm", model_version=del_version
+        )
         del_meta = _purged_walk_forward_train(
             x=np.vstack(x1_list),
             y=np.concatenate(y1_list),
@@ -1105,6 +1366,7 @@ async def train_and_validate_meta_models(
             label_definition="1D equity triple-barrier forward return proxy (shadow-only)",
             shadow_eval=del_shadow,
             label_horizon_days=12,
+            artifact_version=del_version,
         )
     else:
         del_meta = {

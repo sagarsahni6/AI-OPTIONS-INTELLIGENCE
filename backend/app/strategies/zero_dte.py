@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
 from app.analytics.service import AnalyticsService
-from app.backtesting.charges import calculate_option_trade_charges
+from app.backtesting.charges import LegChargeSpec, calculate_round_trip_charges
 from app.brokers.angel_one.margin import compute_expiry_day_elm_inr
 from app.brokers.base import BrokerAdapter, MarginLegRequest
 from app.core.config import get_settings
@@ -19,6 +19,49 @@ from app.option_chain.gex_v2 import evaluate_gex_v2_outcome_validation
 from app.risk.kill_switch import get_or_create_risk_profile
 
 ALLOWED_0DTE_STRUCTURES = frozenset({"IRON_FLY", "IRON_CONDOR", "MAX_PAIN_IRON_FLY", "EXPIRY_ZERO_DTE_DECAY"})
+
+
+def zero_dte_leg_price(cell: dict[str, Any] | None, side: str) -> Decimal | None:
+    """Executable price for a 0DTE leg, or None when no honest quote exists.
+
+    SELL legs price at bid, BUY legs at ask; LTP is the last resort and
+    must be positive. No fabricated premium (M8): a leg without a usable
+    price makes the whole structure unavailable.
+    """
+    if not isinstance(cell, dict):
+        return None
+    raw = cell.get("bid_price") if side == "SELL" else cell.get("ask_price")
+    if raw is None:
+        raw = cell.get("ltp")
+    if raw is None:
+        return None
+    try:
+        px = Decimal(str(raw))
+    except Exception:  # noqa: BLE001 - malformed quote is unusable, not fatal
+        return None
+    return px if px > Decimal("0") else None
+
+
+def zero_dte_round_trip_charges(
+    legs: list[tuple[str, str, Decimal, Decimal, int]], *, spot: Decimal
+) -> Decimal:
+    """Round-trip charges for 0DTE legs incl. exercise STT (M8/H1).
+
+    legs: (option_type, side, strike, price, quantity) per leg.
+    """
+    specs = [
+        LegChargeSpec(
+            side=side,
+            entry_price=px,
+            quantity=qty,
+            option_type=opt_t,
+            strike_price=strike,
+            spot_price=spot,
+            hold_to_expiry=True,
+        )
+        for opt_t, side, strike, px, qty in legs
+    ]
+    return calculate_round_trip_charges(specs).total_charges_inr
 
 
 async def build_tuesday_zero_dte_playbook(
@@ -75,7 +118,8 @@ async def build_tuesday_zero_dte_playbook(
     legs_out: list[dict[str, Any]] = []
     payoff_specs: list[OptionLegSpec] = []
     margin_reqs: list[MarginLegRequest] = []
-    charges_total = Decimal("0.00")
+    charge_legs: list[tuple[str, str, Decimal, Decimal, int]] = []
+    quote_unavailable = False
     net_gamma_trade = 0.0
     net_theta_trade = 0.0
 
@@ -107,15 +151,15 @@ async def build_tuesday_zero_dte_playbook(
             (strikes[long_pe_idx].get("PE"), "PE", "BUY", Decimal(str(strikes[long_pe_idx]["strike_price"]))),
         ]
         for cell, opt_t, side, strike_dec in spec_plan:
-            if not isinstance(cell, dict):
+            px = zero_dte_leg_price(cell if isinstance(cell, dict) else None, side)
+            if px is None:
+                quote_unavailable = True
                 continue
-            px_raw = (cell.get("bid_price") if side == "SELL" else cell.get("ask_price")) or cell.get("ltp") or "5.00"
-            px = max(Decimal("0.05"), Decimal(str(px_raw)))
             qty = lot_size
             sign = 1.0 if side == "BUY" else -1.0
             net_gamma_trade += sign * float(cell.get("gamma") or 0.0) * qty
             net_theta_trade += sign * float(cell.get("theta") or 0.0) * qty
-            charges_total += calculate_option_trade_charges(side=side, price=px, quantity=qty).total_charges_inr
+            charge_legs.append((opt_t, side, strike_dec, px, qty))
             legs_out.append(
                 {
                     "trading_symbol": str(cell.get("trading_symbol") or ""),
@@ -148,9 +192,12 @@ async def build_tuesday_zero_dte_playbook(
                 )
             )
 
+    # Round-trip charges incl. exercise STT flow into max loss and the
+    # 0.5% budget check (M8): the budget is on true cost, not entry only.
+    charges_total = zero_dte_round_trip_charges(charge_legs, spot=spot) if charge_legs else Decimal("0.00")
     payoff = (
         analyze_strategy_payoff(payoff_specs, estimated_charges_inr=charges_total)
-        if len(payoff_specs) == 4
+        if len(payoff_specs) == 4 and not quote_unavailable
         else None
     )
     margin_est = await broker.get_margin(margin_reqs) if margin_reqs else None
@@ -165,6 +212,8 @@ async def build_tuesday_zero_dte_playbook(
     within_budget = bool(payoff and payoff.is_defined_risk and max_loss_1l <= budget_0dte)
 
     blockers: list[str] = []
+    if quote_unavailable:
+        blockers.append("0DTE_QUOTE_UNAVAILABLE")
     if not is_0dte_today:
         blockers.append(f"NEXT_EXPIRY_IS_{dte_days}_DTE_NOT_0DTE_TODAY")
     if entry_cutoff_passed:

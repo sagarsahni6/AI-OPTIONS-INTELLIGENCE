@@ -66,7 +66,10 @@ function LoginFormContent() {
   const searchParams = useSearchParams();
   const rawNext = searchParams.get("next") || "";
   const nextPath =
-    rawNext.startsWith("/") && !rawNext.startsWith("//") && !rawNext.startsWith("/login")
+    rawNext.startsWith("/") &&
+    !rawNext.startsWith("//") &&
+    !rawNext.includes("\\") &&
+    !rawNext.startsWith("/login")
       ? rawNext
       : "/dashboard";
   const [mode, setMode] = useState<"login" | "bootstrap">("login");

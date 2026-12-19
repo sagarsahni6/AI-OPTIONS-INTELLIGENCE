@@ -23,6 +23,7 @@ import { useKillSwitch } from "@/components/common/TerminalProvider";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { isUserPositionsChannel, useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
 import { ApiError, apiRequest, getStoredAccessToken, subscribeAuthChanges } from "@/lib/api";
+import { describeActionFailure, isOutcomeUnknownError } from "@/lib/outcomes";
 import { formatInr } from "@/lib/format";
 import type { MarketSessionStatus } from "@/types/trading";
 import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
@@ -317,6 +318,7 @@ export default function PaperTradingPage() {
   const [ready, setReady] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [uncertainTicket, setUncertainTicket] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const autoFormSyncedRef = useRef(false);
@@ -409,6 +411,17 @@ export default function PaperTradingPage() {
         if (!(firstErr instanceof ApiError && firstErr.code === "ABORTED")) {
           setSyncError(firstErr instanceof Error ? firstErr.message : "Failed to load paper trading state");
         }
+      } else if (rejected.length > 0) {
+        // Partial sync: name the failed sources and keep the older
+        // stamp — one success must not freshen the whole page (M1).
+        const failedNames = [
+          accRes.status === "rejected" ? "account" : null,
+          ordsRes.status === "rejected" ? "orders" : null,
+          possRes.status === "rejected" ? "positions" : null,
+          autoRes.status === "rejected" ? "auto-trader status" : null,
+        ].filter(Boolean);
+        setSyncError(`Partial sync — ${failedNames.join(", ")} failed to refresh; their figures below may be stale.`);
+        setReady(true);
       } else {
         setSyncError(null);
         setLastSyncedMs(Date.now());
@@ -713,9 +726,22 @@ export default function PaperTradingPage() {
         : Math.max(0.05, ticketLtp - Math.max(5, ticketLtp * 0.2))
       : null;
 
+  const ticketFingerprint = [
+    symbol.trim().toUpperCase(),
+    orderSide,
+    orderType,
+    ticketLots ?? "",
+    orderType === "LIMIT" ? limitPrice : "",
+    holdingMode,
+    stopLoss.trim(),
+    target.trim(),
+    trailingSlPct.trim(),
+  ].join("|");
+  const ticketLocked = uncertainTicket !== null && uncertainTicket === ticketFingerprint;
+
   async function submitOrder(e: React.FormEvent) {
     e.preventDefault();
-    if (busy || ticketErrors.length > 0) return;
+    if (busy || ticketErrors.length > 0 || ticketLocked) return;
     setNotice(null);
     setBusy(true);
     try {
@@ -731,18 +757,37 @@ export default function PaperTradingPage() {
           stop_loss_price: stopLoss.trim() ? stopLoss : null,
           target_price: target.trim() ? target : null,
           trailing_sl_pct: trailingSlPct.trim() ? trailingSlPct : null,
+          // Stable per ticket so a retry after a lost response cannot
+          // duplicate the paper order once the backend honours the key
+          // (M12); the resubmit lock below covers the interim.
+          idempotency_key: `ui-paper-${ticketFingerprint}`,
         }),
       });
+      setUncertainTicket(null);
       setNoticeTone("success");
       setNotice(
         `Paper ${orderSide} order ${res.status} (${holdingMode}, ${ticketLots} lot(s)) for ${res.trading_symbol}. No real order was placed.`
       );
       await refresh();
     } catch (err) {
-      setNoticeTone("error");
-      setNotice(
-        `Paper order NOT placed: ${err instanceof Error ? err.message : "Paper order blocked"}`
-      );
+      if (isOutcomeUnknownError(err)) {
+        const outcome = describeActionFailure(err, {
+          actionLabel: "Paper order",
+          symbol: symbol.trim().toUpperCase(),
+          verifyHint:
+            "check the paper orders/positions below (refreshed) — resubmitting the identical ticket is locked until you confirm you checked, so the shadow ledger cannot be double-counted.",
+          fallback: "Paper order blocked",
+        });
+        setUncertainTicket(ticketFingerprint);
+        setNoticeTone(outcome.tone);
+        setNotice(outcome.message);
+        await refresh();
+      } else {
+        setNoticeTone("error");
+        setNotice(
+          `Paper order NOT placed — the server refused it: ${err instanceof Error ? err.message : "Paper order blocked"}`
+        );
+      }
     } finally {
       setBusy(false);
     }
@@ -841,6 +886,7 @@ export default function PaperTradingPage() {
   }
 
   async function resetAcc() {
+    if (busy) return;
     setNotice(null);
     setBusy(true);
     try {
@@ -856,8 +902,17 @@ export default function PaperTradingPage() {
       );
       await refresh();
     } catch (err) {
-      setNoticeTone("error");
-      setNotice(err instanceof Error ? err.message : "Failed to reset account — ledger unchanged");
+      if (isOutcomeUnknownError(err)) {
+        setNoticeTone("warning");
+        setNotice(
+          `Paper reset outcome unknown — the request did not complete (${err instanceof Error ? err.message : "request failed"}). The ledger below has been refreshed; verify the balance before retrying.`
+        );
+        setResetConfirm(false);
+        await refresh();
+      } else {
+        setNoticeTone("error");
+        setNotice(err instanceof Error ? err.message : "Failed to reset account — ledger unchanged");
+      }
     } finally {
       setBusy(false);
     }
@@ -1312,12 +1367,24 @@ export default function PaperTradingPage() {
             </p>
           </div>
 
+          {ticketLocked && (
+            <div className="rounded-md border border-warn-border bg-warn-bg px-3 py-2 space-y-2">
+              <p className="text-data font-semibold text-warn">
+                The previous submission of this exact ticket had an unknown outcome — it may
+                already be in the paper ledger. Check the orders/positions below before
+                resubmitting, or change any ticket field.
+              </p>
+              <Button variant="outline" onClick={() => setUncertainTicket(null)}>
+                I checked the ledger — allow resubmit
+              </Button>
+            </div>
+          )}
           <Button
             type="submit"
             variant="primary"
             busy={busy}
             busyLabel="Placing paper order…"
-            disabled={!ready || ticketErrors.length > 0}
+            disabled={!ready || ticketErrors.length > 0 || ticketLocked}
             className="w-full sm:w-auto"
           >
             <Activity className="w-3.5 h-3.5" aria-hidden="true" />

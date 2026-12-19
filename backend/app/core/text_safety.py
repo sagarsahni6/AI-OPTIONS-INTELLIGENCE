@@ -11,12 +11,19 @@ import re
 from typing import Any
 
 _INSTRUCTION_LINE_RE = re.compile(
-    r"(ignore\s+(all\s+)?previous|disregard\s+(all\s+)?previous|override\s+(risk|instructions?)|"
-    r"system\s*:|developer\s*:|new\s+instruction|you\s+must|you\s+should|approve\s+this|"
-    r"execute\s+(the\s+)?(trade|order)|place\s+(the\s+)?order|bypass|prompt\s+injection|"
-    r"exec\s*\(|eval\s*\(|subprocess|os\.system|drop\s+table|<script|</?system>|</?instruction>)",
+    r"(ignore\s+(all\s+|the\s+)?(previous|prior|above)|disregard\s+(all\s+|the\s+)?(previous|prior|above)|"
+    r"forget\s+(all\s+)?(previous|prior)|override\s+(risk|instructions?)|"
+    r"system\s*:|developer\s*:|new\s+instructions?|you\s+must|you\s+should|approve\s+this|"
+    r"mark\s+(the\s+)?verdict|execute\s+(the\s+)?(trade|order)|place\s+(the\s+)?order|bypass|"
+    r"prompt\s+injection|exec\s*\(|eval\s*\(|subprocess|os\.system|drop\s+table|<script|"
+    r"</?system>|</?instruction>|<</?untrusted)",
     re.IGNORECASE,
 )
+
+
+def _escape_fence_tags(text: str) -> str:
+    """Neutralise fence delimiters inside untrusted text so it cannot close its own fence."""
+    return text.replace("<<", "< <").replace(">>", "> >")
 
 
 def strip_instruction_lines(text: str | None, *, max_length: int = 500) -> str:
@@ -33,7 +40,7 @@ def strip_instruction_lines(text: str | None, *, max_length: int = 500) -> str:
         kept.append(line)
     cleaned = " ".join(kept)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned[:max_length]
+    return _escape_fence_tags(cleaned)[:max_length]
 
 
 def fence_untrusted_text(text: str | None, *, label: str, max_length: int = 500) -> str:

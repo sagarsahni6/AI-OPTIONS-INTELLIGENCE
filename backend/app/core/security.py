@@ -78,6 +78,25 @@ class TOTPManager:
             return False
         return bool(pyotp.TOTP(secret).verify(clean_code, valid_window=valid_window))
 
+    @staticmethod
+    def verify_with_counter(secret: str, code: str, valid_window: int = 1) -> int | None:
+        """M-11: return the matched RFC 6238 time-step counter, or None.
+
+        Callers persist the counter per user and reject replays
+        (counter regression, login replay, cross-session replay).
+        """
+        clean_code = code.strip().replace(" ", "")
+        if not clean_code.isdigit() or len(clean_code) != 6:
+            return None
+        totp = pyotp.TOTP(secret)
+        now_counter = int(time.time()) // int(totp.interval)
+        for offset in range(-valid_window, valid_window + 1):
+            candidate_counter = now_counter + offset
+            expected = totp.at(candidate_counter * int(totp.interval))
+            if secrets.compare_digest(expected, clean_code):
+                return candidate_counter
+        return None
+
 
 class JWTManager:
     def __init__(self, settings: Settings | None = None) -> None:

@@ -1,0 +1,3 @@
+# Alternative to the systemd timer: install with `crontab infrastructure/backups/ai-options-backup.cron`
+# (adjust the checkout path). Runs daily at 02:30 local time.
+30 2 * * * cd /opt/ai-options-intelligence && set -a && . ./.env && set +a && docker compose exec -T postgres bash /backups/backup.sh >> /var/log/ai-options-backup.log 2>&1

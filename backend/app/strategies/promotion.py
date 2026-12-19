@@ -15,6 +15,11 @@ from app.core.time_utils import to_utc, utc_now
 from app.models.backtest import BacktestMetric, BacktestParameter, BacktestRun
 from app.models.strategy import StrategyTemplate, StrategyVersion
 from app.models.trading import TradeJournal
+from app.risk.profit_gates import (
+    backtest_baseline_qualification,
+    expectancy_divergence_pct,
+    normalize_backtest_expectancy,
+)
 from app.strategies.registry import STRATEGY_BY_CODE, sync_strategy_catalog
 
 
@@ -33,7 +38,9 @@ async def evaluate_strategy_shadow_promotion(
       1. shadow_days >= 28 (4 weeks of live-data shadow runtime)
       2. shadow_trades >= 30 closed shadow/paper trades
       3. shadow_net_expectancy_inr > 0 (positive net expectancy after full costs)
-      4. Non-synthetic recorded backtest baseline with positive expectancy and < 30% divergence
+      4. Qualified recorded backtest baseline (H12: non-synthetic, OOS
+         basis, >=30 OOS trades) with positive expectancy and < 30%
+         divergence on a per-lot, per-unit-max-loss basis
     """
     settings = get_settings()
     code = strategy_code.strip().upper()
@@ -56,10 +63,13 @@ async def evaluate_strategy_shadow_promotion(
     shadow_days = 0
     shadow_expectancy = 0.0
     shadow_net_pnl = 0.0
+    shadow_avg_loss: float | None = None
     if journal_rows:
         pnls = [float(r.net_pnl_inr) for r in journal_rows]
         shadow_net_pnl = round(sum(pnls), 2)
         shadow_expectancy = round(shadow_net_pnl / float(shadow_trades), 2)
+        losses = [abs(p) for p in pnls if p < 0]
+        shadow_avg_loss = round(sum(losses) / len(losses), 2) if losses else None
         ts_points = [
             to_utc(t)
             for r in journal_rows
@@ -82,20 +92,54 @@ async def evaluate_strategy_shadow_promotion(
     bt_pf: float | None = None
     bt_data_source: str | None = None
     bt_run_id: str | None = None
+    bt_oos_trades = 0
+    bt_qualification = "NO_BACKTEST"
+    bt_basis_per_lot: float | None = None
     for run in bt_runs:
         param = await db.scalar(select(BacktestParameter).where(BacktestParameter.backtest_run_id == run.id))
         if param and str((param.strategy_params or {}).get("strategy_code") or "").upper() == code:
             metric = await db.scalar(select(BacktestMetric).where(BacktestMetric.backtest_run_id == run.id))
-            if metric is not None and metric.total_trades >= 1:
-                bt_expectancy = float(metric.expectancy_inr)
-                bt_pf = float(metric.profit_factor)
-                bt_data_source = run.data_source
-                bt_run_id = str(run.id)
-                break
+            if metric is None:
+                continue
+            qualified, reason, oos_trades = backtest_baseline_qualification(
+                is_synthetic=bool(run.is_synthetic),
+                data_source=run.data_source,
+                total_trades=int(metric.total_trades or 0),
+                validation_config=param.validation_config or {},
+            )
+            bt_qualification = reason
+            bt_oos_trades = oos_trades
+            if not qualified:
+                continue
+            vc = param.validation_config or {}
+            avg_lots = vc.get("avg_lots_per_trade")
+            bt_expectancy = float(
+                normalize_backtest_expectancy(
+                    expectancy_per_trade_inr=metric.expectancy_inr,
+                    avg_lots_per_trade=avg_lots,
+                )
+            )
+            # Per-unit-max-loss basis: persisted avg max loss per lot when
+            # present, else average loser per lot as the observable proxy.
+            bt_ml = vc.get("avg_max_loss_per_lot_inr")
+            if bt_ml:
+                bt_basis_per_lot = float(bt_ml)
+            elif metric.avg_loser_inr and float(metric.avg_loser_inr) > 0:
+                lots_f = float(avg_lots) if avg_lots else 1.0
+                bt_basis_per_lot = float(metric.avg_loser_inr) / max(lots_f, 1e-9)
+            bt_pf = float(metric.profit_factor)
+            bt_data_source = run.data_source
+            bt_run_id = str(run.id)
+            break
 
     divergence_pct: float | None = None
     if bt_expectancy is not None and bt_expectancy > 0.0 and shadow_trades > 0:
-        divergence_pct = round(abs(shadow_expectancy - bt_expectancy) / max(1.0, abs(bt_expectancy)) * 100.0, 2)
+        divergence_pct = expectancy_divergence_pct(
+            shadow_expectancy_inr=shadow_expectancy,
+            shadow_avg_loss_inr=shadow_avg_loss,
+            backtest_expectancy_inr=bt_expectancy,
+            backtest_avg_loss_inr=bt_basis_per_lot,
+        )
 
     blockers: list[str] = []
     if shadow_days < days_floor:
@@ -126,6 +170,11 @@ async def evaluate_strategy_shadow_promotion(
         "backtest_profit_factor": round(bt_pf, 2) if bt_pf is not None else None,
         "backtest_data_source": bt_data_source,
         "backtest_run_id": bt_run_id,
+        "backtest_oos_trades": bt_oos_trades,
+        "backtest_qualification": bt_qualification,
+        "shadow_avg_loss_inr": shadow_avg_loss,
+        "backtest_basis_per_lot_inr": round(bt_basis_per_lot, 2) if bt_basis_per_lot is not None else None,
+        "divergence_basis": "PER_LOT_PER_UNIT_MAX_LOSS",
         "divergence_pct": divergence_pct,
         "max_divergence_pct": max_div,
         "blockers": blockers,

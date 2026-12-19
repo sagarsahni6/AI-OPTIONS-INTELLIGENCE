@@ -23,6 +23,19 @@ from app.models.user import User
 router = APIRouter(prefix="/approvals", tags=["Approvals"])
 
 
+class ProposalLegRequest(BaseModel):
+    """Typed proposal leg (H-18): server lot size is authoritative;
+    any client-sent lot_size/extra fields are ignored."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    trading_symbol: str = Field(min_length=2, max_length=128)
+    side: str = Field(pattern=r"^(BUY|SELL)$")
+    ratio: int | None = Field(default=None, ge=1, le=4)
+    lots: int | None = Field(default=None, ge=1, le=4)
+    quantity: int | None = Field(default=None, ge=1)
+
+
 class CreateProposalRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -33,7 +46,7 @@ class CreateProposalRequest(BaseModel):
     stop_loss_price: Decimal | None = None
     target_price: Decimal | None = None
     ttl_seconds: int = Field(default=90, ge=15, le=300)
-    legs: list[dict[str, Any]] | None = None
+    legs: list[ProposalLegRequest] | None = None
     trailing_sl_pct: Decimal | None = Field(default=None, gt=Decimal("0"), le=Decimal("50"))
 
 
@@ -242,7 +255,7 @@ async def create_proposal_endpoint(
         stop_loss_price=payload.stop_loss_price,
         target_price=payload.target_price,
         ttl_seconds=payload.ttl_seconds,
-        legs_override=payload.legs,
+        legs_override=[leg.model_dump() for leg in payload.legs] if payload.legs else None,
         trailing_sl_pct=payload.trailing_sl_pct,
     )
     return _serialize_proposal(p)

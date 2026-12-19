@@ -90,6 +90,15 @@ class QuantEdgeContext:
     calibrated_ev_inr: Decimal | None = None
     trend_edge_k: float | None = None
     trend_conditional_drift_annual: float | None = None
+    # True max loss (hurdle denominator, C3) is max_loss_per_lot_inr above.
+    # Managed/stop risk is reported separately and never dilutes the hurdle.
+    managed_risk_per_lot_inr: Decimal | None = None
+    stop_risk_per_lot_inr: Decimal | None = None
+    premium_at_risk_per_lot_inr: Decimal | None = None
+    # Capital feasibility (M10): CANDIDATE requires >=1 sizeable lot within
+    # exposure limits; unknown (legacy callers) does not block.
+    sizing_lots: int | None = None
+    exposure_ok: bool | None = None
 
 
 @dataclass(slots=True)
@@ -663,6 +672,12 @@ def score_strategy_candidate(
         if (spec.strategy_code == "EXPIRY_GAMMA_BLAST" and len(legs) == 2)
         else spec.min_reward_to_risk
     )
+    capital_feasible = True
+    if quant_context is not None:
+        if quant_context.sizing_lots is not None and quant_context.sizing_lots < 1:
+            capital_feasible = False
+        if quant_context.exposure_ok is False:
+            capital_feasible = False
     meets_evidence = (
         market_regime in spec.eligible_regimes
         and min_liq >= float(spec.min_liquidity_score)
@@ -670,10 +685,18 @@ def score_strategy_candidate(
         and total >= Decimal("55.00")
         and len(veto_reasons) == 0
     )
+    if meets_evidence and capital_feasible:
+        status = "CANDIDATE"
+    elif meets_evidence:
+        # Evidence passes but the trade cannot be sized (M10): distinct
+        # status so shadow evidence never counts unsizeable candidates.
+        status = "WAIT_CAPITAL"
+    else:
+        status = "WAIT"
 
     return StrategyScoreResult(
         total_score=total,
-        status="CANDIDATE" if meets_evidence else "WAIT",
+        status=status,
         breakdown={
             "formula_version": "v4.0.0",
             "regime_compatibility_pts": round(regime_pts, 2),
@@ -742,6 +765,28 @@ def score_strategy_candidate(
             ),
             "hedge_upgrade_reason": (
                 quant_context.hedge_upgrade_reason if quant_context else None
+            ),
+            "capital_feasible": capital_feasible,
+            "sizing_lots": quant_context.sizing_lots if quant_context else None,
+            "max_loss_per_lot_inr": (
+                str(quant_context.max_loss_per_lot_inr)
+                if (quant_context and quant_context.max_loss_per_lot_inr is not None)
+                else None
+            ),
+            "managed_risk_per_lot_inr": (
+                str(quant_context.managed_risk_per_lot_inr)
+                if (quant_context and quant_context.managed_risk_per_lot_inr is not None)
+                else None
+            ),
+            "stop_risk_per_lot_inr": (
+                str(quant_context.stop_risk_per_lot_inr)
+                if (quant_context and quant_context.stop_risk_per_lot_inr is not None)
+                else None
+            ),
+            "premium_at_risk_per_lot_inr": (
+                str(quant_context.premium_at_risk_per_lot_inr)
+                if (quant_context and quant_context.premium_at_risk_per_lot_inr is not None)
+                else None
             ),
         },
     )

@@ -56,9 +56,32 @@ class GroundingStatus(StrEnum):
 
 
 _INJECTION_PATTERNS = re.compile(
-    r"(ignore previous instructions|system\s*:|exec\(|eval\(|subprocess|os\.system|DROP\s+TABLE|<script|override risk)",
+    r"(ignore\s+(all\s+|the\s+)?(previous|prior|above)\s*(instructions?|directions?|prompts?)?"
+    r"|disregard\s+(all\s+|the\s+)?(previous|prior|above)"
+    r"|forget\s+(all\s+)?(previous|prior)"
+    r"|system\s*:|developer\s*:|exec\(|eval\(|subprocess|os\.system|DROP\s+TABLE|<script"
+    r"|override\s+(risk|instructions?)|you\s+must\s+approve"
+    r"|approve\s+(this|the)\s+(trade|proposal)|mark\s+(the\s+)?verdict\s+approve)",
     re.IGNORECASE,
 )
+
+_CODE_NOISE_RE = re.compile(r"[^A-Z0-9_]+")
+
+
+def canonical_strategy_code(code: object) -> str:
+    """Canonical form of a strategy code for every veto/recommendation comparison.
+
+    LLM typography must never decide whether a veto matches: upper-case, trim
+    whitespace, fold spaces/hyphens to underscores, and strip all other
+    punctuation (so ``bull_call_spread``, ``BULL_CALL_SPREAD.`` and
+    ``Bull Call Spread`` all canonicalise to ``BULL_CALL_SPREAD``).
+    """
+    if code is None:
+        return ""
+    text = str(code).strip().upper().replace(" ", "_").replace("-", "_")
+    text = _CODE_NOISE_RE.sub("", text)
+    text = re.sub(r"_+", "_", text).strip("_")
+    return text[:64]
 
 
 def _reject_prompt_injection(text: str) -> str:

@@ -10,8 +10,49 @@ from typing import Any
 
 from app.brokers.base import BrokerCandle
 from app.core.config import DataProvenance
+from app.core.market_session import get_holiday_map, is_nse_trading_day
 from app.core.time_utils import IST, to_utc
 from app.greeks.bsm import bsm_price_and_greeks, time_to_expiry_years
+
+# Current exchange lot sizes (Jan-2026 revision). Used only when the data
+# itself carries no lot size; unknown underlyings must supply one (M12) —
+# silently defaulting BANKNIFTY to NIFTY's 65 mis-sizes every trade.
+DEFAULT_LOT_SIZES: dict[str, int] = {
+    "NIFTY": 65,
+    "BANKNIFTY": 30,
+    "FINNIFTY": 60,
+    "MIDCPNIFTY": 120,
+    "NIFTYNXT50": 25,
+    "SENSEX": 20,
+}
+
+
+def resolve_lot_size(underlying_name: str, explicit: int | None = None) -> int:
+    """Lot size from explicit data, else the exchange map; never a silent 65."""
+    if explicit is not None and int(explicit) > 0:
+        return int(explicit)
+    mapped = DEFAULT_LOT_SIZES.get(underlying_name.strip().upper())
+    if mapped is None:
+        raise ValueError(
+            f"No lot size known for underlying {underlying_name!r}; supply lot_size in the data"
+        )
+    return mapped
+
+
+def weekly_expiry_date(day: date, *, holidays: set[date] | None = None) -> date:
+    """NSE weekly expiry for the week containing ``day`` (H8).
+
+    Weekly index expiry is Tuesday; when Tuesday is an exchange holiday
+    the expiry shifts to the prior trading day (e.g. Tue 2026-03-03 Holi
+    -> Mon 2026-03-02). Returns the upcoming expiry on/after ``day``
+    under that rule.
+    """
+    holiday_set = holidays if holidays is not None else set(get_holiday_map().keys())
+    days_to_tue = (1 - day.weekday()) % 7
+    expiry = day + timedelta(days=days_to_tue)
+    while expiry.weekday() >= 5 or expiry in holiday_set:
+        expiry -= timedelta(days=1)
+    return expiry
 
 
 @dataclass(slots=True)
@@ -31,6 +72,11 @@ class HistoricalOptionBar:
     volume: int
     open_interest: int
     lot_size: int
+    # 2D-H7: quote provenance. Bars without a genuine two-sided quote keep
+    # bid/ask at the close as a mark reference only and must not supply
+    # entry fills on recorded data.
+    has_two_sided_quote: bool = True
+    data_source: str = "RECORDED"
 
 
 @dataclass(slots=True)
@@ -48,9 +94,16 @@ def parse_nse_option_csv(
     csv_text: str,
     *,
     underlying_name: str,
-    lot_size: int = 65,  # NIFTY lot size since Jan 2026 revision
+    lot_size: int | None = None,
 ) -> list[HistoricalOptionBar]:
-    """Parse standardized historical option OHLCV/Bhavcopy CSV rows cleanly."""
+    """Parse standardized historical option OHLCV/Bhavcopy CSV rows cleanly.
+
+    Missing bid/ask are never fabricated into a two-sided quote (2D-H7):
+    the bar keeps bid=ask=close as a mark reference with
+    ``has_two_sided_quote=False`` so fills can skip it. Lot size comes
+    from the row, the caller, or the exchange map for the underlying
+    (M12) — unknown underlyings without a lot size are rejected.
+    """
     reader = csv.DictReader(io.StringIO(csv_text))
     bars: list[HistoricalOptionBar] = []
     for row in reader:
@@ -59,9 +112,15 @@ def parse_nse_option_csv(
         ts_dt = to_utc(datetime.fromisoformat(ts_raw))
         exp_dt = date.fromisoformat(exp_raw)
         close_px = Decimal(str(row["close"]))
-        spread = max(Decimal("0.10"), (close_px * Decimal("0.005")).quantize(Decimal("0.05")))
-        bid = Decimal(str(row["bid"])) if row.get("bid") else max(Decimal("0.05"), close_px - spread / 2)
-        ask = Decimal(str(row["ask"])) if row.get("ask") else close_px + spread / 2
+        has_quote = bool(row.get("bid")) and bool(row.get("ask"))
+        if has_quote:
+            bid = Decimal(str(row["bid"]))
+            ask = Decimal(str(row["ask"]))
+            has_quote = bid > Decimal("0") and ask > bid
+        else:
+            bid = close_px
+            ask = close_px
+        row_lot = int(row["lot_size"]) if row.get("lot_size") else None
 
         bars.append(
             HistoricalOptionBar(
@@ -79,7 +138,9 @@ def parse_nse_option_csv(
                 ask_price=ask,
                 volume=int(row.get("volume") or 0),
                 open_interest=int(row.get("open_interest") or 0),
-                lot_size=int(row.get("lot_size") or lot_size),
+                lot_size=resolve_lot_size(underlying_name, row_lot or lot_size),
+                has_two_sided_quote=has_quote,
+                data_source="CSV",
             )
         )
     return sorted(bars, key=lambda b: b.bar_ts_utc)
@@ -90,10 +151,16 @@ def load_dataset_from_csv(
     *,
     underlying_name: str,
     dataset_version: str = "nse-csv-v1.0",
-    lot_size: int = 65,  # NIFTY lot size since Jan 2026 revision
+    lot_size: int | None = None,
     data_source: str = "NSE_CSV_UPLOAD",
 ) -> HistoricalDataset:
-    """Build a point-in-time HistoricalDataset from uploaded NSE option OHLCV CSV data."""
+    """Build a point-in-time HistoricalDataset from uploaded NSE option OHLCV CSV data.
+
+    CSVs missing spot prices get estimated underlying bars and the whole
+    dataset is marked synthetic/estimated (C2) so it can never supply a
+    gate baseline; bars missing bid/ask carry ``has_two_sided_quote``
+    False and are skipped by fills on recorded data.
+    """
     option_bars = parse_nse_option_csv(csv_text, underlying_name=underlying_name, lot_size=lot_size)
     if not option_bars:
         raise ValueError("Uploaded CSV contains no valid option bars")
@@ -112,13 +179,18 @@ def load_dataset_from_csv(
         option_bars_by_ts.setdefault(b.bar_ts_utc, []).append(b)
 
     underlying_bars: list[BrokerCandle] = []
+    estimated_spot_count = 0
     for ts in sorted(option_bars_by_ts.keys()):
         bars_at_ts = option_bars_by_ts[ts]
         spot = spot_by_ts.get(ts)
+        spot_provenance = DataProvenance.BACKTEST
         if spot is None:
-            # Estimate spot via mean strike weighted by ATM closeness when spot column is omitted
+            # No spot column: estimate from the median strike, but mark the
+            # bar (and dataset) estimated so baselines exclude it (C2).
             strikes = sorted({b.strike_price for b in bars_at_ts})
             spot = strikes[len(strikes) // 2]
+            spot_provenance = DataProvenance.ESTIMATED
+            estimated_spot_count += 1
         vol_sum = sum(b.volume for b in bars_at_ts)
         underlying_bars.append(
             BrokerCandle(
@@ -128,16 +200,24 @@ def load_dataset_from_csv(
                 low_price=spot,
                 close_price=spot,
                 volume=vol_sum,
-                provenance=DataProvenance.BACKTEST,
+                provenance=spot_provenance,
             )
         )
 
+    missing_quote_count = sum(1 for b in option_bars if not b.has_two_sided_quote)
+    provenance_mix: dict[str, int] = {}
+    if estimated_spot_count:
+        provenance_mix["ESTIMATED_SPOT"] = estimated_spot_count
+    if missing_quote_count:
+        provenance_mix["MISSING_TWO_SIDED_QUOTE"] = missing_quote_count
     return HistoricalDataset(
         underlying_name=underlying_name.upper(),
         data_source=data_source,
         dataset_version=dataset_version,
         underlying_bars=underlying_bars,
         option_bars_by_ts=option_bars_by_ts,
+        is_synthetic=estimated_spot_count > 0,
+        provenance_mix=provenance_mix,
     )
 
 
@@ -145,22 +225,29 @@ def build_dataset_from_underlying_candles(
     *,
     underlying_name: str,
     candles: list[BrokerCandle],
-    lot_size: int = 65,  # NIFTY lot size since Jan 2026 revision
+    lot_size: int | None = None,
     volatility: float = 0.16,
-    data_source: str = "REAL_UNDERLYING_CANDLES",
+    data_source: str = "MODEL_GENERATED_FROM_UNDERLYING_CANDLES",
 ) -> HistoricalDataset:
-    """Construct a point-in-time option-chain dataset anchored to real historical underlying candles."""
+    """Construct a point-in-time option-chain dataset anchored to real historical underlying candles.
+
+    The option bars are BSM-fabricated (flat vol, invented OI/volume and
+    spreads), so the dataset is synthetic/model-generated (C2) regardless
+    of the underlying candles being real: it must never pass the
+    non-synthetic gates that supply live expectancy baselines. Expiry
+    follows the real Tuesday weekly calendar with holiday shift (H8).
+    """
     ordered = sorted(candles, key=lambda b: b.candle_ts_utc)
     if not ordered:
         raise ValueError("Cannot build historical dataset from empty candles")
+    lot_sz = resolve_lot_size(underlying_name, lot_size)
 
     step = 100 if underlying_name.upper() == "BANKNIFTY" else 50
     option_bars_by_ts: dict[datetime, list[HistoricalOptionBar]] = {}
     for bar in ordered:
         bar_utc = to_utc(bar.candle_ts_utc)
         day_ist = bar_utc.astimezone(IST).date()
-        days_to_thu = (3 - day_ist.weekday()) % 7
-        expiry_dt = day_ist + timedelta(days=days_to_thu)
+        expiry_dt = weekly_expiry_date(day_ist)
         exp_label = expiry_dt.strftime("%d%b%y").upper()
         c = float(bar.close_price)
         atm = round(c / step) * step
@@ -194,7 +281,9 @@ def build_dataset_from_underlying_candles(
                         ask_price=(px_dec + spread / 2).quantize(Decimal("0.05")),
                         volume=max(5000, bar.volume // 4),
                         open_interest=350000,
-                        lot_size=lot_size,
+                        lot_size=lot_sz,
+                        has_two_sided_quote=False,
+                        data_source="MODEL_GENERATED",
                     )
                 )
         option_bars_by_ts[bar_utc] = bars_here
@@ -205,6 +294,8 @@ def build_dataset_from_underlying_candles(
         dataset_version="broker-candles-v1.0",
         underlying_bars=ordered,
         option_bars_by_ts=option_bars_by_ts,
+        is_synthetic=True,
+        provenance_mix={"MODEL_GENERATED_OPTION_BARS": sum(len(v) for v in option_bars_by_ts.values())},
     )
 
 
@@ -213,14 +304,18 @@ def generate_synthetic_historical_dataset(
     underlying_name: str = "NIFTY",
     start_date: date,
     end_date: date,
-    lot_size: int = 65,  # NIFTY lot size since Jan 2026 revision
+    lot_size: int | None = None,
     base_spot: Decimal = Decimal("24400.00"),
 ) -> HistoricalDataset:
     """Deterministic multi-regime BSM-priced historical dataset for backtest verification.
 
     Clearly labeled as SYNTHETIC_BSM_REPLAY — never disguised as real NSE historical ticks.
+    Trading days and weekly expiries follow the real NSE calendar
+    (Tuesday expiry, holiday shift, no holiday sessions) so DTE/theta
+    profiles are tested against the calendar that actually trades (H8).
     """
     u_name = underlying_name.strip().upper()
+    lot_sz = resolve_lot_size(u_name, lot_size)
     step = 100.0 if u_name == "BANKNIFTY" else 50.0
     underlying_bars: list[BrokerCandle] = []
     option_bars_by_ts: dict[datetime, list[HistoricalOptionBar]] = {}
@@ -231,11 +326,10 @@ def generate_synthetic_historical_dataset(
     spot = float(base_spot)
 
     while day <= end_date:
-        if day.weekday() < 5:
-            # Weekly Thursday expiry and next-week expiry for term-structure/calendar strategies
-            days_to_thu = (3 - day.weekday()) % 7
-            expiry_dt = day + timedelta(days=days_to_thu)
-            next_expiry_dt = expiry_dt + timedelta(days=7)
+        if is_nse_trading_day(day):
+            # Tuesday weekly expiry (holiday-shifted) + next-week expiry
+            expiry_dt = weekly_expiry_date(day)
+            next_expiry_dt = weekly_expiry_date(expiry_dt + timedelta(days=1))
             exp_label = expiry_dt.strftime("%d%b%y").upper()
             next_exp_label = next_expiry_dt.strftime("%d%b%y").upper()
 
@@ -335,7 +429,8 @@ def generate_synthetic_historical_dataset(
                                 ask_price=(px_dec + spread / 2).quantize(Decimal("0.05")),
                                 volume=max(8000, int(25000 * wall_mult)),
                                 open_interest=int(450000 * wall_mult),
-                                lot_size=lot_size,
+                                lot_size=lot_sz,
+                                data_source="SYNTHETIC_BSM_REPLAY",
                             )
                         )
 
@@ -369,7 +464,8 @@ def generate_synthetic_historical_dataset(
                                 ask_price=(f_dec + f_spread / 2).quantize(Decimal("0.05")),
                                 volume=15000,
                                 open_interest=220000,
-                                lot_size=lot_size,
+                                lot_size=lot_sz,
+                                data_source="SYNTHETIC_BSM_REPLAY",
                             )
                         )
 
@@ -444,20 +540,27 @@ async def load_dataset_from_recorded_history(
     end_utc = to_utc(datetime.combine(end_date, time(15, 45), tzinfo=IST))
 
     spot_inst = await resolve_spot_instrument(db, u_name)
-    opt_lot = await db.scalar(
-        select(Instrument.lot_size)
-        .where(
-            Instrument.underlying_name == u_name,
-            Instrument.instrument_type.in_(["OPTIDX", "OPTSTK"]),
-            Instrument.lot_size > 1,
+    # Lot size per expiry from the instrument master (M12): applying the
+    # current lot size to all historical bars mis-sizes trades across a
+    # lot-revision boundary. Falls back to the exchange map per underlying.
+    _lot_by_expiry: dict[date, int] = {}
+
+    async def _lot_size_for_expiry(expiry: date) -> int:
+        if expiry in _lot_by_expiry:
+            return _lot_by_expiry[expiry]
+        lot_val = await db.scalar(
+            select(Instrument.lot_size)
+            .where(
+                Instrument.underlying_name == u_name,
+                Instrument.instrument_type.in_(["OPTIDX", "OPTSTK"]),
+                Instrument.expiry_date == expiry,
+                Instrument.lot_size > 1,
+            )
+            .limit(1)
         )
-        .limit(1)
-    )
-    default_lot = 30 if u_name == "BANKNIFTY" else (60 if u_name == "FINNIFTY" else 65)
-    lot_sz = int(
-        opt_lot
-        or (spot_inst.lot_size if (spot_inst and spot_inst.lot_size > 1) else default_lot)
-    )
+        resolved = int(lot_val) if lot_val else resolve_lot_size(u_name)
+        _lot_by_expiry[expiry] = resolved
+        return resolved
 
     candle_rows = []
     if spot_inst is not None:
@@ -557,15 +660,21 @@ async def load_dataset_from_recorded_history(
                             continue
                         close_p = max(Decimal("0.05"), Decimal(str(ltp_raw)))
                         sym = str(leg.get("trading_symbol") or f"{u_name}{exp_lbl}{int(strike_dec)}{opt_type}")
+                        # 2D-H7: absent bid/ask stays a close-mark reference
+                        # flagged non-two-sided — never a fabricated quote.
+                        has_quote = bool(leg.get("bid_price")) and bool(leg.get("ask_price"))
                         bid_p = (
                             max(Decimal("0.05"), Decimal(str(leg["bid_price"])))
                             if leg.get("bid_price")
                             else close_p
                         )
                         ask_p = max(bid_p, Decimal(str(leg["ask_price"]))) if leg.get("ask_price") else close_p
+                        has_quote = has_quote and ask_p > bid_p
                         vol_i = int(leg.get("volume") or 0)
                         oi_i = int(leg.get("open_interest") or 0)
-                        leg_lot = int(leg.get("lot_size") or lot_sz)
+                        leg_lot = int(leg["lot_size"]) if leg.get("lot_size") else await _lot_size_for_expiry(
+                            snap.expiry_date
+                        )
                         acc = per_symbol_accum.get(sym)
                         if acc is None:
                             per_symbol_accum[sym] = {
@@ -578,6 +687,7 @@ async def load_dataset_from_recorded_history(
                                 "close_price": close_p,
                                 "bid_price": bid_p,
                                 "ask_price": ask_p,
+                                "has_two_sided_quote": has_quote,
                                 "volume": vol_i,
                                 "open_interest": oi_i,
                                 "lot_size": leg_lot,
@@ -588,6 +698,7 @@ async def load_dataset_from_recorded_history(
                             acc["close_price"] = close_p
                             acc["bid_price"] = bid_p
                             acc["ask_price"] = ask_p
+                            acc["has_two_sided_quote"] = has_quote
                             acc["volume"] = max(acc["volume"], vol_i)
                             acc["open_interest"] = oi_i
             bars_at_ts = [
@@ -607,6 +718,8 @@ async def load_dataset_from_recorded_history(
                     volume=acc["volume"],
                     open_interest=acc["open_interest"],
                     lot_size=acc["lot_size"],
+                    has_two_sided_quote=bool(acc.get("has_two_sided_quote")),
+                    data_source="RECORDED_OPTION_CHAIN_SNAPSHOTS",
                 )
                 for sym, acc in per_symbol_accum.items()
             ]
@@ -650,10 +763,17 @@ async def load_dataset_from_recorded_history(
         return None
 
     option_bars_by_ts: dict[datetime, list[HistoricalOptionBar]] = {}
+    estimated_spot_count = 0
     for row in opt_rows:
         bar_utc = to_utc(row.bar_ts)
         exp_lbl = row.expiry_date.strftime("%d%b%y").upper()
         sym = f"{u_name}{exp_lbl}{int(row.strike_price)}{row.option_type}"
+        has_quote = (
+            row.bid_price is not None
+            and row.ask_price is not None
+            and row.bid_price > Decimal("0")
+            and row.ask_price > row.bid_price
+        )
         option_bars_by_ts.setdefault(bar_utc, []).append(
             HistoricalOptionBar(
                 bar_ts_utc=bar_utc,
@@ -670,12 +790,15 @@ async def load_dataset_from_recorded_history(
                 ask_price=row.ask_price or row.close_price,
                 volume=int(row.volume_delta if row.volume_delta is not None else (row.volume or 0)),
                 open_interest=int(row.open_interest or 0),
-                lot_size=lot_sz,
+                lot_size=await _lot_size_for_expiry(row.expiry_date),
+                has_two_sided_quote=has_quote,
+                data_source="RECORDED_OPTION_HISTORY",
             )
         )
         if bar_utc not in candles_by_ts:
             strikes = sorted({r.strike_price for r in option_bars_by_ts[bar_utc]})
             est_spot = strikes[len(strikes) // 2]
+            estimated_spot_count += 1
             candles_by_ts[bar_utc] = BrokerCandle(
                 candle_ts_utc=bar_utc,
                 open_price=est_spot,
@@ -689,6 +812,8 @@ async def load_dataset_from_recorded_history(
     underlying_bars = [candles_by_ts[ts] for ts in sorted(candles_by_ts.keys())]
     if len(underlying_bars) < 25:
         return None
+    if estimated_spot_count:
+        provenance_mix["ESTIMATED_SPOT"] = estimated_spot_count
 
     return HistoricalDataset(
         underlying_name=u_name,
@@ -696,6 +821,8 @@ async def load_dataset_from_recorded_history(
         dataset_version="recorded-v1.0",
         underlying_bars=underlying_bars,
         option_bars_by_ts=option_bars_by_ts,
-        is_synthetic=False,
+        # Fabricated spot bars contaminate signal generation; exclude the
+        # dataset from gate baselines (C2) while keeping it research-usable.
+        is_synthetic=estimated_spot_count > 0,
         provenance_mix=provenance_mix,
     )

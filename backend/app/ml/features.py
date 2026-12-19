@@ -157,10 +157,11 @@ def compute_chain_feature_context(chain_payload: dict[str, Any] | None, *, spot_
         else None
     )
     if gamma_flip is None and len(strike_gex) >= 2:
+        # M11: a flip requires a strict sign change; all-zero GEX has no flip.
         ordered = sorted(strike_gex)
         best: tuple[float, float] | None = None
         for (k1, g1), (k2, g2) in zip(ordered, ordered[1:], strict=False):
-            if (g1 <= 0 <= g2) or (g1 >= 0 >= g2):
+            if (g1 < 0.0 < g2) or (g1 > 0.0 > g2):
                 mid = (k1 + k2) / 2.0
                 dist = abs(mid - spot)
                 if best is None or dist < best[0]:
@@ -204,6 +205,21 @@ def compute_chain_feature_context(chain_payload: dict[str, Any] | None, *, spot_
     }
 
 
+# H2: features whose live definition cannot be reproduced from recorded
+# training data are neutralized on BOTH sides (constant at serve too), so
+# the model can never learn or exploit a train/serve-skewed signal.
+NEUTRALIZED_FEATURES: dict[str, str] = {
+    "order_flow_imbalance": (
+        "live value is spot-quote depth imbalance; recorded chain snapshots "
+        "carry option bid/ask quantities (different instrument/scale) and no "
+        "spot depth — neutral 0.0 both sides"
+    ),
+    "vix_level": "VIX is not recorded in chain snapshots — neutral 14.0 both sides",
+    "vix_chg_pct": "VIX change is not recorded in chain snapshots — neutral 0.0 both sides",
+    "breadth_score": "constituent breadth is not recorded in chain snapshots — neutral 0.0 both sides",
+}
+
+
 def build_options_feature_vector(context: dict[str, Any]) -> tuple[np.ndarray, dict[str, float]]:
     """Single shared 28-feature builder for serving and recorded-chain training."""
     ctx = dict(context)
@@ -233,7 +249,8 @@ def build_options_feature_vector(context: dict[str, Any]) -> tuple[np.ndarray, d
     bb_w = _sf(ctx.get("bb_width_pct"), 1.5)
     atr_pct = (_sf(ctx.get("atr_14"), spot * 0.004) / spot) * 100.0
     vol_r = _sf(ctx.get("volume_ratio"), 1.0)
-    of_v = _sf(ctx.get("order_flow_ratio"), 0.0) * sign
+    # H2: order-flow imbalance is neutralized (see NEUTRALIZED_FEATURES).
+    of_v = 0.0
 
     gex_val = _sf(ctx.get("total_net_gex"), 0.0)
     gex_sign = 1.0 if gex_val > 0 else (-1.0 if gex_val < 0 else 0.0)
@@ -284,9 +301,12 @@ def build_options_feature_vector(context: dict[str, Any]) -> tuple[np.ndarray, d
         ivp_v,
         max(-5.0, min(10.0, headroom_pct)),
         float(max(0, _sf(ctx.get("dte_days"), 2.0))),
-        _sf(ctx.get("vix_level"), 14.0),
-        _sf(ctx.get("vix_change_pct"), 0.0),
-        _sf(ctx.get("breadth_score"), 0.0) * sign,
+        # H2: VIX/breadth neutralized (see NEUTRALIZED_FEATURES) — training
+        # snapshots do not record them, so serve must not feed live values
+        # into a model that only ever saw constants.
+        14.0,
+        0.0,
+        0.0,
         cat_code,
         float(max(1, int(_sf(ctx.get("leg_count"), 1.0)))),
         max(0.1, min(10.0, _sf(ctx.get("reward_to_risk"), 1.5))),
@@ -296,12 +316,164 @@ def build_options_feature_vector(context: dict[str, Any]) -> tuple[np.ndarray, d
     return np.asarray(values, dtype=np.float64), feat_map
 
 
+BAR_SECONDS_5M = 300
+_IST_OFFSET_SECONDS = 5 * 3600 + 30 * 60
+_SESSION_OPEN_SECONDS_IST = 9 * 3600 + 15 * 60  # 09:15 IST
+
+
+def _ist_day_and_session_minute(epoch_seconds: float) -> tuple[int, float]:
+    """(IST day number, minutes since 09:15 IST session open) for an epoch ts."""
+    ist_seconds = float(epoch_seconds) + _IST_OFFSET_SECONDS
+    day = int(ist_seconds // 86400)
+    seconds_in_day = ist_seconds - day * 86400
+    return day, (seconds_in_day - _SESSION_OPEN_SECONDS_IST) / 60.0
+
+
+def _resample_bars(
+    ts: np.ndarray,
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    volumes: np.ndarray,
+    *,
+    bucket_minutes: int | None,
+    as_of_epoch: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Aggregate completed 5m bars into session-aligned higher-timeframe bars.
+
+    ``bucket_minutes=None`` aggregates by IST day (1D). Only buckets whose
+    end is at/before ``as_of_epoch`` are returned (completed bars only).
+    """
+    buckets: dict[tuple[int, int], list[int]] = {}
+    order: list[tuple[int, int]] = []
+    for i, t in enumerate(ts):
+        day, session_min = _ist_day_and_session_minute(float(t))
+        if bucket_minutes is None:
+            key = (day, 0)
+            # A daily bar completes at the 15:30 IST close of its day.
+            bucket_end = day * 86400 - _IST_OFFSET_SECONDS + (15 * 3600 + 30 * 60)
+        else:
+            if session_min < 0:
+                continue
+            slot = int(session_min // bucket_minutes)
+            key = (day, slot)
+            bucket_end = (
+                day * 86400
+                - _IST_OFFSET_SECONDS
+                + _SESSION_OPEN_SECONDS_IST
+                + (slot + 1) * bucket_minutes * 60
+            )
+        if bucket_end > float(as_of_epoch):
+            continue
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append(i)
+    out_o, out_h, out_l, out_c, out_v = [], [], [], [], []
+    for key in order:
+        idxs = buckets[key]
+        out_o.append(float(opens[idxs[0]]))
+        out_h.append(float(np.max(highs[idxs])))
+        out_l.append(float(np.min(lows[idxs])))
+        out_c.append(float(closes[idxs[-1]]))
+        out_v.append(float(np.sum(volumes[idxs])))
+    return (
+        np.asarray(out_o, dtype=float),
+        np.asarray(out_h, dtype=float),
+        np.asarray(out_l, dtype=float),
+        np.asarray(out_c, dtype=float),
+        np.asarray(out_v, dtype=float),
+    )
+
+
+def _mtf_alignment_score_live_definition(
+    ts: np.ndarray,
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    volumes: np.ndarray,
+    *,
+    as_of_epoch: float,
+) -> float | None:
+    """Replicate live ``compute_mtf_confluence`` from completed 5m bars (H2).
+
+    Per timeframe (5m/15m/60m/1D, weights 25/30/25/20): close vs EMA20
+    (±0.4w), supertrend direction (±0.35w), RSI14 band (±0.25w), using the
+    live indicator functions on the last 80 bars of each timeframe — the
+    same producers and windows serving uses.
+    """
+    from app.indicators.engine import compute_ema_series, compute_rsi_wilder, compute_supertrend
+
+    weights = {"5m": 25, "15m": 30, "60m": 25, "1D": 20}
+    def _tf_hlc(bucket_minutes: int | None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        _o, h, low, c, _v = _resample_bars(
+            ts, opens, highs, lows, closes, volumes,
+            bucket_minutes=bucket_minutes, as_of_epoch=as_of_epoch,
+        )
+        return h, low, c
+
+    tf_bars: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {
+        "5m": (highs[-80:], lows[-80:], closes[-80:]),
+        "15m": _tf_hlc(15),
+        "60m": _tf_hlc(60),
+        "1D": _tf_hlc(None),
+    }
+    score = 0.0
+    max_score = 0
+    for tf, (h, low, c) in tf_bars.items():
+        if len(c) < 2:
+            continue
+        w = weights[tf]
+        ema20 = compute_ema_series(c, 20)
+        if not np.isfinite(ema20[-1]):
+            continue
+        max_score += w
+        tf_pts = 0.0
+        if c[-1] > ema20[-1]:
+            tf_pts += w * 0.4
+        elif c[-1] < ema20[-1]:
+            tf_pts -= w * 0.4
+        _st_val, st_dir = compute_supertrend(h, low, c)
+        if st_dir == "BULLISH":
+            tf_pts += w * 0.35
+        elif st_dir == "BEARISH":
+            tf_pts -= w * 0.35
+        rsi = compute_rsi_wilder(c, 14)
+        if np.isfinite(rsi[-1]):
+            if rsi[-1] >= 55:
+                tf_pts += w * 0.25
+            elif rsi[-1] <= 45:
+                tf_pts -= w * 0.25
+        score += round(tf_pts)
+    if max_score <= 0:
+        return None
+    return float(round((score / max_score) * 100))
+
+
 def build_indicator_context_from_ohlcv(df: pd.DataFrame, *, as_of_epoch: float) -> dict[str, Any]:
     """Causal indicator context at a timestamp from 5m OHLCV candles.
 
-    Returns only values computable from candles at or before ``as_of_epoch``;
-    missing values stay ``None`` for the shared builder's neutral imputation.
+    C3: ``candle_ts`` is the bar *start*; only bars with
+    ``candle_ts + 300s <= as_of_epoch`` are used, so the in-progress bar
+    (whose stored OHLC later reflects the full 5 minutes) can never leak
+    into features. H2: indicator definitions are the live ones — the same
+    functions serving uses (Wilder RSI/ATR, ADX bundle, session-anchored
+    VWAP, ddof=0 Bollinger width, live MTF confluence over resampled
+    15m/60m/1D bars) over the same trailing windows (100 5m bars).
+    Insufficient history yields ``None`` (neutral imputation downstream),
+    never a fabricated value.
     """
+    from app.indicators.engine import (
+        compute_adx_bundle,
+        compute_atr_wilder,
+        compute_choppiness_index,
+        compute_ema_series,
+        compute_rsi_wilder,
+        compute_vwap_cross_count,
+    )
+
     empty: dict[str, Any] = {
         "mtf_alignment_score": None,
         "adx_14": None,
@@ -319,70 +491,81 @@ def build_indicator_context_from_ohlcv(df: pd.DataFrame, *, as_of_epoch: float) 
     }
     if df is None or len(df) == 0 or "ts" not in df.columns:
         return empty
-    frame = df[df["ts"].astype(float) <= float(as_of_epoch)].copy()
+    frame = df[df["ts"].astype(float) + BAR_SECONDS_5M <= float(as_of_epoch)].copy()
     if len(frame) < 20:
         return empty
-    close = frame["close"].astype(float)
-    high = frame["high"].astype(float)
-    low = frame["low"].astype(float)
-    vol = frame["volume"].astype(float).clip(lower=1.0) if "volume" in frame else pd.Series(1.0, index=frame.index)
-
-    ema9 = close.ewm(span=9, adjust=False).mean()
-    ema20 = close.ewm(span=20, adjust=False).mean()
-    ema45 = close.ewm(span=45, adjust=False).mean()
-    ema180 = close.ewm(span=min(180, len(close)), adjust=False).mean()
-    delta = close.diff()
-    gain = delta.clip(lower=0.0).ewm(alpha=1.0 / 14.0, adjust=False).mean()
-    loss = (-delta.clip(upper=0.0)).ewm(alpha=1.0 / 14.0, adjust=False).mean()
-    rsi14 = (100.0 - (100.0 / (1.0 + gain / loss.replace(0.0, np.nan)))).fillna(50.0)
-    prev_c = close.shift(1).fillna(close)
-    tr = pd.concat([(high - low), (high - prev_c).abs(), (low - prev_c).abs()], axis=1).max(axis=1)
-    atr14 = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean().bfill()
-    up_m = high.diff().fillna(0.0)
-    dn_m = (-low.diff()).fillna(0.0)
-    plus_dm = np.where((up_m > dn_m) & (up_m > 0), up_m, 0.0)
-    minus_dm = np.where((dn_m > up_m) & (dn_m > 0), dn_m, 0.0)
-    atr_safe = atr14.replace(0.0, np.nan)
-    pdi = 100.0 * pd.Series(plus_dm, index=frame.index).ewm(alpha=1.0 / 14.0, adjust=False).mean() / atr_safe
-    mdi = 100.0 * pd.Series(minus_dm, index=frame.index).ewm(alpha=1.0 / 14.0, adjust=False).mean() / atr_safe
-    dx = 100.0 * (pdi - mdi).abs() / (pdi + mdi).replace(0.0, np.nan)
-    adx14 = dx.ewm(alpha=1.0 / 14.0, adjust=False).mean().fillna(18.0)
-    macd_hist = (close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean())
-    macd_hist = macd_hist - macd_hist.ewm(span=9, adjust=False).mean()
-    bb_width = (
-        (4.0 * close.rolling(20, min_periods=5).std().fillna(0.0))
-        / close.replace(0.0, np.nan)
-        * 100.0
-    ).fillna(1.5)
-    vol_ratio = (vol / vol.rolling(20, min_periods=5).mean().replace(0.0, 1.0)).fillna(1.0)
-    tp = (high + low + close) / 3.0
-    vwap20 = (tp * vol).rolling(20, min_periods=5).sum() / vol.rolling(20, min_periods=5).sum().replace(0.0, 1.0)
-    vwap_cross = (close > vwap20).astype(int).diff().abs().fillna(0.0).rolling(12, min_periods=1).sum()
-    hi14 = high.rolling(14, min_periods=5).max()
-    lo14 = low.rolling(14, min_periods=5).min()
-    chop_ratio = (tr.rolling(14, min_periods=5).sum() / (hi14 - lo14).replace(0.0, np.nan)).clip(lower=1.0)
-    chop = (100.0 * np.log10(chop_ratio) / math.log10(14.0)).fillna(50.0)
-
-    px = float(close.iloc[-1])
-    mtf = (
-        (30.0 if float(ema9.iloc[-1]) > float(ema20.iloc[-1]) else -30.0)
-        + (35.0 if px > float(ema45.iloc[-1]) else -35.0)
-        + (35.0 if px > float(ema180.iloc[-1]) else -35.0)
+    frame = frame.sort_values("ts")
+    ts_all = frame["ts"].astype(float).to_numpy()
+    opens_all = frame["open"].astype(float).to_numpy() if "open" in frame else frame["close"].astype(float).to_numpy()
+    highs_all = frame["high"].astype(float).to_numpy()
+    lows_all = frame["low"].astype(float).to_numpy()
+    closes_all = frame["close"].astype(float).to_numpy()
+    volumes_all = (
+        frame["volume"].astype(float).to_numpy()
+        if "volume" in frame
+        else np.ones(len(frame), dtype=float)
     )
+
+    # Live 5m bundle window: last 100 completed bars.
+    highs = highs_all[-100:]
+    lows = lows_all[-100:]
+    closes = closes_all[-100:]
+    volumes = volumes_all[-100:]
+    ts_win = ts_all[-100:]
+
+    # Session-anchored VWAP (resets per IST date), mirroring live.
+    typical = (highs + lows + closes) / 3.0
+    vwap_arr = np.full(len(closes), np.nan, dtype=float)
+    cum_pv = 0.0
+    cum_v = 0.0
+    last_day: int | None = None
+    for i in range(len(closes)):
+        day, _minute = _ist_day_and_session_minute(float(ts_win[i]))
+        if day != last_day:
+            cum_pv = 0.0
+            cum_v = 0.0
+            last_day = day
+        cum_pv += typical[i] * volumes[i]
+        cum_v += volumes[i]
+        vwap_arr[i] = (cum_pv / cum_v) if cum_v > 0 else closes[i]
+
+    rsi_arr = compute_rsi_wilder(closes, 14)
+    atr_arr = compute_atr_wilder(highs, lows, closes, 14)
+    adx_val, plus_di_val, minus_di_val, adx_rising = compute_adx_bundle(highs, lows, closes, 14)
+    macd_line = compute_ema_series(closes, 12) - compute_ema_series(closes, 26)
+    macd_hist = macd_line - compute_ema_series(macd_line, 9)
+
+    bb_width_pct: float | None = None
+    if len(closes) >= 20:
+        close_series = pd.Series(closes)
+        bb_mid = close_series.rolling(20).mean().to_numpy()
+        bb_std = close_series.rolling(20).std(ddof=0).to_numpy()
+        if np.isfinite(bb_mid[-1]) and bb_mid[-1] > 0 and np.isfinite(bb_std[-1]):
+            bb_width_pct = float((4.0 * bb_std[-1] / bb_mid[-1]) * 100.0)
+
+    vol_sma = float(np.mean(volumes[-20:])) if len(volumes) >= 5 else float(np.mean(volumes))
+    volume_ratio = float(volumes[-1] / vol_sma) if vol_sma > 0 else 1.0
+
+    def _finite_or_none(value: float) -> float | None:
+        return float(value) if math.isfinite(float(value)) else None
+
     return {
-        "mtf_alignment_score": mtf,
-        "adx_14": float(adx14.iloc[-1]),
-        "adx_rising": bool(float(adx14.iloc[-1]) > float(adx14.iloc[-4])) if len(adx14) >= 4 else None,
-        "plus_di": float(pdi.fillna(20.0).iloc[-1]),
-        "minus_di": float(mdi.fillna(20.0).iloc[-1]),
-        "rsi_14": float(rsi14.iloc[-1]),
-        "macd_histogram": float(macd_hist.iloc[-1]),
-        "vwap": float(vwap20.iloc[-1]) if math.isfinite(float(vwap20.iloc[-1])) else px,
-        "vwap_cross_count_12": int(float(vwap_cross.iloc[-1])),
-        "choppiness_index": float(chop.iloc[-1]),
-        "bb_width_pct": float(bb_width.iloc[-1]),
-        "atr_14": float(atr14.iloc[-1]),
-        "volume_ratio": float(vol_ratio.iloc[-1]),
+        "mtf_alignment_score": _mtf_alignment_score_live_definition(
+            ts_all, opens_all, highs_all, lows_all, closes_all, volumes_all,
+            as_of_epoch=float(as_of_epoch),
+        ),
+        "adx_14": adx_val,
+        "adx_rising": adx_rising,
+        "plus_di": plus_di_val,
+        "minus_di": minus_di_val,
+        "rsi_14": _finite_or_none(rsi_arr[-1]),
+        "macd_histogram": _finite_or_none(macd_hist[-1]),
+        "vwap": _finite_or_none(vwap_arr[-1]),
+        "vwap_cross_count_12": int(compute_vwap_cross_count(closes, vwap_arr, lookback=12)),
+        "choppiness_index": compute_choppiness_index(highs, lows, closes, period=14),
+        "bb_width_pct": bb_width_pct,
+        "atr_14": _finite_or_none(atr_arr[-1]),
+        "volume_ratio": volume_ratio,
     }
 
 

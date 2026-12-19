@@ -13,7 +13,7 @@ from app.analytics.slippage import build_weekly_slippage_report
 from app.auth.dependencies import get_current_user, require_fresh_mfa, require_roles, verify_fresh_mfa_step_up
 from app.brokers.base import MarginLegRequest
 from app.brokers.factory import get_broker_adapter
-from app.core.config import UserRole
+from app.core.config import UserRole, get_settings
 from app.core.exceptions import NotFoundError, SafetyViolationError
 from app.database.session import get_db_session
 from app.execution.adjustment_engine import (
@@ -454,6 +454,12 @@ async def stage_adjustment_proposal_route(
     current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
+    # H-11: manual staging honours the same enable flag as auto paths.
+    if not get_settings().condor_adjustment_enabled:
+        raise SafetyViolationError(
+            "Condor adjustments are disabled (CONDOR_ADJUSTMENT_ENABLED=false)",
+            code="ADJUSTMENT_DISABLED",
+        )
     return await stage_adjustment_proposal(
         db,
         get_broker_adapter(),

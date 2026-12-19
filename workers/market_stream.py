@@ -3,12 +3,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import threading
 import uuid
 from decimal import Decimal
 from typing import Any
-
-from sqlalchemy import select
 
 from app.brokers.angel_one.websocket import (
     DuplicateTickFilter,
@@ -16,17 +15,18 @@ from app.brokers.angel_one.websocket import (
     TickCandleAggregator,
     normalize_smartapi_tick,
 )
-from app.brokers.factory import get_broker_adapter
+from app.brokers.factory import get_broker_adapter, prime_broker_credentials_from_db
 from app.core.config import get_settings
 from app.core.locks import release_lease, renew_lease, try_acquire_lease
 from app.core.logging import configure_logging, get_logger
 from app.core.market_session import get_nse_market_status
-from app.core.time_utils import utc_now
+from app.core.time_utils import to_ist, utc_now
 from app.database.redis_client import get_redis
 from app.database.session import get_session_factory
 from app.market_data.ingestion.service import INDEX_SYMBOLS, MarketDataService
 from app.market_data.tick_store import AsyncTickBatchWriter, enforce_ws_token_budget
 from app.models.market import Instrument
+from sqlalchemy import select
 
 logger = get_logger(__name__)
 WS_BROADCAST_CHANNEL = "ws:broadcast"
@@ -37,7 +37,10 @@ async def _publish_ws_event(redis: Any, channel: str, event_type: str, payload: 
         return
     await redis.publish(
         WS_BROADCAST_CHANNEL,
-        json.dumps({"channel": channel, "event_type": event_type, "payload": payload}, default=str),
+        json.dumps(
+            {"channel": channel, "event_type": event_type, "payload": payload, "origin": f"market-stream:{os.getpid()}"},
+            default=str,
+        ),
     )
 
 
@@ -57,7 +60,7 @@ async def _start_smartapi_ws_feed(
 
     try:
         from SmartApi.smartWebSocketV2 import SmartWebSocketV2  # type: ignore[import-untyped]
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - worker loop must survive transient failures
         logger.warning("smartapi_ws_library_unavailable", error=str(exc))
         return None
 
@@ -87,7 +90,7 @@ async def _start_smartapi_ws_feed(
                 sws.on_error = _on_error
                 sws.connect()
                 backoff = 1.0
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - worker loop must survive transient failures
                 logger.warning("smartapi_ws_reconnect_wait", error=str(exc), backoff_s=backoff)
             if not stop_event.is_set():
                 stop_event.wait(backoff)
@@ -101,10 +104,14 @@ async def _start_smartapi_ws_feed(
 async def run_market_stream_loop(poll_interval_seconds: float = 2.0) -> None:
     settings = get_settings()
     configure_logging(settings.log_level)
-    broker = get_broker_adapter(settings)
-    await broker.authenticate()
-    svc = MarketDataService(broker)
     session_factory = get_session_factory()
+    # H-20: prime vault credentials before first use (env-only otherwise).
+    async with session_factory() as _prime_db:
+        await prime_broker_credentials_from_db(_prime_db)
+    broker = get_broker_adapter()
+    await broker.authenticate()
+    auth_date_ist = to_ist(utc_now()).date()
+    svc = MarketDataService(broker)
     redis = await get_redis()
 
     dedup = DuplicateTickFilter()
@@ -167,7 +174,7 @@ async def run_market_stream_loop(poll_interval_seconds: float = 2.0) -> None:
                 try:
                     async with session_factory() as flush_db:
                         await tick_writer.flush(flush_db, inst_id_by_token=inst_id_by_token, provenance="LIVE")
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - worker loop must survive transient failures
                     logger.warning("worker_tick_persist_error", error=str(exc))
             tick_payload = {
                 "exchange": tick.exchange,
@@ -206,6 +213,23 @@ async def run_market_stream_loop(poll_interval_seconds: float = 2.0) -> None:
     try:
         while True:
             try:
+                # H-20: IST day rollover -> re-prime, re-authenticate, and
+                # restart the WS feed so it captures fresh tokens.
+                today_ist = to_ist(utc_now()).date()
+                if today_ist != auth_date_ist:
+                    logger.info("market_stream_day_rollover_reauth", date_ist=today_ist.isoformat())
+                    async with session_factory() as _prime_db:
+                        await prime_broker_credentials_from_db(_prime_db)
+                    broker = get_broker_adapter()
+                    svc = MarketDataService(broker)
+                    await broker.authenticate()
+                    auth_date_ist = today_ist
+                    if ws_thread is not None:
+                        stop_event.set()
+                        ws_thread = None
+                    if holds_ws_lease:
+                        await release_lease(ws_lease_key, ws_lease_owner)
+                        holds_ws_lease = False
                 if not get_nse_market_status().streaming_active:
                     if ws_thread is not None:
                         stop_event.set()
@@ -267,7 +291,7 @@ async def run_market_stream_loop(poll_interval_seconds: float = 2.0) -> None:
                                 "provenance": chain["provenance"],
                             },
                         )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - worker loop must survive transient failures
                 logger.warning("market_stream_poll_error", error=str(exc))
             await asyncio.sleep(poll_interval_seconds)
     finally:

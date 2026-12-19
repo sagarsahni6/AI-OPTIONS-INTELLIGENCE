@@ -69,6 +69,11 @@ export function ConfirmAction({
   const prevFocusRef = useRef<HTMLElement | null>(null);
   const [checked, setChecked] = useState(false);
   const [typed, setTyped] = useState("");
+  // One-shot latch (S6): a double-click must not fire onConfirm twice
+  // before the caller's busy state renders. Clears when busy ends, on
+  // reopen, or after a short timeout for handlers that never set busy.
+  const firedRef = useRef(false);
+  const latchTimerRef = useRef<number | null>(null);
 
   // Reset gates each time the dialog opens; focus the safe button first.
   // On close, focus returns to the control that opened the dialog (when
@@ -85,9 +90,31 @@ export function ConfirmAction({
     }
     setChecked(false);
     setTyped("");
+    firedRef.current = false;
     const t = window.setTimeout(() => cancelRef.current?.focus(), 0);
     return () => window.clearTimeout(t);
   }, [open]);
+
+  useEffect(() => {
+    if (!busy) firedRef.current = false;
+  }, [busy]);
+
+  useEffect(
+    () => () => {
+      if (latchTimerRef.current !== null) window.clearTimeout(latchTimerRef.current);
+    },
+    []
+  );
+
+  const handleConfirm = () => {
+    if (busy || firedRef.current) return;
+    firedRef.current = true;
+    if (latchTimerRef.current !== null) window.clearTimeout(latchTimerRef.current);
+    latchTimerRef.current = window.setTimeout(() => {
+      firedRef.current = false;
+    }, 1000);
+    onConfirm();
+  };
 
   // Escape cancels; Tab stays trapped inside the dialog.
   useEffect(() => {
@@ -150,7 +177,7 @@ export function ConfirmAction({
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={bodyId}
-        className={`relative w-full max-w-md rounded-lg border bg-terminal-panel shadow-panel-md ${styles.panel}`}
+        className={`relative flex max-h-[calc(100dvh-1.5rem)] w-full max-w-md flex-col rounded-lg border bg-terminal-panel shadow-panel-md ${styles.panel}`}
       >
         <div className="flex items-start gap-3 px-4 pt-4">
           <div
@@ -164,7 +191,7 @@ export function ConfirmAction({
           </h2>
         </div>
 
-        <div id={bodyId} className="px-4 pt-2.5 text-xs text-terminal-secondary space-y-3">
+        <div id={bodyId} className="min-h-0 flex-1 overflow-y-auto px-4 pt-2.5 text-xs text-terminal-secondary space-y-3">
           {body}
 
           {requireCheckboxLabel && (
@@ -201,7 +228,7 @@ export function ConfirmAction({
           )}
         </div>
 
-        <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 px-4 py-4">
+        <div className="flex shrink-0 flex-col-reverse gap-2 border-t border-terminal-border px-4 py-4 sm:flex-row sm:justify-end">
           <button
             ref={cancelRef}
             type="button"
@@ -214,7 +241,7 @@ export function ConfirmAction({
           <button
             type="button"
             disabled={confirmDisabled}
-            onClick={onConfirm}
+            onClick={handleConfirm}
             className={`px-3.5 py-2 rounded-md disabled:opacity-50 disabled:cursor-not-allowed text-xs font-semibold text-white shadow-panel transition-colors min-h-[40px] ${styles.confirm}`}
           >
             {busy ? "Working…" : confirmLabel}

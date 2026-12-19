@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.learning import compute_learning_scoreboard
 from app.ai.orchestration.pipeline import MultiAgentOrchestrator
+from app.ai.schemas.analysis import canonical_strategy_code
 from app.analytics.service import AnalyticsService
 from app.audit.service import record_audit_log
 from app.brokers.base import BrokerAdapter
@@ -344,22 +345,42 @@ def _extract_ai_strategy_preferences(
     agent_outputs: dict[str, Any] | None,
     analysis_cands: list[Any],
     opp: dict[str, Any] | None = None,
+    gate_diagnostics: dict[str, Any] | None = None,
 ) -> tuple[set[str], list[str]]:
-    """Extract AI-vetoed strategy codes and ordered preferred strategy codes."""
+    """Extract AI-vetoed strategy codes and ordered preferred strategy codes.
+
+    Veto source of truth is the analysis's persisted
+    ``gate_diagnostics.agent_vetoed_codes`` (the pipeline union of validator,
+    strategy, microstructure_trap, portfolio_exposure and risk vetoes, with
+    demotion/grounding handling already applied). Re-deriving from a subset
+    of agents here previously dropped microstructure/portfolio vetoes at
+    execution. The full five-agent union is only a fallback for payloads
+    without gate diagnostics. All codes are canonicalised so case/punctuation
+    variance can never bypass a veto. Risk vetoes stand even when the
+    validator recommends the same code.
+    """
     outputs = agent_outputs or {}
-    val_out = outputs.get("independent_validation") or {}
-    strat_out = outputs.get("strategy") or {}
-    risk_out = outputs.get("risk") or {}
 
-    val_rec = str(val_out.get("recommended_strategy_code") or "").strip()
-    strat_rec = str(strat_out.get("recommended_strategy_code") or "").strip()
-    opp_rec = str((opp or {}).get("strategy_code") or "").strip()
+    def _canon_codes(raw_codes: Any) -> set[str]:
+        return {c for c in (canonical_strategy_code(x) for x in (raw_codes or [])) if c}
 
-    val_vetoed = {str(c).strip() for c in (val_out.get("vetoed_strategy_codes") or []) if c}
-    strat_vetoed = {str(c).strip() for c in (strat_out.get("vetoed_strategy_codes") or []) if c}
-    risk_vetoed = {str(c).strip() for c in (risk_out.get("vetoed_strategy_codes") or []) if c}
-    # Risk vetoes stand even when the validator recommends the same code.
-    vetoed = val_vetoed | strat_vetoed | risk_vetoed
+    gate = gate_diagnostics if isinstance(gate_diagnostics, dict) else None
+    if gate is not None and "agent_vetoed_codes" in gate:
+        vetoed = _canon_codes(gate.get("agent_vetoed_codes"))
+    else:
+        vetoed = set()
+        for agent_key in (
+            "independent_validation",
+            "strategy",
+            "microstructure_trap",
+            "portfolio_exposure",
+            "risk",
+        ):
+            vetoed |= _canon_codes((outputs.get(agent_key) or {}).get("vetoed_strategy_codes"))
+
+    val_rec = canonical_strategy_code((outputs.get("independent_validation") or {}).get("recommended_strategy_code"))
+    strat_rec = canonical_strategy_code((outputs.get("strategy") or {}).get("recommended_strategy_code"))
+    opp_rec = canonical_strategy_code((opp or {}).get("strategy_code"))
 
     ordered: list[str] = []
     for code in (val_rec, strat_rec, opp_rec):
@@ -367,7 +388,7 @@ def _extract_ai_strategy_preferences(
             ordered.append(code)
     for item in analysis_cands or []:
         if isinstance(item, dict):
-            code = str(item.get("strategy_code") or "").strip()
+            code = canonical_strategy_code(item.get("strategy_code"))
             if code and code not in vetoed and code not in ordered:
                 ordered.append(code)
     return vetoed, ordered
@@ -391,7 +412,9 @@ async def _load_recent_ai_map(
         is_degraded = "NIM_OFFLINE_DEGRADED" in risk_flags
         strat_cands = list(analysis.get("strategy_candidates") or [])
         opp = dict(item.get("opportunity") or {})
-        vetoed_codes, rec_codes = _extract_ai_strategy_preferences(item.get("agent_outputs"), strat_cands, opp)
+        vetoed_codes, rec_codes = _extract_ai_strategy_preferences(
+            item.get("agent_outputs"), strat_cands, opp, gate_diagnostics=item.get("gate_diagnostics")
+        )
         ai_map[sym] = {
             "decision": str(analysis.get("decision") or "WAIT").upper(),
             "bias": str(analysis.get("bias") or "NEUTRAL").upper(),
@@ -423,7 +446,15 @@ async def _load_recent_ai_map(
             await db.scalars(
                 select(AIAgentOutput).where(
                     AIAgentOutput.run_id.in_(missing_run_ids),
-                    AIAgentOutput.agent_key.in_(["independent_validation", "strategy", "risk"]),
+                    AIAgentOutput.agent_key.in_(
+                        [
+                            "independent_validation",
+                            "strategy",
+                            "microstructure_trap",
+                            "portfolio_exposure",
+                            "risk",
+                        ]
+                    ),
                 )
             )
         ).all()
@@ -439,7 +470,9 @@ async def _load_recent_ai_map(
         strat_cands = list(payload.get("strategy_candidates") or [])
         run_agents = outputs_by_run.get(row.run_id) or {}
         val_verdict = (run_agents.get("independent_validation") or {}).get("validation_verdict")
-        vetoed_codes, rec_codes = _extract_ai_strategy_preferences(run_agents, strat_cands, {})
+        vetoed_codes, rec_codes = _extract_ai_strategy_preferences(
+            run_agents, strat_cands, {}, gate_diagnostics=payload.get("gate_diagnostics")
+        )
         ai_map[sym] = {
             "decision": str(row.decision or "WAIT").upper(),
             "bias": str(row.bias or "NEUTRAL").upper(),
@@ -1348,20 +1381,23 @@ def _select_best_candidate_for_symbol(
             )
             return None, 0.0, 0.0, False, skip_events, None
 
-    ai_vetoed = set((ai_ctx or {}).get("vetoed_strategy_codes") or [])
+    ai_vetoed = {
+        c for c in (canonical_strategy_code(x) for x in ((ai_ctx or {}).get("vetoed_strategy_codes") or [])) if c
+    }
     merged_preferred: list[str] = []
-    for code in [*(preferred_codes or []), *((ai_ctx or {}).get("recommended_codes") or [])]:
+    for raw_code in [*(preferred_codes or []), *((ai_ctx or {}).get("recommended_codes") or [])]:
+        code = canonical_strategy_code(raw_code)
         if code and code not in ai_vetoed and code not in merged_preferred:
             merged_preferred.append(code)
 
     ordered_cands: list[dict[str, Any]] = []
     if merged_preferred:
-        by_code = {str(c.get("strategy_code")): c for c in sym_cands}
+        by_code = {canonical_strategy_code(c.get("strategy_code")): c for c in sym_cands}
         for code in merged_preferred:
             if code in by_code:
                 ordered_cands.append(by_code[code])
         for c in sym_cands:
-            if str(c.get("strategy_code")) not in set(merged_preferred):
+            if canonical_strategy_code(c.get("strategy_code")) not in set(merged_preferred):
                 ordered_cands.append(c)
     else:
         ordered_cands = list(sym_cands)
@@ -1386,7 +1422,7 @@ def _select_best_candidate_for_symbol(
             near_miss_score = max(near_miss_score or 0.0, raw_score)
             continue
 
-        if require_ai and strat_code in ai_vetoed:
+        if require_ai and canonical_strategy_code(strat_code) in ai_vetoed:
             if ai_veto_skipped is None:
                 ai_veto_skipped = _build_action_entry(
                     instrument=sym,
@@ -1680,14 +1716,36 @@ def get_broker_adapter_safe() -> BrokerAdapter:
 
 
 async def _shadow_settlement_tick(db: AsyncSession, *, broker: BrokerAdapter, now: datetime) -> None:
-    """Settle open shadow-ledger candidates against fresh quotes (best-effort)."""
+    """Settle open shadow-ledger candidates against fresh quotes (best-effort).
+
+    H8: marks are fetched for ALL open candidates (paginated, oldest
+    first — matching settlement order) with no symbol cap, and a leg
+    without a real bid/ask contributes no mark (no LTP fallback: exits
+    priced at LTP understate spread on illiquid legs).
+    """
     try:
         from app.market_data.ingestion.service import MarketDataService
         from app.models.shadow import ShadowCandidate
 
-        open_rows = list(
-            (await db.scalars(select(ShadowCandidate).where(ShadowCandidate.status == "OPEN").limit(200))).all()
-        )
+        open_rows: list[ShadowCandidate] = []
+        page_size = 200
+        offset = 0
+        while True:
+            page = list(
+                (
+                    await db.scalars(
+                        select(ShadowCandidate)
+                        .where(ShadowCandidate.status == "OPEN")
+                        .order_by(ShadowCandidate.entry_ts.asc(), ShadowCandidate.id.asc())
+                        .limit(page_size)
+                        .offset(offset)
+                    )
+                ).all()
+            )
+            open_rows.extend(page)
+            if len(page) < page_size:
+                break
+            offset += page_size
         if not open_rows:
             return
         symbols = sorted(
@@ -1697,7 +1755,7 @@ async def _shadow_settlement_tick(db: AsyncSession, *, broker: BrokerAdapter, no
                 for leg in (row.legs or [])
                 if leg.get("trading_symbol")
             }
-        )[:60]
+        )
         underlyings = sorted({row.underlying_name for row in open_rows})
         svc = MarketDataService(broker)
         marks: dict[str, tuple[Decimal, Decimal]] = {}
@@ -1705,9 +1763,9 @@ async def _shadow_settlement_tick(db: AsyncSession, *, broker: BrokerAdapter, no
             try:
                 inst = await svc.get_instrument(db, sym)
                 quote = await broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
-                bid = quote.bid_price or quote.ltp
-                ask = quote.ask_price or quote.ltp
-                if bid and ask and bid > Decimal("0") and ask > Decimal("0"):
+                bid = quote.bid_price
+                ask = quote.ask_price
+                if bid and ask and bid > Decimal("0") and ask >= bid:
                     marks[sym] = (bid, ask)
             except Exception:
                 logger.debug("shadow_tick_quote_failed", symbol=sym)
@@ -1771,6 +1829,7 @@ async def _maybe_auto_trade_for_user_locked(
     new_actions: list[dict[str, Any]] = []
     executed: list[dict[str, Any]] = []
     executed_candidate_refs: list[str] = []
+    executed_journal_linkage: dict[str, str] = {}
     skipped: list[dict[str, Any]] = []
 
     if settings.trading_mode != TradingMode.PAPER or settings.live_execution_enabled:
@@ -2454,6 +2513,11 @@ async def _maybe_auto_trade_for_user_locked(
             executed.append({**act, "execution": exec_res, "lots": target_lots, "composite_score": comp_score})
             if cand.get("candidate_id"):
                 executed_candidate_refs.append(str(cand["candidate_id"]))
+                # H4: record candidate -> basket linkage so shadow
+                # validation can join TradeJournal realized PnL.
+                _linkage_id = exec_res.get("basket_id") or exec_res.get("order_id")
+                if _linkage_id:
+                    executed_journal_linkage[str(cand["candidate_id"])] = str(_linkage_id)
             new_actions.append(act)
 
             eff_trail_pct = _effective_trailing_sl_pct(strat_code, trailing_sl_pct)
@@ -2528,7 +2592,9 @@ async def _maybe_auto_trade_for_user_locked(
             new_actions.append(act)
 
     if executed_candidate_refs:
-        await shadow_mark_executed(db, executed_candidate_refs)
+        await shadow_mark_executed(
+            db, executed_candidate_refs, journal_linkage=executed_journal_linkage
+        )
 
     if not executed and not skipped and near_misses:
         near_misses.sort(key=lambda x: x[0], reverse=True)

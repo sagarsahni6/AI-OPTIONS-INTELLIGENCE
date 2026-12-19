@@ -257,9 +257,15 @@ class AnalyticsService:
         now = utc_now()
         if latest_snap is None or (now - to_utc(latest_snap.snapshot_ts)) >= timedelta(seconds=60):
             spot_inst = await self.market_svc.get_instrument(db, u_name)
+            # Floor to the minute (audit C3): an unfloored analytics
+            # snapshot coexists with the recorder's bar for the same minute
+            # and defeats gap/stall detection; floored, it collides with
+            # the recorder row and dedupes instead. build_started_ts stays
+            # NULL so recorder-health queries can tell writers apart.
+            floored_ts = now.replace(second=0, microsecond=0)
             db.add(
                 OptionChainSnapshot(
-                    snapshot_ts=now,
+                    snapshot_ts=floored_ts,
                     underlying_instrument_id=spot_inst.id,
                     underlying_name=u_name,
                     expiry_date=target_exp,
@@ -268,6 +274,7 @@ class AnalyticsService:
                     pcr_oi=Decimal(enriched["pcr_oi"]) if enriched.get("pcr_oi") else None,
                     pcr_volume=Decimal(enriched["pcr_volume"]) if enriched.get("pcr_volume") else None,
                     chain_payload={
+                        "writer": "ANALYTICS_ON_DEMAND",
                         "atm_iv": enriched.get("atm_iv"),
                         "iv_skew_25d": enriched.get("iv_skew_25d"),
                         "iv_term_spread": enriched.get("iv_term_spread"),
@@ -369,9 +376,19 @@ class AnalyticsService:
         for s_row in chain.get("strikes") or []:
             for opt_t in ("CE", "PE"):
                 leg = s_row.get(opt_t)
-                if not isinstance(leg, dict) or leg.get("implied_volatility") is None or leg.get("delta") is None:
+                # The analyzer emits "iv" (audit M9: reading only the long
+                # key left 25-delta IVs permanently NULL). VALID-IV only.
+                leg_iv = leg.get("iv") if isinstance(leg, dict) else None
+                if leg_iv is None and isinstance(leg, dict):
+                    leg_iv = leg.get("implied_volatility")
+                if (
+                    not isinstance(leg, dict)
+                    or leg_iv is None
+                    or leg.get("delta") is None
+                    or leg.get("iv_status") not in (None, "VALID")
+                ):
                     continue
-                iv_v = Decimal(str(leg["implied_volatility"]))
+                iv_v = Decimal(str(leg_iv))
                 d_v = float(leg["delta"])
                 if opt_t == "CE" and 0.05 < d_v < 0.90:
                     dist = abs(d_v - 0.25)

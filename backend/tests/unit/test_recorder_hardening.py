@@ -241,10 +241,17 @@ async def test_recorder_gap_detection_and_build_timestamps(seeded):
     db, _spot = seeded
     await _record(db, NOW)
     await _record(db, NOW + timedelta(minutes=3))
-    gaps = (await db.scalars(select(RecordingGap))).all()
-    assert len(gaps) == 1
-    assert gaps[0].missing_minutes == 2
-    assert gaps[0].underlying_name == "NIFTY"
+    gaps = (await db.scalars(select(RecordingGap).order_by(RecordingGap.gap_start_ts))).all()
+    # Track 2D C3: the first bar lands at 10:00 IST, so 09:15-09:59 is a
+    # recorded session-start gap (45m) in addition to the 2 missed minutes
+    # between the two cycles — gap detection now compares against expected
+    # session minutes, not just the previous snapshot.
+    assert len(gaps) == 2
+    assert gaps[0].reason == "SESSION_START_LATE"
+    assert gaps[0].missing_minutes == 45
+    assert gaps[1].reason == "MISSED_CYCLE"
+    assert gaps[1].missing_minutes == 2
+    assert all(g.underlying_name == "NIFTY" for g in gaps)
 
     snap = await db.scalar(
         select(OptionChainSnapshot).where(OptionChainSnapshot.snapshot_ts == NOW + timedelta(minutes=3))
@@ -551,6 +558,10 @@ async def test_recorder_health_and_stall_alert(seeded):
             atm_strike=Decimal("24500"),
             chain_payload={"strikes": []},
             provenance="LIVE",
+            # Recorder-written row (Track 2D C3: health/gap metrics key on
+            # build_started_ts so analytics snapshots cannot mask a stall).
+            build_started_ts=NOW - timedelta(minutes=10),
+            build_finished_ts=NOW - timedelta(minutes=10),
         )
     )
     await db.commit()

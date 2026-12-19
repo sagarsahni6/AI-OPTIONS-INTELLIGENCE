@@ -16,8 +16,8 @@ from app.brokers.angel_one.client import AngelOneAdapter
 from app.brokers.angel_one.mock_adapter import MockBrokerAdapter
 from app.brokers.base import BrokerCandle, BrokerOrderRequest, BrokerOrderResult, BrokerQuote, MarginEstimate
 from app.compliance.service import REQUIRED_COMPLIANCE_CHECKS, attest_compliance_check
-from app.core.config import DataProvenance, Settings, TradingMode
-from app.core.security import hash_password
+from app.core.config import DataProvenance, Settings, TradingMode, get_settings
+from app.core.security import CryptoVault, hash_password
 from app.core.time_utils import IST
 from app.execution.approval_service import ProposalApprovalService
 from app.execution.live_executor import LiveOrderExecutor
@@ -26,7 +26,7 @@ from app.indicators.engine import calculate_indicators
 from app.models.analytics import VolatilitySnapshot
 from app.models.paper import PaperPosition
 from app.models.trading import BrokerOrder, TradeJournal
-from app.models.user import User
+from app.models.user import EncryptedBrokerCredential, User
 from app.option_chain.analyzer import enrich_option_chain
 from app.paper_trading.engine import PaperTradingEngine
 from app.regimes.classifier import classify_market_regime
@@ -148,10 +148,12 @@ async def test_multi_leg_paper_basket_and_trailing_sl_fix(db_session) -> None:
     broker = MockBrokerAdapter()
     engine = PaperTradingEngine(broker)
     profile = await get_or_create_risk_profile(db_session, user.id)
-    profile.capital_inr = Decimal("500000.00")
+    # Track 2A H7: long options size on premium-at-risk, so the 1-lot
+    # ATM call (~Rs 8.6k premium) needs a >=1% budget above that.
+    profile.capital_inr = Decimal("2000000.00")
     profile.risk_per_trade_pct = Decimal("2.00")
     acc = await engine.get_or_create_account(db_session, user.id)
-    acc.cash_balance_inr = Decimal("500000.00")
+    acc.cash_balance_inr = Decimal("2000000.00")
     await db_session.commit()
 
     await engine.market_svc.sync_instruments(db_session)
@@ -228,18 +230,40 @@ async def test_live_multilot_margin_fix_and_buy_first_basket_abort(db_session) -
         live_execution_enabled=True,
         broker_adapter="angel_one",
         angel_static_ip="203.0.113.10",
+        strategy_enforce_promotion_gate=False,
+        ladder_enforce_live_gate=False,
     )
+    _existing_cred = await db_session.scalar(
+        select(EncryptedBrokerCredential).where(
+            EncryptedBrokerCredential.user_id == user.id,
+            EncryptedBrokerCredential.broker_name == "angel_one",
+        )
+    )
+    if _existing_cred is None:
+        db_session.add(
+            EncryptedBrokerCredential(
+                user_id=user.id,
+                broker_name="angel_one",
+                encrypted_payload=CryptoVault(get_settings().encryption_master_key).encrypt_dict(
+                    {"api_key": "k", "client_id": "A1", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"},
+                    aad=f"{user.id}:angel_one",
+                ),
+                static_ip_registered="203.0.113.10",
+                is_active=True,
+            )
+        )
+        await db_session.flush()
     for code, _ in REQUIRED_COMPLIANCE_CHECKS:
         await attest_compliance_check(
             db_session, user_id=user.id, check_code=code, is_satisfied=True, evidence_note="Verified"
         )
     profile = await get_or_create_risk_profile(db_session, user.id)
-    profile.capital_inr = Decimal("500000.00")
+    profile.capital_inr = Decimal("2000000.00")
     await db_session.commit()
 
     class _WingRejectBroker(MockBrokerAdapter):
         def __init__(self) -> None:
-            super().__init__(initial_cash_inr=Decimal("500000.00"))
+            super().__init__(initial_cash_inr=Decimal("2000000.00"))
             self.placed_sides: list[str] = []
 
         async def get_margin(self, legs):
@@ -259,6 +283,14 @@ async def test_live_multilot_margin_fix_and_buy_first_basket_abort(db_session) -
             return await super().place_order(order)
 
     broker = _WingRejectBroker()
+    # H-10: the proposal must be created in LIVE mode to execute live.
+    from app.execution import approval_service as app_svc_mod
+    from app.strategies import promotion as promo_mod
+    from app.strategies import scaling_ladder as ladder_mod
+
+    app_svc_mod.get_settings = lambda: live_settings  # type: ignore[assignment]
+    promo_mod.get_settings = lambda: live_settings  # type: ignore[assignment]
+    ladder_mod.get_settings = lambda: live_settings  # type: ignore[assignment]
     svc = ProposalApprovalService(broker)
     await svc.market_svc.sync_instruments(db_session)
     chain = await svc.market_svc.get_option_chain_raw(db_session, "NIFTY")
@@ -278,6 +310,7 @@ async def test_live_multilot_margin_fix_and_buy_first_basket_abort(db_session) -
             {"trading_symbol": short_ce, "side": "SELL"},
             {"trading_symbol": long_ce, "side": "BUY"},
         ],
+        analysis_snapshot={"expected_value_inr": "5000.00"},
     )
     assert prop.is_multi_leg is True
     approval = await svc.approve_proposal(db_session, user_id=user.id, proposal_id=prop.id)
@@ -301,6 +334,9 @@ async def test_live_multilot_margin_fix_and_buy_first_basket_abort(db_session) -
     finally:
         le_mod.get_settings = orig_get_settings
         comp_mod.get_settings = orig_get_settings
+        app_svc_mod.get_settings = orig_get_settings  # type: ignore[assignment]
+        promo_mod.get_settings = orig_get_settings  # type: ignore[assignment]
+        ladder_mod.get_settings = orig_get_settings  # type: ignore[assignment]
 
 
 def test_csv_dataset_and_multileg_backtest_simulation() -> None:
@@ -469,10 +505,10 @@ async def test_initial_sl_trailing_order_basket_margin_and_exit_reason(db_sessio
     broker = MockBrokerAdapter()
     engine = PaperTradingEngine(broker)
     profile = await get_or_create_risk_profile(db_session, user.id)
-    profile.capital_inr = Decimal("500000.00")
+    profile.capital_inr = Decimal("2000000.00")
     profile.risk_per_trade_pct = Decimal("2.00")
     acc = await engine.get_or_create_account(db_session, user.id)
-    acc.cash_balance_inr = Decimal("500000.00")
+    acc.cash_balance_inr = Decimal("2000000.00")
     await db_session.commit()
 
     await engine.market_svc.sync_instruments(db_session)

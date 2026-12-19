@@ -34,6 +34,12 @@ data/cache
 infrastructure/backups/*.sql*
 infrastructure/backups/*.enc
 
+# Test suites never ship in production images
+backend/tests
+frontend/tests
+frontend/src/**/*.test.ts
+frontend/src/**/*.test.tsx
+
 # Node / Frontend Artifacts
 frontend/node_modules
 frontend/.next

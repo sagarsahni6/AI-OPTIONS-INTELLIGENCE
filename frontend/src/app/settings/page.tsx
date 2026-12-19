@@ -8,7 +8,8 @@ import { NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
 import { Button, PanelError, SectionHeader, StatusPill } from "@/components/common/ui";
 import { ApiError, apiRequest, getStoredAccessToken } from "@/lib/api";
 import { formatInr } from "@/lib/format";
-import { useNow } from "@/lib/polling";
+import { isOutcomeUnknownError } from "@/lib/outcomes";
+import { useNow, usePolling } from "@/lib/polling";
 import QRCode from "qrcode";
 import type { UserProfile } from "@/types/trading";
 
@@ -55,8 +56,9 @@ type TradingModeInput = "PAPER" | "LIVE_APPROVAL_REQUIRED";
 type BrokerInput = "mock" | "angel_one";
 
 interface ModeState {
-  tradingMode: TradingModeInput;
-  brokerAdapter: BrokerInput;
+  /** Raw server value — may be OFFLINE/BACKTEST, which this page cannot select. */
+  tradingMode: string;
+  brokerAdapter: string;
   liveEnabled: boolean;
 }
 
@@ -208,6 +210,7 @@ export default function SettingsPage() {
   const [tgChatId, setTgChatId] = useState("");
   const [tgWebhookSecret, setTgWebhookSecret] = useState("");
   const [tgTokenSet, setTgTokenSet] = useState(false);
+  const [tgDeliveryError, setTgDeliveryError] = useState<string | null>(null);
   const [smartChaseEnabled, setSmartChaseEnabled] = useState(true);
   const [adaptiveLearningEnabled, setAdaptiveLearningEnabled] = useState(true);
   const [automationBusy, setAutomationBusy] = useState<string | null>(null);
@@ -219,6 +222,60 @@ export default function SettingsPage() {
       else delete next[section];
       return next;
     });
+  }, []);
+
+  const loadReadiness = useCallback(async () => {
+    try {
+      const r = await apiRequest<{
+        trading_mode?: string;
+        broker_adapter?: string;
+        live_execution_enabled?: boolean;
+      }>("/system/readiness");
+      if (
+        typeof r.trading_mode !== "string" ||
+        !r.trading_mode ||
+        typeof r.broker_adapter !== "string" ||
+        typeof r.live_execution_enabled !== "boolean"
+      ) {
+        // Never fabricate PAPER/mock/live-off from a malformed payload (L7).
+        setSectionError("mode", "Readiness returned an unexpected shape — current mode is unknown.");
+        return;
+      }
+      const state: ModeState = {
+        tradingMode: r.trading_mode,
+        brokerAdapter: r.broker_adapter,
+        liveEnabled: r.live_execution_enabled,
+      };
+      setCurrentMode(state);
+      if (state.tradingMode === "PAPER" || state.tradingMode === "LIVE_APPROVAL_REQUIRED") {
+        setTradingModeInput(state.tradingMode);
+      }
+      if (state.brokerAdapter === "mock" || state.brokerAdapter === "angel_one") {
+        setBrokerAdapterInput(state.brokerAdapter);
+      }
+      setLiveEnabledInput(state.liveEnabled);
+    } catch (e) {
+      setSectionError("mode", e instanceof Error ? e.message : "Could not load current execution mode");
+    }
+  }, [setSectionError]);
+
+  const refreshTgDelivery = useCallback(async () => {
+    try {
+      const r = await apiRequest<{
+        telegram_warning: string | null;
+        telegram_webhook_registered: boolean;
+        pending_deliveries: number;
+        dead_deliveries: number;
+        last_delivered_at: string | null;
+        last_error: string | null;
+      }>("/notifications/channels/status");
+      setTgDelivery(r);
+      setTgDeliveryError(null);
+    } catch (e) {
+      setTgDeliveryError(
+        e instanceof Error ? e.message : "Telegram delivery status could not be loaded"
+      );
+    }
   }, []);
 
   const setSectionNotice = useCallback((section: string, message: string | null) => {
@@ -258,23 +315,7 @@ export default function SettingsPage() {
         }
       })
       .catch((e) => setSectionError("models", e instanceof Error ? e.message : "Could not load model profiles"));
-    apiRequest<{
-      trading_mode?: TradingModeInput;
-      broker_adapter?: BrokerInput;
-      live_execution_enabled?: boolean;
-    }>("/system/readiness")
-      .then((r) => {
-        const state: ModeState = {
-          tradingMode: r.trading_mode ?? "PAPER",
-          brokerAdapter: r.broker_adapter ?? "mock",
-          liveEnabled: Boolean(r.live_execution_enabled),
-        };
-        setCurrentMode(state);
-        setTradingModeInput(state.tradingMode);
-        setBrokerAdapterInput(state.brokerAdapter);
-        setLiveEnabledInput(state.liveEnabled);
-      })
-      .catch((e) => setSectionError("mode", e instanceof Error ? e.message : "Could not load current execution mode"));
+    void loadReadiness();
     apiRequest<SystemConfiguration>("/system/configuration")
       .then(setSystemConfig)
       .catch((e) => setSectionError("mode", e instanceof Error ? e.message : "Could not load capital/risk configuration"));
@@ -307,17 +348,11 @@ export default function SettingsPage() {
         setAdaptiveLearningEnabled(cfg.adaptive_learning_enabled);
       })
       .catch((e) => setSectionError("automation", e instanceof Error ? e.message : "Could not load automation settings"));
-    apiRequest<{
-      telegram_warning: string | null;
-      telegram_webhook_registered: boolean;
-      pending_deliveries: number;
-      dead_deliveries: number;
-      last_delivered_at: string | null;
-      last_error: string | null;
-    }>("/notifications/channels/status")
-      .then((r) => setTgDelivery(r))
-      .catch(() => setTgDelivery(null));
-  }, [loadCompliance, setSectionError]);
+    void refreshTgDelivery();
+  }, [loadCompliance, setSectionError, loadReadiness, refreshTgDelivery]);
+
+  // Delivery counts must not freeze at page load (M4).
+  usePolling(refreshTgDelivery, 30_000);
 
   // Prefill temperature/max-tokens from the selected profile's saved values.
   useEffect(() => {
@@ -420,7 +455,7 @@ export default function SettingsPage() {
     };
   }, [systemConfig]);
 
-  const stepUpValid = stepUpVerifiedUntil !== null && now < stepUpVerifiedUntil;
+  const stepUpValid = stepUpVerifiedUntil !== null && now !== null && now < stepUpVerifiedUntil;
 
   function validateModeReason(): boolean {
     const reason = modeReason.trim();
@@ -480,8 +515,8 @@ export default function SettingsPage() {
     setSectionError("mode", null);
     try {
       const res = await apiRequest<{
-        trading_mode: TradingModeInput;
-        broker_adapter: BrokerInput;
+        trading_mode: string;
+        broker_adapter: string;
         live_execution_enabled: boolean;
       }>("/system/mode", {
         method: "POST",
@@ -500,8 +535,12 @@ export default function SettingsPage() {
         liveEnabled: res.live_execution_enabled,
       };
       setCurrentMode(state);
-      setTradingModeInput(state.tradingMode);
-      setBrokerAdapterInput(state.brokerAdapter);
+      if (state.tradingMode === "PAPER" || state.tradingMode === "LIVE_APPROVAL_REQUIRED") {
+        setTradingModeInput(state.tradingMode);
+      }
+      if (state.brokerAdapter === "mock" || state.brokerAdapter === "angel_one") {
+        setBrokerAdapterInput(state.brokerAdapter);
+      }
       setLiveEnabledInput(state.liveEnabled);
       setModeReason("");
       setStepUpCode("");
@@ -517,7 +556,17 @@ export default function SettingsPage() {
       });
     } catch (err) {
       setModeConfirmOpen(false);
-      setSectionError("mode", err instanceof Error ? err.message : "Mode switch blocked");
+      if (isOutcomeUnknownError(err)) {
+        // The switch may have applied despite the lost response —
+        // refetch readiness so the page cannot show the old mode (M4).
+        await loadReadiness();
+        setSectionError(
+          "mode",
+          `Mode switch outcome unknown — the request did not complete (${err instanceof Error ? err.message : "request failed"}). Current mode above has been refreshed; verify it before retrying.`
+        );
+      } else {
+        setSectionError("mode", err instanceof Error ? err.message : "Mode switch blocked");
+      }
     } finally {
       setApplyingMode(false);
     }
@@ -584,16 +633,31 @@ export default function SettingsPage() {
       return;
     }
     setBrokerMfaError(null);
+    // Whitespace-only secrets must not be stored as "configured" (L8).
+    const missingFields = [
+      !apiKey.trim() ? "API key" : null,
+      !clientId.trim() ? "Client ID" : null,
+      !pin.trim() ? "Password/PIN" : null,
+      !totpSecret.replace(/\s+/g, "") ? "TOTP secret" : null,
+    ].filter(Boolean);
+    if (missingFields.length > 0) {
+      setSectionError(
+        "broker",
+        `Enter ${missingFields.join(", ")} — blank or whitespace-only credentials are not saved.`
+      );
+      return;
+    }
     setSavingBroker(true);
     try {
       await apiRequest("/compliance/broker-credentials", {
         method: "PUT",
         headers: { "X-MFA-Code": brokerMfaCode.trim() },
         body: JSON.stringify({
-          api_key: apiKey,
+          api_key: apiKey.trim(),
           client_id: clientId.trim(),
-          password_or_pin: pin,
-          totp_secret: totpSecret,
+          password_or_pin: pin.trim(),
+          // Pasted TOTP secrets often carry grouping spaces — strip them.
+          totp_secret: totpSecret.replace(/\s+/g, ""),
           static_ip_registered: staticIp.trim(),
         }),
       });
@@ -762,7 +826,8 @@ export default function SettingsPage() {
   }
 
   const signedOut = authenticated === false;
-  const mfaSecondsLeft = mfaExpiresAt !== null ? Math.max(0, Math.ceil((mfaExpiresAt - now) / 1000)) : 0;
+  const mfaSecondsLeft =
+    mfaExpiresAt !== null && now !== null ? Math.max(0, Math.ceil((mfaExpiresAt - now) / 1000)) : 0;
   const groupedSecret = mfaSecret ? mfaSecret.replace(/(.{4})/g, "$1 ").trim() : "";
 
   return (
@@ -1325,19 +1390,39 @@ export default function SettingsPage() {
                 Configure Telegram one-tap paper exit / alert webhooks, Smart Mid-Price Limit Chaser, and Closed-Loop Learning.
               </p>
             </div>
-            <StatusPill tone={tgEnabled && tgTokenSet ? "profit" : "neutral"}>
-              {tgEnabled && tgTokenSet ? "TELEGRAM ACTIVE" : "TELEGRAM OPTIONAL"}
-            </StatusPill>
+            {(() => {
+              const hasToken = tgTokenSet || tgBotToken.trim() !== "";
+              const hasChat = tgChatId.trim() !== "";
+              const warning = tgDelivery?.telegram_warning;
+              const active = tgEnabled && hasToken && hasChat && !warning;
+              return (
+                <StatusPill tone={active ? "profit" : tgEnabled ? "warn" : "neutral"}>
+                  {active
+                    ? "TELEGRAM ACTIVE"
+                    : tgEnabled
+                      ? warning
+                        ? "TELEGRAM WARNING"
+                        : "TELEGRAM INCOMPLETE"
+                      : "TELEGRAM OPTIONAL"}
+                </StatusPill>
+              );
+            })()}
           </div>
           {signedOut && <SignedOutSectionBanner />}
           {sectionErrors.automation && <PanelError message={sectionErrors.automation} />}
           {sectionNotices.automation && <NoticeBanner message={sectionNotices.automation} tone="success" />}
           {tgDelivery?.telegram_warning && <PanelError message={tgDelivery.telegram_warning} />}
+          {tgDeliveryError && (
+            <PanelError
+              message={`Telegram delivery status unavailable: ${tgDeliveryError}${tgDelivery ? " — counts below may be stale." : ""}`}
+              onRetry={() => void refreshTgDelivery()}
+            />
+          )}
           {tgDelivery && (
             <p className="text-xs text-terminal-muted">
               Delivery: {tgDelivery.pending_deliveries} pending · {tgDelivery.dead_deliveries} failed permanently ·{" "}
               {tgDelivery.last_delivered_at
-                ? `last delivered ${new Date(tgDelivery.last_delivered_at).toLocaleString()}`
+                ? `last delivered ${formatIstDateTime(tgDelivery.last_delivered_at)}`
                 : "no deliveries yet"}
               {tgDelivery.last_error ? ` · last error: ${tgDelivery.last_error}` : ""} · Webhook:{" "}
               {tgDelivery.telegram_webhook_registered ? "registered" : "not registered (exit buttons inactive)"}
@@ -1423,27 +1508,47 @@ export default function SettingsPage() {
                 busyLabel="Saving…"
                 disabled={automationBusy !== null}
                 onClick={async () => {
+                  if (tgEnabled && !tgTokenSet && !tgBotToken.trim()) {
+                    setSectionError(
+                      "automation",
+                      "Telegram is enabled but no bot token is configured — paste the bot token or disable Telegram alerts."
+                    );
+                    return;
+                  }
+                  if (tgEnabled && !tgChatId.trim()) {
+                    setSectionError(
+                      "automation",
+                      "Telegram is enabled but the chat ID is empty — alerts would have nowhere to go. Enter the chat ID or disable Telegram alerts."
+                    );
+                    return;
+                  }
                   setAutomationBusy("save");
                   setSectionError("automation", null);
                   try {
-                    const res = await apiRequest<{ telegram_enabled: boolean; telegram_bot_token_configured: boolean }>(
-                      "/system/integrations/settings",
-                      {
-                        method: "PUT",
-                        body: JSON.stringify({
-                          telegram_enabled: tgEnabled,
-                          telegram_bot_token: tgBotToken || undefined,
-                          telegram_chat_id: tgChatId,
-                          telegram_webhook_secret: tgWebhookSecret || undefined,
-                          smart_limit_chase_enabled: smartChaseEnabled,
-                          adaptive_learning_enabled: adaptiveLearningEnabled,
-                        }),
-                      }
-                    );
+                    const res = await apiRequest<{
+                      telegram_enabled: boolean;
+                      telegram_bot_token_configured: boolean;
+                      telegram_warning?: string | null;
+                    }>("/system/integrations/settings", {
+                      method: "PUT",
+                      body: JSON.stringify({
+                        telegram_enabled: tgEnabled,
+                        telegram_bot_token: tgBotToken.trim() || undefined,
+                        telegram_chat_id: tgChatId.trim(),
+                        telegram_webhook_secret: tgWebhookSecret.trim() || undefined,
+                        smart_limit_chase_enabled: smartChaseEnabled,
+                        adaptive_learning_enabled: adaptiveLearningEnabled,
+                      }),
+                    });
                     setTgTokenSet(res.telegram_bot_token_configured);
                     setTgBotToken("");
                     setTgWebhookSecret("");
-                    setSectionNotice("automation", "Advanced integration settings saved.");
+                    if (res.telegram_warning) {
+                      setSectionError("automation", `Settings saved with a warning: ${res.telegram_warning}`);
+                    } else {
+                      setSectionNotice("automation", "Advanced integration settings saved.");
+                    }
+                    await refreshTgDelivery();
                   } catch (err) {
                     setSectionError("automation", err instanceof Error ? err.message : "Failed to save integration settings");
                   } finally {
@@ -1471,6 +1576,7 @@ export default function SettingsPage() {
                     } else {
                       setSectionError("automation", `Telegram test not delivered: ${res.error ?? "unknown error"}`);
                     }
+                    await refreshTgDelivery();
                   } catch (err) {
                     setSectionError("automation", err instanceof Error ? err.message : "Telegram test failed");
                   } finally {
@@ -1767,7 +1873,7 @@ export default function SettingsPage() {
                 </div>
                 {stepUpValid ? (
                   <div className="text-xs text-profit font-medium" role="status">
-                    MFA verified — valid for {Math.max(0, Math.ceil(((stepUpVerifiedUntil ?? now) - now) / 1000))}s.
+                    MFA verified — valid for {Math.max(0, Math.ceil(((stepUpVerifiedUntil ?? now ?? 0) - (now ?? 0)) / 1000))}s.
                   </div>
                 ) : (
                   <div className="flex flex-wrap gap-2 items-end">
@@ -1888,7 +1994,7 @@ export default function SettingsPage() {
                   )}
                 </div>
                 <p className="font-mono" role="status">
-                  MFA step-up: {stepUpValid ? `verified (${Math.max(0, Math.ceil(((stepUpVerifiedUntil ?? now) - now) / 1000))}s left)` : "not verified"}
+                  MFA step-up: {stepUpValid ? `verified (${Math.max(0, Math.ceil(((stepUpVerifiedUntil ?? now ?? 0) - (now ?? 0)) / 1000))}s left)` : "not verified"}
                 </p>
               </>
             )}

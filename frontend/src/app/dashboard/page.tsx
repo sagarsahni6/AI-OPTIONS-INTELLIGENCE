@@ -53,9 +53,13 @@ interface RiskLimitsSummary {
   capital_inr: string;
   profile_tier?: string;
   risk_per_trade_pct: string;
+  max_risk_per_trade_pct: string;
   daily_loss_limit_pct: string;
   weekly_loss_limit_pct: string;
   max_simultaneous_positions: number;
+  consecutive_loss_pause_count: number;
+  allow_naked_short: boolean;
+  allow_averaging_losers: boolean;
   scalping_risk_pct?: string;
   intraday_risk_pct?: string;
   swing_risk_pct?: string;
@@ -99,15 +103,19 @@ function usePanel<T>(fetcher: () => Promise<T>, enabled: boolean) {
   const [panel, setPanel] = useState<PanelState<T>>(initialPanel);
   const fetcherRef = useRef(fetcher);
   fetcherRef.current = fetcher;
+  const seqRef = useRef(0);
   const refresh = useCallback(async () => {
     if (!enabled) {
       setPanel((p) => ({ ...p, loading: false }));
       return;
     }
+    const seq = ++seqRef.current;
     try {
       const data = await fetcherRef.current();
+      if (seqRef.current !== seq) return; // a newer refresh superseded this one
       setPanel({ data, error: null, updatedAt: Date.now(), loading: false });
     } catch (e) {
+      if (seqRef.current !== seq) return;
       setPanel((p) => ({
         ...p,
         error: e instanceof Error ? e.message : "Request failed",
@@ -246,6 +254,10 @@ export default function DashboardPage() {
   const heatmap = heatmapPanel.panel.data;
   const indices = indicesPanel.panel.data ?? [];
 
+  // Symbols whose latest tick was stale: one fresh NIFTY tick must not
+  // mark the whole board FRESH while BANKNIFTY is stale (L10).
+  const staleIndexSymbolsRef = useRef<Set<string>>(new Set());
+
   const handleDashboardStream = useCallback(
     (msg: LiveStreamMessage) => {
       if (msg.channel === "market:quotes" && msg.event_type === "INDEX_QUOTE") {
@@ -280,13 +292,20 @@ export default function DashboardPage() {
           })
             .format(new Date(String(p.quote_ts_utc)))
             .replace(" ", "T");
+          const symbol = String(p.underlying_name);
+          if (p.is_fresh === false) {
+            staleIndexSymbolsRef.current.add(symbol);
+          } else {
+            staleIndexSymbolsRef.current.delete(symbol);
+          }
+          const boardFresh = staleIndexSymbolsRef.current.size === 0;
           overviewPanel.setPanel((prev) =>
             prev.data
               ? {
                   ...prev,
                   data: {
                     ...prev.data,
-                    data_freshness: p.is_fresh === false ? "STALE" : "FRESH",
+                    data_freshness: boardFresh ? "FRESH" : "STALE",
                     latest_quote_ts_ist: `${tsIst}+05:30`,
                   },
                 }
@@ -320,7 +339,9 @@ export default function DashboardPage() {
   const defaultRiskPct = finiteNumber(limits?.risk_per_trade_pct);
   const defaultRiskInr =
     baseCap !== null && defaultRiskPct !== null ? (baseCap * defaultRiskPct) / 100 : null;
-  const maxRiskInr = baseCap !== null ? (baseCap * 1.0) / 100 : null;
+  const maxRiskPct = finiteNumber(limits?.max_risk_per_trade_pct);
+  const maxRiskInr =
+    baseCap !== null && maxRiskPct !== null ? (baseCap * maxRiskPct) / 100 : null;
   const weeklyCapInr = baseCap !== null && weeklyPct !== null ? (baseCap * weeklyPct) / 100 : null;
   const dailyCapInr = baseCap !== null && dailyPct !== null ? (baseCap * dailyPct) / 100 : null;
   const dailyRemaining = finiteNumber(overview?.daily_loss_remaining_inr);
@@ -333,7 +354,13 @@ export default function DashboardPage() {
       ? (overview.open_positions_count / limits.max_simultaneous_positions) * 100
       : null;
   const marginUsedPct = finiteNumber(heatmap?.exposure_utilization_pct);
-  const brokerLabel = overview?.broker_status ?? readiness.panel.data?.broker_adapter;
+  const brokerLabel = (() => {
+    const status = overview?.broker_status;
+    const adapter = readiness.panel.data?.broker_adapter;
+    if (status === "CONNECTED_MOCK") return "MOCK";
+    if (adapter) return adapter;
+    return status;
+  })();
 
   const shadow = shadowPanel.panel.data;
   const shadowLadder = shadowLadderPanel.panel.data ?? [];
@@ -958,17 +985,37 @@ export default function DashboardPage() {
                 <div className="text-terminal-muted font-medium">
                   Naked Short Options / Averaging
                 </div>
-                <div className="font-mono font-semibold text-profit mt-1">
-                  DISABLED (platform policy)
+                <div
+                  className={`font-mono font-semibold mt-1 ${
+                    limits
+                      ? limits.allow_naked_short || limits.allow_averaging_losers
+                        ? "text-loss"
+                        : "text-profit"
+                      : "text-warn"
+                  }`}
+                >
+                  {limits
+                    ? limits.allow_naked_short || limits.allow_averaging_losers
+                      ? `ENABLED in Risk Center (${[
+                          limits.allow_naked_short ? "naked shorts" : null,
+                          limits.allow_averaging_losers ? "averaging losers" : null,
+                        ]
+                          .filter(Boolean)
+                          .join(", ")})`
+                      : "DISABLED (risk profile)"
+                    : "Unavailable — risk limits not loaded"}
                 </div>
               </div>
               <div className="rounded-md border border-terminal-border bg-terminal-bg p-3">
                 <div className="text-terminal-muted font-medium">Risk Per Trade Default / Max</div>
                 <div className="font-mono font-semibold text-terminal-text mt-1 tabular-nums break-words">
-                  {defaultRiskPct !== null && defaultRiskInr !== null && maxRiskInr !== null ? (
+                  {defaultRiskPct !== null &&
+                  defaultRiskInr !== null &&
+                  maxRiskPct !== null &&
+                  maxRiskInr !== null ? (
                     <>
-                      {formatNumber(defaultRiskPct, 2)}% ({formatInr(defaultRiskInr, 0)}) / 1.00% (
-                      {formatInr(maxRiskInr, 0)})
+                      {formatNumber(defaultRiskPct, 2)}% ({formatInr(defaultRiskInr, 0)}) /{" "}
+                      {formatNumber(maxRiskPct, 2)}% ({formatInr(maxRiskInr, 0)})
                     </>
                   ) : (
                     <span className="text-warn">Unavailable — risk limits not loaded</span>
@@ -977,8 +1024,12 @@ export default function DashboardPage() {
               </div>
               <div className="rounded-md border border-terminal-border bg-terminal-bg p-3">
                 <div className="text-terminal-muted font-medium">Consecutive Loss Pause</div>
-                <div className="font-mono font-semibold text-terminal-text mt-1">
-                  2 consecutive losses (platform policy)
+                <div
+                  className={`font-mono font-semibold mt-1 ${limits ? "text-terminal-text" : "text-warn"}`}
+                >
+                  {limits
+                    ? `${limits.consecutive_loss_pause_count} consecutive losses (risk profile)`
+                    : "Unavailable — risk limits not loaded"}
                 </div>
               </div>
             </div>

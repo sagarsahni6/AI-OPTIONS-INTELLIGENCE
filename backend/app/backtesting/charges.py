@@ -113,6 +113,87 @@ def calculate_option_trade_charges(
     )
 
 
+@dataclass(slots=True)
+class LegChargeSpec:
+    """One leg order for round-trip charge estimation (H1/H2)."""
+
+    side: str  # entry side: BUY or SELL
+    entry_price: Decimal
+    quantity: int  # total units for this leg order (lots * lot_size)
+    exit_price: Decimal | None = None  # expected exit mark; defaults to entry price
+    option_type: str | None = None  # CE/PE when known (exercise-STT estimate)
+    strike_price: Decimal | None = None
+    spot_price: Decimal | None = None
+    hold_to_expiry: bool = False
+
+
+@dataclass(slots=True)
+class RoundTripChargeBreakdown:
+    entry_charges_inr: Decimal
+    exit_charges_inr: Decimal
+    exercise_stt_inr: Decimal
+    total_charges_inr: Decimal
+
+
+def calculate_round_trip_charges(
+    legs: list[LegChargeSpec],
+    *,
+    asset_class: str = "OPTIONS",
+    config: IndianCostModelConfig | None = None,
+) -> RoundTripChargeBreakdown:
+    """Round-trip statutory charges summed per leg order (H1 + H2).
+
+    Each leg is charged with its own side/price/quantity — brokerage once
+    per leg order, STT only where the side attracts it — for the entry
+    order and the expected exit order (opposite side at the expected exit
+    mark, defaulting to the entry price when no horizon mark is known).
+    Legs held to expiry additionally carry exercise STT on their current
+    intrinsic value (long legs only; a lower-bound estimate, since the
+    expiry-day intrinsic is not known at entry). The single returned total
+    is the figure payoff, EV, max-loss and cost-coverage must all share.
+    """
+    cfg = config or IndianCostModelConfig()
+    entry_total = Decimal("0.00")
+    exit_total = Decimal("0.00")
+    exercise_total = Decimal("0.00")
+    for leg in legs:
+        qty = max(0, int(leg.quantity))
+        if qty <= 0:
+            continue
+        entry_side = leg.side.upper()
+        exit_side = "SELL" if entry_side == "BUY" else "BUY"
+        entry_px = max(Decimal("0.00"), leg.entry_price)
+        exit_px = max(Decimal("0.00"), leg.exit_price) if leg.exit_price is not None else entry_px
+        entry_total += calculate_trade_charges(
+            side=entry_side, price=entry_px, quantity=qty, asset_class=asset_class, config=cfg
+        ).total_charges_inr
+        exit_total += calculate_trade_charges(
+            side=exit_side, price=exit_px, quantity=qty, asset_class=asset_class, config=cfg
+        ).total_charges_inr
+        if leg.hold_to_expiry and entry_side == "BUY" and asset_class.upper() == "OPTIONS":
+            # Conservative expiry-hold bound: a long leg held into settlement
+            # pays exercise STT on intrinsic value. It is stacked on the
+            # square-off estimate so max-loss budgeting covers the worse of
+            # the two exit paths rather than assuming the cheaper one.
+            intrinsic = Decimal("0.00")
+            if leg.spot_price is not None and leg.strike_price is not None and leg.option_type:
+                intrinsic = (
+                    max(Decimal("0.00"), leg.spot_price - leg.strike_price)
+                    if leg.option_type.upper() == "CE"
+                    else max(Decimal("0.00"), leg.strike_price - leg.spot_price)
+                )
+            exercise_total += calculate_option_exercise_stt(
+                intrinsic_value=intrinsic, quantity=qty, config=cfg
+            )
+    total = (entry_total + exit_total + exercise_total).quantize(Decimal("0.01"))
+    return RoundTripChargeBreakdown(
+        entry_charges_inr=entry_total.quantize(Decimal("0.01")),
+        exit_charges_inr=exit_total.quantize(Decimal("0.01")),
+        exercise_stt_inr=exercise_total.quantize(Decimal("0.01")),
+        total_charges_inr=total,
+    )
+
+
 def calculate_option_exercise_stt(
     *,
     intrinsic_value: Decimal,

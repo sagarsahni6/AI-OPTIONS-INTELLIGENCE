@@ -147,7 +147,7 @@ def _sample_risk_input(
 def _sample_profile(user_id: uuid.UUID) -> RiskProfile:
     return RiskProfile(
         user_id=user_id,
-        capital_inr=Decimal("200000.00"),
+        capital_inr=Decimal("2000000.00"),
         risk_per_trade_pct=Decimal("1.00"),
         max_risk_per_trade_pct=Decimal("2.00"),
         scalping_risk_pct=Decimal("1.00"),
@@ -692,9 +692,11 @@ async def test_ml_sha256_shadow_mode_and_promotion_gate(
     )
     assert s_hi.total_score == s_lo.total_score
 
-    # Log shadow prediction row in DB & evaluate >=4 week shadow report
+    # Log shadow prediction row in DB & evaluate >=4 week shadow report.
+    # H3: evidence is filtered to the artifact's model_version, settled
+    # against candidate structures, and filtered at the artifact's
+    # decision_threshold; shadow_days counts distinct IST days.
     old_ts = datetime(2026, 11, 1, 5, 0, tzinfo=UTC)
-    new_ts = datetime(2026, 12, 2, 5, 0, tzinfo=UTC)
     await log_ml_shadow_prediction(
         db_session,
         artifact_name="options_meta_lgbm",
@@ -707,29 +709,31 @@ async def test_ml_sha256_shadow_mode_and_promotion_gate(
         await db_session.scalars(select(MLShadowPrediction).where(MLShadowPrediction.underlying_name == "NIFTY"))
     ).first()
     assert shadow_row is not None
-    shadow_row.predicted_prob_pct = Decimal("75.00")
-    shadow_row.realized_pnl_inr = Decimal("1500.00")
-    shadow_row.realized_label = 1
-    shadow_row.outcome_evaluated = True
-    db_session.add(
-        MLShadowPrediction(
-            artifact_name="options_meta_lgbm",
-            model_version="test",
-            underlying_name="NIFTY",
-            strategy_code="LONG_CALL",
-            direction="BULLISH",
-            feature_ts=new_ts,
-            predicted_prob_pct=Decimal("32.00"),
-            raw_prob=Decimal("0.320000"),
-            shadow_only=True,
-            model_active=False,
-            realized_pnl_inr=Decimal("-600.00"),
-            realized_label=0,
-            outcome_evaluated=True,
+    artifact_version = shadow_row.model_version
+    for i in range(30):
+        win = i % 2 == 0
+        db_session.add(
+            MLShadowPrediction(
+                artifact_name="options_meta_lgbm",
+                model_version=artifact_version,
+                underlying_name="NIFTY",
+                strategy_code="LONG_CALL",
+                direction="BULLISH",
+                feature_ts=old_ts + timedelta(days=i),
+                predicted_prob_pct=Decimal("75.00") if win else Decimal("32.00"),
+                raw_prob=Decimal("0.750000") if win else Decimal("0.320000"),
+                shadow_only=True,
+                model_active=False,
+                features_payload={"evaluation_basis": "CANDIDATE_STRUCTURES"},
+                realized_pnl_inr=Decimal("1500.00") if win else Decimal("-600.00"),
+                realized_label=1 if win else 0,
+                outcome_evaluated=True,
+            )
         )
-    )
     await db_session.commit()
     shadow_perf = await evaluate_shadow_model_performance(db_session, artifact_name="options_meta_lgbm")
+    assert shadow_perf["model_version"] == artifact_version
+    assert shadow_perf["evaluation_basis"] == "CANDIDATE_STRUCTURES"
     assert shadow_perf["shadow_days"] >= 28
     assert shadow_perf["expectancy_delta_inr"] > 0
 
@@ -817,7 +821,13 @@ async def test_ml_sha256_shadow_mode_and_promotion_gate(
             "oos_brier_score": 0.20,
             "baseline_win_rate_pct": 30.0,
             "oos_profit_factor": 1.35,
-            "shadow_eval": {"shadow_days": 30, "evaluated_predictions": 40, "expectancy_delta_inr": 150.0},
+            "shadow_eval": {
+                "shadow_days": 30,
+                "evaluated_predictions": 40,
+                "candidate_settled_predictions": 40,
+                "evaluation_basis": "CANDIDATE_STRUCTURES",
+                "expectancy_delta_inr": 150.0,
+            },
             "shadow_only": False,
         }
     )
@@ -829,7 +839,13 @@ async def test_ml_sha256_shadow_mode_and_promotion_gate(
             {
                 **base_meta,
                 "oos_roc_auc": 0.62,
-                "shadow_eval": {"shadow_days": 20, "evaluated_predictions": 40, "expectancy_delta_inr": 150.0},
+                "shadow_eval": {
+                    "shadow_days": 20,
+                    "evaluated_predictions": 40,
+                    "candidate_settled_predictions": 40,
+                    "evaluation_basis": "CANDIDATE_STRUCTURES",
+                    "expectancy_delta_inr": 150.0,
+                },
             }
         )
     )

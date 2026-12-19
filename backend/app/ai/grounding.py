@@ -98,17 +98,32 @@ def extract_numeric_claims(text: str) -> list[NumericClaim]:
     return claims
 
 
+def _is_small_integer(value: float) -> bool:
+    """Small integers/counts (0-10) ground almost any prose number by coincidence."""
+    return float(value).is_integer() and abs(value) <= 10.0
+
+
+def _append_allowed(out: list[float], value: float) -> None:
+    if not _is_small_integer(value):
+        out.append(value)
+
+
 def _collect_from_string(text: str, out: list[float]) -> None:
     parsed = _parse_number(text.strip().rstrip("%"))
     if parsed is not None and re.fullmatch(r"[+-]?(?:\d{1,3}(?:,\d{2,3})+|\d+)(?:\.\d+)?%?", text.strip()):
-        out.append(parsed)
+        _append_allowed(out, parsed)
         return
     for claim in extract_numeric_claims(text):
-        out.append(claim.value)
+        _append_allowed(out, claim.value)
 
 
 def collect_numeric_values(payload: Any) -> list[float]:
-    """Collect numeric leaves (and numbers embedded in strings) from an input slice."""
+    """Collect numeric leaves (and numbers embedded in strings) from an input slice.
+
+    Small integers/counts are excluded from the allowed set: values like 3
+    appear in nearly every slice (counts, legs, thresholds) and would
+    otherwise "ground" arbitrary small-number claims.
+    """
     values: list[float] = []
 
     def walk(node: Any) -> None:
@@ -116,7 +131,7 @@ def collect_numeric_values(payload: Any) -> list[float]:
             return
         if isinstance(node, (int, float, Decimal)):
             try:
-                values.append(float(node))
+                _append_allowed(values, float(node))
             except (TypeError, ValueError):
                 return
             return
@@ -177,15 +192,20 @@ def ground_agent_output(
     envelope: AgentOutputEnvelope,
     input_slice: Any,
 ) -> AgentOutputEnvelope:
-    """Strip/flag numeric claims not present in the agent's input slice."""
+    """Strip/flag numeric claims not present in the agent's input slice.
+
+    ``invalidating_conditions`` are checked too: fabricated exit levels are
+    exactly the numbers that must not survive grounding.
+    """
     allowed = collect_numeric_values(input_slice)
     fields: list[tuple[str, str]] = [("summary", envelope.summary)]
     fields.extend(("observations", item) for item in envelope.observations)
     fields.extend(("warnings", item) for item in envelope.warnings)
+    fields.extend(("invalidating_conditions", item) for item in envelope.invalidating_conditions)
 
     all_claims: list[NumericClaim] = []
     all_ungrounded: list[NumericClaim] = []
-    cleaned: dict[str, list[str]] = {"observations": [], "warnings": []}
+    cleaned: dict[str, list[str]] = {"observations": [], "warnings": [], "invalidating_conditions": []}
     summary = envelope.summary
     for field_name, text in fields:
         assessment = assess_text_grounding(text, allowed)
@@ -209,6 +229,7 @@ def ground_agent_output(
         update={
             "summary": summary[:800],
             "observations": cleaned["observations"][:10],
+            "invalidating_conditions": cleaned["invalidating_conditions"][:10],
             "warnings": warnings,
             "confidence": confidence,
             "grounding_status": overall.status,

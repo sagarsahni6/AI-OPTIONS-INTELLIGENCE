@@ -165,6 +165,13 @@ function analysisExpiresAtMs(item: ScanResultItem): number | null {
 
 function TtlCountdown({ expiresAtMs, label }: { expiresAtMs: number; label: string }) {
   const now = useNow(1000);
+  if (now === null) {
+    return (
+      <span role="status" className="tabular-nums">
+        {label}: expires {formatIstTime(expiresAtMs)}
+      </span>
+    );
+  }
   const remaining = Math.ceil((expiresAtMs - now) / 1000);
   if (remaining <= 0) {
     return (
@@ -485,7 +492,7 @@ function AIScannerContent() {
   const [staged, setStaged] = useState<Record<string, StagedState>>({});
   const [stageErrors, setStageErrors] = useState<Record<string, string>>({});
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const now = useNow(1000);
+  const now = useNow(1000) ?? 0;
 
   const selectTab = useCallback(
     (tab: "AI" | "SCREENER") => {
@@ -668,7 +675,7 @@ function AIScannerContent() {
     if (legs.length === 0) {
       setStageErrors((prev) => ({
         ...prev,
-        [key]: "No tradable legs stored on this candidate — run a live scan to refresh legs. proposal was created.",
+        [key]: "No tradable legs stored on this candidate — run a live scan to refresh legs. No proposal was created.",
       }));
       setStageTarget(null);
       return;
@@ -678,34 +685,40 @@ function AIScannerContent() {
     try {
       const firstLeg = legs[0];
       const ttlSeconds = cand.holding_mode === "SWING" ? 300 : 120;
-      const res = await apiRequest<{ id: string; trading_symbol: string }>("/approvals/proposals", {
-        method: "POST",
-        body: JSON.stringify({
-          trading_symbol: firstLeg.trading_symbol,
-          strategy_code: cand.strategy_code || "LONG_CALL_MOMENTUM",
-          side: firstLeg.side,
-          order_type: "LIMIT",
-          stop_loss_price: cand.stop_loss_price || undefined,
-          target_price: cand.target_price || undefined,
-          ttl_seconds: ttlSeconds,
-          legs: legs.length > 1 ? legs : undefined,
-          max_loss_per_lot_inr: legs.length > 1 && cand.max_loss_per_lot_inr ? cand.max_loss_per_lot_inr : undefined,
-        }),
-      });
+      // CreateProposalRequest is extra="forbid" and computes max loss
+      // server-side — sending max_loss_per_lot_inr 422s every multi-leg
+      // stage (H5). Strategy Lab already omits it; match that.
+      const res = await apiRequest<{ id: string; trading_symbol: string; expires_at?: string }>(
+        "/approvals/proposals",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            trading_symbol: firstLeg.trading_symbol,
+            strategy_code: cand.strategy_code || "LONG_CALL_MOMENTUM",
+            side: firstLeg.side,
+            order_type: "LIMIT",
+            stop_loss_price: cand.stop_loss_price || undefined,
+            target_price: cand.target_price || undefined,
+            ttl_seconds: ttlSeconds,
+            legs: legs.length > 1 ? legs : undefined,
+          }),
+        }
+      );
       setStaged((prev) => ({
         ...prev,
         [key]: {
           proposalId: res.id,
           tradingSymbol: res.trading_symbol,
           strategyCode: cand.strategy_code || "LONG_CALL_MOMENTUM",
-          expiresAtMs: Date.now() + ttlSeconds * 1000,
+          // Server expiry is authoritative; the client clock is only a fallback (L5).
+          expiresAtMs: parseMs(res.expires_at) ?? Date.now() + ttlSeconds * 1000,
         },
       }));
       setStageTarget(null);
     } catch (e) {
       setStageErrors((prev) => ({
         ...prev,
-        [key]: e instanceof Error ? e.message : "Could not stage proposal from strategy setup. No was created.",
+        [key]: e instanceof Error ? e.message : "Could not stage proposal from strategy setup. No proposal was created.",
       }));
       setStageTarget(null);
     } finally {

@@ -61,6 +61,7 @@ class AngelOneLiveStreamer:
         self._last_start_attempt_mono: float = 0.0
         self._start_lock = asyncio.Lock()
         self._connected = False
+        self._disconnected_since_mono: float | None = None
         self._shutting_down = False
         self._ws_lease_key: str | None = None
         self._ws_lease_owner = f"inproc-ws-{uuid.uuid4().hex[:8]}"
@@ -103,8 +104,22 @@ class AngelOneLiveStreamer:
                 await renew_lease(self._ws_lease_key, self._ws_lease_owner, ttl_seconds=60)
             return
         if self._thread is not None and self._thread.is_alive():
-            if self._ws_lease_key:
-                await renew_lease(self._ws_lease_key, self._ws_lease_owner, ttl_seconds=60)
+            # M-22: a live thread with a dead socket must not sit forever.
+            # After a 30s grace period, tear it down and restart so fresh
+            # tokens are captured (REST re-login rotates the feed token).
+            now_mono = time.monotonic()
+            if self._disconnected_since_mono is None:
+                self._disconnected_since_mono = now_mono
+                return
+            if (now_mono - self._disconnected_since_mono) < 30.0:
+                return
+            if (now_mono - self._last_start_attempt_mono) < 30.0:
+                return
+            logger.warning("smartwebsocket_v2_restarting_dead_socket")
+            await self.stop(shutdown=False)
+            self._thread = None
+            self._disconnected_since_mono = None
+            await self.start(broker)
             return
         if (time.monotonic() - self._last_start_attempt_mono) < 30.0:
             return
@@ -267,6 +282,7 @@ class AngelOneLiveStreamer:
 
             def on_open(_wsapp: Any) -> None:
                 self._connected = True
+                self._disconnected_since_mono = None
                 current_grouped: dict[int, list[str]] = {}
                 all_tokens: list[str] = []
                 for tok, meta in list(self._token_meta.items()):
@@ -338,10 +354,12 @@ class AngelOneLiveStreamer:
 
             def on_error(_wsapp: Any, error: Any) -> None:
                 self._connected = False
+                self._disconnected_since_mono = time.monotonic()
                 logger.warning("smartwebsocket_v2_error", error=str(error))
 
             def on_close(_wsapp: Any) -> None:
                 self._connected = False
+                self._disconnected_since_mono = time.monotonic()
                 logger.info("smartwebsocket_v2_closed")
 
             sws.on_open = on_open
@@ -367,12 +385,13 @@ class AngelOneLiveStreamer:
             self._sws.connect()
         except Exception as exc:
             self._connected = False
+            self._disconnected_since_mono = time.monotonic()
             logger.warning("smartwebsocket_v2_thread_exited", error=str(exc))
 
     async def _process_tick(self, tick: Any, should_broadcast: bool) -> None:
         meta = self._token_meta.get(tick.token)
-        if not meta:
-            return
+        if not meta or getattr(tick, "exchange_ts_utc", None) is None:
+            return  # timestamp-less ticks are dropped upstream by dedup (H1); never cache them as fresh
         now_utc = utc_now()
         settings = get_settings()
         q_ts = to_utc(tick.exchange_ts_utc)

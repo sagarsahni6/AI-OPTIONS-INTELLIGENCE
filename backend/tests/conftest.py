@@ -20,7 +20,7 @@ os.environ.setdefault("JWT_SECRET_KEY", "test_jwt_secret_key_with_sufficient_len
 os.environ.setdefault("ENCRYPTION_MASTER_KEY", "test_encryption_master_key_with_sufficient_length")
 
 import app.models  # noqa: F401
-from app.core.config import get_settings
+from app.core.config import clear_runtime_overrides, get_settings
 from app.database.base import Base
 from app.database.session import get_db_session
 from app.main import create_app
@@ -74,3 +74,22 @@ async def client(test_session_factory) -> AsyncGenerator[AsyncClient, None]:
     async with AsyncClient(transport=transport, base_url="http://testserver") as async_client:
         yield async_client
     app.dependency_overrides.clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_global_state():
+    """Isolate process-global broker/settings state between tests.
+
+    The broker-adapter singleton (primed per user in LIVE flows) and
+    runtime settings overrides otherwise leak across tests, making later
+    tests hit a real Angel adapter primed by an earlier test.
+    """
+    from app.brokers.factory import reset_broker_adapter
+
+    reset_broker_adapter()
+    clear_runtime_overrides()
+    get_settings.cache_clear()
+    yield
+    reset_broker_adapter()
+    clear_runtime_overrides()
+    get_settings.cache_clear()

@@ -9,6 +9,8 @@ from typing import Any
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.agents.definitions import AGENT_BY_KEY
+from app.ai.schemas.analysis import canonical_strategy_code
 from app.core.config import get_settings
 from app.core.time_utils import to_utc, utc_now
 from app.models.ai import AIAgentOutput, AIAnalysis
@@ -18,6 +20,18 @@ from app.models.trading import TradeJournal
 MIN_AGENT_OBSERVATIONS = 100
 KILL_WINDOW_OBSERVATIONS = 200
 SCORECARD_HORIZON_MINUTES = 30
+ANALYSES_LOAD_CAP = 5000
+CANDLES_LOAD_CAP = 50000
+# Realized moves inside this band are noise, not a directional outcome.
+REALIZED_DEADBAND_PCT = 0.02
+# Neutral-setup verdict correctness band for validator verdict scoring.
+NEUTRAL_VERDICT_BAND_PCT = 0.30
+VETO_PRECISION_UNAVAILABLE_NOTE = (
+    "Agent vetoes are not yet recorded in the shadow ledger, so per-agent veto "
+    "precision cannot be measured honestly. It stays UNAVAILABLE until veto "
+    "annotations (agent, code, candidate_ref) join settled counterfactuals; "
+    "substring-matching deterministic veto reasons is not a substitute."
+)
 _GROUNDING_WARNING_RE = re.compile(r"UNGROUNDED_NUMERIC_CLAIMS:(\d+)")
 
 
@@ -105,62 +119,80 @@ async def _shadow_veto_precision(
     veto_events: list[dict[str, Any]],
     lookback_days: int,
 ) -> tuple[str, float | None, int, int]:
-    """Veto precision from shadow counterfactuals only (never proceeded trades)."""
+    """Per-agent veto precision: honestly UNAVAILABLE until shadow records agent vetoes.
+
+    The shadow ledger currently records deterministic candidates before agents
+    run and carries no per-agent veto annotations, so there is nothing honest
+    to join settled counterfactuals against. The previous implementation
+    substring-matched the agent key inside deterministic veto reasons
+    (crediting the risk agent with deterministic vetoes it never issued);
+    that fabricated statistic is removed. Veto events keep being collected
+    so precision can be computed once veto annotations land in the shadow
+    ledger (deferred integration with shadow/service.py).
+    """
     if not veto_events:
         return "NO_VETOES", None, 0, 0
-    try:
-        from app import shadow as shadow_module  # type: ignore[attr-defined]
-    except Exception:
-        return "UNAVAILABLE", None, 0, 0
-
-    result: Any = None
-    for fn_name in ("compute_veto_precision", "veto_precision_for_agent", "get_veto_counterfactuals"):
-        fn = getattr(shadow_module, fn_name, None)
-        if fn is None:
-            continue
-        try:
-            result = fn(
-                db,
-                agent_key=agent_key,
-                veto_events=veto_events,
-                lookback_days=lookback_days,
-            )
-            if hasattr(result, "__await__"):
-                result = await result
-            break
-        except TypeError:
-            try:
-                result = fn(db, agent_key, veto_events)
-                if hasattr(result, "__await__"):
-                    result = await result
-                break
-            except Exception:
-                result = None
-        except Exception:
-            result = None
-    if result is None:
-        return "UNAVAILABLE", None, 0, 0
-    if isinstance(result, dict):
-        evaluated = int(result.get("evaluated") or result.get("evaluated_predictions") or 0)
-        saves = int(result.get("veto_saves") or result.get("saves") or 0)
-        precision = _float_or_none(result.get("veto_precision_pct") or result.get("precision_pct"))
-        if precision is None and evaluated > 0:
-            precision = round((saves / evaluated) * 100.0, 1)
-        return ("AVAILABLE" if evaluated > 0 else "UNAVAILABLE"), precision, saves, evaluated
-    if isinstance(result, (list, tuple)):
-        evaluated = len(result)
-        saves = 0
-        for item in result:
-            if not isinstance(item, dict):
-                continue
-            net_r = _float_or_none(item.get("net_r") or item.get("realized_r"))
-            pnl = _float_or_none(item.get("net_pnl_inr") or item.get("pnl_inr"))
-            lost = item.get("would_have_lost") is True or (net_r is not None and net_r < 0)
-            if lost or (pnl is not None and pnl < 0):
-                saves += 1
-        precision = round((saves / evaluated) * 100.0, 1) if evaluated > 0 else None
-        return ("AVAILABLE" if evaluated > 0 else "UNAVAILABLE"), precision, saves, evaluated
     return "UNAVAILABLE", None, 0, 0
+
+
+def _thin_observations(
+    observations: list[dict[str, Any]],
+    *,
+    horizon_minutes: int = SCORECARD_HORIZON_MINUTES,
+) -> list[dict[str, Any]]:
+    """Thin to non-overlapping horizon windows per instrument.
+
+    Observations recur on scan cadence (~60s) while each is scored on the
+    +30m move, so neighbouring windows overlap almost completely and cannot
+    count as independent evidence. Keep an observation only when its window
+    starts at or after the previous kept window's end (same instrument).
+    """
+    horizon = timedelta(minutes=horizon_minutes)
+    kept: list[dict[str, Any]] = []
+    last_kept_ts: dict[str, datetime] = {}
+    for obs in sorted(observations, key=lambda o: o["ts"]):
+        instrument = str(obs.get("instrument") or "")
+        prev = last_kept_ts.get(instrument)
+        if prev is not None and obs["ts"] < prev + horizon:
+            continue
+        kept.append(obs)
+        last_kept_ts[instrument] = obs["ts"]
+    return kept
+
+
+def _validator_verdict_stats(observations: list[dict[str, Any]]) -> tuple[int, float | None]:
+    """Validator verdict accuracy vs realized direction (proxy, labelled as such).
+
+    APPROVE is correct when the realized 30m move aligns with the analysis
+    bias (neutral setups: move stays inside the neutral band). REJECT is
+    correct when approving would have been wrong. INSUFFICIENT_DATA and
+    deadband moves are not evaluated. This scores the validator's actual
+    product (its verdict), which bias-Brier alone never measures.
+    """
+    evaluated = 0
+    correct = 0
+    for obs in observations:
+        verdict = str(obs.get("validation_verdict") or "").upper()
+        if verdict not in {"APPROVE_FOR_RISK_CHECK", "REJECT"}:
+            continue
+        realized = float(obs.get("realized_return_pct") or 0.0)
+        bias = str(obs.get("analysis_bias") or "NEUTRAL").upper()
+        if bias == "BULLISH":
+            if abs(realized) <= REALIZED_DEADBAND_PCT:
+                continue
+            approve_correct = realized > 0
+        elif bias == "BEARISH":
+            if abs(realized) <= REALIZED_DEADBAND_PCT:
+                continue
+            approve_correct = realized < 0
+        else:
+            approve_correct = abs(realized) <= NEUTRAL_VERDICT_BAND_PCT
+        evaluated += 1
+        if (verdict == "APPROVE_FOR_RISK_CHECK") == approve_correct:
+            correct += 1
+    if evaluated == 0:
+        return 0, None
+    return evaluated, round((correct / evaluated) * 100.0, 1)
 
 
 async def compute_learning_scoreboard(
@@ -337,16 +369,20 @@ async def compute_learning_scoreboard(
     # Directional quality is scored against the realized 30-minute underlying
     # move (Brier score + reliability), never against proceeded-trade P&L, so
     # an agent gets no credit for opposing a trade that happened to lose.
+    # Load newest-first with explicit caps: beyond the cap the OLDEST rows
+    # drop (recent regime wins), and truncation is surfaced in the payload
+    # instead of silently biasing scorecards toward the oldest data.
     analyses = list(
         (
             await db.scalars(
                 select(AIAnalysis)
                 .where(AIAnalysis.created_at >= cutoff)
-                .order_by(AIAnalysis.created_at.asc())
-                .limit(5000)
+                .order_by(desc(AIAnalysis.created_at))
+                .limit(ANALYSES_LOAD_CAP)
             )
         ).all()
     )
+    analyses_truncated = len(analyses) >= ANALYSES_LOAD_CAP
     analysis_by_run = {a.run_id: a for a in analyses}
     run_ids = [a.run_id for a in analyses]
     agent_outs = (
@@ -368,6 +404,8 @@ async def compute_learning_scoreboard(
 
     instruments = sorted({a.instrument.upper() for a in analyses if a.instrument})
     candle_series: dict[str, list[tuple[datetime, float]]] = {}
+    candles_loaded = 0
+    candles_truncated = False
     if instruments:
         candle_rows = (
             await db.execute(
@@ -378,15 +416,19 @@ async def compute_learning_scoreboard(
                     MarketCandle.timeframe.in_(["1m", "3m", "5m", "15m", "30m"]),
                     MarketCandle.candle_ts >= cutoff - timedelta(hours=2),
                 )
-                .order_by(MarketCandle.candle_ts.asc())
-                .limit(50000)
+                .order_by(desc(MarketCandle.candle_ts))
+                .limit(CANDLES_LOAD_CAP)
             )
         ).all()
+        candles_loaded = len(candle_rows)
+        candles_truncated = candles_loaded >= CANDLES_LOAD_CAP
         for underlying, candle_ts, close_price in candle_rows:
             ts_utc = _as_utc(candle_ts)
             price = _float_or_none(close_price)
             if ts_utc is not None and price is not None and price > 0:
                 candle_series.setdefault(str(underlying).upper(), []).append((ts_utc, price))
+        for series in candle_series.values():
+            series.sort(key=lambda item: item[0])
 
     reference_series: dict[str, list[tuple[datetime, float]]] = {}
     for analysis in analyses:
@@ -442,7 +484,12 @@ async def compute_learning_scoreboard(
     min_observations = max(MIN_AGENT_OBSERVATIONS, int(settings.agent_advisory_min_calls))
     min_hit_rate = float(settings.agent_advisory_min_hit_rate_pct)
 
-    per_agent: dict[str, dict[str, Any]] = {}
+    # Scorecards are keyed by (agent_key, prompt_version, model_id, fallback):
+    # pooling across prompt versions or model substitutions would let a
+    # superseded prompt or a fallback model drive kill/advisory decisions.
+    # VALID_FALLBACK outputs attribute to the fallback model key, never to
+    # the primary agent's scorecard.
+    buckets: dict[tuple[str, str, str, bool], dict[str, Any]] = {}
     seen_outputs: set[tuple[str, str]] = set()
     seen_minute: set[tuple[str, str, str]] = set()
     for ao in agent_outs:
@@ -466,17 +513,30 @@ async def compute_learning_scoreboard(
         seen_minute.add(minute_key)
 
         payload = ao.output_payload or {}
-        bucket = per_agent.setdefault(
+        bucket_key = (
             ao.agent_key,
+            str(ao.prompt_version or "unknown"),
+            str(ao.model_id or "unknown"),
+            ao.validation_status == "VALID_FALLBACK",
+        )
+        bucket = buckets.setdefault(
+            bucket_key,
             {
+                "agent_key": ao.agent_key,
+                "prompt_version": bucket_key[1],
+                "model_id": bucket_key[2],
+                "is_fallback_model": bucket_key[3],
                 "calls": 0,
                 "observations": [],
                 "veto_events": [],
                 "numeric_claims": 0,
                 "ungrounded_numbers": 0,
+                "latest_ts": None,
             },
         )
         bucket["calls"] += 1
+        if start_ts is not None and (bucket["latest_ts"] is None or start_ts > bucket["latest_ts"]):
+            bucket["latest_ts"] = start_ts
 
         claims = int(payload.get("numeric_claim_count") or 0)
         ungrounded_list = payload.get("ungrounded_numbers") or []
@@ -489,7 +549,13 @@ async def compute_learning_scoreboard(
         bucket["numeric_claims"] += max(claims, ungrounded)
         bucket["ungrounded_numbers"] += ungrounded
 
-        vetoed_codes = sorted({str(c).upper() for c in (payload.get("vetoed_strategy_codes") or []) if c})
+        vetoed_codes = sorted(
+            {
+                canonical_strategy_code(c)
+                for c in (payload.get("vetoed_strategy_codes") or [])
+                if canonical_strategy_code(c)
+            }
+        )
         verdict = str(payload.get("validation_verdict") or "").upper()
         if vetoed_codes or verdict == "REJECT":
             bucket["veto_events"].append(
@@ -514,17 +580,20 @@ async def compute_learning_scoreboard(
             p_up = 1.0 - confidence / 100.0
         else:
             p_up = 0.5
-        y_up = 1.0 if realized > 0 else (0.0 if realized < 0 else 0.5)
-        hit: bool | None = None
-        if bias == "BULLISH":
-            hit = realized > 0
-        elif bias == "BEARISH":
-            hit = realized < 0
+        if abs(realized) <= REALIZED_DEADBAND_PCT:
+            y_up = 0.5
+            hit = None
+        else:
+            y_up = 1.0 if realized > 0 else 0.0
+            hit = (realized > 0) if bias == "BULLISH" else ((realized < 0) if bias == "BEARISH" else None)
         bucket["observations"].append(
             {
                 "ts": start_ts,
                 "run_id": str(ao.run_id),
+                "instrument": analysis.instrument.upper(),
                 "bias": bias,
+                "analysis_bias": str(analysis.bias or "NEUTRAL").upper(),
+                "validation_verdict": verdict or None,
                 "confidence": confidence,
                 "p_up": round(max(0.01, min(0.99, p_up)), 4),
                 "y_up": y_up,
@@ -534,38 +603,155 @@ async def compute_learning_scoreboard(
         )
 
     agent_rows: list[dict[str, Any]] = []
+    variant_rows: list[dict[str, Any]] = []
     adaptive_agent_weights: dict[str, float] = {}
     advisory_only_agents: list[str] = []
     killed_agents: list[str] = []
     # Strategy-side adaptation (pair quarantine / strategy weights) is ready
     # once enough logical trades exist; agent adaptation additionally requires
-    # >=100 settled observations per agent (enforced per row below).
+    # >=100 settled (thinned, non-overlapping) observations per agent.
     adaptive_ready = len(logical_trades) >= 8
-    for agent_key, bucket in sorted(per_agent.items()):
-        observations = sorted(bucket["observations"], key=lambda o: o["ts"])
-        settled = len(observations)
+
+    def _bucket_stats(bucket: dict[str, Any]) -> dict[str, Any]:
+        raw_observations = sorted(bucket["observations"], key=lambda o: o["ts"])
+        observations = _thin_observations(raw_observations)
         directional = [o for o in observations if o.get("hit") is not None]
         hits = sum(1 for o in directional if o.get("hit"))
-        hit_rate = round((hits / len(directional)) * 100.0, 1) if directional else None
         brier, base_rate_pct, skill = _brier_skill(observations)
         rolling = observations[-KILL_WINDOW_OBSERVATIONS:]
-        if len(rolling) >= KILL_WINDOW_OBSERVATIONS:
-            _rb, _rbase, rolling_skill = _brier_skill(rolling)
-        else:
-            rolling_skill = None
-        killed = bool(
-            len(rolling) >= KILL_WINDOW_OBSERVATIONS and rolling_skill is not None and rolling_skill <= 0.0
+        rolling_skill = _brier_skill(rolling)[2] if len(rolling) >= KILL_WINDOW_OBSERVATIONS else None
+        return {
+            "observations": observations,
+            "observations_before_thinning": len(raw_observations),
+            "settled": len(observations),
+            "directional": directional,
+            "hits": hits,
+            "hit_rate": round((hits / len(directional)) * 100.0, 1) if directional else None,
+            "brier": brier,
+            "base_rate_pct": base_rate_pct,
+            "skill": skill,
+            "rolling_skill": rolling_skill,
+            "grounding_rate": (
+                round(bucket["ungrounded_numbers"] / bucket["numeric_claims"], 4)
+                if bucket["numeric_claims"] > 0
+                else 0.0
+            ),
+        }
+
+    buckets_by_agent: dict[str, list[dict[str, Any]]] = {}
+    for bucket in buckets.values():
+        buckets_by_agent.setdefault(bucket["agent_key"], []).append(bucket)
+
+    for agent_key in sorted(buckets_by_agent):
+        agent_buckets = buckets_by_agent[agent_key]
+        # Primary bucket: non-fallback outputs on the agent's CURRENT prompt
+        # version when such data exists (latest activity wins across models);
+        # otherwise the latest non-fallback bucket. Fallback-model buckets
+        # never drive kill/advisory/weights for the primary agent.
+        current_version = AGENT_BY_KEY[agent_key].prompt_version if agent_key in AGENT_BY_KEY else None
+        non_fallback = [b for b in agent_buckets if not b["is_fallback_model"]]
+        current_version_buckets = [b for b in non_fallback if b["prompt_version"] == current_version]
+        primary_candidates = current_version_buckets or non_fallback
+        primary = (
+            max(
+                primary_candidates,
+                key=lambda b: (b["latest_ts"] is not None, b["latest_ts"], b["calls"]),
+            )
+            if primary_candidates
+            else None
         )
-        grounding_rate = (
-            round(bucket["ungrounded_numbers"] / bucket["numeric_claims"], 4)
-            if bucket["numeric_claims"] > 0
-            else 0.0
+
+        for bucket in agent_buckets:
+            stats = _bucket_stats(bucket)
+            is_primary = bucket is primary
+            if bucket["is_fallback_model"]:
+                variant_tier = "FALLBACK_MODEL"
+            elif is_primary:
+                variant_tier = "PRIMARY"
+            elif current_version is not None and bucket["prompt_version"] != current_version:
+                variant_tier = "SUPERSEDED_PROMPT_VERSION"
+            else:
+                variant_tier = "NON_PRIMARY_MODEL"
+            variant_rows.append(
+                {
+                    "agent_key": agent_key,
+                    "prompt_version": bucket["prompt_version"],
+                    "model_id": bucket["model_id"],
+                    "is_fallback_model": bucket["is_fallback_model"],
+                    "is_primary": is_primary,
+                    "status_tier": variant_tier,
+                    "calls": bucket["calls"],
+                    "settled_observations": stats["settled"],
+                    "observations_before_thinning": stats["observations_before_thinning"],
+                    "hit_rate_pct": stats["hit_rate"],
+                    "brier_skill": stats["skill"],
+                    "vetoes_issued": len(bucket["veto_events"]),
+                }
+            )
+
+        if primary is None:
+            # Only fallback-model outputs exist: no primary evidence yet.
+            adaptive_agent_weights[agent_key] = 1.0
+            agent_rows.append(
+                {
+                    "agent_key": agent_key,
+                    "prompt_version": current_version,
+                    "model_id": None,
+                    "calls": sum(b["calls"] for b in agent_buckets),
+                    "settled_observations": 0,
+                    "observations_before_thinning": 0,
+                    "thinned_observations": 0,
+                    "directional_calls": 0,
+                    "winning_calls": 0,
+                    "hit_rate_pct": None,
+                    "brier_score": None,
+                    "base_rate_pct": None,
+                    "brier_skill": None,
+                    "rolling_200_brier_skill": None,
+                    "reliability_bins": _reliability_bins([]),
+                    "vetoes_issued": sum(len(b["veto_events"]) for b in agent_buckets),
+                    "veto_saves": 0,
+                    "veto_evaluated": 0,
+                    "veto_precision_pct": None,
+                    "veto_precision_status": "UNAVAILABLE",
+                    "veto_precision_note": VETO_PRECISION_UNAVAILABLE_NOTE,
+                    "verdict_evaluated": 0,
+                    "verdict_accuracy_pct": None,
+                    "numeric_claims": 0,
+                    "ungrounded_numbers": 0,
+                    "grounding_failure_rate": 0.0,
+                    "adaptive_weight_multiplier": 1.0,
+                    "advisory_only": False,
+                    "killed": False,
+                    "status_tier": "CALIBRATING",
+                    "baseline_hit_rate_pct": min_hit_rate,
+                    "min_observations_required": min_observations,
+                }
+            )
+            continue
+
+        stats = _bucket_stats(primary)
+        observations = stats["observations"]
+        settled = stats["settled"]
+        directional = stats["directional"]
+        hits = stats["hits"]
+        hit_rate = stats["hit_rate"]
+        brier = stats["brier"]
+        base_rate_pct = stats["base_rate_pct"]
+        skill = stats["skill"]
+        rolling_skill = stats["rolling_skill"]
+        grounding_rate = stats["grounding_rate"]
+        killed = bool(
+            settled >= KILL_WINDOW_OBSERVATIONS and rolling_skill is not None and rolling_skill <= 0.0
         )
         veto_status, veto_prec, veto_saves, veto_evaluated = await _shadow_veto_precision(
             db,
             agent_key=agent_key,
-            veto_events=bucket["veto_events"],
+            veto_events=primary["veto_events"],
             lookback_days=lookback_days,
+        )
+        verdict_evaluated, verdict_accuracy = (
+            _validator_verdict_stats(observations) if agent_key == "independent_validation" else (0, None)
         )
 
         if settled >= min_observations:
@@ -596,8 +782,12 @@ async def compute_learning_scoreboard(
         agent_rows.append(
             {
                 "agent_key": agent_key,
-                "calls": bucket["calls"],
+                "prompt_version": primary["prompt_version"],
+                "model_id": primary["model_id"],
+                "calls": primary["calls"],
                 "settled_observations": settled,
+                "observations_before_thinning": stats["observations_before_thinning"],
+                "thinned_observations": stats["observations_before_thinning"] - settled,
                 "directional_calls": len(directional),
                 "winning_calls": hits,
                 "hit_rate_pct": hit_rate,
@@ -606,13 +796,16 @@ async def compute_learning_scoreboard(
                 "brier_skill": skill,
                 "rolling_200_brier_skill": rolling_skill,
                 "reliability_bins": _reliability_bins(observations),
-                "vetoes_issued": len(bucket["veto_events"]),
+                "vetoes_issued": len(primary["veto_events"]),
                 "veto_saves": veto_saves,
                 "veto_evaluated": veto_evaluated,
                 "veto_precision_pct": veto_prec,
                 "veto_precision_status": veto_status,
-                "numeric_claims": bucket["numeric_claims"],
-                "ungrounded_numbers": bucket["ungrounded_numbers"],
+                "veto_precision_note": VETO_PRECISION_UNAVAILABLE_NOTE,
+                "verdict_evaluated": verdict_evaluated,
+                "verdict_accuracy_pct": verdict_accuracy,
+                "numeric_claims": primary["numeric_claims"],
+                "ungrounded_numbers": primary["ungrounded_numbers"],
                 "grounding_failure_rate": grounding_rate,
                 "adaptive_weight_multiplier": mult,
                 "advisory_only": advisory_only,
@@ -631,8 +824,28 @@ async def compute_learning_scoreboard(
         "by_strategy_regime": pair_rows[:25],
         "quarantined_pairs": quarantined_pairs,
         "agents": agent_rows,
+        "agent_scorecard_variants": variant_rows,
         "advisory_only_agents": advisory_only_agents,
         "killed_agents": killed_agents,
         "calibration_by_strategy": calibration_by_strategy,
         "adaptive_agent_weights": adaptive_agent_weights,
+        "scorecard_truncation": {
+            "analyses_cap": ANALYSES_LOAD_CAP,
+            "analyses_loaded": len(analyses),
+            "analyses_truncated": analyses_truncated,
+            "candles_cap": CANDLES_LOAD_CAP,
+            "candles_loaded": candles_loaded,
+            "candles_truncated": candles_truncated,
+        },
+        "scorecard_limitations": {
+            "veto_precision": VETO_PRECISION_UNAVAILABLE_NOTE,
+            "guardian": (
+                "Position-guardian exits are not scored: guardian runs produce no AIAnalysis "
+                "record to settle against (deferred)."
+            ),
+            "validator_verdict": (
+                "Validator verdict accuracy is a directional proxy vs the realized 30m move, "
+                "not a settled-trade outcome."
+            ),
+        },
     }

@@ -165,6 +165,7 @@ class PaperTradingEngine:
         user_id: uuid.UUID,
         profile: RiskProfile,
         realized_delta: Decimal,
+        basket_id: uuid.UUID | None = None,
     ) -> None:
         await record_daily_realized_pnl(
             db,
@@ -172,6 +173,7 @@ class PaperTradingEngine:
             profile=profile,
             execution_mode="PAPER",
             realized_delta=realized_delta,
+            basket_id=basket_id,
         )
 
     async def submit_order(
@@ -644,7 +646,9 @@ class PaperTradingEngine:
                 notes=exit_reason,
             )
             if update_daily_risk:
-                await self._update_daily_risk_after_close(db, user_id=user_id, profile=profile, realized_delta=net_pnl)
+                await self._update_daily_risk_after_close(
+                    db, user_id=user_id, profile=profile, realized_delta=net_pnl, basket_id=pos.basket_id
+                )
             await self.notifier.emit(
                 db,
                 user_id=user_id,
@@ -1595,6 +1599,7 @@ class PaperTradingEngine:
             user_id=user_id,
             profile=profile,
             realized_delta=total_net.quantize(Decimal("0.01")),
+            basket_id=basket_id,
         )
         await db.commit()
         return {
@@ -1722,7 +1727,9 @@ class PaperTradingEngine:
             exit_ts=utc_now(),
             notes=f"{exit_reason}:{exit_qty}/{rem_qty}",
         )
-        await self._update_daily_risk_after_close(db, user_id=user_id, profile=profile, realized_delta=net_pnl)
+        await self._update_daily_risk_after_close(
+            db, user_id=user_id, profile=profile, realized_delta=net_pnl, basket_id=pos.basket_id
+        )
         await record_audit_log(
             db,
             action="PAPER_PARTIAL_SCALE_OUT",
@@ -1920,7 +1927,9 @@ class PaperTradingEngine:
         roll_realized = (Decimal(close_short["net_pnl_inr"]) + Decimal(close_long["net_pnl_inr"])).quantize(
             Decimal("0.01")
         )
-        await self._update_daily_risk_after_close(db, user_id=user_id, profile=profile, realized_delta=roll_realized)
+        await self._update_daily_risk_after_close(
+            db, user_id=user_id, profile=profile, realized_delta=roll_realized, basket_id=old_short_pos.basket_id
+        )
 
         qty = old_short_pos.quantity
         new_legs_created: list[dict[str, Any]] = []

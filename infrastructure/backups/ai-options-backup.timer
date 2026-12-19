@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily AI Options Intelligence database backup (02:30 IST, after market close)
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 Asia/Kolkata
+Persistent=true
+RandomizedDelaySec=600
+
+[Install]
+WantedBy=timers.target

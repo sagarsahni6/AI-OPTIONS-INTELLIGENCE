@@ -64,6 +64,8 @@ interface GeneratedCandidate {
     PayoffLegInput & {
       trading_symbol: string;
       lot_size: number;
+      /** Per-leg ratio in lots (e.g. 1:2:1 broken wing). */
+      lots?: number;
     }
   >;
   score_breakdown: Record<string, unknown>;
@@ -152,6 +154,33 @@ export default function StrategyLabPage() {
   const [seedingSim, setSeedingSim] = useState(false);
 
   async function runPayoffSimulation() {
+    const spot = Number(simSpot);
+    const spotShock = Number(simSpotShockPct || 0);
+    const ivShock = Number(simIvShockPts || 0);
+    const daysForward = Number(simDaysForward || 0);
+    const simErrors: string[] = [];
+    if (!Number.isFinite(spot) || spot <= 0) simErrors.push("Spot price must be a number greater than 0.");
+    if (!Number.isFinite(spotShock)) simErrors.push("Spot shock % must be a number.");
+    if (!Number.isFinite(ivShock)) simErrors.push("IV shock (pts) must be a number.");
+    if (!Number.isInteger(daysForward) || daysForward < 0 || daysForward > 365)
+      simErrors.push("Days forward must be a whole number between 0 and 365.");
+    simLegs.forEach((lg, i) => {
+      const strike = Number(lg.strike);
+      const premium = Number(lg.premium);
+      const quantity = Number(lg.quantity);
+      const iv = Number(lg.iv_pct || 15);
+      const dte = Number(lg.dte_days || 7);
+      if (!Number.isFinite(strike) || strike <= 0) simErrors.push(`Leg ${i + 1}: strike must be greater than 0.`);
+      if (!Number.isFinite(premium) || premium < 0) simErrors.push(`Leg ${i + 1}: premium must be 0 or more.`);
+      if (!Number.isInteger(quantity) || quantity < 1)
+        simErrors.push(`Leg ${i + 1}: quantity must be a whole number of at least 1 unit.`);
+      if (!Number.isFinite(iv) || iv < 0 || iv > 200) simErrors.push(`Leg ${i + 1}: IV % must be between 0 and 200.`);
+      if (!Number.isInteger(dte) || dte < 0) simErrors.push(`Leg ${i + 1}: DTE must be a whole number of 0 or more.`);
+    });
+    if (simErrors.length > 0) {
+      setActionNotice(`Simulation not run: ${simErrors[0]}`);
+      return;
+    }
     setSimBusy(true);
     setActionNotice(null);
     try {
@@ -160,17 +189,17 @@ export default function StrategyLabPage() {
         body: JSON.stringify({
           underlying,
           spot_price: simSpot,
-          spot_shock_pct: Number(simSpotShockPct || 0),
-          iv_shock_pts: Number(simIvShockPts || 0),
-          days_forward: Number(simDaysForward || 0),
+          spot_shock_pct: spotShock,
+          iv_shock_pts: ivShock,
+          days_forward: daysForward,
           legs: simLegs.map((lg) => ({
             option_type: lg.option_type,
             side: lg.side,
             strike: lg.strike,
             premium: lg.premium,
-            quantity: Math.max(1, Number(lg.quantity || 65)),
+            quantity: Number(lg.quantity),
             iv_pct: Number(lg.iv_pct || 15),
-            dte_days: Math.max(0, Number(lg.dte_days || 7)),
+            dte_days: Number(lg.dte_days || 7),
           })),
         }),
       });
@@ -218,6 +247,24 @@ export default function StrategyLabPage() {
       const dte = Number.isFinite(expiryMs)
         ? String(Math.max(0, Math.round((expiryMs - Date.now()) / 86400000)))
         : "7";
+      // Lot size from the scrip master for this underlying (65 is only
+      // NIFTY's lot) — fall back to 65 with the label saying so.
+      let seedLotSize = 65;
+      let lotSizeKnown = false;
+      try {
+        const rows = await apiRequest<
+          Array<{ underlying_name: string; instrument_type: string; lot_size: number }>
+        >("/market/watchlist");
+        const match =
+          rows.find((r) => r.underlying_name === underlying && r.instrument_type === "INDEX") ??
+          rows.find((r) => r.underlying_name === underlying);
+        if (match && match.lot_size > 0) {
+          seedLotSize = match.lot_size;
+          lotSizeKnown = true;
+        }
+      } catch {
+        // Keep the fallback; the seed label below discloses it.
+      }
       const leg = (
         row: (typeof sorted)[number],
         optionType: "CE" | "PE",
@@ -229,7 +276,7 @@ export default function StrategyLabPage() {
           side,
           strike: row.strike_price,
           premium: cell?.ltp ?? "0",
-          quantity: "65",
+          quantity: String(seedLotSize),
           iv_pct: cell?.iv ?? "15",
           dte_days: dte,
         };
@@ -247,7 +294,7 @@ export default function StrategyLabPage() {
       ]);
       const snapMs = Date.parse(chain.snapshot_ts_utc);
       setSimSeedLabel(
-        `Seeded from live chain · ${underlying} spot ${formatNumber(spot, 2)} · expiry ${chain.expiry_date} · ${chain.provenance}${Number.isFinite(snapMs) ? ` · snapshot ${formatIstTime(snapMs)}` : ""} · premiums are chain LTPs (quantity defaults to 65 units — edit to your lot size)`
+        `Seeded from live chain · ${underlying} spot ${formatNumber(spot, 2)} · expiry ${chain.expiry_date} · ${chain.provenance}${Number.isFinite(snapMs) ? ` · snapshot ${formatIstTime(snapMs)}` : ""} · premiums are chain LTPs · quantity ${seedLotSize} units${lotSizeKnown ? ` (scrip-master lot size for ${underlying})` : " (lot size lookup failed — edit to your lot size)"}`
       );
       setSimSeedTone("profit");
     } catch (e) {
@@ -321,14 +368,28 @@ export default function StrategyLabPage() {
   async function executePaperCandidate(c: GeneratedCandidate) {
     setActionNotice(null);
     if (!c.legs || c.legs.length === 0) return;
+    const legLots = c.legs.map((l) => Math.max(1, l.lots ?? 1));
+    const unequalRatios = new Set(legLots).size > 1;
+    if (c.legs.length > 1 && unequalRatios) {
+      // The paper basket API cannot carry per-leg ratios yet; running
+      // this as 1:1:1 would silently change the payoff and risk (M8).
+      setActionNotice(
+        `Paper basket not submitted: this candidate uses unequal leg ratios (${legLots.join(":")}) which the paper basket cannot represent yet. Stage it for approval instead — proposal staging preserves the ratios.`
+      );
+      return;
+    }
     setBusyCandidate({ id: c.candidate_id, action: "paper" });
     try {
       if (c.legs.length > 1) {
         const res = await apiRequest<{ basket_id: string; reserved_margin_inr: string }>("/paper/baskets", {
           method: "POST",
           body: JSON.stringify({
-            legs: c.legs.map((l) => ({ trading_symbol: l.trading_symbol, side: l.side })),
-            lots: 1,
+            legs: c.legs.map((l) => ({
+              trading_symbol: l.trading_symbol,
+              side: l.side,
+              lots: Math.max(1, l.lots ?? 1),
+            })),
+            lots: legLots[0] ?? 1,
             strategy_code: c.strategy_code,
           }),
         });
@@ -1035,11 +1096,22 @@ export default function StrategyLabPage() {
                             LIVE-CAPABLE — staging creates an approval that can execute with real money
                           </div>
                         </div>
+                        {c.legs.length > 1 && new Set(c.legs.map((l) => Math.max(1, l.lots ?? 1))).size > 1 && (
+                          <p className="text-data font-semibold text-warn">
+                            Unequal leg ratios ({c.legs.map((l) => Math.max(1, l.lots ?? 1)).join(":")}) —
+                            the paper basket cannot represent these yet, so Paper Trade is disabled for
+                            this candidate. Stage for Approval preserves the ratios.
+                          </p>
+                        )}
                         <div className="flex flex-wrap gap-2">
                           <Button
                             variant="primary"
                             busy={busyCandidate?.id === c.candidate_id && busyCandidate.action === "paper"}
-                            disabled={busyCandidate?.id === c.candidate_id}
+                            disabled={
+                              busyCandidate?.id === c.candidate_id ||
+                              (c.legs.length > 1 &&
+                                new Set(c.legs.map((l) => Math.max(1, l.lots ?? 1))).size > 1)
+                            }
                             onClick={() => void executePaperCandidate(c)}
                           >
                             Paper Trade {c.legs.length > 1 ? "Basket" : "Order"} (no real money)

@@ -34,7 +34,7 @@ from __future__ import annotations
 import math
 import uuid
 from dataclasses import dataclass
-from datetime import date, time
+from datetime import date, time, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -107,6 +107,97 @@ class BacktestConfig:
 
 def _round_to_tick(price: Decimal, tick: Decimal = Decimal("0.05")) -> Decimal:
     return ((price / tick).quantize(Decimal("1")) * tick).quantize(Decimal("0.01"))
+
+
+# --- Bar timing / quote-carry / participation helpers (H5/H6/M5) ----------
+
+STALE_QUOTE_MAX_BARS = 6  # 30 minutes of 5m bars without a quote
+
+
+def _bar_duration_minutes(bars: list[Any]) -> int:
+    """Bar length in minutes inferred from bar spacing (start-stamped bars)."""
+    if len(bars) >= 2:
+        deltas = [
+            (bars[i + 1].candle_ts_utc - bars[i].candle_ts_utc).total_seconds() / 60.0
+            for i in range(min(len(bars) - 1, 20))
+        ]
+        positive = sorted(d for d in deltas if d > 0)
+        if positive:
+            return max(1, int(positive[len(positive) // 2]))
+    return 5
+
+
+def _bar_end_ist(sim_ist: Any, bar_minutes: int) -> Any:
+    """Bar END time (H5): start-stamped 5m bars end 5 minutes after start.
+
+    Square-off/cutoff checks must use bar end — the 15:25 bar closes at
+    15:30, so a start-time check against 15:30 never fires intraday.
+    """
+    return sim_ist + timedelta(minutes=bar_minutes)
+
+
+def _participation_lots(volume: int, lot_size: int, max_participation_pct: Decimal) -> int:
+    """Lots fillable under the participation cap (M5).
+
+    Zero or insufficient volume fills nothing — no forced one-lot fill
+    in contracts that did not trade.
+    """
+    if volume <= 0 or lot_size <= 0:
+        return 0
+    return int(volume * float(max_participation_pct)) // lot_size
+
+
+def _missing_quote_action(
+    *,
+    sim_date: date,
+    expiry_date: date,
+    stale_bars: int,
+    bar_end_time: time,
+    is_last_bar: bool,
+) -> str:
+    """What to do when an open leg has no quote on this bar (H6).
+
+    Pre-expiry: carry the last mark up to the staleness limit, then exit
+    at the last mark (STALE_EXIT) — never settle at intrinsic early.
+    On expiry day: carry until the square-off bar, then settle at the
+    expiry-day close. After expiry: settle at the expiry-day close.
+    """
+    if sim_date > expiry_date:
+        return "SETTLE"
+    if sim_date == expiry_date:
+        # At dataset end on expiry day the last expiry-day close is the
+        # settlement price available; settle there rather than dropping
+        # the open position from the record.
+        if is_last_bar:
+            return "SETTLE"
+        return "SETTLE" if bar_end_time >= NSE_INTRADAY_SQUAREOFF else "CARRY"
+    if is_last_bar:
+        return "DATASET_EXIT"
+    return "STALE_EXIT" if stale_bars > STALE_QUOTE_MAX_BARS else "CARRY"
+
+
+def _target_fill_prices(
+    legs: list[dict[str, Any]],
+    favourable_prices: list[Decimal],
+    favourable_mtm: Decimal,
+    desired_mtm: Decimal,
+) -> list[Decimal]:
+    """Limit-fill prices at the target level (H11).
+
+    Scales each leg's favourable excursion from entry by
+    desired/favourable MTM (MTM is linear in leg prices), so the basket
+    fills at the target level instead of at the combined per-leg best
+    ticks, which never print simultaneously.
+    """
+    if favourable_mtm <= Decimal("0") or desired_mtm <= Decimal("0"):
+        return favourable_prices
+    factor = desired_mtm / favourable_mtm
+    if factor >= Decimal("1"):
+        return favourable_prices
+    return [
+        _round_to_tick(max(Decimal("0.05"), leg["entry_price"] + (fav - leg["entry_price"]) * factor))
+        for leg, fav in zip(legs, favourable_prices, strict=True)
+    ]
 
 
 def _clone_cfg(cfg: BacktestConfig, *, stop_loss_pct: Decimal, target_pct: Decimal) -> BacktestConfig:
@@ -279,7 +370,9 @@ def _intrabar_short_vol_exit(
         if abs(greeks.delta) > Decimal("0.30"):
             return "SHORT_LEG_DELTA_BREACH_EXIT", adverse_prices
 
-    # Target-side discipline at the favourable extreme.
+    # Target-side discipline: the favourable extreme only triggers; fills
+    # execute at the target level (limit semantics, H11), not at the
+    # combined per-leg best ticks.
     favourable_net = (favourable_mtm - entry_charges).quantize(Decimal("0.01"))
     reason = evaluate_premium_exit_discipline(
         strategy_code=strategy_code,
@@ -290,9 +383,14 @@ def _intrabar_short_vol_exit(
         is_short_vol_override=True,
     )
     if reason == "CREDIT_50PCT_PROFIT_EXIT":
-        return "CREDIT_50PCT_PROFIT_EXIT", favourable_prices
+        # Discipline triggers on net PnL (MTM - entry charges) >= 50% of
+        # credit, so the gross MTM fill level is 50% credit + entry charges.
+        desired_mtm = (net_credit * Decimal("0.50") + entry_charges).quantize(Decimal("0.01"))
+        return "CREDIT_50PCT_PROFIT_EXIT", _target_fill_prices(
+            legs, favourable_prices, favourable_mtm, desired_mtm
+        )
     if favourable_mtm >= target_inr:
-        return "TARGET_HIT", favourable_prices
+        return "TARGET_HIT", _target_fill_prices(legs, favourable_prices, favourable_mtm, target_inr)
     return None
 
 
@@ -805,8 +903,18 @@ class EventDrivenBacktester:
         # S2: live selection stack for options strategies (legacy selector kept
         # behind use_live_stack=False / enable_quant_filters=False).
         live_mode = cfg.use_live_stack and cfg.enable_quant_filters and not is_linear_asset
-        iv_history: list[tuple[int, Decimal]] = []
+        iv_history: list[tuple[Any, Decimal]] = []
         entry_cutoff_ist = time(15, 5) if is_swing_mode else time(14, 0)
+        bar_minutes = _bar_duration_minutes(bars_subset)
+        # Last underlying close seen per IST date: the expiry-day entry is
+        # the settlement price for post-expiry settlement (H6).
+        close_by_date: dict[date, Decimal] = {}
+
+        def _settlement_spot(expiry: date, fallback: Decimal) -> Decimal:
+            if expiry in close_by_date:
+                return close_by_date[expiry]
+            prior = [d for d in close_by_date if d <= expiry]
+            return close_by_date[max(prior)] if prior else fallback
 
         def _compute_unrealized(bar_ref: Any, opts_map: dict[str, HistoricalOptionBar]) -> Decimal:
             if open_pos is None:
@@ -850,6 +958,9 @@ class EventDrivenBacktester:
             current_bar = bars_subset[idx]
             sim_ts = current_bar.candle_ts_utc
             sim_ist = to_ist(sim_ts)
+            sim_end_ist = _bar_end_ist(sim_ist, bar_minutes)
+            bar_end_time = sim_end_ist.time()
+            close_by_date[sim_ist.date()] = current_bar.close_price
 
             hist_slice = bars_subset[max(0, idx - 60) : idx + 1]
             visible_opts = pit.visible_option_contracts(sim_ts)
@@ -863,7 +974,7 @@ class EventDrivenBacktester:
                     if iv_cache is not None:
                         iv_cache[sim_ts] = iv_now
                 if iv_now is not None:
-                    iv_history.append((idx, iv_now))
+                    iv_history.append((sim_ts, iv_now))
 
             # 0. Next-bar fill execution (signal emitted at bar t close fills at bar t+1 open/quote)
             if pending_entry is not None and open_pos is None:
@@ -915,6 +1026,10 @@ class EventDrivenBacktester:
                             ),
                             "market_regime": str(pend["market_regime"]),
                             "bars_held": 0,
+                            "lots": lots_l,
+                            "max_loss_per_lot_inr": (stop_d * Decimal(lot_sz) + entry_chg / Decimal(lots_l)).quantize(
+                                Decimal("0.01")
+                            ),
                         }
                     else:
                         planned_legs: list[tuple[str, HistoricalOptionBar]] = pend["picked_legs"]
@@ -931,9 +1046,17 @@ class EventDrivenBacktester:
 
                         if resolved_next and not missing_leg:
                             lot_sz = resolved_next[0][1].lot_size
+                            # M5: zero/insufficient volume fills nothing.
                             min_part_lots = min(
-                                max(1, int(opt.volume * float(cfg.max_participation_pct)) // max(1, opt.lot_size))
+                                _participation_lots(opt.volume, opt.lot_size, cfg.max_participation_pct)
                                 for _, opt in resolved_next
+                            )
+                            # 2D-H7: recorded-data entry fills require genuine
+                            # two-sided quotes on every leg. Synthetic datasets
+                            # (already excluded from baselines) fill on their
+                            # model quotes for verification purposes.
+                            quotes_ok = dataset.is_synthetic or all(
+                                opt.has_two_sided_quote for _, opt in resolved_next
                             )
                             # Reconstruct next-bar opening bid/ask quotes for honest sizing & fill simulation
                             leg_open_quotes: list[tuple[str, HistoricalOptionBar, Decimal, Decimal]] = []
@@ -974,7 +1097,9 @@ class EventDrivenBacktester:
 
                                 risk_budget = cfg.initial_capital_inr * Decimal("0.015")
                                 budget_lots = max(1, math.floor(float(risk_budget) / max(1.0, float(per_lot_risk_est))))
-                                exec_lots = max(1, min(4, budget_lots, min_part_lots))
+                                exec_lots = min(4, budget_lots, min_part_lots)
+                            if not quotes_ok:
+                                exec_lots = 0
 
                             # Apply SEBI/NSE expiry-day +2% ELM margin constraint for short index options
                             one_lot_margin_legs = [
@@ -1019,14 +1144,12 @@ class EventDrivenBacktester:
                             net_cost_inr = Decimal("0.00")
                             if valid_fill:
                                 for side, opt, o_bid, o_ask in leg_open_quotes:
-                                    max_fill_qty = max(
-                                        opt.lot_size, int(opt.volume * float(cfg.max_participation_pct))
-                                    )
+                                    max_fill_qty = int(opt.volume * float(cfg.max_participation_pct))
                                     if qty > max_fill_qty:
-                                        qty_check = (max_fill_qty // max(1, opt.lot_size)) * opt.lot_size
-                                        if qty_check < opt.lot_size:
-                                            valid_fill = False
-                                            break
+                                        # Structure rejected rather than partially
+                                        # filled leg-by-leg (M5).
+                                        valid_fill = False
+                                        break
                                     base_px = o_ask if side == "BUY" else o_bid
                                     bps_slip = _round_to_tick(base_px * (cfg.slippage_bps / Decimal("10000")))
                                     slip_pts = bps_slip
@@ -1116,6 +1239,15 @@ class EventDrivenBacktester:
                                         "margin_required_inr": total_margin_req,
                                         "market_regime": str(pend["market_regime"]),
                                         "be_triggered": False,
+                                        "lots": exec_lots,
+                                        # Premium-at-risk per lot (H7 basis).
+                                        "max_loss_per_lot_inr": (
+                                            pend.get("live_max_loss_per_lot")
+                                            or (
+                                                first["entry_price"] * Decimal(lot_sz)
+                                                + entry_charges / Decimal(exec_lots)
+                                            ).quantize(Decimal("0.01"))
+                                        ),
                                     }
                                 else:
                                     if pend.get("live_lots") and not cfg.use_config_stops:
@@ -1187,6 +1319,40 @@ class EventDrivenBacktester:
                                         f"{cfg.strategy_code}:{first['trading_symbol']}"
                                         f"+{len(leg_records) - 1}"
                                     )
+                                    # True max loss per lot for normalization:
+                                    # live-stack payoff max loss when available,
+                                    # else width-based (credit) / premium-at-risk
+                                    # (debit) from the filled structure.
+                                    if pend.get("live_max_loss_per_lot"):
+                                        bt_max_loss_lot = pend["live_max_loss_per_lot"]
+                                    elif net_cost_inr < Decimal("0"):
+                                        ce_k2 = [
+                                            leg["strike_price"]
+                                            for leg in leg_records
+                                            if leg["option_type"] == "CE"
+                                        ]
+                                        pe_k2 = [
+                                            leg["strike_price"]
+                                            for leg in leg_records
+                                            if leg["option_type"] == "PE"
+                                        ]
+                                        width2 = max(
+                                            (max(ce_k2) - min(ce_k2)) if len(ce_k2) >= 2 else Decimal("0"),
+                                            (max(pe_k2) - min(pe_k2)) if len(pe_k2) >= 2 else Decimal("0"),
+                                        )
+                                        bt_max_loss_lot = (
+                                            max(
+                                                Decimal("1.00"),
+                                                width2 * Decimal(lot_sz)
+                                                - abs(net_cost_inr) / Decimal(exec_lots),
+                                            )
+                                            + entry_charges / Decimal(exec_lots)
+                                        ).quantize(Decimal("0.01"))
+                                    else:
+                                        bt_max_loss_lot = (
+                                            net_cost_inr / Decimal(exec_lots)
+                                            + entry_charges / Decimal(exec_lots)
+                                        ).quantize(Decimal("0.01"))
                                     open_pos = {
                                         "label": lbl,
                                         "legs": leg_records,
@@ -1206,6 +1372,8 @@ class EventDrivenBacktester:
                                         "elm_margin_inr": elm_total,
                                         "margin_required_inr": total_margin_req,
                                         "market_regime": str(pend["market_regime"]),
+                                        "lots": exec_lots,
+                                        "max_loss_per_lot_inr": bt_max_loss_lot,
                                     }
 
             # 1. Manage open position (single-leg, multi-leg basket, or futures/equity linear)
@@ -1234,7 +1402,7 @@ class EventDrivenBacktester:
                         if is_swing_mode and open_pos["bars_held"] >= 120:
                             exit_reason_l = "SWING_TIME_STOP"
                         elif (
-                            not is_swing_mode and sim_ist.time() >= NSE_INTRADAY_SQUAREOFF
+                            not is_swing_mode and bar_end_time >= NSE_INTRADAY_SQUAREOFF
                         ) or idx == len(bars_subset) - 1:
                             exit_reason_l = "EOD_SQUAREOFF"
 
@@ -1282,6 +1450,8 @@ class EventDrivenBacktester:
                                 margin_required_inr=open_pos.get("margin_required_inr", Decimal("0.00")),
                                 market_regime=open_pos["market_regime"],
                                 exit_reason=exit_reason_l,
+                                lots=int(open_pos.get("lots") or 0),
+                                max_loss_per_lot_inr=open_pos.get("max_loss_per_lot_inr", Decimal("0.00")),
                             )
                         )
                         realized_equity += net_l
@@ -1302,14 +1472,35 @@ class EventDrivenBacktester:
                     raw_exit_px: Decimal | None = None
                     is_last_bar = idx == len(bars_subset) - 1
                     if opt_bar is None:
-                        intrinsic = (
-                            max(Decimal("0.00"), current_bar.close_price - leg["strike_price"])
-                            if leg["option_type"] == "CE"
-                            else max(Decimal("0.00"), leg["strike_price"] - current_bar.close_price)
+                        # H6: missing quote pre-expiry carries the last mark
+                        # (staleness-limited); settlement only on/after expiry
+                        # at the expiry-day settlement price.
+                        leg["stale_bars"] = int(leg.get("stale_bars") or 0) + 1
+                        action = _missing_quote_action(
+                            sim_date=sim_ist.date(),
+                            expiry_date=leg["expiry_date"],
+                            stale_bars=int(leg["stale_bars"]),
+                            bar_end_time=bar_end_time,
+                            is_last_bar=is_last_bar,
                         )
-                        raw_exit_px = intrinsic
-                        exit_reason = "EXPIRY_SETTLEMENT"
+                        if action == "SETTLE":
+                            settle_spot = _settlement_spot(leg["expiry_date"], current_bar.close_price)
+                            raw_exit_px = (
+                                max(Decimal("0.00"), settle_spot - leg["strike_price"])
+                                if leg["option_type"] == "CE"
+                                else max(Decimal("0.00"), leg["strike_price"] - settle_spot)
+                            )
+                            exit_reason = "EXPIRY_SETTLEMENT"
+                        elif action == "STALE_EXIT":
+                            raw_exit_px = leg.get("last_px", leg["entry_price"])
+                            exit_reason = "STALE_QUOTE_EXIT"
+                        elif action == "DATASET_EXIT":
+                            raw_exit_px = leg.get("last_px", leg["entry_price"])
+                            exit_reason = "END_OF_DATASET_SQUAREOFF"
+                        # CARRY: no exit this bar; MTM uses last_px.
                     else:
+                        leg["stale_bars"] = 0
+                        leg["last_px"] = opt_bar.bid_price
                         # Check exits BEFORE updating trailing SL / breakeven to eliminate intrabar look-ahead bias.
                         gap_target = opt_bar.open_price >= open_pos["target_price"]
                         sl_crossed = opt_bar.low_price <= open_pos["sl_price"]
@@ -1345,7 +1536,7 @@ class EventDrivenBacktester:
                         elif is_swing_mode and open_pos["bars_held"] >= 120:
                             raw_exit_px = opt_bar.bid_price
                             exit_reason = "SWING_TIME_STOP"
-                        elif (not is_swing_mode) and sim_ist.time() >= NSE_INTRADAY_SQUAREOFF:
+                        elif (not is_swing_mode) and bar_end_time >= NSE_INTRADAY_SQUAREOFF:
                             raw_exit_px = opt_bar.bid_price
                             exit_reason = "EOD_SQUAREOFF"
                         elif is_last_bar:
@@ -1410,22 +1601,40 @@ class EventDrivenBacktester:
                     # Multi-leg basket mark-to-market exit check (check SL/TP BEFORE ratcheting trailing floor)
                     mtm_pnl = Decimal("0.00")
                     expired_leg = False
+                    stale_exit = False
                     cur_prices: list[Decimal] = []
                     is_last_bar = idx == len(bars_subset) - 1
                     for leg in legs:
                         opt_bar = opt_by_symbol.get(leg["trading_symbol"])
                         if opt_bar is None:
-                            if sim_ist.date() > leg["expiry_date"] or is_last_bar:
+                            leg["stale_bars"] = int(leg.get("stale_bars") or 0) + 1
+                            action = _missing_quote_action(
+                                sim_date=sim_ist.date(),
+                                expiry_date=leg["expiry_date"],
+                                stale_bars=int(leg["stale_bars"]),
+                                bar_end_time=bar_end_time,
+                                is_last_bar=is_last_bar,
+                            )
+                            if action == "SETTLE":
+                                # Settle at the expiry-day settlement price,
+                                # not the first post-expiry bar's close (H6).
                                 expired_leg = True
+                                settle_spot = _settlement_spot(
+                                    leg["expiry_date"], current_bar.close_price
+                                )
                                 px = (
-                                    max(Decimal("0.00"), current_bar.close_price - leg["strike_price"])
+                                    max(Decimal("0.00"), settle_spot - leg["strike_price"])
                                     if leg["option_type"] == "CE"
-                                    else max(Decimal("0.00"), leg["strike_price"] - current_bar.close_price)
+                                    else max(Decimal("0.00"), leg["strike_price"] - settle_spot)
                                 )
                             else:
-                                # Strike temporarily outside sparse quote window before expiry: carry last mark
+                                # Carry last mark; beyond the staleness limit
+                                # the basket exits at last marks.
                                 px = leg.get("last_px", leg["entry_price"])
+                                if action == "STALE_EXIT":
+                                    stale_exit = True
                         else:
+                            leg["stale_bars"] = 0
                             px = opt_bar.bid_price if leg["side"] == "BUY" else opt_bar.ask_price
                             leg["last_px"] = px
                         cur_prices.append(px)
@@ -1449,6 +1658,8 @@ class EventDrivenBacktester:
 
                     if expired_leg:
                         exit_reason = "EXPIRY_SETTLEMENT"
+                    elif stale_exit:
+                        exit_reason = "STALE_QUOTE_EXIT"
                     elif intrabar_exit is not None:
                         exit_reason, leg_exit_prices = intrabar_exit
                     elif mtm_pnl <= active_sl_floor:
@@ -1459,7 +1670,7 @@ class EventDrivenBacktester:
                         exit_reason = "GAMMA_BLAST_TIME_STOP"
                     elif is_swing_mode and open_pos["bars_held"] >= 120:
                         exit_reason = "SWING_TIME_STOP"
-                    elif (not is_swing_mode) and sim_ist.time() >= NSE_INTRADAY_SQUAREOFF:
+                    elif (not is_swing_mode) and bar_end_time >= NSE_INTRADAY_SQUAREOFF:
                         exit_reason = "EOD_SQUAREOFF"
                     elif is_last_bar:
                         exit_reason = "END_OF_DATASET_SQUAREOFF"
@@ -1576,6 +1787,8 @@ class EventDrivenBacktester:
                             elm_margin_inr=open_pos.get("elm_margin_inr", Decimal("0.00")),
                             margin_required_inr=open_pos.get("margin_required_inr", Decimal("0.00")),
                             exercise_stt_inr=exercise_stt_total.quantize(Decimal("0.01")),
+                            lots=int(open_pos.get("lots") or 0),
+                            max_loss_per_lot_inr=open_pos.get("max_loss_per_lot_inr", Decimal("0.00")),
                         )
                     )
                     realized_equity += net_pnl
@@ -1591,7 +1804,7 @@ class EventDrivenBacktester:
                 and pending_entry is None
                 and idx < len(bars_subset) - 1
                 and cooldown_remaining == 0
-                and time(9, 25) <= sim_ist.time() < entry_cutoff_ist
+                and time(9, 25) <= bar_end_time < entry_cutoff_ist
                 and is_linear_asset
             ):
                 ind, regime = _get_signal(idx, sim_ts, hist_slice)
@@ -1627,7 +1840,7 @@ class EventDrivenBacktester:
                 and pending_entry is None
                 and idx < len(bars_subset) - 1
                 and cooldown_remaining == 0
-                and time(9, 25) <= sim_ist.time() < entry_cutoff_ist
+                and time(9, 25) <= bar_end_time < entry_cutoff_ist
                 and visible_opts
             ):
                 ind, regime = _get_signal(idx, sim_ts, hist_slice)
@@ -1643,12 +1856,14 @@ class EventDrivenBacktester:
                         capital_inr=cfg.initial_capital_inr,
                         risk_pct=cfg.risk_pct,
                         max_exposure_pct=cfg.max_exposure_pct,
-                        iv_history=[iv for j, iv in iv_history if j < idx],
+                        iv_history=[(ts_iv, iv) for ts_iv, iv in iv_history if ts_iv < sim_ts],
                         prior_trade_pnls=[t.net_pnl_inr for t in trades],
                         underlying_name=cfg.underlying_name,
                         strikes_cache=strikes_cache,
                         context_cache=context_cache,
                         surface_cache=surface_cache,
+                        daily_hist_bars=bars_subset[: idx + 1],
+                        bar_minutes=bar_minutes,
                     )
                     if live_diag_out is not None:
                         live_diag_out["evaluations"] = int(live_diag_out.get("evaluations") or 0) + 1
@@ -1668,6 +1883,7 @@ class EventDrivenBacktester:
                             "live_sl_price": decision.stop_loss_price,
                             "live_target_price": decision.target_price,
                             "live_net_entry_price": decision.net_entry_price,
+                            "live_max_loss_per_lot": decision.max_loss_per_lot_inr,
                         }
                 else:
                     picked_legs = _select_legs_for_strategy(
@@ -1932,6 +2148,28 @@ class EventDrivenBacktester:
                 "expectancy_inr": oos_metrics["expectancy_inr"],
                 "profit_factor": oos_metrics["profit_factor"],
                 "metrics": oos_metrics,
+                # Sizing basis for per-lot / per-unit-max-loss expectancy
+                # normalization at the live gates (C4/H12).
+                "avg_lots_per_trade": (
+                    str(
+                        (
+                            sum(Decimal(t.lots) for t in oos_stitched_trades)
+                            / Decimal(len(oos_stitched_trades))
+                        ).quantize(Decimal("0.0001"))
+                    )
+                    if oos_stitched_trades
+                    else None
+                ),
+                "avg_max_loss_per_lot_inr": (
+                    str(
+                        (
+                            sum(t.max_loss_per_lot_inr for t in oos_stitched_trades)
+                            / Decimal(len(oos_stitched_trades))
+                        ).quantize(Decimal("0.01"))
+                    )
+                    if oos_stitched_trades
+                    else None
+                ),
             },
             "live_stack_diagnostics": live_diag,
             "walk_forward": {
@@ -2031,6 +2269,10 @@ class EventDrivenBacktester:
                     "expectancy_basis": reports.get("expectancy_basis"),
                     "headline_is_oos": reports.get("expectancy_basis") == "OOS_STITCHED",
                     "oos_trades": (reports.get("oos_stitched") or {}).get("trades"),
+                    "avg_lots_per_trade": (reports.get("oos_stitched") or {}).get("avg_lots_per_trade"),
+                    "avg_max_loss_per_lot_inr": (reports.get("oos_stitched") or {}).get(
+                        "avg_max_loss_per_lot_inr"
+                    ),
                     "full_sample_trades": (reports.get("in_sample_full") or {}).get("trades"),
                     "full_sample_expectancy_inr": (reports.get("in_sample_full") or {}).get(
                         "expectancy_inr"
@@ -2060,10 +2302,11 @@ class EventDrivenBacktester:
                     exit_reason=t.exit_reason,
                 )
             )
-        # Gate safety (S2): BacktestMetric feeds the promotion gate's
-        # backtest-EV stats, so it must carry OOS-stitched numbers only.
-        # Full-sample figures stay visible in validation_config/reports and
-        # are never persisted where gates can consume them as validated EV.
+        # Gate safety (S2/C4): BacktestMetric feeds the promotion gate's
+        # backtest-EV stats, so it must carry OOS-stitched numbers only —
+        # never an in-sample fallback. Full-sample figures stay visible in
+        # validation_config/reports. Qualification at the gates additionally
+        # requires the OOS_STITCHED basis recorded in validation_config.
         gate_metrics = (reports.get("oos_stitched") or {}).get("metrics") or metrics
         db.add(
             BacktestMetric(
