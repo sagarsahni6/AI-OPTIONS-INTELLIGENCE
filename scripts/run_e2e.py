@@ -33,10 +33,10 @@ def wait_for_http(url: str, timeout_s: float = 45.0) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=2) as resp:  # noqa: S310
+            with urllib.request.urlopen(url, timeout=2) as resp:
                 if resp.status < 500:
                     return
-        except Exception:
+        except Exception:  # noqa: BLE001 - readiness probe retries any transient failure
             time.sleep(0.5)
     raise RuntimeError(f"Service did not become ready at {url} within {timeout_s}s")
 
@@ -47,7 +47,7 @@ def _kill_proc_tree(proc: subprocess.Popen[bytes] | subprocess.Popen[str]) -> No
     if os.name == "nt":
         taskkill_exe = shutil.which("taskkill")
         if taskkill_exe:
-            subprocess.run(  # noqa: S603
+            subprocess.run(
                 [taskkill_exe, "/F", "/T", "/PID", str(proc.pid)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -82,7 +82,7 @@ def main() -> int:
         env["ANGEL_TOTP_SECRET"] = ""
         env["DATABASE_URL"] = f"sqlite+aiosqlite:///{db_file.as_posix()}"
         env["SYNC_DATABASE_URL"] = f"sqlite:///{db_file.as_posix()}"
-        env["JWT_SECRET_KEY"] = "e2e_test_jwt_secret_key_with_at_least_32_characters"  # noqa: S105
+        env["JWT_SECRET_KEY"] = "e2e_test_jwt_secret_key_with_at_least_32_characters"
         env["ENCRYPTION_MASTER_KEY"] = "e2e_test_encryption_master_key_32_bytes_min"
         env["CORS_ORIGINS"] = f"http://127.0.0.1:{frontend_port},http://localhost:{frontend_port}"
         env["NEXT_PUBLIC_API_URL"] = f"http://127.0.0.1:{backend_port}/api/v1"
@@ -99,7 +99,7 @@ def main() -> int:
         if npx_exe is None or npm_exe is None:
             raise FileNotFoundError("npm/npx executables not found on PATH")
 
-        subprocess.run(  # noqa: S603
+        subprocess.run(
             [str(uv_python), "-m", "alembic", "upgrade", "head"],
             cwd=BACKEND_DIR,
             env=env,
@@ -110,7 +110,7 @@ def main() -> int:
         orig_tsconfig = tsconfig_path.read_text(encoding="utf-8") if tsconfig_path.exists() else None
         try:
             # Build an isolated E2E Next.js bundle in .next-e2e so running dev servers/ports are untouched
-            subprocess.run(  # noqa: S603
+            subprocess.run(
                 [npm_exe, "run", "build"],
                 cwd=FRONTEND_DIR,
                 env=env,
@@ -118,7 +118,7 @@ def main() -> int:
                 check=True,
             )
 
-            backend_proc = subprocess.Popen(  # noqa: S603
+            backend_proc = subprocess.Popen(
                 [
                     str(uv_python),
                     "-m",
@@ -134,7 +134,7 @@ def main() -> int:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            frontend_proc = subprocess.Popen(  # noqa: S603
+            frontend_proc = subprocess.Popen(
                 [npx_exe, "next", "start", "-H", "127.0.0.1", "-p", str(frontend_port)],
                 cwd=FRONTEND_DIR,
                 env=env,
@@ -147,7 +147,7 @@ def main() -> int:
                 wait_for_http(f"http://127.0.0.1:{backend_port}/api/v1/system/health")
                 wait_for_http(f"http://127.0.0.1:{frontend_port}/login")
 
-                res = subprocess.run(  # noqa: S603
+                res = subprocess.run(
                     [npx_exe, "playwright", "test"],
                     cwd=FRONTEND_DIR,
                     env=env,

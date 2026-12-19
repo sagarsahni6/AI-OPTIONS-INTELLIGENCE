@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Standalone Chaos-Day Verification Script for Phase 0 Safety Invariants.
 
 Simulates production failure modes inside an isolated temporary SQLite database
@@ -40,8 +39,6 @@ async def _run_chaos_scenarios(db_path: Path) -> None:
     os.environ["SYNC_DATABASE_URL"] = f"sqlite:///{db_path.as_posix()}"
     os.environ["REDIS_URL"] = "redis://127.0.0.1:6399/15"
 
-    from sqlalchemy import select
-
     import app.models
     from app.brokers.angel_one.mock_adapter import MockBrokerAdapter
     from app.brokers.base import (
@@ -75,6 +72,7 @@ async def _run_chaos_scenarios(db_path: Path) -> None:
     from app.models.trading import BrokerOrder, Position, TradeProposal
     from app.models.user import User
     from app.risk.kill_switch import activate_kill_switch
+    from sqlalchemy import select
 
     class _ChaosBroker(MockBrokerAdapter):
         def __init__(self, *, fail_cancel: bool = False, crash_first: bool = False, reject_sell: bool = False) -> None:
@@ -164,7 +162,7 @@ async def _run_chaos_scenarios(db_path: Path) -> None:
                 order_tag="CH_OPEN_1",
                 exchange="NFO",
                 trading_symbol="NIFTY26DEC24500CE",
-                symbol_token="50001",  # noqa: S106
+                symbol_token="50001",
                 side="BUY",
                 order_type="LIMIT",
                 product_type="INTRADAY",

@@ -30,7 +30,7 @@ FORBIDDEN_FILES = {".env", ".env.local", ".env.production", ".env.staging"}
 def _iter_non_ignored_files() -> list[pathlib.Path]:
     git_exe = shutil.which("git")
     if git_exe and (ROOT / ".git").exists():
-        res = subprocess.run(  # noqa: S603
+        res = subprocess.run(
             [git_exe, "ls-files", "--cached", "--others", "--exclude-standard"],
             cwd=ROOT,
             capture_output=True,

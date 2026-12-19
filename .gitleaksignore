@@ -1,0 +1,4 @@
+# False positive: test fixture variable `token = f"T{strike}{opt}"` (instrument
+# scrip id builder) in the audit-debug snapshot commit. Renamed to `scrip_id`
+# in the follow-up commit; this entry covers the historical snapshot only.
+7e9966914cbc52b5bdce33cf6c881e1985fedcfe:backend/tests/unit/test_track2d_marketdata_fixes.py:generic-api-key:139

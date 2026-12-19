@@ -135,15 +135,15 @@ async def _seed_chain_master(
     broker.quotes[("NSE", "99926000")].exchange = "NSE"
     for strike in strikes:
         for opt in ("CE", "PE"):
-            token = f"T{strike}{opt}"
+            scrip_id = f"T{strike}{opt}"
             db.add(
                 Instrument(
-                    exchange="NFO", token=token, trading_symbol=f"NIFTY{strike}{opt}",
+                    exchange="NFO", token=scrip_id, trading_symbol=f"NIFTY{strike}{opt}",
                     underlying_name="NIFTY", instrument_type="OPTIDX", option_type=opt,
                     expiry_date=EXP1, strike_price=Decimal(strike), lot_size=65,
                 )
             )
-            broker.quotes[("NFO", token)] = _quote(token, f"NIFTY{strike}{opt}")
+            broker.quotes[("NFO", scrip_id)] = _quote(scrip_id, f"NIFTY{strike}{opt}")
     await db.commit()
 
 

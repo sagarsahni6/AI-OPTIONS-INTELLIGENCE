@@ -13,10 +13,10 @@ BACKEND_DIR = Path(__file__).resolve().parents[1] / "backend"
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.audit.service import record_audit_log  # noqa: E402
-from app.core.security import CryptoVault  # noqa: E402
-from app.database.session import get_session_factory  # noqa: E402
-from app.models.user import EncryptedBrokerCredential, User  # noqa: E402
+from app.audit.service import record_audit_log
+from app.core.security import CryptoVault
+from app.database.session import get_session_factory
+from app.models.user import EncryptedBrokerCredential, User
 
 
 def _next_key_version(current: str) -> str:
