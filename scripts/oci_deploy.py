@@ -217,26 +217,25 @@ def _ensure_network(
         uses_session_token=uses_session_token,
     )
 
-    # SSH must never be world-open: require an explicit operator CIDR.
+    # SSH must never be world-open. With an explicit operator CIDR the SSH
+    # rule is scoped to it; without one, provisioning continues but NO SSH
+    # ingress rule is created (the VM stays unreachable on port 22 until the
+    # operator sets OCI_SSH_ALLOWED_CIDR and re-runs, or adds the rule in
+    # the OCI console). Hard-failing here broke the capacity-retry loop:
+    # the network ensure runs on every attempt, long before capacity exists.
     ssh_cidr = os.environ.get("OCI_SSH_ALLOWED_CIDR", "").strip()
-    if not ssh_cidr:
-        raise DeployError(
-            "OCI_SSH_ALLOWED_CIDR is required (e.g. OCI_SSH_ALLOWED_CIDR=203.0.113.7/32). "
-            "Refusing to provision a VM with SSH open to the world."
-        )
-    try:
-        ssh_network = ipaddress.ip_network(ssh_cidr, strict=False)
-    except ValueError as exc:
-        raise DeployError(f"OCI_SSH_ALLOWED_CIDR is not a valid CIDR: {ssh_cidr}") from exc
-    if ssh_network.prefixlen == 0 and os.environ.get("OCI_ALLOW_WORLD_SSH") != "true":
-        raise DeployError(
-            "OCI_SSH_ALLOWED_CIDR=0.0.0.0/0 would expose SSH to the world. "
-            "Set OCI_ALLOW_WORLD_SSH=true only as a deliberate, temporary override."
-        )
-
-    sl_id = str(vcn["default-security-list-id"])
-    ingress_rules = json.dumps(
-        [
+    ssh_rules: list[dict[str, object]] = []
+    if ssh_cidr:
+        try:
+            ssh_network = ipaddress.ip_network(ssh_cidr, strict=False)
+        except ValueError as exc:
+            raise DeployError(f"OCI_SSH_ALLOWED_CIDR is not a valid CIDR: {ssh_cidr}") from exc
+        if ssh_network.prefixlen == 0 and os.environ.get("OCI_ALLOW_WORLD_SSH") != "true":
+            raise DeployError(
+                "OCI_SSH_ALLOWED_CIDR=0.0.0.0/0 would expose SSH to the world. "
+                "Set OCI_ALLOW_WORLD_SSH=true only as a deliberate, temporary override."
+            )
+        ssh_rules = [
             {
                 "protocol": "6",
                 "source": str(ssh_network),
@@ -244,6 +243,16 @@ def _ensure_network(
                 "tcpOptions": {"destinationPortRange": {"min": 22, "max": 22}},
             }
         ]
+    else:
+        print(
+            "[OCI] WARNING: OCI_SSH_ALLOWED_CIDR not set — provisioning without any SSH "
+            "ingress rule (port 22 stays closed). Set the OCI_SSH_ALLOWED_CIDR secret "
+            "(e.g. 203.0.113.7/32) to enable operator SSH."
+        )
+
+    sl_id = str(vcn["default-security-list-id"])
+    ingress_rules = json.dumps(
+        ssh_rules
         + [
             {
                 "protocol": "6",
