@@ -3,7 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
@@ -41,6 +41,7 @@ class HistoricalDataset:
     underlying_bars: list[BrokerCandle]
     option_bars_by_ts: dict[datetime, list[HistoricalOptionBar]]
     is_synthetic: bool = False
+    provenance_mix: dict[str, int] = field(default_factory=dict)
 
 
 def parse_nse_option_csv(
@@ -410,12 +411,33 @@ async def load_dataset_from_recorded_history(
     underlying_name: str,
     start_date: date,
     end_date: date,
+    include_paper: bool = False,
 ) -> HistoricalDataset | None:
-    """Build point-in-time HistoricalDataset primarily from recorded OptionChainSnapshots, or OptionContractHistory."""
+    """Build point-in-time HistoricalDataset primarily from recorded OptionChainSnapshots, or OptionContractHistory.
+
+    Provenance is enforced (E6): only LIVE-provenance snapshots/bars are used
+    unless ``include_paper`` is explicitly set; the dataset reports the
+    provenance mix it was built from. Legs without a two-sided quote keep
+    bid/ask at the recorded values when present; when absent the bar is
+    marked via a zero-width fallback only for display continuity — label
+    builders must use ``has_two_sided_quote`` (typed path) / payload nulls.
+    """
     from sqlalchemy import select
 
     from app.market_data.recorder import resolve_spot_instrument
     from app.models.market import Instrument, MarketCandle, OptionChainSnapshot, OptionContractHistory
+
+    allowed_provenance = ("LIVE", "PAPER") if include_paper else ("LIVE",)
+    provenance_mix: dict[str, int] = {}
+
+    def _candle_provenance(raw: str | None) -> DataProvenance:
+        value = str(raw or "LIVE").upper()
+        if value == "RECORDER_PROVISIONAL":
+            return DataProvenance.ESTIMATED
+        try:
+            return DataProvenance(value)
+        except ValueError:
+            return DataProvenance.ESTIMATED
 
     u_name = underlying_name.strip().upper()
     start_utc = to_utc(datetime.combine(start_date, time(9, 15), tzinfo=IST))
@@ -460,10 +482,13 @@ async def load_dataset_from_recorded_history(
             low_price=c.low_price,
             close_price=c.close_price,
             volume=int(c.volume or 0),
-            provenance=DataProvenance.LIVE,
+            provenance=_candle_provenance(c.provenance),
         )
         for c in candle_rows
     }
+    for c in candle_rows:
+        key = str(c.provenance or "LIVE")
+        provenance_mix[key] = provenance_mix.get(key, 0) + 1
 
     # 1. Prefer Phase 2 recorded 1m OptionChainSnapshots directly (aggregated cleanly to 5m or raw timestamps)
     chain_snaps = (
@@ -473,10 +498,14 @@ async def load_dataset_from_recorded_history(
                 OptionChainSnapshot.underlying_name == u_name,
                 OptionChainSnapshot.snapshot_ts >= start_utc,
                 OptionChainSnapshot.snapshot_ts <= end_utc,
+                OptionChainSnapshot.provenance.in_(allowed_provenance),
             )
             .order_by(OptionChainSnapshot.snapshot_ts.asc())
         )
     ).all()
+    for snap in chain_snaps:
+        key = str(snap.provenance or "LIVE")
+        provenance_mix[key] = provenance_mix.get(key, 0) + 1
 
     if len(chain_snaps) >= 25:
         bucket_5m_set = {
@@ -506,7 +535,7 @@ async def load_dataset_from_recorded_history(
                     low_price=min(spots),
                     close_price=spots[-1],
                     volume=0,
-                    provenance=DataProvenance.LIVE,
+                    provenance=_candle_provenance(group[0].provenance if group else "LIVE"),
                 )
             per_symbol_accum: dict[str, dict[str, Any]] = {}
             for snap in group:
@@ -593,9 +622,12 @@ async def load_dataset_from_recorded_history(
                 underlying_bars=ordered_chain_bars,
                 option_bars_by_ts=chain_bars_by_ts,
                 is_synthetic=False,
+                provenance_mix=provenance_mix,
             )
 
     # 2. Fall back cleanly to recorded OptionContractHistory rows when snapshot density is insufficient
+    from sqlalchemy import or_
+
     opt_rows = (
         await db.scalars(
             select(OptionContractHistory)
@@ -603,10 +635,17 @@ async def load_dataset_from_recorded_history(
                 OptionContractHistory.underlying_name == u_name,
                 OptionContractHistory.bar_ts >= start_utc,
                 OptionContractHistory.bar_ts <= end_utc,
+                or_(
+                    OptionContractHistory.provenance.in_(allowed_provenance),
+                    OptionContractHistory.data_source == "ANGEL_HISTORICAL_BACKFILL",
+                ),
             )
             .order_by(OptionContractHistory.bar_ts.asc())
         )
     ).all()
+    for row in opt_rows:
+        key = str(row.provenance or "LIVE")
+        provenance_mix[key] = provenance_mix.get(key, 0) + 1
     if not opt_rows:
         return None
 
@@ -629,7 +668,7 @@ async def load_dataset_from_recorded_history(
                 close_price=row.close_price,
                 bid_price=row.bid_price or row.close_price,
                 ask_price=row.ask_price or row.close_price,
-                volume=int(row.volume or 0),
+                volume=int(row.volume_delta if row.volume_delta is not None else (row.volume or 0)),
                 open_interest=int(row.open_interest or 0),
                 lot_size=lot_sz,
             )
@@ -644,7 +683,7 @@ async def load_dataset_from_recorded_history(
                 low_price=est_spot,
                 close_price=est_spot,
                 volume=sum(r.volume for r in option_bars_by_ts[bar_utc]),
-                provenance=DataProvenance.LIVE,
+                provenance=DataProvenance.ESTIMATED,
             )
 
     underlying_bars = [candles_by_ts[ts] for ts in sorted(candles_by_ts.keys())]
@@ -658,4 +697,5 @@ async def load_dataset_from_recorded_history(
         underlying_bars=underlying_bars,
         option_bars_by_ts=option_bars_by_ts,
         is_synthetic=False,
+        provenance_mix=provenance_mix,
     )

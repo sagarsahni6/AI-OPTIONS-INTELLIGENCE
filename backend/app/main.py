@@ -27,6 +27,7 @@ from app.core.locks import is_worker_monitor_active
 from app.core.logging import configure_logging, correlation_id_ctx, get_logger, user_id_ctx
 from app.core.market_session import get_nse_market_status
 from app.core.security import SlidingWindowRateLimiter
+from app.core.time_utils import utc_now
 from app.database.redis_client import close_redis, get_redis, invalidate_redis
 from app.database.session import get_engine, get_session_factory
 from app.equity_delivery.service import EquityDeliveryService
@@ -103,6 +104,9 @@ async def _inprocess_quotes_loop() -> None:
             broker = get_broker_adapter()
             if get_settings().inprocess_ws_streamer_enabled and isinstance(broker, AngelOneAdapter):
                 await live_streamer.ensure_running(broker)
+                # E10: keep near-ATM option contracts subscribed for tick bars.
+                if loop_count % 150 == 1:
+                    await live_streamer.refresh_option_subscriptions()
 
             need_quotes = ws_hub.has_subscribers("market:quotes")
             need_options = ws_hub.has_subscribers("market:options")
@@ -133,9 +137,7 @@ async def _inprocess_quotes_loop() -> None:
                         sig_syms = list(
                             (
                                 await db.scalars(
-                                    select(DeliverySignal.symbol)
-                                    .where(DeliverySignal.status == "PENDING")
-                                    .limit(15)
+                                    select(DeliverySignal.symbol).where(DeliverySignal.status == "PENDING").limit(15)
                                 )
                             ).all()
                         )
@@ -192,9 +194,7 @@ async def _inprocess_position_monitor_loop() -> None:
                 paper_eng = PaperTradingEngine(broker)
                 delivery_svc = EquityDeliveryService(broker)
                 live_mon = (
-                    LivePositionMonitor(broker)
-                    if settings.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED
-                    else None
+                    LivePositionMonitor(broker) if settings.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED else None
                 )
                 user_ids = list((await db.scalars(select(User.id).where(User.is_active.is_(True)))).all())
                 active_triggers: dict[str, tuple[Any, Any]] = {}
@@ -332,7 +332,15 @@ async def _inprocess_opportunity_scanner_loop() -> None:
 
 
 async def _inprocess_history_recorder_loop() -> None:
-    """Capture 1m option-chain snapshots, Greeks history & volatility stats during NSE hours."""
+    """Capture 1m option-chain snapshots, Greeks history & volatility stats during NSE hours.
+
+    Cycles are aligned to wall-clock minute boundaries (E3): the loop sleeps
+    until the next boundary instead of sleeping a fixed interval after the
+    build, so build latency no longer drifts the cadence and skips minutes.
+    Each cycle also runs the recorder stall check (E8).
+    """
+    from app.market_data.recorder import check_recorder_stall, seconds_until_next_minute_boundary
+
     await asyncio.sleep(20)
     session_factory = get_session_factory()
     while True:
@@ -341,18 +349,36 @@ async def _inprocess_history_recorder_loop() -> None:
                 broker = get_broker_adapter()
                 async with session_factory() as db:
                     await record_market_history_snapshot(db, broker, timeframe="1m")
+                async with session_factory() as db:
+                    await check_recorder_stall(db)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("inprocess_history_recorder_error", error=str(exc))
         interval = max(15, int(get_settings().option_chain_record_interval_seconds))
-        await asyncio.sleep(interval)
+        if interval == 60:
+            await asyncio.sleep(seconds_until_next_minute_boundary())
+        else:
+            await asyncio.sleep(interval)
 
 
 async def _inprocess_fii_dii_sync_loop() -> None:
-    """Automatically pull official NSE FII/DII flows on startup and hourly thereafter."""
+    """Automatically pull official NSE FII/DII flows on startup and hourly thereafter.
+
+    Also keeps the macro event calendar and expiry markers synced (startup
+    + daily) so a fresh install has event protection without manual calls,
+    and surfaces a stale-feed warning when sync health degrades.
+    """
+    from app.core.time_utils import to_ist, utc_now
+    from app.intel.service import (
+        get_fii_dii_sync_health,
+        sync_economic_events_calendar,
+        sync_nse_expiry_calendar,
+    )
+
     await asyncio.sleep(5)
     session_factory = get_session_factory()
+    last_calendar_sync_date: date | None = None
     while True:
         try:
             async with session_factory() as db:
@@ -363,12 +389,83 @@ async def _inprocess_fii_dii_sync_loop() -> None:
                         trade_date=out.get("trade_date"),
                         net_bias=out.get("net_bias"),
                         updated=out.get("updated"),
+                        participant_oi_persisted=out.get("participant_oi_persisted"),
+                    )
+                health = get_fii_dii_sync_health()
+                if int(health.get("consecutive_sync_failures") or 0) >= 3:
+                    logger.warning(
+                        "nse_fii_dii_sync_stale_alert",
+                        consecutive_failures=health.get("consecutive_sync_failures"),
+                        last_success=health.get("last_sync_success_at"),
+                    )
+                today_ist = to_ist(utc_now()).date()
+                if last_calendar_sync_date != today_ist:
+                    cal = await sync_economic_events_calendar(db)
+                    exp = await sync_nse_expiry_calendar(db)
+                    last_calendar_sync_date = today_ist
+                    logger.info(
+                        "intel_calendars_auto_synced",
+                        calendar_added=cal.get("added"),
+                        calendar_updated=cal.get("updated"),
+                        generated_entries=cal.get("generated_entries"),
+                        earnings_entries=cal.get("earnings_entries"),
+                        expiries_added=exp.get("synced_expiries_added"),
                     )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("inprocess_fii_dii_sync_error", error=str(exc))
         await asyncio.sleep(3600)
+
+
+async def _inprocess_notification_alerts_loop() -> None:
+    """Outbox dispatcher + approval sweeper + health/digest alert scheduler.
+
+    Cadence: deliveries every ~2s, approval sweep every ~5s, health checks
+    every ~60s, clock-based heartbeat/digest checks every ~30s. Every step
+    is fail-soft — alerting must never take down the trading process.
+    """
+    from datetime import time as _time
+
+    from app.core.market_session import is_nse_trading_day
+    from app.core.time_utils import IST
+    from app.notifications.digest import send_eod_digest, send_session_heartbeat, sweep_approvals
+    from app.notifications.dispatcher import deliver_due, repeat_unacknowledged_criticals
+    from app.notifications.health import (
+        check_broker_health,
+        check_margin_warnings,
+        check_recorder_stall,
+        check_settlement_backlog,
+    )
+
+    await asyncio.sleep(10)
+    session_factory = get_session_factory()
+    tick = 0
+    while True:
+        tick += 1
+        try:
+            async with session_factory() as db:
+                await deliver_due(db)
+                if tick % 3 == 0:  # ~6s
+                    await sweep_approvals(db)
+                    await repeat_unacknowledged_criticals(db)
+                if tick % 30 == 0:  # ~60s
+                    await check_broker_health(db)
+                    await check_recorder_stall(db)
+                    await check_settlement_backlog(db)
+                    await check_margin_warnings(db)
+                if tick % 15 == 0:  # ~30s clock checks
+                    now_ist = utc_now().astimezone(IST)
+                    if is_nse_trading_day(now_ist.date()):
+                        if _time(9, 0) <= now_ist.time() < _time(9, 10):
+                            await send_session_heartbeat(db)
+                        if _time(15, 45) <= now_ist.time() < _time(16, 0):
+                            await send_eod_digest(db)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("inprocess_notification_alerts_error", error=str(exc))
+        await asyncio.sleep(2.0)
 
 
 @asynccontextmanager
@@ -411,6 +508,9 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
                         smart_limit_chase_enabled=adv_val.get("smart_limit_chase_enabled"),
                         adaptive_learning_enabled=adv_val.get("adaptive_learning_enabled"),
                     )
+                from app.notifications.secrets_store import restore_telegram_secrets
+
+                await restore_telegram_secrets(db)
                 saved_mkt = await db.scalar(
                     select(SystemSetting).where(SystemSetting.setting_key == "market_session_controls")
                 )
@@ -448,6 +548,21 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
             bg_tasks.append(asyncio.create_task(_inprocess_opportunity_scanner_loop()))
         bg_tasks.append(asyncio.create_task(_inprocess_history_recorder_loop()))
         bg_tasks.append(asyncio.create_task(_inprocess_fii_dii_sync_loop()))
+        bg_tasks.append(asyncio.create_task(_inprocess_notification_alerts_loop()))
+        # Register the Telegram webhook (with secret token) when configured so
+        # inline buttons work without manual Bot API calls.
+        with contextlib.suppress(Exception):
+            from app.notifications.service import telegram_configured
+            from app.notifications.telegram import TelegramNotificationChannel
+
+            if telegram_configured() and (get_settings().telegram_webhook_url or "").strip():
+                reg = await TelegramNotificationChannel().register_webhook()
+                logger.info("telegram_webhook_registration", ok=reg.ok, error=reg.error)
+            elif get_settings().telegram_enabled and not telegram_configured():
+                logger.warning(
+                    "telegram_enabled_but_unconfigured",
+                    detail="telegram_enabled is true but bot token/chat id are missing; alerts will not be delivered",
+                )
     yield
     await live_streamer.stop()
     await close_shared_llm_clients()

@@ -24,6 +24,45 @@ logger = get_logger(__name__)
 MAX_WS_TOKENS_PER_SESSION = 1000
 _T = TypeVar("_T")
 
+# Process-wide tick-writer observability (E8): buffer drops and sequence
+# gaps used to be silent; they are now counted and surfaced via
+# get_tick_writer_stats() into recorder health.
+_STATS_LOCK = threading.Lock()
+_TICK_STATS: dict[str, int] = {
+    "enqueued": 0,
+    "dropped_buffer_overflow": 0,
+    "dropped_requeue_overflow": 0,
+    "sequence_gaps": 0,
+    "sequence_missing": 0,
+    "flushed": 0,
+    "flush_failures": 0,
+}
+_LAST_SEQUENCE: dict[str, int] = {}
+
+
+def _bump_stat(name: str, amount: int = 1) -> None:
+    with _STATS_LOCK:
+        _TICK_STATS[name] = _TICK_STATS.get(name, 0) + amount
+
+
+def get_tick_writer_stats() -> dict[str, int]:
+    """Snapshot of tick-writer counters (drops, sequence gaps, flushes)."""
+    with _STATS_LOCK:
+        return dict(_TICK_STATS)
+
+
+def _track_sequence(tick: NormalizedTick) -> None:
+    seq = tick.sequence_no
+    if seq is None or not tick.token:
+        return
+    with _STATS_LOCK:
+        prev = _LAST_SEQUENCE.get(tick.token)
+        if prev is not None and seq > prev + 1:
+            _TICK_STATS["sequence_gaps"] += 1
+            _TICK_STATS["sequence_missing"] += seq - prev - 1
+        if prev is None or seq > prev:
+            _LAST_SEQUENCE[tick.token] = seq
+
 
 def enforce_ws_token_budget(
     items: Sequence[_T],
@@ -116,7 +155,11 @@ class AsyncTickBatchWriter:
     def enqueue(self, tick: NormalizedTick) -> None:
         if tick.ltp <= Decimal("0") or not tick.token:
             return
+        _track_sequence(tick)
+        _bump_stat("enqueued")
         with self._lock:
+            if len(self._buffer) >= self.max_buffer_size:
+                _bump_stat("dropped_buffer_overflow")
             self._buffer.append(tick)
 
     def pending_count(self) -> int:
@@ -144,6 +187,8 @@ class AsyncTickBatchWriter:
             for item in reversed(batch):
                 if len(self._buffer) < self.max_buffer_size:
                     self._buffer.appendleft(item)
+                else:
+                    _bump_stat("dropped_requeue_overflow")
 
     async def flush(
         self,
@@ -157,13 +202,16 @@ class AsyncTickBatchWriter:
         if not batch:
             return 0
         try:
-            return await persist_normalized_ticks(
+            inserted = await persist_normalized_ticks(
                 db,
                 batch,
                 inst_id_by_token=inst_id_by_token,
                 provenance=provenance,
             )
+            _bump_stat("flushed", inserted)
+            return inserted
         except Exception as exc:
+            _bump_stat("flush_failures")
             self.requeue_front(batch)
             logger.warning("tick_batch_flush_failed", count=len(batch), error=str(exc))
             return 0

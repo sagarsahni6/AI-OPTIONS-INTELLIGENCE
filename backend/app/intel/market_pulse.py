@@ -12,17 +12,66 @@ from app.market_data.ingestion.service import MarketDataService
 
 logger = get_logger(__name__)
 
-HEAVYWEIGHT_CONSTITUENTS: tuple[str, ...] = (
-    "HDFCBANK",
-    "ICICIBANK",
-    "RELIANCE",
-    "INFY",
-    "TCS",
-    "ITC",
-    "LT",
-    "SBIN",
+# NIFTY 50 constituents (breadth universe). Breadth over the full index is
+# still index-correlated, but advance/decline across 50 names carries real
+# divergence information that 9 heavyweights cannot.
+NIFTY50_CONSTITUENTS: tuple[str, ...] = (
+    "ADANIENT",
+    "ADANIPORTS",
+    "APOLLOHOSP",
+    "ASIANPAINT",
     "AXISBANK",
+    "BAJAJ-AUTO",
+    "BAJFINANCE",
+    "BAJAJFINSV",
+    "BEL",
+    "BHARTIARTL",
+    "BPCL",
+    "BRITANNIA",
+    "CIPLA",
+    "COALINDIA",
+    "DRREDDY",
+    "EICHERMOT",
+    "GRASIM",
+    "HCLTECH",
+    "HDFCBANK",
+    "HDFCLIFE",
+    "HEROMOTOCO",
+    "HINDALCO",
+    "HINDUNILVR",
+    "ICICIBANK",
+    "INDUSINDBK",
+    "INFY",
+    "ITC",
+    "JSWSTEEL",
+    "KOTAKBANK",
+    "LT",
+    "M&M",
+    "MARUTI",
+    "NESTLEIND",
+    "NTPC",
+    "ONGC",
+    "POWERGRID",
+    "RELIANCE",
+    "SBILIFE",
+    "SBIN",
+    "SHRIRAMFIN",
+    "SUNPHARMA",
+    "TATACONSUM",
+    "TATAMOTORS",
+    "TATASTEEL",
+    "TCS",
+    "TECHM",
+    "TITAN",
+    "TRENT",
+    "ULTRACEMCO",
+    "WIPRO",
 )
+
+# Backwards-compatible alias (older imports/tests).
+HEAVYWEIGHT_CONSTITUENTS: tuple[str, ...] = NIFTY50_CONSTITUENTS[:9]
+
+_MIN_BREADTH_EVALUATED = 20
 
 
 def _classify_vix(vix_level: float | None, vix_chg_pct: float | None) -> str:
@@ -37,13 +86,29 @@ def _classify_vix(vix_level: float | None, vix_chg_pct: float | None) -> str:
     return "NORMAL"
 
 
+def _breadth_provenance(provenances: list[str]) -> str:
+    """Worst-case provenance across evaluated constituents.
+
+    LIVE only when every evaluated quote is LIVE; vetoes downstream require
+    LIVE, so any mock/stale constituent downgrades the whole breadth read.
+    """
+    if not provenances:
+        return "UNAVAILABLE"
+    uniq = {p.upper() for p in provenances}
+    if uniq == {"LIVE"}:
+        return "LIVE"
+    if "LIVE" in uniq:
+        return "MIXED"
+    return sorted(uniq)[0]
+
+
 async def get_market_pulse(
     db: AsyncSession,
     broker: BrokerAdapter,
     *,
     use_cache: bool = True,
 ) -> dict[str, Any]:
-    """Compute live India VIX state & NSE heavyweight constituent Advance/Decline breadth."""
+    """Compute live India VIX state & NIFTY-50 Advance/Decline breadth."""
     cache_key = "intel:market_pulse:latest"
     if use_cache:
         cached = await shared_cache.get_json(cache_key)
@@ -73,42 +138,58 @@ async def get_market_pulse(
     chg_sum = 0.0
     evaluated = 0
     constituent_rows: list[dict[str, Any]] = []
+    provenances: list[str] = []
 
-    for sym in HEAVYWEIGHT_CONSTITUENTS:
+    quotes = await mkt.get_quotes_for_symbols(db, list(NIFTY50_CONSTITUENTS))
+    for sym in NIFTY50_CONSTITUENTS:
+        q = quotes.get(sym)
+        if q is None:
+            continue
         try:
-            q = await mkt.get_quote_for_symbol(db, sym)
             ltp = float(q["ltp"])
             prev = float(q["prev_close"]) if q.get("prev_close") else None
-            chg_pct = round(((ltp - prev) / prev) * 100.0, 2) if (prev and prev > 0) else 0.0
-            evaluated += 1
-            chg_sum += chg_pct
-            if chg_pct > 0.10:
-                advancers += 1
-            elif chg_pct < -0.10:
-                decliners += 1
-            else:
-                unchanged += 1
-            constituent_rows.append(
-                {
-                    "symbol": sym,
-                    "ltp": str(Decimal(str(q["ltp"]))),
-                    "change_pct": chg_pct,
-                    "provenance": q.get("provenance"),
-                }
-            )
+            if prev is None or prev <= 0:
+                continue
+            chg_pct = round(((ltp - prev) / prev) * 100.0, 2)
         except Exception as exc:
             logger.debug("constituent_quote_skip", symbol=sym, error=str(exc))
             continue
+        evaluated += 1
+        chg_sum += chg_pct
+        if chg_pct > 0.10:
+            advancers += 1
+        elif chg_pct < -0.10:
+            decliners += 1
+        else:
+            unchanged += 1
+        prov = str(q.get("provenance") or "UNAVAILABLE")
+        provenances.append(prov)
+        constituent_rows.append(
+            {
+                "symbol": sym,
+                "ltp": str(Decimal(str(q["ltp"]))),
+                "change_pct": chg_pct,
+                "provenance": prov,
+            }
+        )
 
-    if evaluated > 0:
+    if evaluated >= _MIN_BREADTH_EVALUATED:
         ad_ratio = (advancers - decliners) / evaluated
         avg_move = chg_sum / evaluated
         raw_breadth = (ad_ratio * 65.0) + max(-35.0, min(35.0, avg_move * 18.0))
-        breadth_score = round(max(-100.0, min(100.0, raw_breadth)), 1)
+        breadth_score: float | None = round(max(-100.0, min(100.0, raw_breadth)), 1)
+        breadth_status = "AVAILABLE"
     else:
-        breadth_score = 0.0
+        # Too few constituents resolved: breadth is honestly unavailable,
+        # not a neutral-looking 0.0.
+        breadth_score = None
+        breadth_status = "UNAVAILABLE"
 
-    breadth_bias = "BULLISH" if breadth_score >= 20.0 else ("BEARISH" if breadth_score <= -20.0 else "NEUTRAL")
+    breadth_bias = (
+        "UNAVAILABLE"
+        if breadth_score is None
+        else ("BULLISH" if breadth_score >= 20.0 else ("BEARISH" if breadth_score <= -20.0 else "NEUTRAL"))
+    )
     constituent_rows.sort(key=lambda r: float(r["change_pct"]), reverse=True)
 
     payload = {
@@ -118,6 +199,9 @@ async def get_market_pulse(
         "vix_provenance": vix_prov,
         "constituent_breadth_score": breadth_score,
         "constituent_bias": breadth_bias,
+        "breadth_status": breadth_status,
+        "breadth_provenance": _breadth_provenance(provenances),
+        "breadth_universe": "NIFTY50",
         "advancers": advancers,
         "decliners": decliners,
         "unchanged": unchanged,

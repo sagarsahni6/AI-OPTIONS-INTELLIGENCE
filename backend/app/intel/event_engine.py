@@ -12,12 +12,97 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
 from app.core.config import get_settings
-from app.core.time_utils import IST, utc_now
+from app.core.time_utils import IST, to_ist, utc_now
 from app.models.market_intel import MarketEventEntry
 from app.models.risk import RiskEvent
 
 _MAJOR_RATE_OR_BUDGET_KW = ("RBI", "FOMC", "MPC", "FED", "BUDGET", "ELECTION")
 _VOL_CRUSH_CATS = {"MACRO", "EARNINGS", "CENTRAL_BANK", "POLICY"}
+
+
+def _parse_hhmm(raw: str | None):
+    from datetime import time as _time
+
+    if not raw or ":" not in raw:
+        return None
+    try:
+        hh, mm = raw.strip().split(":", 1)
+        return _time(int(hh), int(mm))
+    except (TypeError, ValueError):
+        return None
+
+
+def event_hard_block_active(ev: MarketEventEntry, *, now_ist: datetime, buffer_minutes: int) -> bool:
+    """Unified event-day hard-block rule (single source of truth).
+
+    Events with an explicit IST window block only inside window ± buffer;
+    events without times block the whole event day. Both the AI pipeline
+    blocker and the approval layer must use this rule so shadow evidence
+    matches what execution would have done.
+    """
+    if not ev.block_new_trades:
+        return False
+    if ev.event_date != now_ist.date():
+        return False
+    start_t = _parse_hhmm(ev.start_time_ist)
+    end_t = _parse_hhmm(ev.end_time_ist)
+    if start_t is not None and end_t is not None:
+        win_start = datetime.combine(now_ist.date(), start_t, tzinfo=IST) - timedelta(minutes=buffer_minutes)
+        win_end = datetime.combine(now_ist.date(), end_t, tzinfo=IST) + timedelta(minutes=buffer_minutes)
+        return win_start <= now_ist <= win_end
+    return True
+
+
+def _event_applies_to(ev: MarketEventEntry, u_key: str | None) -> bool:
+    affected = [str(s).strip().upper() for s in (ev.affected_symbols or []) if str(s).strip()]
+    if not affected or "ALL" in affected:
+        return True
+    return u_key is not None and u_key in affected
+
+
+async def evaluate_event_risk(
+    db: AsyncSession,
+    *,
+    underlying_name: str | None = None,
+    now_utc: datetime | None = None,
+    buffer_minutes: int | None = None,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Unified event-risk evaluation used by pipeline, approvals and intel API."""
+    now = now_utc or utc_now()
+    now_ist = to_ist(now)
+    buf_mins = max(
+        0, int(buffer_minutes if buffer_minutes is not None else get_settings().event_risk_buffer_minutes)
+    )
+    u_key = underlying_name.strip().upper() if underlying_name else None
+    events = (
+        await db.scalars(
+            select(MarketEventEntry).where(
+                MarketEventEntry.event_date == now_ist.date(),
+                MarketEventEntry.is_active.is_(True),
+                MarketEventEntry.block_new_trades.is_(True),
+            )
+        )
+    ).all()
+    blocking: list[dict[str, Any]] = []
+    for ev in events:
+        if not _event_applies_to(ev, u_key):
+            continue
+        if not event_hard_block_active(ev, now_ist=now_ist, buffer_minutes=buf_mins):
+            continue
+        blocking.append(
+            {
+                "id": str(ev.id),
+                "title": ev.title,
+                "category": ev.category,
+                "impact_level": ev.impact_level,
+                "affected_symbols": [str(s).strip().upper() for s in (ev.affected_symbols or [])],
+                "source": getattr(ev, "source", "MANUAL"),
+                "start_time_ist": ev.start_time_ist,
+                "end_time_ist": ev.end_time_ist,
+                "decision": "EVENT_DAY_HARD_BLOCK",
+            }
+        )
+    return len(blocking) > 0, blocking
 
 
 async def evaluate_event_engine_decisions(
@@ -34,9 +119,11 @@ async def evaluate_event_engine_decisions(
     """Evaluate RBI/FOMC/CPI/Budget/earnings calendar impact & log causing calendar entry IDs."""
     settings = get_settings()
     now = now_utc or utc_now()
-    today_ist = now.astimezone(IST).date()
+    now_ist = now.astimezone(IST)
+    today_ist = now_ist.date()
     u_key = underlying_name.strip().upper()
     blackout_days = max(0, int(settings.short_vol_event_blackout_days))
+    buffer_minutes = max(0, int(settings.event_risk_buffer_minutes))
     horizon_end = today_ist + timedelta(days=max(2, blackout_days))
 
     entries = list(
@@ -77,7 +164,7 @@ async def evaluate_event_engine_decisions(
         }
         in_2d_window = 0 <= delta_days <= blackout_days
 
-        if ev.block_new_trades and delta_days == 0:
+        if event_hard_block_active(ev, now_ist=now_ist, buffer_minutes=buffer_minutes):
             hard_block = True
             decisions.append(
                 {
@@ -87,7 +174,10 @@ async def evaluate_event_engine_decisions(
                     "event_date": ev.event_date.isoformat(),
                     "days_until_event": delta_days,
                     "decision": "EVENT_DAY_HARD_BLOCK",
-                    "effect": "All non-hedge entries blocked during high-impact event day.",
+                    "effect": (
+                        "Entries blocked inside the event window (±buffer) for "
+                        f"{ev.title}; events without times block the full day."
+                    ),
                 }
             )
         if in_2d_window and (is_major_macro or impact_up == "HIGH"):

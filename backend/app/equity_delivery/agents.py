@@ -1058,6 +1058,21 @@ class DeliveryAgentOrchestrator:
                     used_nim=False,
                 )
             ns = sentiment_bundle.news_score
+            if ns is None:
+                # No scored headlines: no sentiment input (not a bearish 0).
+                return DeliveryAgentReport(
+                    agent_key=agent.agent_key,
+                    name=agent.name,
+                    specialty=agent.specialty,
+                    bias="NEUTRAL",
+                    confidence=50,
+                    summary="No scored headlines available; news sentiment excluded.",
+                    observations=["News sentiment unavailable for this symbol."],
+                    warnings=[],
+                    model_id="deterministic-news-v1",
+                    latency_ms=1,
+                    used_nim=False,
+                )
             if sentiment_bundle.hard_negative_catalyst:
                 bias = "BEARISH"
             elif ns >= 62.0 or sentiment_bundle.hard_positive_catalyst:
@@ -1101,6 +1116,20 @@ class DeliveryAgentOrchestrator:
                     used_nim=False,
                 )
             ss = sentiment_bundle.social_score
+            if ss is None:
+                return DeliveryAgentReport(
+                    agent_key=agent.agent_key,
+                    name=agent.name,
+                    specialty=agent.specialty,
+                    bias="NEUTRAL",
+                    confidence=50,
+                    summary="No scored social posts available; social sentiment excluded.",
+                    observations=["Social sentiment unavailable for this symbol."],
+                    warnings=[],
+                    model_id="deterministic-social-v1",
+                    latency_ms=1,
+                    used_nim=False,
+                )
             if sentiment_bundle.pump_trap_risk:
                 bias = "BEARISH"
                 warns = ["PUMP_TRAP_RISK: Retail euphoria diverges from institutional delivery volume."]
@@ -1198,8 +1227,8 @@ class DeliveryAgentOrchestrator:
             },
             "news_and_social": {
                 "source_status": sentiment_bundle.source_status if sentiment_bundle else "UNAVAILABLE",
-                "news_score": sentiment_bundle.news_score if sentiment_bundle else 55.0,
-                "social_score": sentiment_bundle.social_score if sentiment_bundle else 55.0,
+                "news_score": sentiment_bundle.news_score if sentiment_bundle else None,
+                "social_score": sentiment_bundle.social_score if sentiment_bundle else None,
                 "buzz_score": sentiment_bundle.buzz_score if sentiment_bundle else 0.0,
                 "hard_positive_catalyst": sentiment_bundle.hard_positive_catalyst if sentiment_bundle else False,
                 "hard_negative_catalyst": sentiment_bundle.hard_negative_catalyst if sentiment_bundle else False,

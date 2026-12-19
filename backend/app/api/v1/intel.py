@@ -5,7 +5,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +18,8 @@ from app.core.exceptions import NotFoundError
 from app.database.session import get_db_session
 from app.intel.market_pulse import get_market_pulse
 from app.intel.service import (
+    backfill_participant_oi,
+    get_fii_dii_sync_health,
     get_intel_context,
     import_fii_dii_csv,
     is_event_risk_active,
@@ -34,11 +36,13 @@ router = APIRouter(prefix="/intel", tags=["Market Intelligence"])
 
 
 class UpsertFiiDiiRequest(BaseModel):
+    """Manual FII/DII override. All flow values are in ₹ crore (NSE convention)."""
+
     trade_date: date
-    fii_net_cash_inr: Decimal
-    dii_net_cash_inr: Decimal
-    fii_index_fut_net_inr: Decimal = Decimal("0.00")
-    fii_index_opt_net_inr: Decimal = Decimal("0.00")
+    fii_net_cash_inr: Decimal = Field(description="FII net cash flow in ₹ crore")
+    dii_net_cash_inr: Decimal = Field(description="DII net cash flow in ₹ crore")
+    fii_index_fut_net_inr: Decimal = Field(default=Decimal("0.00"), description="₹ crore")
+    fii_index_opt_net_inr: Decimal = Field(default=Decimal("0.00"), description="₹ crore")
     notes: str | None = Field(default=None, max_length=500)
 
 
@@ -103,6 +107,40 @@ async def sync_nse_fii_dii_endpoint(
     return res
 
 
+@router.post("/fii-dii/backfill-participant-oi")
+async def backfill_participant_oi_endpoint(
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    sessions: int = Query(default=60, ge=1, le=250),
+) -> dict[str, Any]:
+    """Backfill FII participant-wise OI history from NSE archives."""
+    res = await backfill_participant_oi(db, sessions=sessions)
+    await record_audit_log(
+        db,
+        action="FII_PARTICIPANT_OI_BACKFILL",
+        resource_type="fii_dii_snapshot",
+        actor_user_id=current_user.id,
+        details=res,
+    )
+    await db.commit()
+    return res
+
+
+@router.get("/sync-health")
+async def get_intel_sync_health(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """FII/DII sync health + staleness alert state for dashboards."""
+    ctx = await get_intel_context(db)
+    return {
+        "sync_health": ctx.get("sync_health") or get_fii_dii_sync_health(),
+        "fii_status": (ctx.get("fii_dii") or {}).get("status"),
+        "age_trading_days": (ctx.get("fii_dii") or {}).get("age_trading_days"),
+        "positioning": (ctx.get("fii_dii") or {}).get("positioning"),
+    }
+
+
 @router.post("/events/sync-expiry-calendar")
 async def sync_expiry_calendar_events(
     current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
@@ -144,6 +182,11 @@ async def list_fii_dii_snapshots(
             "fii_index_fut_net_inr": str(r.fii_index_fut_net_inr),
             "fii_index_opt_net_inr": str(r.fii_index_opt_net_inr),
             "combined_net_inr": str((r.fii_net_cash_inr + r.dii_net_cash_inr).quantize(Decimal("0.01"))),
+            "fii_idx_fut_long_contracts": r.fii_idx_fut_long_contracts,
+            "fii_idx_fut_short_contracts": r.fii_idx_fut_short_contracts,
+            "fii_idx_fut_net_contracts": r.fii_idx_fut_net_contracts,
+            "fii_idx_opt_net_bullish_contracts": r.fii_idx_opt_net_bullish_contracts,
+            "participant_oi_source": r.participant_oi_source,
             "net_bias": r.net_bias,
             "source": "NSE_AUTO" if str(r.notes or "").startswith("NSE Auto-Sync") else "MANUAL",
             "notes": r.notes,
@@ -158,17 +201,20 @@ async def upsert_fii_dii_snapshot(
     current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    row, _ = await upsert_fii_dii_snapshot_record(
-        db,
-        trade_date=payload.trade_date,
-        fii_cash=payload.fii_net_cash_inr,
-        dii_cash=payload.dii_net_cash_inr,
-        fii_fut=payload.fii_index_fut_net_inr,
-        fii_opt=payload.fii_index_opt_net_inr,
-        notes=payload.notes or "Manual institutional flow override",
-        user_id=current_user.id,
-        overwrite_manual=True,
-    )
+    try:
+        row, _ = await upsert_fii_dii_snapshot_record(
+            db,
+            trade_date=payload.trade_date,
+            fii_cash=payload.fii_net_cash_inr,
+            dii_cash=payload.dii_net_cash_inr,
+            fii_fut=payload.fii_index_fut_net_inr,
+            fii_opt=payload.fii_index_opt_net_inr,
+            notes=payload.notes or "Manual institutional flow override",
+            user_id=current_user.id,
+            overwrite_manual=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     await db.flush()
 
     await record_audit_log(

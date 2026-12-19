@@ -134,6 +134,18 @@ async def test_partial_scale_out_and_wing_rolling_paper_positions(db_session) ->
 
 
 async def test_option_history_recorder_and_recorded_backtest_loader(db_session) -> None:
+    # E6: mock chains are PAPER-provenance and are skipped by default; this
+    # test explicitly opts in to recording paper chains.
+    from app.core.config import apply_runtime_overrides, clear_runtime_overrides
+
+    apply_runtime_overrides(record_paper_chains=True)
+    try:
+        await _recorded_backtest_loader_body(db_session)
+    finally:
+        clear_runtime_overrides()
+
+
+async def _recorded_backtest_loader_body(db_session) -> None:
     broker = MockBrokerAdapter()
     mkt = MarketDataService(broker)
     await mkt.sync_instruments(db_session)
@@ -176,6 +188,7 @@ async def test_option_history_recorder_and_recorded_backtest_loader(db_session) 
         underlying_name="NIFTY",
         start_date=date(2026, 12, 1),
         end_date=date(2026, 12, 1),
+        include_paper=True,
     )
     assert ds is not None
     assert ds.data_source == "RECORDED_OPTION_HISTORY"

@@ -287,9 +287,7 @@ class ProposalApprovalService:
             if stop_loss_price is None:
                 if signed_net < Decimal("0"):
                     sl_px = _round_to_tick(net_entry * Decimal("1.80"))
-                    tgt_px = target_price or max(
-                        Decimal("0.05"), _round_to_tick(net_entry * Decimal("0.30"))
-                    )
+                    tgt_px = target_price or max(Decimal("0.05"), _round_to_tick(net_entry * Decimal("0.30")))
                 else:
                     sl_px = max(Decimal("0.05"), _round_to_tick(net_entry * Decimal("0.50")))
                     tgt_px = target_price or _round_to_tick(net_entry * Decimal("2.00"))
@@ -570,12 +568,7 @@ class ProposalApprovalService:
             ]
 
         unit_loss_for_rr = per_lot_loss_internal or stress_loss_per_lot
-        if (
-            is_multi_leg
-            and multi_leg_max_profit is not None
-            and unit_loss_for_rr
-            and unit_loss_for_rr > Decimal("0")
-        ):
+        if is_multi_leg and multi_leg_max_profit is not None and unit_loss_for_rr and unit_loss_for_rr > Decimal("0"):
             rr = (multi_leg_max_profit / unit_loss_for_rr).quantize(Decimal("0.01"))
         else:
             rr = (
@@ -632,6 +625,7 @@ class ProposalApprovalService:
             analysis_snapshot={
                 "strategy_code": strategy_code,
                 **(analysis_snapshot or {}),
+                "expected_value_inr": str(resolved_ev_inr) if resolved_ev_inr is not None else None,
                 "event_engine": event_engine_dec,
             },
             data_timestamp=quote.quote_ts_utc,
@@ -644,10 +638,12 @@ class ProposalApprovalService:
             product_type=resolved_product,
         )
         db.add(proposal)
+        await db.flush()
         await self.notifier.emit(
             db,
             user_id=user_id,
             event_type=NotificationType.TRADE_APPROVAL_PENDING,
+            severity="WARNING",
             title="Trade Proposal Awaiting Approval",
             message=f"{side} {risk_out.computed_quantity} {inst.trading_symbol} @ ₹{entry_px}",
             dedup_key=f"proposal-{proposal.id}",
@@ -655,6 +651,20 @@ class ProposalApprovalService:
                 "proposal_id": str(proposal.id),
                 "instrument": inst.underlying_name,
                 "trading_symbol": inst.trading_symbol,
+                "strategy_code": strategy_code,
+                "side": side,
+                "quantity": risk_out.computed_quantity,
+                "entry_price": str(entry_px),
+                "stop_loss_price": str(sl_px) if sl_px is not None else None,
+                "target_price": str(tgt_px) if tgt_px is not None else None,
+                "expected_value_inr": str(resolved_ev_inr) if resolved_ev_inr is not None else None,
+                "max_loss_inr": str(effective_max_loss),
+                "estimated_margin_inr": str(effective_margin),
+                "margin_is_estimated": bool(risk_out.margin_is_estimated),
+                "estimated_charges_inr": str(proposal.estimated_charges_inr),
+                "reward_to_risk": str(rr) if rr is not None else None,
+                "legs": list(resolved_legs or []),
+                "expires_at": proposal.expires_at.isoformat(),
             },
         )
         await record_audit_log(

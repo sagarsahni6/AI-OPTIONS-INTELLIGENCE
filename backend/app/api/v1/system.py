@@ -54,9 +54,18 @@ class MarketSessionControlsRequest(BaseModel):
 
 
 @router.get("/health", response_model=HealthResponse)
-async def health_check() -> HealthResponse:
+async def health_check(
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> HealthResponse:
     settings = get_settings()
     now = utc_now()
+    recorder_health: dict[str, Any] = {}
+    try:
+        from app.market_data.recorder import get_recorder_health
+
+        recorder_health = await get_recorder_health(db, now_utc=now)
+    except Exception:
+        recorder_health = {"stalled": None, "error": "recorder health unavailable"}
     return HealthResponse(
         status="ok",
         app_name=settings.app_name,
@@ -67,6 +76,7 @@ async def health_check() -> HealthResponse:
         timestamp_utc=now,
         timestamp_ist=format_ist_iso(now),
         market_session=get_nse_market_status(now).to_dict(),
+        recorder=recorder_health,
     )
 
 
@@ -362,11 +372,15 @@ async def get_advanced_integration_settings(
     _user: Annotated[User, Depends(get_current_user)],
 ) -> dict[str, Any]:
     s = get_settings()
+    warning = None
+    if s.telegram_enabled and not ((s.telegram_bot_token or "").strip() and (s.telegram_chat_id or "").strip()):
+        warning = "Telegram is enabled but bot token/chat id are missing — alerts will not be delivered."
     return {
         "telegram_enabled": bool(s.telegram_enabled),
         "telegram_bot_token_configured": bool((s.telegram_bot_token or "").strip()),
         "telegram_chat_id": s.telegram_chat_id or "",
         "telegram_webhook_secret_configured": bool((s.telegram_webhook_secret or "").strip()),
+        "telegram_warning": warning,
         "smart_limit_chase_enabled": bool(s.smart_limit_chase_enabled),
         "adaptive_learning_enabled": bool(s.adaptive_learning_enabled),
     }
@@ -418,12 +432,19 @@ async def update_advanced_integration_settings(
         row.updated_by = current_user.id
         row.last_changed_at = utc_now()
 
+    # Persist telegram secrets encrypted so UI-entered values survive restarts.
+    secrets_persisted = False
+    if "telegram_bot_token" in updates or "telegram_webhook_secret" in updates:
+        from app.notifications.secrets_store import persist_telegram_secrets
+
+        secrets_persisted = await persist_telegram_secrets(db, updated_by=current_user.id)
+
     await record_audit_log(
         db,
         action="ADVANCED_INTEGRATIONS_UPDATED",
         resource_type="system_setting",
         actor_user_id=current_user.id,
-        details=persisted,
+        details={**persisted, "telegram_secrets_persisted": secrets_persisted},
     )
     await db.commit()
     return await get_advanced_integration_settings(current_user)

@@ -391,9 +391,7 @@ async def _load_recent_ai_map(
         is_degraded = "NIM_OFFLINE_DEGRADED" in risk_flags
         strat_cands = list(analysis.get("strategy_candidates") or [])
         opp = dict(item.get("opportunity") or {})
-        vetoed_codes, rec_codes = _extract_ai_strategy_preferences(
-            item.get("agent_outputs"), strat_cands, opp
-        )
+        vetoed_codes, rec_codes = _extract_ai_strategy_preferences(item.get("agent_outputs"), strat_cands, opp)
         ai_map[sym] = {
             "decision": str(analysis.get("decision") or "WAIT").upper(),
             "bias": str(analysis.get("bias") or "NEUTRAL").upper(),
@@ -413,10 +411,7 @@ async def _load_recent_ai_map(
     cutoff = to_utc(now) - timedelta(minutes=max_age_minutes)
     db_rows = (
         await db.scalars(
-            select(AIAnalysis)
-            .where(AIAnalysis.created_at >= cutoff)
-            .order_by(desc(AIAnalysis.created_at))
-            .limit(40)
+            select(AIAnalysis).where(AIAnalysis.created_at >= cutoff).order_by(desc(AIAnalysis.created_at)).limit(40)
         )
     ).all()
     missing_run_ids = [
@@ -809,8 +804,7 @@ async def manage_open_auto_positions(
                 exit_reason = "TIME_STOP_EXPIRED"
                 action_status = "TIME_STOP_EXPIRED"
                 detail_msg = (
-                    f"{strat} exceeded max intraday holding window "
-                    f"({int(age_minutes)}m >= {max_mins}m); freeing slot"
+                    f"{strat} exceeded max intraday holding window ({int(age_minutes)}m >= {max_mins}m); freeing slot"
                 )
 
         if exit_reason is None and h_mode == "SWING":
@@ -919,9 +913,7 @@ async def manage_open_auto_positions(
         if exit_reason is None:
             # Post-entry dynamic management: +1R/+1.2R partial scale-out or untested wing rolling
             init_sl_px = (
-                head.initial_stop_loss_price
-                if head.initial_stop_loss_price is not None
-                else head.stop_loss_price
+                head.initial_stop_loss_price if head.initial_stop_loss_price is not None else head.stop_loss_price
             )
             scale_enabled = bool(config.get("partial_scale_out_enabled")) or strat == "EXPIRY_GAMMA_BLAST"
             if (
@@ -991,9 +983,7 @@ async def manage_open_auto_positions(
             closed = await paper_engine.exit_basket(db, user_id=uid, basket_id=b_id, exit_reason=exit_reason)
             pnl_str = str(closed.get("net_pnl_inr", "0.00"))
         else:
-            closed = await paper_engine.exit_position(
-                db, user_id=uid, position_id=head.id, exit_reason=exit_reason
-            )
+            closed = await paper_engine.exit_position(db, user_id=uid, position_id=head.id, exit_reason=exit_reason)
             pnl_str = str(closed.get("net_pnl_inr", "0.00"))
 
         act = _build_action_entry(
@@ -1008,11 +998,11 @@ async def manage_open_auto_positions(
         await notifier.emit(
             db,
             user_id=uid,
-            event_type=NotificationType.ORDER_ACCEPTED,
+            event_type=NotificationType.POSITION_EXITED,
             severity="INFO",
             title=f"Auto Exit ({exit_reason}): {sym}",
             message=f"{strat} closed ({detail_msg}) · Net ₹{pnl_str}",
-            dedup_key=f"auto-exit-{head.id}-{exit_reason}",
+            dedup_key=f"paper-exit-{head.id}",
             payload={
                 "mode": "PAPER",
                 "instrument": sym,
@@ -1134,19 +1124,17 @@ async def _execute_candidate_paper(
     lots_dec = Decimal(lots)
     spec = STRATEGY_BY_CODE.get(strat_code)
     sb = candidate.get("score_breakdown") or {}
-    is_credit = strat_code in CREDIT_STRATEGY_CODES or (
-        spec is not None and spec.category == "SELLING"
-    ) or (isinstance(sb, dict) and sb.get("category") == "SELLING")
+    is_credit = (
+        strat_code in CREDIT_STRATEGY_CODES
+        or (spec is not None and spec.category == "SELLING")
+        or (isinstance(sb, dict) and sb.get("category") == "SELLING")
+    )
 
     raw_max_loss = (
-        abs(Decimal(str(candidate["max_loss_per_lot_inr"])))
-        if candidate.get("max_loss_per_lot_inr")
-        else None
+        abs(Decimal(str(candidate["max_loss_per_lot_inr"]))) if candidate.get("max_loss_per_lot_inr") else None
     )
     raw_max_profit = (
-        abs(Decimal(str(candidate["max_profit_per_lot_inr"])))
-        if candidate.get("max_profit_per_lot_inr")
-        else None
+        abs(Decimal(str(candidate["max_profit_per_lot_inr"]))) if candidate.get("max_profit_per_lot_inr") else None
     )
 
     if is_credit:
@@ -1468,10 +1456,7 @@ def _select_best_candidate_for_symbol(
                 (cand_dir == ai_bias and cand_dir in {"BULLISH", "BEARISH"})
                 or (
                     cand_dir == "NEUTRAL"
-                    and (
-                        ai_ctx.get("market_regime") in {"SIDEWAYS_RANGE", "HIGH_VOLATILITY"}
-                        or ai_bias == "NEUTRAL"
-                    )
+                    and (ai_ctx.get("market_regime") in {"SIDEWAYS_RANGE", "HIGH_VOLATILITY"} or ai_bias == "NEUTRAL")
                 )
             ):
                 has_ai_confluence = True
@@ -1531,9 +1516,13 @@ def _select_best_candidate_for_symbol(
                 rec_bonus = 2.0
         rr_bonus = max(0.0, min(3.0, (rr_val - eff_min_rr) * 1.5))
         composite = round(raw_score + confluence_bonus + rec_bonus + rr_bonus, 2)
-        midday_ok = 0 if _is_midday_chop_blocked(
-            c, midday_window_active=midday_window_active, has_conf=has_ai_confluence, now_ist=now_ist
-        ) else 1
+        midday_ok = (
+            0
+            if _is_midday_chop_blocked(
+                c, midday_window_active=midday_window_active, has_conf=has_ai_confluence, now_ist=now_ist
+            )
+            else 1
+        )
         scored_viable.append((midday_ok, composite, raw_score, has_ai_confluence, c))
 
     if scored_viable:
@@ -1697,11 +1686,7 @@ async def _shadow_settlement_tick(db: AsyncSession, *, broker: BrokerAdapter, no
         from app.models.shadow import ShadowCandidate
 
         open_rows = list(
-            (
-                await db.scalars(
-                    select(ShadowCandidate).where(ShadowCandidate.status == "OPEN").limit(200)
-                )
-            ).all()
+            (await db.scalars(select(ShadowCandidate).where(ShadowCandidate.status == "OPEN").limit(200))).all()
         )
         if not open_rows:
             return
@@ -1998,10 +1983,7 @@ async def _maybe_auto_trade_for_user_locked(
     # S2 shadow ledger: record EVERY generated candidate (taken, vetoed, WAIT,
     # capital-infeasible) for counterfactual settlement. Best-effort only.
     try:
-        regime_by_symbol = {
-            sym: str((ai_map.get(sym) or {}).get("market_regime") or "UNKNOWN")
-            for sym in strat_map
-        }
+        regime_by_symbol = {sym: str((ai_map.get(sym) or {}).get("market_regime") or "UNKNOWN") for sym in strat_map}
         all_records = [rec for recs in strat_map.values() for rec in recs]
         if all_records:
             await shadow_record_candidates(
@@ -2202,8 +2184,7 @@ async def _maybe_auto_trade_for_user_locked(
 
         if open_baskets >= profile.max_simultaneous_positions or trades_left <= 0:
             cap_msg = (
-                f"Max simultaneous positions/scan cap reached "
-                f"({open_baskets}/{profile.max_simultaneous_positions})"
+                f"Max simultaneous positions/scan cap reached ({open_baskets}/{profile.max_simultaneous_positions})"
             )
             act = _build_action_entry(
                 instrument=sym,
@@ -2276,9 +2257,8 @@ async def _maybe_auto_trade_for_user_locked(
         per_lot_loss_dec = Decimal(str(cand.get("max_loss_per_lot_inr") or "0"))
         if per_lot_loss_dec > Decimal("0") and cand.get("expected_value_inr") is not None:
             m_stats = await compute_strategy_expectancy_stats(db, strategy_code=strat_code)
-            has_hist_ev = (
-                m_stats.net_expectancy_inr is not None
-                and (m_stats.sample_count >= 10 or m_stats.backtest_expectancy_inr is not None)
+            has_hist_ev = m_stats.net_expectancy_inr is not None and (
+                m_stats.sample_count >= 10 or m_stats.backtest_expectancy_inr is not None
             )
             eff_ev = m_stats.net_expectancy_inr if has_hist_ev else Decimal(str(cand["expected_value_inr"]))
             ev_ok, ev_hurdle, _, ev_detail = evaluate_net_expectancy_hurdle(

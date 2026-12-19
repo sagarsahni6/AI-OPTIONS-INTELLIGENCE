@@ -86,7 +86,12 @@ async def scan_stock_fno_momentum(
     )
     eligible_symbols = [sym for sym in watchlist if sym in opt_stocks][:limit]
 
-    eq_signals = delivery_scanner.scan(
+    # Live equity signals only: direction must come from real delivery data,
+    # never from an offline fallback. Symbols without a live signal are
+    # skipped rather than assigned a fabricated direction.
+    eq_signals = await delivery_scanner.scan_live(
+        db,
+        broker,
         horizon=DeliveryHorizon.SWING,
         custom_watchlist=eligible_symbols or watchlist[:4],
         min_score=40.0,
@@ -99,7 +104,9 @@ async def scan_stock_fno_momentum(
 
     for sym in eligible_symbols:
         eq_sig = sig_by_sym.get(sym)
-        ai_score = float(eq_sig.score.ai_score) if eq_sig else 55.0
+        if eq_sig is None:
+            continue
+        ai_score = float(eq_sig.score.ai_score)
         direction = "BULLISH" if ai_score >= 52.0 else "BEARISH"
         strat_code = "BULL_CALL_SPREAD" if direction == "BULLISH" else "BEAR_PUT_SPREAD"
         opt_type = "CE" if direction == "BULLISH" else "PE"

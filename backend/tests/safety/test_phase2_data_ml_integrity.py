@@ -236,6 +236,18 @@ async def test_async_tick_batch_writer_persists_market_ticks(db_session: AsyncSe
 async def test_1m_option_chain_recorder_greeks_and_volatility_history(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
+    # E6: the mock broker produces PAPER-provenance chains, which the recorder
+    # now skips unless paper recording is explicitly enabled.
+    from app.core.config import apply_runtime_overrides, clear_runtime_overrides
+
+    apply_runtime_overrides(record_paper_chains=True)
+    try:
+        await _recorder_greeks_history_body(client, db_session)
+    finally:
+        clear_runtime_overrides()
+
+
+async def _recorder_greeks_history_body(client: AsyncClient, db_session: AsyncSession) -> None:
     broker = get_broker_adapter()
     mkt = MarketDataService(broker)
     await mkt.ensure_instruments_synced(db_session)

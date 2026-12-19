@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, Text, UniqueConstraint, Uuid
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.time_utils import utc_now
@@ -58,6 +58,51 @@ class NotificationEvent(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     is_read: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     payload: Mapped[dict[str, Any]] = mapped_column(nullable=False, default=dict)
     sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class NotificationDelivery(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """Outbox row tracking one channel delivery attempt lifecycle per event.
+
+    Status flow: PENDING -> SENDING -> DELIVERED | RETRY (backoff) -> DEAD.
+    COALESCED marks rows superseded by a newer alert for the same subject.
+    """
+
+    __tablename__ = "notification_deliveries"
+    __table_args__ = (
+        UniqueConstraint("event_id", "channel", name="uq_notification_delivery_event_channel"),
+        Index("ix_notification_delivery_status_due", "status", "next_attempt_at"),
+    )
+
+    event_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("notification_events.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    channel: Mapped[str] = mapped_column(String(32), nullable=False, default="telegram")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="PENDING")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    provider_message_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    repeat_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class TelegramActionToken(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """One-time, expiring token behind a Telegram inline-button callback.
+
+    Only the SHA-256 hash of the token is stored; the raw token travels in
+    callback_data. Single-use: ``used_at`` is set on first redemption.
+    """
+
+    __tablename__ = "telegram_action_tokens"
+    __table_args__ = (Index("ix_telegram_action_token_hash", "token_hash"),)
+
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    action: Mapped[str] = mapped_column(String(128), nullable=False)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class IntegrationHealth(Base, UUIDPrimaryKeyMixin, TimestampMixin):

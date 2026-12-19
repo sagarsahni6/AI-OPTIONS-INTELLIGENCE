@@ -799,6 +799,42 @@ class MarketDataService:
         )
         return [*merged[:-1], updated]
 
+    async def get_quotes_for_symbols(
+        self, db: AsyncSession, symbols: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        """Batched quotes for many symbols in one broker round-trip when supported.
+
+        Returns {symbol: {ltp, prev_close, provenance, quote_ts_utc}} for
+        symbols that resolved; unresolvable symbols are omitted, never faked.
+        """
+        settings = get_settings()
+        instruments: list[Instrument] = []
+        symbol_by_key: dict[tuple[str, str], str] = {}
+        for sym in symbols:
+            try:
+                inst = await self.get_instrument(db, sym)
+            except Exception as exc:
+                get_logger(__name__).debug("batch_quote_symbol_unresolved", symbol=sym, error=str(exc))
+                continue
+            instruments.append(inst)
+            symbol_by_key[(inst.exchange, inst.token)] = sym.strip().upper()
+        if not instruments:
+            return {}
+        quote_map = await self._fetch_quotes_map(instruments)
+        out: dict[str, dict[str, Any]] = {}
+        for key, sym in symbol_by_key.items():
+            quote = quote_map.get(key)
+            if quote is None:
+                continue
+            quality = validate_quote_quality(quote, max_stale_ms=settings.market_data_stale_ms)
+            out[sym] = {
+                "ltp": quote.ltp,
+                "prev_close": quote.prev_close,
+                "provenance": quality.provenance.value,
+                "quote_ts_utc": quote.quote_ts_utc,
+            }
+        return out
+
     async def get_quote_for_symbol(self, db: AsyncSession, symbol: str) -> dict[str, Any]:
         settings = get_settings()
         inst = await self.get_instrument(db, symbol)
@@ -994,6 +1030,8 @@ class MarketDataService:
                 "prev_close": q.prev_close,
                 "bid_price": q.bid_price,
                 "ask_price": q.ask_price,
+                "bid_qty": q.bid_qty,
+                "ask_qty": q.ask_qty,
                 "spread_pct": qual.spread_pct,
                 "volume": vol,
                 "open_interest": oi,

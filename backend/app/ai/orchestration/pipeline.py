@@ -610,7 +610,8 @@ class MultiAgentOrchestrator:
             "market_intel": _freshness_stamp(intel.get("as_of_utc")),
             "fii_dii": {
                 "as_of_utc": fii_ctx.get("trade_date"),
-                "age_days": fii_ctx.get("data_age_days"),
+                "age_days": fii_ctx.get("age_trading_days", fii_ctx.get("data_age_days")),
+                "age_trading_days": fii_ctx.get("age_trading_days"),
                 "status": fii_ctx.get("freshness_status") or "EOD_UNAVAILABLE",
                 "freshness": "EOD",
                 "directional_use_allowed": bool(fii_ctx.get("directional_use_allowed", False)),
@@ -728,6 +729,49 @@ class MultiAgentOrchestrator:
         }
 
     @staticmethod
+    def _fii_flow_line(intel: dict[str, Any]) -> str:
+        """One pre-computed FII flow line (E3 de-duplication).
+
+        Raw EOD flows vote once in deterministic scoring; agents receive at
+        most this single labelled line, and only the market_regime agent
+        receives it at all.
+        """
+        fii = intel.get("fii_dii") or {}
+        if fii.get("status") != "AVAILABLE" or not fii.get("directional_use_allowed"):
+            return "FII/DII flow: unavailable or stale (EOD) — do not use directionally."
+        score = fii.get("flow_score")
+        age = fii.get("age_trading_days")
+        age_txt = f"{age} trading day(s) old" if age is not None else "EOD"
+        if score is None:
+            return f"FII/DII flow: {fii.get('net_bias', 'NEUTRAL')} (EOD, {age_txt})."
+        magnitude = abs(float(score))
+        label = "strongly" if magnitude >= 0.66 else ("moderately" if magnitude >= 0.33 else "mildly")
+        direction = "bullish" if float(score) > 0.05 else ("bearish" if float(score) < -0.05 else "neutral")
+        positioning = fii.get("positioning") or {}
+        bucket = positioning.get("bucket") if positioning.get("status") == "AVAILABLE" else None
+        bucket_txt = f"; FII futures positioning {bucket}" if bucket else ""
+        return (
+            f"FII/DII 5-session flow: {label} {direction} (score {float(score):+.2f}, EOD, {age_txt})"
+            f"{bucket_txt}. Deterministic scoring already accounts for this; do not re-vote it."
+        )
+
+    @staticmethod
+    def _reduced_market_intel(intel: dict[str, Any], *, include_fii_line: bool = False) -> dict[str, Any]:
+        """Event/pulse-only intel view for non-regime agents (E3)."""
+        reduced: dict[str, Any] = {
+            "event_risk_active": bool(intel.get("event_risk_active")),
+            "blocking_events": [
+                {"title": e.get("title"), "category": e.get("category"), "impact_level": e.get("impact_level")}
+                for e in (intel.get("blocking_events") or [])
+            ],
+            "upcoming_events_count": intel.get("upcoming_events_count"),
+            "market_pulse": intel.get("market_pulse") or {},
+        }
+        if include_fii_line:
+            reduced["fii_flow_line"] = MultiAgentOrchestrator._fii_flow_line(intel)
+        return reduced
+
+    @staticmethod
     def _slice_snapshot_for_agent(
         agent_key: str,
         snapshot: dict[str, Any],
@@ -780,7 +824,10 @@ class MultiAgentOrchestrator:
                     "pcr_oi": chain.get("pcr_oi"),
                     "iv_skew_25d": chain.get("iv_skew_25d"),
                 },
-                "market_intel": intel,
+                # E3: the regime agent is the single agent consumer of FII
+                # flow context, as one pre-computed line (raw EOD flows vote
+                # once in deterministic scoring).
+                "market_intel": MultiAgentOrchestrator._reduced_market_intel(intel, include_fii_line=True),
                 "sector_context": snapshot.get("sector_context") or [],
             }
         if agent_key == "technical":
@@ -911,7 +958,7 @@ class MultiAgentOrchestrator:
                 "volatility": vol,
                 "mtf_confluence": mtf,
                 "option_chain": chain,
-                "market_intel": intel,
+                "market_intel": MultiAgentOrchestrator._reduced_market_intel(intel),
                 "scored_strategy_candidates": snapshot.get("scored_strategy_candidates") or [],
             }
         if agent_key == "risk":
@@ -922,7 +969,7 @@ class MultiAgentOrchestrator:
                 "learning_context": snapshot.get("learning_context") or {},
                 "trade_memory": snapshot.get("trade_memory") or {},
                 "volatility": vol,
-                "market_intel": intel,
+                "market_intel": MultiAgentOrchestrator._reduced_market_intel(intel),
                 "scored_strategy_candidates": [
                     {
                         k: c.get(k)
@@ -1012,7 +1059,7 @@ class MultiAgentOrchestrator:
                 "mtf_confluence": mtf,
                 "volatility": vol,
                 "option_chain": chain,
-                "market_intel": intel,
+                "market_intel": MultiAgentOrchestrator._reduced_market_intel(intel),
                 "indicators": indicator_facts,
                 "candidate_facts": [
                     {k: c.get(k) for k in candidate_fact_keys}
@@ -1029,7 +1076,7 @@ class MultiAgentOrchestrator:
             "mtf_confluence": mtf,
             "volatility": vol,
             "option_chain": chain,
-            "market_intel": intel,
+            "market_intel": MultiAgentOrchestrator._reduced_market_intel(intel),
             "indicators": indicator_facts,
             "scored_strategy_candidates": snapshot.get("scored_strategy_candidates") or [],
         }
@@ -1105,7 +1152,9 @@ class MultiAgentOrchestrator:
                     "provenance",
                 )
             },
-            "market_intel": snapshot.get("market_intel") or {},
+            "market_intel": MultiAgentOrchestrator._reduced_market_intel(
+                snapshot.get("market_intel") or {}, include_fii_line=True
+            ),
             "portfolio_context": snapshot.get("portfolio_context") or {},
             "scored_strategy_candidates": (snapshot.get("scored_strategy_candidates") or [])[:4],
         }

@@ -69,6 +69,10 @@ class AngelOneLiveStreamer:
             flush_interval_seconds=float(get_settings().tick_persist_flush_interval_seconds),
         )
         self._flush_lock: asyncio.Lock | None = None
+        # E10: closed 1m tick bars for subscribed option contracts, drained
+        # into OptionContractHistory by flush_pending_ticks.
+        self._closed_option_bars: list[dict[str, Any]] = []
+        self._last_option_refresh_mono: float = 0.0
 
     def get_breach_event(self) -> asyncio.Event:
         if self._breach_event is None:
@@ -218,6 +222,9 @@ class AngelOneLiveStreamer:
                         "trading_symbol": r.trading_symbol,
                         "underlying_name": r.underlying_name,
                         "instrument_type": r.instrument_type,
+                        "option_type": r.option_type or "",
+                        "strike_price": str(r.strike_price) if r.strike_price is not None else "",
+                        "expiry_date": r.expiry_date.isoformat() if r.expiry_date else "",
                     }
                     for r in admitted_rows
                 }
@@ -288,7 +295,38 @@ class AngelOneLiveStreamer:
                 if tick.ltp <= Decimal("0") or not self._dedup.accept(tick):
                     return
 
-                self._candles.ingest(tick)
+                closed_candle = self._candles.ingest(tick)
+                if closed_candle is not None:
+                    meta = self._token_meta.get(tick.token) or {}
+                    if meta.get("instrument_type") in ("OPTIDX", "OPTSTK") and meta.get("strike_price"):
+                        try:
+                            from datetime import date as _date
+
+                            self._closed_option_bars.append(
+                                {
+                                    "instrument_id": uuid.UUID(meta["id"]),
+                                    "underlying_name": meta["underlying_name"],
+                                    "expiry_date": _date.fromisoformat(meta["expiry_date"]),
+                                    "strike_price": Decimal(meta["strike_price"]),
+                                    "option_type": meta["option_type"],
+                                    "bar_ts": closed_candle.candle_ts_utc,
+                                    "open_price": closed_candle.open_price,
+                                    "high_price": closed_candle.high_price,
+                                    "low_price": closed_candle.low_price,
+                                    "close_price": closed_candle.close_price,
+                                    "bid_price": tick.bid_price,
+                                    "ask_price": tick.ask_price,
+                                    "bid_qty": tick.bid_qty,
+                                    "ask_qty": tick.ask_qty,
+                                    "quote_ts_utc": tick.exchange_ts_utc,
+                                    "cumulative_volume": int(tick.volume or 0),
+                                    "volume_delta": int(closed_candle.volume or 0),
+                                    "open_interest": int(tick.open_interest or 0),
+                                    "provenance": "LIVE",
+                                }
+                            )
+                        except Exception:
+                            pass
                 now_mono = time.monotonic()
                 prev_mono = self._last_broadcast_mono.get(tick.token, 0.0)
                 should_broadcast = (now_mono - prev_mono) >= _BROADCAST_MIN_INTERVAL_S
@@ -439,16 +477,27 @@ class AngelOneLiveStreamer:
 
     async def flush_pending_ticks(self, db: Any | None = None) -> int:
         """Flush buffered SmartWebSocketV2 ticks into MarketTick hypertable."""
-        if self._tick_writer.pending_count() == 0:
+        if self._tick_writer.pending_count() == 0 and not self._closed_option_bars:
             return 0
         if self._flush_lock is None:
             self._flush_lock = asyncio.Lock()
         async with self._flush_lock:
             id_map = build_token_id_map(self._token_meta)
+            closed_bars = self._closed_option_bars
+            self._closed_option_bars = []
+
+            async def _flush_all(session: Any) -> int:
+                inserted = await self._tick_writer.flush(session, inst_id_by_token=id_map, provenance="LIVE")
+                if closed_bars:
+                    from app.market_data.recorder import record_tick_contract_bars
+
+                    await record_tick_contract_bars(session, bars=closed_bars)
+                return inserted
+
             if db is not None:
-                return await self._tick_writer.flush(db, inst_id_by_token=id_map, provenance="LIVE")
+                return await _flush_all(db)
             async with get_session_factory()() as session:
-                return await self._tick_writer.flush(session, inst_id_by_token=id_map, provenance="LIVE")
+                return await _flush_all(session)
 
     async def ensure_instruments_subscribed(self, instruments: list[Instrument]) -> None:
         """Dynamically subscribe open paper/delivery/signal instruments to SmartWebSocketV2."""
@@ -474,6 +523,9 @@ class AngelOneLiveStreamer:
                 "trading_symbol": inst.trading_symbol,
                 "underlying_name": inst.underlying_name,
                 "instrument_type": inst.instrument_type,
+                "option_type": inst.option_type or "",
+                "strike_price": str(inst.strike_price) if inst.strike_price is not None else "",
+                "expiry_date": inst.expiry_date.isoformat() if inst.expiry_date else "",
             }
             if inst.token in self._subscribed_tokens:
                 continue
@@ -500,6 +552,61 @@ class AngelOneLiveStreamer:
             )
         except Exception as exc:
             logger.warning("smartwebsocket_v2_dynamic_sub_failed", error=str(exc))
+
+    async def refresh_option_subscriptions(self) -> None:
+        """Subscribe near-ATM option contracts for tick-bar capture (E10).
+
+        Desired set = ATM ± ``recorder_tick_option_radius`` strikes (CE+PE)
+        for the nearest expiry of each tracked underlying, anchored on the
+        latest recorded chain snapshot spot. Called periodically from the
+        market-stream loop so the set follows ATM drift; token budget is
+        enforced inside ensure_instruments_subscribed.
+        """
+        settings = get_settings()
+        radius = int(settings.recorder_tick_option_radius)
+        if radius <= 0 or not self._connected:
+            return
+        now_mono = time.monotonic()
+        if (now_mono - self._last_option_refresh_mono) < 120:
+            return
+        self._last_option_refresh_mono = now_mono
+        try:
+            from app.market_data.recorder import resolve_tracked_underlyings
+            from app.models.market import OptionChainSnapshot
+
+            async with get_session_factory()() as db:
+                underlyings = await resolve_tracked_underlyings(db)
+                desired: list[Instrument] = []
+                for u_name in underlyings:
+                    snap = await db.scalar(
+                        select(OptionChainSnapshot)
+                        .where(OptionChainSnapshot.underlying_name == u_name)
+                        .order_by(OptionChainSnapshot.snapshot_ts.desc())
+                        .limit(1)
+                    )
+                    if snap is None:
+                        continue
+                    contracts = (
+                        await db.scalars(
+                            select(Instrument).where(
+                                Instrument.underlying_name == u_name,
+                                Instrument.expiry_date == snap.expiry_date,
+                                Instrument.instrument_type.in_(["OPTIDX", "OPTSTK"]),
+                                Instrument.is_active.is_(True),
+                            )
+                        )
+                    ).all()
+                    strikes = sorted({c.strike_price for c in contracts if c.strike_price is not None})
+                    if not strikes:
+                        continue
+                    atm = min(strikes, key=lambda s: abs(s - snap.spot_price))
+                    atm_idx = strikes.index(atm)
+                    keep = set(strikes[max(0, atm_idx - radius) : atm_idx + radius + 1])
+                    desired.extend(c for c in contracts if c.strike_price in keep)
+                if desired:
+                    await self.ensure_instruments_subscribed(desired)
+        except Exception as exc:
+            logger.warning("option_subscription_refresh_failed", error=str(exc))
 
     async def pause_for_market_closed(self) -> None:
         """Disconnect SmartWebSocketV2 while market is closed while allowing future session reopen."""

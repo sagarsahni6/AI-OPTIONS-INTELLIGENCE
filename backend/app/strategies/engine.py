@@ -937,13 +937,44 @@ class StrategyEngine:
                 cal_map = {}
 
         fii_net_bias = "NEUTRAL"
+        fii_flow_score: float | None = None
+        fii_positioning_bucket: str | None = None
+        fii_age_trading_days: int | None = None
+        intel_tags: dict[str, Any] = {}
         try:
             intel_ctx = preloaded_intel if preloaded_intel is not None else await get_intel_context(db)
             fii_obj = intel_ctx.get("fii_dii") or {}
             if fii_obj.get("status") == "AVAILABLE":
                 fii_net_bias = str(fii_obj.get("net_bias") or "NEUTRAL").upper()
+                raw_flow = fii_obj.get("flow_score")
+                fii_flow_score = float(raw_flow) if raw_flow is not None else None
+            positioning = fii_obj.get("positioning") or {}
+            if positioning.get("status") == "AVAILABLE":
+                fii_positioning_bucket = str(positioning.get("bucket") or "") or None
+            raw_age = fii_obj.get("age_trading_days")
+            fii_age_trading_days = int(raw_age) if raw_age is not None else None
+            intel_tags = {
+                "fii_age_trading_days": fii_age_trading_days,
+                "fii_flow_score": fii_flow_score,
+                "fii_positioning_bucket": fii_positioning_bucket,
+                "fii_positioning_net_zscore_60": positioning.get("net_zscore_60"),
+                "fii_cum_5d_net_cr": fii_obj.get("cum_5d_net_cr"),
+                "event_risk_active": bool(intel_ctx.get("event_risk_active")),
+            }
         except Exception:
             fii_net_bias = "NEUTRAL"
+
+        intraday_proxies: dict[str, Any] = {}
+        try:
+            from app.intel.intraday_proxies import compute_intraday_institutional_proxies
+
+            intraday_proxies = await compute_intraday_institutional_proxies(db, underlying_name=u_name)
+        except Exception:
+            intraday_proxies = {}
+        if intraday_proxies.get("status") == "AVAILABLE":
+            intel_tags["intraday_oi_buildup"] = intraday_proxies.get("oi_buildup")
+            intel_tags["futures_basis_pts"] = intraday_proxies.get("futures_basis_pts")
+            intel_tags["atm_band_oi_change"] = intraday_proxies.get("atm_band_oi_change")
 
         strikes = chain.get("strikes") or []
         expiry_dt = date.fromisoformat(chain["expiry_date"])
@@ -987,16 +1018,31 @@ class StrategyEngine:
             orb_status=str((indicators.orb or {}).get("status") or ""),
             vix_level=_dec_or_none(pulse.get("vix_level")),
             vix_change_pct=_dec_or_none(pulse.get("vix_change_pct")),
+            vix_provenance=str(pulse.get("vix_provenance") or "") or None,
+            # Pulse breadth is already on the percent scale (-100..100)
+            # that scoring thresholds use.
             constituent_breadth_score=(
                 float(pulse["constituent_breadth_score"])
                 if pulse.get("constituent_breadth_score") is not None
                 else None
             ),
+            breadth_provenance=str(pulse.get("breadth_provenance") or "") or None,
             expiry_dte_days=expiry_dte_days,
             macd_histogram=indicators.macd_histogram,
             vwap_upper_1sd=indicators.vwap_upper_1sd,
             vwap_lower_1sd=indicators.vwap_lower_1sd,
             fii_net_bias=fii_net_bias,
+            fii_flow_score=fii_flow_score,
+            fii_positioning_bucket=fii_positioning_bucket,
+            fii_age_trading_days=fii_age_trading_days,
+            intraday_oi_buildup=(
+                str(intraday_proxies.get("oi_buildup")) if intraday_proxies.get("oi_buildup") else None
+            ),
+            futures_basis_pts=(
+                float(intraday_proxies["futures_basis_pts"])
+                if intraday_proxies.get("futures_basis_pts") is not None
+                else None
+            ),
             vwap_cross_count_12=getattr(indicators, "vwap_cross_count_12", 0),
             choppiness_index=getattr(indicators, "choppiness_index", None),
             is_chop_regime=(regime.regime == "SIDEWAYS_RANGE" and getattr(indicators, "vwap_cross_count_12", 0) >= 3),
@@ -2309,6 +2355,21 @@ class StrategyEngine:
                 },
                 "veto_reasons": score_res.breakdown.get("veto_reasons", []),
                 "invalidation_rules": candidate_obj.invalidation_rules,
+                "intel_tags": {
+                    **intel_tags,
+                    "max_pain_dist_pct": (
+                        round(
+                            abs(float(quant_ctx.spot_price) - float(quant_ctx.max_pain_strike))
+                            / float(quant_ctx.spot_price)
+                            * 100.0,
+                            4,
+                        )
+                        if quant_ctx.spot_price and quant_ctx.max_pain_strike
+                        else None
+                    ),
+                    "vix_provenance": quant_ctx.vix_provenance,
+                    "breadth_provenance": quant_ctx.breadth_provenance,
+                },
                 **({"ml_prediction": ml_meta_dict} if ml_meta_dict is not None else {}),
             }
             pending_persist.append(

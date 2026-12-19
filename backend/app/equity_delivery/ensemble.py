@@ -23,7 +23,7 @@ class FactorInputs:
     volume_delivery_score: float
     sector_regime_score: float
     fundamental_score: float
-    news_sentiment_score: float
+    news_sentiment_score: float | None  # None = no sentiment input (excluded, weights renormalized)
     regime_label: str = "NEUTRAL"
     supporting_evidence: tuple[str, ...] = ()
     risk_flags: tuple[str, ...] = ()
@@ -56,7 +56,7 @@ class FactorBreakdown:
     volume_delivery: float
     sector_regime: float
     fundamental: float
-    news_sentiment: float
+    news_sentiment: float | None  # None = factor excluded (no sentiment input)
     nim_adjustment: float = 0.0
     regime_label: str = "NEUTRAL"
 
@@ -66,7 +66,7 @@ class FactorBreakdown:
             "volume_delivery": round(self.volume_delivery, 2),
             "sector_regime": round(self.sector_regime, 2),
             "fundamental": round(self.fundamental, 2),
-            "news_sentiment": round(self.news_sentiment, 2),
+            "news_sentiment": round(self.news_sentiment, 2) if self.news_sentiment is not None else None,
             "nim_adjustment": round(self.nim_adjustment, 2),
             "regime_label": self.regime_label,
         }
@@ -129,19 +129,24 @@ class MultiFactorDeliveryEnsemble:
         v = _clamp(inputs.volume_delivery_score)
         s = _clamp(inputs.sector_regime_score)
         f = _clamp(inputs.fundamental_score)
-        n = _clamp(inputs.news_sentiment_score)
+        # No sentiment input -> exclude the factor and renormalize weights
+        # instead of scoring a fabricated neutral.
+        n = _clamp(inputs.news_sentiment_score) if inputs.news_sentiment_score is not None else None
 
-        raw_score = (
-            t * weights["technical"]
-            + v * weights["volume_delivery"]
-            + s * weights["sector_regime"]
-            + f * weights["fundamental"]
-            + n * weights["news_sentiment"]
-        )
+        factor_values: dict[str, float | None] = {
+            "technical": t,
+            "volume_delivery": v,
+            "sector_regime": s,
+            "fundamental": f,
+            "news_sentiment": n,
+        }
+        active = {k: val for k, val in factor_values.items() if val is not None}
+        weight_total = sum(weights[k] for k in active) or 1.0
+        raw_score = sum(float(active[k]) * weights[k] for k in active) / weight_total
 
         # Confluence bonus when >= 4 factors align strongly (>= 70), penalty when overextended or event-blocked
-        strong_count = sum(1 for val in (t, v, s, f, n) if val >= 70.0)
-        weak_count = sum(1 for val in (t, v, s, f, n) if val < 45.0)
+        strong_count = sum(1 for val in active.values() if val >= 70.0)
+        weak_count = sum(1 for val in active.values() if val < 45.0)
         confluence_delta = (4.0 if strong_count >= 4 else (2.0 if strong_count == 3 else 0.0)) - (
             5.0 if weak_count >= 2 else 0.0
         )
@@ -158,17 +163,15 @@ class MultiFactorDeliveryEnsemble:
         else:
             conviction = "LOW"
 
-        top_drivers = sorted(
-            [
-                ("Technical", t),
-                ("Delivery/Vol", v),
-                ("Sector/Regime", s),
-                ("Fundamentals", f),
-                ("Sentiment", n),
-            ],
-            key=lambda x: x[1],
-            reverse=True,
-        )[:2]
+        driver_rows = [
+            ("Technical", t),
+            ("Delivery/Vol", v),
+            ("Sector/Regime", s),
+            ("Fundamentals", f),
+        ]
+        if n is not None:
+            driver_rows.append(("Sentiment", n))
+        top_drivers = sorted(driver_rows, key=lambda x: x[1], reverse=True)[:2]
 
         catalyst_note = f" {inputs.catalyst_summary}" if inputs.catalyst_summary else ""
         rationale = (

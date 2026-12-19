@@ -585,6 +585,25 @@ async def reconcile_orders_and_trades(
                         notes=f"Opened {trd.side} {trd.quantity} via broker trade {trd.broker_trade_id}",
                     )
                 )
+                await _notifier.emit(
+                    db,
+                    user_id=user_id,
+                    event_type=NotificationType.ORDER_ACCEPTED,
+                    severity="INFO",
+                    title=f"Live Fill: {trd.trading_symbol}",
+                    message=(
+                        f"{trd.side} {trd.quantity} {trd.trading_symbol} filled "
+                        f"@ ₹{trd.fill_price} · SL ₹{sl_px} · Target ₹{tgt_px}"
+                    ),
+                    dedup_key=f"live-fill-{trd.broker_trade_id}",
+                    payload={
+                        "position_id": str(new_pos.id),
+                        "trading_symbol": trd.trading_symbol,
+                        "instrument": new_pos.underlying_name,
+                        "strategy_code": new_pos.strategy_code,
+                        "mode": "LIVE",
+                    },
+                )
                 await _place_broker_stop_loss(
                     db,
                     broker=broker,
@@ -611,6 +630,25 @@ async def reconcile_orders_and_trades(
                         pnl_inr=pos.unrealized_pnl_inr,
                         notes=f"Added {trd.quantity} @ {trd.fill_price}, new qty={new_qty}",
                     )
+                )
+                await _notifier.emit(
+                    db,
+                    user_id=user_id,
+                    event_type=NotificationType.ORDER_PARTIALLY_FILLED,
+                    severity="INFO",
+                    title=f"Live Scale-In Fill: {trd.trading_symbol}",
+                    message=(
+                        f"Added {trd.quantity} @ ₹{trd.fill_price} · "
+                        f"Position now {new_qty} @ avg ₹{pos.average_entry_price}"
+                    ),
+                    dedup_key=f"live-fill-{trd.broker_trade_id}",
+                    payload={
+                        "position_id": str(pos.id),
+                        "trading_symbol": trd.trading_symbol,
+                        "instrument": pos.underlying_name,
+                        "strategy_code": pos.strategy_code,
+                        "mode": "LIVE",
+                    },
                 )
                 await _place_broker_stop_loss(
                     db,
@@ -680,8 +718,7 @@ async def reconcile_orders_and_trades(
                             price=trd.fill_price,
                             pnl_inr=net_pnl,
                             notes=(
-                                f"Closed {close_qty} via broker trade {trd.broker_trade_id} "
-                                f"(charges ₹{total_charges})"
+                                f"Closed {close_qty} via broker trade {trd.broker_trade_id} (charges ₹{total_charges})"
                             ),
                         )
                     )
@@ -693,8 +730,7 @@ async def reconcile_orders_and_trades(
                         user_id=user_id,
                         execution_mode="LIVE",
                         underlying_name=(
-                            pos.underlying_name
-                            or (pos_prop.underlying_name if pos_prop else pos.trading_symbol[:6])
+                            pos.underlying_name or (pos_prop.underlying_name if pos_prop else pos.trading_symbol[:6])
                         ),
                         trading_symbol=pos.trading_symbol,
                         strategy_code=closed_strat_code,
@@ -708,6 +744,27 @@ async def reconcile_orders_and_trades(
                         decision_snapshot=snap_meta,
                         notes=f"Reconciled close via broker trade {trd.broker_trade_id}",
                     )
+                    await _notifier.emit(
+                        db,
+                        user_id=user_id,
+                        event_type=NotificationType.POSITION_EXITED,
+                        severity="INFO",
+                        title=f"Live Position Exited: {pos.trading_symbol}",
+                        message=(
+                            f"{pos.trading_symbol} closed @ ₹{trd.fill_price} ({pos.exit_reason}) · Net P&L ₹{net_pnl}"
+                        ),
+                        dedup_key=f"live-exit-{pos.id}",
+                        payload={
+                            "position_id": str(pos.id),
+                            "trading_symbol": pos.trading_symbol,
+                            "instrument": pos.underlying_name,
+                            "strategy_code": closed_strat_code,
+                            "exit_reason": pos.exit_reason,
+                            "exit_price": str(trd.fill_price),
+                            "net_pnl_inr": str(net_pnl),
+                            "mode": "LIVE",
+                        },
+                    )
                 else:
                     pos.quantity -= close_qty
                     pos.status = "OPEN"
@@ -719,6 +776,27 @@ async def reconcile_orders_and_trades(
                             pnl_inr=net_pnl,
                             notes=f"Partially closed {close_qty}, remaining={pos.quantity}",
                         )
+                    )
+                    await _notifier.emit(
+                        db,
+                        user_id=user_id,
+                        event_type=NotificationType.POSITION_EXITED,
+                        severity="INFO",
+                        title=f"Live Partial Exit: {pos.trading_symbol}",
+                        message=(
+                            f"Closed {close_qty} @ ₹{trd.fill_price} · Remaining {pos.quantity} · Net P&L ₹{net_pnl}"
+                        ),
+                        dedup_key=f"live-partial-exit-{trd.broker_trade_id}",
+                        payload={
+                            "position_id": str(pos.id),
+                            "trading_symbol": pos.trading_symbol,
+                            "instrument": pos.underlying_name,
+                            "strategy_code": pos.strategy_code,
+                            "exit_reason": "PARTIAL_EXIT",
+                            "exit_price": str(trd.fill_price),
+                            "net_pnl_inr": str(net_pnl),
+                            "mode": "LIVE",
+                        },
                     )
 
     for d_code in demote_check_codes:
@@ -769,9 +847,7 @@ async def reconcile_broker_positions(
     broker_positions = await broker.get_positions()
 
     live_broker_fno = [
-        p
-        for p in broker_positions
-        if p.net_quantity != 0 and p.product_type.upper() not in {"DELIVERY", "CNC"}
+        p for p in broker_positions if p.net_quantity != 0 and p.product_type.upper() not in {"DELIVERY", "CNC"}
     ]
     by_sym_token = {(p.trading_symbol, p.symbol_token): p for p in live_broker_fno}
     by_sym = {p.trading_symbol: p for p in live_broker_fno}
@@ -1023,9 +1099,7 @@ async def reconcile_startup_state(
         orders_reconciled += int(res_o.get("updated", 0)) + int(res_o.get("fills_recorded", 0))
         res_p = await reconcile_broker_positions(db, broker=broker, user_id=uid)
         drifts_found += (
-            int(res_p.get("qty_mismatches", 0))
-            + int(res_p.get("missing_at_broker", 0))
-            + int(res_p.get("adopted", 0))
+            int(res_p.get("qty_mismatches", 0)) + int(res_p.get("missing_at_broker", 0)) + int(res_p.get("adopted", 0))
         )
 
     return {"users": len(user_ids), "orders_reconciled": orders_reconciled, "drifts_found": drifts_found}
