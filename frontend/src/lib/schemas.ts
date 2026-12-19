@@ -84,7 +84,7 @@ export const ProposalRowSchema = z
       .passthrough()
       .optional(),
     /** Structured condor-roll block (C4); shape owned by CondorRollPanel. */
-    adjustment: z.record(z.unknown()).nullable().optional(),
+    adjustment: z.record(z.string(), z.unknown()).nullable().optional(),
     analysis_snapshot: z
       .object({
         strategy_code: z.string().optional(),
@@ -93,7 +93,7 @@ export const ProposalRowSchema = z
         explanation: z.string().optional(),
         contradictory_evidence: z.array(z.string()).optional(),
         validation_status: z.string().optional(),
-        adjustment: z.record(z.unknown()).nullable().optional(),
+        adjustment: z.record(z.string(), z.unknown()).nullable().optional(),
         adjustment_rule: z.string().optional(),
         source_basket_id: z.string().optional(),
         trigger_reason: z.string().optional(),
@@ -200,7 +200,7 @@ export const RiskLimitsSchema = z
   .object({
     capital_inr: numericString,
     profile_tier: z.string().optional(),
-    pending_risk_limits: z.record(z.unknown()).nullable().optional(),
+    pending_risk_limits: z.record(z.string(), z.unknown()).nullable().optional(),
     pending_limits_effective_date: z.string().nullable().optional(),
     loosening_deferred: z.boolean().optional(),
     tier_change: z
@@ -275,8 +275,8 @@ const shadowExpectancyRow = z
 export const ShadowSummaryRawSchema = z
   .object({
     total_candidates: nullableNumericValue,
-    by_status: z.record(numericValue).optional(),
-    by_decision: z.record(z.unknown()).optional(),
+    by_status: z.record(z.string(), numericValue).optional(),
+    by_decision: z.record(z.string(), z.unknown()).optional(),
     expectancy_by_strategy_regime: z.array(shadowExpectancyRow).optional(),
     calibration: z
       .object({
