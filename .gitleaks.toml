@@ -1,0 +1,11 @@
+title = "AI-OPTIONS-INTELLIGENCE gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Test fixtures: instrument scrip-id builders are not credentials"
+paths = [
+  '''backend/tests/unit/test_track2d_marketdata_fixes\.py''',
+  '''scripts/chaos_day_test\.py''',
+]

@@ -7,7 +7,6 @@ from app.core.config import get_settings
 from app.core.locks import try_acquire_lease
 from app.core.market_session import get_nse_market_status
 from app.notifications.scanner import DEFAULT_SCAN_WATCHLIST, run_trade_suggestion_scan
-
 from workers.celery_app import celery_app
 
 

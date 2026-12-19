@@ -6,7 +6,6 @@ from typing import Any
 from app.ai.orchestration.pipeline import MultiAgentOrchestrator
 from app.brokers.factory import get_broker_adapter, prime_broker_credentials_from_db
 from app.database.session import get_session_factory
-
 from workers.celery_app import celery_app
 
 

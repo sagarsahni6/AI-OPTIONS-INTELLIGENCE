@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import uuid
 
+from sqlalchemy import select
+
 from app.brokers.factory import get_broker_adapter, prime_broker_credentials_from_db
 from app.core.config import get_settings
 from app.core.locks import mark_delivery_worker_active, try_acquire_lease
@@ -17,8 +19,6 @@ from app.core.market_session import get_nse_market_status
 from app.database.session import get_session_factory
 from app.equity_delivery.service import EquityDeliveryService
 from app.models.user import User
-from sqlalchemy import select
-
 from workers.celery_app import celery_app
 
 

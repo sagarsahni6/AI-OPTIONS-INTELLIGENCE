@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 
+from sqlalchemy import select
+
 from app.brokers.factory import get_broker_adapter, prime_broker_credentials_from_db
 from app.core.logging import configure_logging, get_logger
 from app.database.session import get_session_factory
@@ -11,7 +13,6 @@ from app.execution.reconciler import (
     reconcile_startup_state,
 )
 from app.models.user import User
-from sqlalchemy import select
 
 logger = get_logger(__name__)
 

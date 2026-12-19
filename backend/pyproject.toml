@@ -85,6 +85,7 @@ ignore = ["S101", "B008", "S110"]
 "tests/**" = ["S105", "S106"]
 "app/core/logging.py" = ["S105"]
 "app/core/security.py" = ["S105"]
+"../scripts/chaos_day_test.py" = ["S106"]  # chaos fixture scrip id, not a credential
 
 [tool.mypy]
 python_version = "3.11"

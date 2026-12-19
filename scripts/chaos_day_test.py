@@ -22,6 +22,8 @@ import uuid
 from decimal import Decimal
 from pathlib import Path
 
+CHAOS_SCRIP_ID = "CHAOS-TOK-1"  # fixture scrip id for the chaos harness
+
 ROOT_DIR = Path(__file__).resolve().parents[1]
 BACKEND_DIR = ROOT_DIR / "backend"
 if str(BACKEND_DIR) not in sys.path:
@@ -35,9 +37,14 @@ async def _run_chaos_scenarios(db_path: Path) -> None:
     os.environ["TRADING_MODE"] = "OFFLINE"
     os.environ["LIVE_EXECUTION_ENABLED"] = "false"
     os.environ["BROKER_ADAPTER"] = "mock"
+    # Documentation-range IP: satisfies the STATIC_IP attestation's
+    # registration requirement without triggering egress comparison.
+    os.environ["ANGEL_STATIC_IP"] = "203.0.113.10"
     os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{db_path.as_posix()}"
     os.environ["SYNC_DATABASE_URL"] = f"sqlite:///{db_path.as_posix()}"
     os.environ["REDIS_URL"] = "redis://127.0.0.1:6399/15"
+
+    from sqlalchemy import select
 
     import app.models
     from app.brokers.angel_one.mock_adapter import MockBrokerAdapter
@@ -72,7 +79,6 @@ async def _run_chaos_scenarios(db_path: Path) -> None:
     from app.models.trading import BrokerOrder, Position, TradeProposal
     from app.models.user import User
     from app.risk.kill_switch import activate_kill_switch
-    from sqlalchemy import select
 
     class _ChaosBroker(MockBrokerAdapter):
         def __init__(self, *, fail_cancel: bool = False, crash_first: bool = False, reject_sell: bool = False) -> None:
@@ -146,6 +152,25 @@ async def _run_chaos_scenarios(db_path: Path) -> None:
                     max_open_exposure_pct=Decimal("90.00"),
                 )
             )
+            # Vault-bound Angel credentials (M-14): attestation and the
+            # R15/R16 risk checks require a credential row with a static IP.
+            from app.core.config import get_settings as _get_settings
+            from app.core.security import CryptoVault
+            from app.models import EncryptedBrokerCredential
+
+            db.add(
+                EncryptedBrokerCredential(
+                    user_id=user.id,
+                    broker_name="angel_one",
+                    encrypted_payload=CryptoVault(_get_settings().encryption_master_key).encrypt_dict(
+                        {"api_key": "k", "client_id": "A1", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"},
+                        aad=f"{user.id}:angel_one",
+                    ),
+                    static_ip_registered="203.0.113.10",
+                    is_active=True,
+                )
+            )
+            await db.flush()
             for code, _ in REQUIRED_COMPLIANCE_CHECKS:
                 await attest_compliance_check(
                     db, user_id=user.id, check_code=code, is_satisfied=True, evidence_note="chaos-day"
@@ -197,11 +222,15 @@ async def _run_chaos_scenarios(db_path: Path) -> None:
                     live_execution_enabled=True,
                     broker_adapter="angel_one",
                     angel_static_ip="203.0.113.10",
+                    # Chaos harness exercises failure modes, not the
+                    # promotion ladder (covered by the pytest suite).
+                    strategy_enforce_promotion_gate=False,
+                    ladder_enforce_live_gate=False,
                 )
                 crash_broker = _ChaosBroker(crash_first=True)
                 svc = ProposalApprovalService(crash_broker)
                 await svc.market_svc.sync_instruments(db)
-                ces = (
+                _all_ces = (
                     await db.scalars(
                         select(Instrument)
                         .where(
@@ -209,15 +238,34 @@ async def _run_chaos_scenarios(db_path: Path) -> None:
                             Instrument.option_type == "CE",
                             Instrument.strike_price >= Decimal(24500),
                         )
-                        .order_by(Instrument.strike_price.asc())
-                        .limit(2)
+                        .order_by(Instrument.expiry_date.asc(), Instrument.strike_price.asc())
                     )
                 ).all()
+                # Basket legs must share one expiry: take the first two
+                # strikes of the nearest expiry.
+                _nearest_expiry = _all_ces[0].expiry_date
+                ces = [c for c in _all_ces if c.expiry_date == _nearest_expiry][:2]
                 assert len(ces) == 2
                 sym0, sym1 = ces[0].trading_symbol, ces[1].trading_symbol
 
                 # Scenario 2: Crash after broker accept + startup reconciliation by tag
-                prop = await svc.create_proposal(db, user_id=uid, trading_symbol=sym0, side="BUY")
+                # Explicit tight stop/target: default-width stops fail the
+                # honest R16 expectancy hurdle (as they should).
+                _chain = await svc.market_svc.get_option_chain_raw(db, "NIFTY")
+                _ltp0 = next(
+                    Decimal(str(st["CE"]["ltp"]))
+                    for st in _chain["strikes"]
+                    if st["CE"] and st["CE"]["trading_symbol"] == sym0
+                )
+                prop = await svc.create_proposal(
+                    db,
+                    user_id=uid,
+                    trading_symbol=sym0,
+                    side="BUY",
+                    stop_loss_price=_ltp0 - Decimal("2.50"),
+                    target_price=_ltp0 + Decimal("5.00"),
+                    analysis_snapshot={"expected_value_inr": "5000.00"},
+                )
                 app = await svc.approve_proposal(db, user_id=uid, proposal_id=prop.id)
                 prop_id, app_id = prop.id, app.id
                 executor = LiveOrderExecutor(crash_broker)
@@ -273,6 +321,7 @@ async def _run_chaos_scenarios(db_path: Path) -> None:
                         {"trading_symbol": sym0, "side": "BUY", "ratio": 1},
                         {"trading_symbol": sym1, "side": "SELL", "ratio": 1},
                     ],
+                    analysis_snapshot={"expected_value_inr": "5000.00"},
                 )
                 b_app = await b_svc.approve_proposal(db, user_id=uid, proposal_id=b_prop.id)
                 b_res = await LiveOrderExecutor(

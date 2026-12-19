@@ -14,7 +14,6 @@ from app.core.time_utils import to_ist, utc_now
 from app.database.session import get_session_factory
 from app.intel.service import reload_economic_calendar, sync_economic_events_calendar
 from app.market_data.ingestion.service import MarketDataService
-
 from workers.celery_app import celery_app
 
 logger = get_logger(__name__)

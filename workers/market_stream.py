@@ -9,6 +9,8 @@ import uuid
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import select
+
 from app.brokers.angel_one.websocket import (
     DuplicateTickFilter,
     NormalizedTick,
@@ -26,7 +28,6 @@ from app.database.session import get_session_factory
 from app.market_data.ingestion.service import INDEX_SYMBOLS, MarketDataService
 from app.market_data.tick_store import AsyncTickBatchWriter, enforce_ws_token_budget
 from app.models.market import Instrument
-from sqlalchemy import select
 
 logger = get_logger(__name__)
 WS_BROADCAST_CHANNEL = "ws:broadcast"
@@ -38,7 +39,12 @@ async def _publish_ws_event(redis: Any, channel: str, event_type: str, payload: 
     await redis.publish(
         WS_BROADCAST_CHANNEL,
         json.dumps(
-            {"channel": channel, "event_type": event_type, "payload": payload, "origin": f"market-stream:{os.getpid()}"},
+            {
+                "channel": channel,
+                "event_type": event_type,
+                "payload": payload,
+                "origin": f"market-stream:{os.getpid()}",
+            },
             default=str,
         ),
     )

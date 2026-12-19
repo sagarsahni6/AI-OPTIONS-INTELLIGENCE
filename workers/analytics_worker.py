@@ -9,7 +9,6 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
 from app.core.market_session import get_nse_market_status
 from app.database.session import get_session_factory
-
 from workers.celery_app import celery_app
 
 logger = get_logger(__name__)

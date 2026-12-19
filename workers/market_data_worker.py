@@ -15,7 +15,6 @@ from app.market_data.backfill import (
 )
 from app.market_data.recorder import is_nse_market_hours, record_market_history_snapshot
 from app.market_data.storage_lifecycle import archive_old_chain_payloads
-
 from workers.celery_app import celery_app
 
 
