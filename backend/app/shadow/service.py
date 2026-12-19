@@ -110,6 +110,7 @@ def extract_features(record: dict[str, Any]) -> dict[str, Any]:
         except Exception:
             cost_ratio = None
 
+    intel_tags = record.get("intel_tags") or {}
     return {
         "weighted_score": float(quality) if quality is not None else None,
         "agreement": agreement,
@@ -119,6 +120,16 @@ def extract_features(record: dict[str, Any]) -> dict[str, Any]:
         "cost_ratio": cost_ratio,
         "reward_to_risk": float(_dec_or_none(record.get("reward_to_risk")) or Decimal("0")),
         "min_leg_liquidity_score": _pts("min_leg_liquidity_score"),
+        # Institutional conditioner tags (E1/E5): recorded for ledger
+        # measurement; not part of the calibration FEATURE_NAMES until
+        # settled evidence justifies promotion.
+        "intel_fii_flow_score": intel_tags.get("fii_flow_score"),
+        "intel_fii_positioning_bucket": intel_tags.get("fii_positioning_bucket"),
+        "intel_fii_age_trading_days": intel_tags.get("fii_age_trading_days"),
+        "intel_intraday_oi_buildup": intel_tags.get("intraday_oi_buildup"),
+        "intel_futures_basis_pts": intel_tags.get("futures_basis_pts"),
+        "intel_max_pain_dist_pct": intel_tags.get("max_pain_dist_pct"),
+        "intel_event_risk_active": intel_tags.get("event_risk_active"),
     }
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
@@ -9,9 +10,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.logging import get_logger
 from app.core.time_utils import to_utc, utc_now
-from app.models.system import NotificationEvent
+from app.models.system import NotificationDelivery, NotificationEvent
 from app.websocket.hub import publish_ws_event
+
+logger = get_logger(__name__)
 
 
 class NotificationType(StrEnum):
@@ -19,19 +23,42 @@ class NotificationType(StrEnum):
     GAMMA_BLAST_ALERT = "GAMMA_BLAST_ALERT"
     OPPORTUNITY_REJECTED = "OPPORTUNITY_REJECTED"
     TRADE_APPROVAL_PENDING = "TRADE_APPROVAL_PENDING"
+    APPROVAL_REMINDER = "APPROVAL_REMINDER"
     APPROVAL_EXPIRED = "APPROVAL_EXPIRED"
     ORDER_ACCEPTED = "ORDER_ACCEPTED"
     ORDER_REJECTED = "ORDER_REJECTED"
     ORDER_PARTIALLY_FILLED = "ORDER_PARTIALLY_FILLED"
+    POSITION_EXITED = "POSITION_EXITED"
     STOP_LOSS_TRIGGERED = "STOP_LOSS_TRIGGERED"
+    NEAR_STOP_LOSS = "NEAR_STOP_LOSS"
     TARGET_REACHED = "TARGET_REACHED"
     DAILY_RISK_APPROACHED = "DAILY_RISK_APPROACHED"
     DAILY_RISK_LOCKOUT = "DAILY_RISK_LOCKOUT"
+    KILL_SWITCH_ACTIVATED = "KILL_SWITCH_ACTIVATED"
+    KILL_SWITCH_DEACTIVATED = "KILL_SWITCH_DEACTIVATED"
+    MARGIN_WARNING = "MARGIN_WARNING"
     BROKER_DISCONNECTED = "BROKER_DISCONNECTED"
+    BROKER_RECONNECTED = "BROKER_RECONNECTED"
     MARKET_DATA_STALE = "MARKET_DATA_STALE"
+    DATA_PIPELINE_STALL = "DATA_PIPELINE_STALL"
     NVIDIA_NIM_UNAVAILABLE = "NVIDIA_NIM_UNAVAILABLE"
     TRADING_SESSION_CLOSED = "TRADING_SESSION_CLOSED"
+    SESSION_HEARTBEAT = "SESSION_HEARTBEAT"
+    EOD_DIGEST = "EOD_DIGEST"
     SCRIP_MASTER_UPDATE = "SCRIP_MASTER_UPDATE"
+
+
+@dataclass(frozen=True)
+class DeliveryResult:
+    """Outcome of one channel delivery attempt."""
+
+    ok: bool
+    status_code: int | None = None
+    error: str | None = None
+    retry_after_seconds: float | None = None
+    provider_message_id: str | None = None
+    # True when retrying cannot help (e.g. chat not found, bot blocked).
+    permanent: bool = False
 
 
 class NotificationChannel(ABC):
@@ -40,15 +67,15 @@ class NotificationChannel(ABC):
     channel_name: str = "base"
 
     @abstractmethod
-    async def send(self, event: NotificationEvent) -> None: ...
+    async def send(self, event: NotificationEvent) -> DeliveryResult: ...
 
 
 class InAppWebSocketChannel(NotificationChannel):
     channel_name = "in_app"
 
-    async def send(self, event: NotificationEvent) -> None:
+    async def send(self, event: NotificationEvent) -> DeliveryResult:
         if event.user_id is None:
-            return
+            return DeliveryResult(ok=True)
         await publish_ws_event(
             f"user:{event.user_id}:notifications",
             "NOTIFICATION",
@@ -62,26 +89,47 @@ class InAppWebSocketChannel(NotificationChannel):
                 "payload": event.payload,
             },
         )
+        return DeliveryResult(ok=True)
+
+
+def telegram_configured() -> bool:
+    s = get_settings()
+    return bool(s.telegram_enabled and (s.telegram_bot_token or "").strip() and (s.telegram_chat_id or "").strip())
+
+
+def resolve_channels() -> list[NotificationChannel]:
+    """Resolve delivery channels from *current* settings.
+
+    Called on every emit so runtime settings changes (Settings UI, vault
+    restore) take effect without a process restart — module-level
+    ``NotificationService()`` instances must not freeze stale config.
+    """
+    resolved: list[NotificationChannel] = [InAppWebSocketChannel()]
+    if telegram_configured():
+        from app.notifications.telegram import TelegramNotificationChannel
+
+        resolved.append(TelegramNotificationChannel())
+    return resolved
 
 
 class NotificationService:
-    """Deduplicated in-app notification manager with pluggable delivery channels."""
+    """Deduplicated notification manager with a durable delivery outbox.
+
+    ``emit()`` persists the event plus one outbox row per external channel in
+    the caller's transaction; the outbox dispatcher (see
+    ``app.notifications.dispatcher``) performs the actual sends after commit
+    with retry/backoff. Trading paths therefore never block on Telegram and
+    never announce rolled-back work. The in-app WebSocket push stays inline.
+    """
 
     def __init__(self, channels: list[NotificationChannel] | None = None) -> None:
-        if channels is not None:
-            self.channels = channels
-            return
-        resolved: list[NotificationChannel] = [InAppWebSocketChannel()]
-        settings = get_settings()
-        if (
-            settings.telegram_enabled
-            and (settings.telegram_bot_token or "").strip()
-            and (settings.telegram_chat_id or "").strip()
-        ):
-            from app.notifications.telegram import TelegramNotificationChannel
+        self._explicit_channels = channels
 
-            resolved.append(TelegramNotificationChannel())
-        self.channels = resolved
+    @property
+    def channels(self) -> list[NotificationChannel]:
+        if self._explicit_channels is not None:
+            return self._explicit_channels
+        return resolve_channels()
 
     async def emit(
         self,
@@ -118,6 +166,28 @@ class NotificationService:
         )
         db.add(event)
         await db.flush()
-        for ch in self.channels:
-            await ch.send(event)
+
+        channels = self.channels
+        # Queue external deliveries in the same transaction; the dispatcher
+        # only sees the row after the caller commits.
+        for ch in channels:
+            if ch.channel_name == "in_app":
+                continue
+            db.add(
+                NotificationDelivery(
+                    event_id=event.id,
+                    channel=ch.channel_name,
+                    status="PENDING",
+                    attempts=0,
+                    next_attempt_at=utc_now(),
+                )
+            )
+        await db.flush()
+
+        for ch in channels:
+            if ch.channel_name == "in_app":
+                try:
+                    await ch.send(event)
+                except Exception as exc:  # WS push must never break the caller
+                    logger.warning("in_app_notification_push_failed", error=str(exc))
         return event

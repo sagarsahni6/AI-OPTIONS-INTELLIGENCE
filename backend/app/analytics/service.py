@@ -286,7 +286,12 @@ class AnalyticsService:
                     provenance=enriched["provenance"],
                 )
             )
-            await db.commit()
+            try:
+                await db.commit()
+            except Exception:
+                # Recorder may have written the same minute first (unique
+                # constraint); ΔOI history only needs one of them.
+                await db.rollback()
 
         await shared_cache.set_json(cache_key, enriched, ttl_seconds=12)
         return enriched

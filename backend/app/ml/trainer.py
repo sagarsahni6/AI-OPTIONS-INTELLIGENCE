@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.backtesting.charges import calculate_option_trade_charges
 from app.core.config import get_settings
 from app.core.logging import get_logger
-from app.core.time_utils import to_ist, to_utc, utc_now
+from app.core.time_utils import IST, to_ist, to_utc, utc_now
 from app.ml.features import (
     DELIVERY_FEATURE_NAMES,
     OPTIONS_FEATURE_NAMES,
@@ -87,7 +87,12 @@ def _mid_or_ltp(leg: dict[str, Any] | None) -> float:
 
 
 def _leg_price(leg: dict[str, Any] | None, side: str, *, entry: bool) -> float | None:
-    """Executable price: buys pay ask, sells receive bid (entry and exit)."""
+    """Executable price: buys pay ask, sells receive bid (entry and exit).
+
+    No LTP fallback (E1): a leg without the required side of the quote has
+    no executable market, so the candidate/label is skipped rather than
+    priced at a fabricated tight market.
+    """
     if not leg:
         return None
     if side == "BUY":
@@ -95,7 +100,7 @@ def _leg_price(leg: dict[str, Any] | None, side: str, *, entry: bool) -> float |
     else:
         raw = leg.get("bid_price") if entry else leg.get("ask_price")
     if raw is None:
-        raw = leg.get("ltp")
+        return None
     try:
         price = float(raw or 0.0)
     except (TypeError, ValueError):
@@ -308,6 +313,10 @@ async def build_option_chain_outcome_dataset(
     horizon_minutes: int = 30,
     target_return_pct: float = 12.0,
     slippage_bps: float = 15.0,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    include_paper: bool = False,
+    page_size: int = 2000,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Labeled dataset from recorded-chain strategy-leg outcomes with managed exits.
 
@@ -315,17 +324,57 @@ async def build_option_chain_outcome_dataset(
     Features come from the shared serving builder fed with real chain features
     (GEX/flip/PCR/skew/walls from strikes, IVP/VRP from prior snapshots) and
     causal candle indicators. No PCR-direction rule and no proxy features.
+
+    Provenance is enforced (E6): only LIVE snapshots train by default.
+    Snapshots load by date range with keyset pagination (E7) instead of a
+    full-table select.
     """
     del target_return_pct, slippage_bps  # superseded by bid/ask + full-cost accounting
-    snaps = (
-        await db.scalars(
-            select(OptionChainSnapshot).order_by(
-                OptionChainSnapshot.underlying_name.asc(),
-                OptionChainSnapshot.expiry_date.asc(),
-                OptionChainSnapshot.snapshot_ts.asc(),
-            )
+    allowed_provenance = ("LIVE", "PAPER") if include_paper else ("LIVE",)
+    provenance_mix: dict[str, int] = {}
+    snaps: list[OptionChainSnapshot] = []
+    last_key: tuple[str, Any, datetime] | None = None
+    while True:
+        query = select(OptionChainSnapshot).where(
+            OptionChainSnapshot.provenance.in_(allowed_provenance)
         )
-    ).all()
+        if start_date is not None:
+            query = query.where(
+                OptionChainSnapshot.snapshot_ts
+                >= to_utc(datetime.combine(start_date, time(9, 15), tzinfo=IST))
+            )
+        if end_date is not None:
+            query = query.where(
+                OptionChainSnapshot.snapshot_ts
+                <= to_utc(datetime.combine(end_date, time(15, 45), tzinfo=IST))
+            )
+        if last_key is not None:
+            from sqlalchemy import tuple_
+
+            query = query.where(
+                tuple_(
+                    OptionChainSnapshot.underlying_name,
+                    OptionChainSnapshot.expiry_date,
+                    OptionChainSnapshot.snapshot_ts,
+                )
+                > tuple_(*last_key)
+            )
+        query = query.order_by(
+            OptionChainSnapshot.underlying_name.asc(),
+            OptionChainSnapshot.expiry_date.asc(),
+            OptionChainSnapshot.snapshot_ts.asc(),
+        ).limit(max(1, int(page_size)))
+        page = list((await db.scalars(query)).all())
+        if not page:
+            break
+        snaps.extend(page)
+        tail = page[-1]
+        last_key = (tail.underlying_name, tail.expiry_date, to_utc(tail.snapshot_ts))
+        if len(page) < max(1, int(page_size)):
+            break
+    for s in snaps:
+        key = str(s.provenance or "LIVE")
+        provenance_mix[key] = provenance_mix.get(key, 0) + 1
 
     by_series: dict[tuple[str, Any], list[OptionChainSnapshot]] = {}
     for s in snaps:
@@ -482,6 +531,8 @@ async def build_option_chain_outcome_dataset(
                 "source": "option_chain_snapshots",
                 "date_range": "empty",
                 "label_definition": label_definition,
+                "provenance_mix": provenance_mix,
+                "snapshots_loaded": len(snaps),
             },
         )
 
@@ -496,6 +547,8 @@ async def build_option_chain_outcome_dataset(
             "date_range": f"{min_ts}..{max_ts}",
             "label_definition": label_definition,
             "exit_reasons": exit_reasons,
+            "provenance_mix": provenance_mix,
+            "snapshots_loaded": len(snaps),
         },
     )
 

@@ -303,7 +303,7 @@ class DeliveryBacktester:
             volume_delivery_score=vol_del,
             sector_regime_score=64.0,
             fundamental_score=fundamental_score,
-            news_sentiment_score=60.0,
+            news_sentiment_score=None,  # backtests have no point-in-time sentiment feed
             regime_label="BACKTEST",
         )
 

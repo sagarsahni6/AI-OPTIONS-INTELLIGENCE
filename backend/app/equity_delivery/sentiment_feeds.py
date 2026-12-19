@@ -173,9 +173,11 @@ def parse_rss_items(xml_text: str, *, default_source: str, limit: int = 8) -> li
 @dataclass(frozen=True)
 class NewsAndSocialBundle:
     symbol: str
-    news_score: float  # 0..100
-    social_score: float  # 0..100
-    combined_sentiment_score: float  # 0..100
+    # None = no information (excluded downstream), never a neutral-looking
+    # default score. "No data" must not masquerade as "mildly positive".
+    news_score: float | None  # 0..100
+    social_score: float | None  # 0..100
+    combined_sentiment_score: float | None  # 0..100
     buzz_score: float  # 0..100
     news_count: int
     social_mentions: int
@@ -194,9 +196,11 @@ class NewsAndSocialBundle:
     def to_dict(self) -> dict[str, Any]:
         return {
             "symbol": self.symbol,
-            "news_score": round(self.news_score, 2),
-            "social_score": round(self.social_score, 2),
-            "combined_sentiment_score": round(self.combined_sentiment_score, 2),
+            "news_score": round(self.news_score, 2) if self.news_score is not None else None,
+            "social_score": round(self.social_score, 2) if self.social_score is not None else None,
+            "combined_sentiment_score": (
+                round(self.combined_sentiment_score, 2) if self.combined_sentiment_score is not None else None
+            ),
             "buzz_score": round(self.buzz_score, 2),
             "news_count": self.news_count,
             "social_mentions": self.social_mentions,
@@ -217,9 +221,13 @@ class NewsAndSocialBundle:
     def from_dict(cls, data: dict[str, Any]) -> NewsAndSocialBundle:
         return cls(
             symbol=str(data.get("symbol", "")),
-            news_score=float(data.get("news_score", 55.0)),
-            social_score=float(data.get("social_score", 55.0)),
-            combined_sentiment_score=float(data.get("combined_sentiment_score", 55.0)),
+            news_score=(float(data["news_score"]) if data.get("news_score") is not None else None),
+            social_score=(float(data["social_score"]) if data.get("social_score") is not None else None),
+            combined_sentiment_score=(
+                float(data["combined_sentiment_score"])
+                if data.get("combined_sentiment_score") is not None
+                else None
+            ),
             buzz_score=float(data.get("buzz_score", 20.0)),
             news_count=int(data.get("news_count", 0)),
             social_mentions=int(data.get("social_mentions", 0)),
@@ -338,8 +346,14 @@ class NewsAndSocialCollector:
             if "news_score" not in parsed:
                 return bundle
             llm_news = max(0.0, min(100.0, float(parsed["news_score"])))
+            if bundle.news_score is None:
+                return bundle
             blended_news = round((bundle.news_score * 0.55) + (llm_news * 0.45), 2)
-            blended_comb = round((blended_news * 0.65) + (bundle.social_score * 0.35), 2)
+            blended_comb = (
+                round((blended_news * 0.65) + (bundle.social_score * 0.35), 2)
+                if bundle.social_score is not None
+                else blended_news
+            )
             hard_neg = bundle.hard_negative_catalyst or bool(parsed.get("hard_negative"))
             hard_pos = bundle.hard_positive_catalyst or (bool(parsed.get("hard_positive")) and not hard_neg)
             alerts = list(bundle.catalyst_alerts)
@@ -516,11 +530,12 @@ class NewsAndSocialCollector:
             tag = "BULLISH" if delta > 0.5 else ("BEARISH" if delta < -0.5 else "NEUTRAL")
             scored_headlines.append({**h, "sentiment": tag, "hits": pos_hits + neg_hits})
 
+        news_score: float | None
         if headlines:
             avg_news_delta = news_delta_sum / len(headlines)
             news_score = max(5.0, min(95.0, 56.0 + avg_news_delta * 13.0))
         else:
-            news_score = 55.0
+            news_score = None
 
         # Score Social Media & Hype / Pump-Trap
         scored_posts: list[dict[str, Any]] = []
@@ -539,11 +554,12 @@ class NewsAndSocialCollector:
             scored_posts.append({**p, "sentiment": sent_lbl})
 
         total_social = len(social_posts)
+        social_score: float | None
         if total_social > 0:
             avg_soc_delta = social_delta_sum / total_social
             social_score = max(5.0, min(95.0, 54.0 + avg_soc_delta * 13.0))
         else:
-            social_score = 55.0
+            social_score = None
 
         buzz_score = min(100.0, (len(headlines) * 5.0) + (total_social * 7.5))
         hype_score = min(100.0, (hype_hits_total / max(1, total_social)) * 45.0 + (total_social * 3.0))
@@ -552,19 +568,34 @@ class NewsAndSocialCollector:
         # High retail spam/euphoria while institutional delivery/accumulation is weak (< 52)
         pump_trap_risk = bool(
             (hype_hits_total >= 2.0 and delivery_accumulation_score < 55.0)
-            or (social_score >= 82.0 and total_social >= 4 and delivery_accumulation_score < 50.0)
+            or (
+                social_score is not None
+                and social_score >= 82.0
+                and total_social >= 4
+                and delivery_accumulation_score < 50.0
+            )
         )
         if pump_trap_risk:
             catalyst_alerts.append(
                 "PUMP_TRAP_WARNING: Elevated retail social hype diverges from weak institutional accumulation."
             )
 
-        if hard_neg:
+        if hard_neg and news_score is not None:
             news_score = min(news_score, 25.0)
 
-        # Combine (60% News + 40% Social, minus pump penalty if trapped)
-        combined = (news_score * 0.60) + (social_score * 0.40) - (18.0 if pump_trap_risk else 0.0)
-        combined = round(max(5.0, min(95.0, combined)), 2)
+        # Combine over available components only (60% News + 40% Social,
+        # minus pump penalty if trapped). Both missing -> no sentiment input.
+        combined: float | None
+        if news_score is not None and social_score is not None:
+            combined = (news_score * 0.60) + (social_score * 0.40)
+        elif news_score is not None:
+            combined = news_score
+        elif social_score is not None:
+            combined = social_score
+        else:
+            combined = None
+        if combined is not None:
+            combined = round(max(5.0, min(95.0, combined - (18.0 if pump_trap_risk else 0.0))), 2)
 
         if headlines and social_posts:
             status = "LIVE"
@@ -575,8 +606,8 @@ class NewsAndSocialCollector:
 
         return NewsAndSocialBundle(
             symbol=symbol,
-            news_score=round(news_score, 2),
-            social_score=round(social_score, 2),
+            news_score=round(news_score, 2) if news_score is not None else None,
+            social_score=round(social_score, 2) if social_score is not None else None,
             combined_sentiment_score=combined,
             buzz_score=round(buzz_score, 2),
             news_count=len(headlines),

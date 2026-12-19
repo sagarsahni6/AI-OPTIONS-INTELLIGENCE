@@ -278,6 +278,7 @@ def enrich_option_chain(
                 "gamma": str(greeks.gamma),
                 "theta": str(greeks.theta_per_day),
                 "vega": str(greeks.vega_per_1pct),
+                "rho": str(greeks.rho_per_1pct),
                 "prob_itm": str(greeks.prob_itm),
                 "gex": str(gex_val),
                 "liquidity_score": str(liq_score),

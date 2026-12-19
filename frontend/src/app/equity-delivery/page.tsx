@@ -102,14 +102,26 @@ const FACTOR_NAMES: Record<string, string> = {
   N: "News sentiment",
 };
 
-function FactorPill({ label, value }: { label: string; value: number }) {
+function FactorPill({ label, value }: { label: string; value: number | null }) {
+  const fullName = FACTOR_NAMES[label] ?? label;
+  if (value == null) {
+    return (
+      <span
+        className="inline-flex items-center gap-1 rounded border border-terminal-border bg-terminal-bg px-1.5 py-0.5 text-meta font-mono text-terminal-muted"
+        title={`${fullName}: unavailable (factor excluded)`}
+        aria-label={`${fullName} factor unavailable`}
+      >
+        <span>{fullName}</span>
+        <strong>n/a</strong>
+      </span>
+    );
+  }
   const tone =
     value >= 75
       ? "bg-profit/15 text-profit border-profit/30"
       : value >= 55
         ? "bg-info/15 text-info border-info/30"
         : "bg-warn/15 text-warn border-warn/30";
-  const fullName = FACTOR_NAMES[label] ?? label;
   return (
     <span
       className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-meta font-mono ${tone}`}
@@ -1610,7 +1622,7 @@ export default function EquityDeliveryPage() {
                               <FactorPill label="D%" value={sig.factor_breakdown.volume_delivery || 0} />
                               <FactorPill label="S" value={sig.factor_breakdown.sector_regime || 0} />
                               <FactorPill label="F" value={sig.factor_breakdown.fundamental || 0} />
-                              <FactorPill label="N" value={sig.factor_breakdown.news_sentiment || 0} />
+                              <FactorPill label="N" value={sig.factor_breakdown.news_sentiment ?? null} />
                             </div>
                             {typeof sig.ai_thesis?.delivery_pct === "number" && (
                               <div className="text-meta font-mono text-terminal-muted">

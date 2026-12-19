@@ -196,6 +196,14 @@ export default function SettingsPage() {
   const [attestingCode, setAttestingCode] = useState<string | null>(null);
 
   const [tgEnabled, setTgEnabled] = useState(false);
+  const [tgDelivery, setTgDelivery] = useState<{
+    telegram_warning: string | null;
+    telegram_webhook_registered: boolean;
+    pending_deliveries: number;
+    dead_deliveries: number;
+    last_delivered_at: string | null;
+    last_error: string | null;
+  } | null>(null);
   const [tgBotToken, setTgBotToken] = useState("");
   const [tgChatId, setTgChatId] = useState("");
   const [tgWebhookSecret, setTgWebhookSecret] = useState("");
@@ -299,6 +307,16 @@ export default function SettingsPage() {
         setAdaptiveLearningEnabled(cfg.adaptive_learning_enabled);
       })
       .catch((e) => setSectionError("automation", e instanceof Error ? e.message : "Could not load automation settings"));
+    apiRequest<{
+      telegram_warning: string | null;
+      telegram_webhook_registered: boolean;
+      pending_deliveries: number;
+      dead_deliveries: number;
+      last_delivered_at: string | null;
+      last_error: string | null;
+    }>("/notifications/channels/status")
+      .then((r) => setTgDelivery(r))
+      .catch(() => setTgDelivery(null));
   }, [loadCompliance, setSectionError]);
 
   // Prefill temperature/max-tokens from the selected profile's saved values.
@@ -1314,6 +1332,17 @@ export default function SettingsPage() {
           {signedOut && <SignedOutSectionBanner />}
           {sectionErrors.automation && <PanelError message={sectionErrors.automation} />}
           {sectionNotices.automation && <NoticeBanner message={sectionNotices.automation} tone="success" />}
+          {tgDelivery?.telegram_warning && <PanelError message={tgDelivery.telegram_warning} />}
+          {tgDelivery && (
+            <p className="text-xs text-terminal-muted">
+              Delivery: {tgDelivery.pending_deliveries} pending · {tgDelivery.dead_deliveries} failed permanently ·{" "}
+              {tgDelivery.last_delivered_at
+                ? `last delivered ${new Date(tgDelivery.last_delivered_at).toLocaleString()}`
+                : "no deliveries yet"}
+              {tgDelivery.last_error ? ` · last error: ${tgDelivery.last_error}` : ""} · Webhook:{" "}
+              {tgDelivery.telegram_webhook_registered ? "registered" : "not registered (exit buttons inactive)"}
+            </p>
+          )}
           <fieldset disabled={signedOut} className="space-y-3">
             <div className="grid sm:grid-cols-4 gap-2.5 text-xs font-mono">
               <div>
@@ -1433,8 +1462,15 @@ export default function SettingsPage() {
                   setAutomationBusy("test");
                   setSectionError("automation", null);
                   try {
-                    await apiRequest("/notifications/telegram/test", { method: "POST" });
-                    setSectionNotice("automation", "Test alert dispatched via Telegram.");
+                    const res = await apiRequest<{ sent: boolean; error: string | null }>(
+                      "/notifications/telegram/test",
+                      { method: "POST" }
+                    );
+                    if (res.sent) {
+                      setSectionNotice("automation", "Test alert delivered via Telegram.");
+                    } else {
+                      setSectionError("automation", `Telegram test not delivered: ${res.error ?? "unknown error"}`);
+                    }
                   } catch (err) {
                     setSectionError("automation", err instanceof Error ? err.message : "Telegram test failed");
                   } finally {

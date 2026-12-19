@@ -137,7 +137,12 @@ class OptionChainSnapshot(Base):
     """Option chain snapshot hypertable partitioned by snapshot_ts."""
 
     __tablename__ = "option_chain_snapshots"
-    __table_args__ = (Index("ix_opt_chain_underlying_exp_ts", "underlying_name", "expiry_date", "snapshot_ts"),)
+    __table_args__ = (
+        UniqueConstraint(
+            "underlying_name", "expiry_date", "snapshot_ts", name="uq_opt_chain_underlying_exp_ts"
+        ),
+        Index("ix_opt_chain_underlying_exp_ts", "underlying_name", "expiry_date", "snapshot_ts"),
+    )
 
     snapshot_ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -152,6 +157,12 @@ class OptionChainSnapshot(Base):
     pcr_volume: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
     chain_payload: Mapped[dict[str, Any]] = mapped_column(nullable=False, default=dict)
     provenance: Mapped[str] = mapped_column(String(16), nullable=False, default="LIVE")
+    # Recorder build observability (E3): when the cycle started/finished and
+    # the spread of per-leg exchange quote timestamps inside this snapshot.
+    build_started_ts: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    build_finished_ts: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    quotes_min_ts: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    quotes_max_ts: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class OptionContractHistory(Base):
@@ -159,6 +170,15 @@ class OptionContractHistory(Base):
 
     __tablename__ = "option_contract_history"
     __table_args__ = (
+        UniqueConstraint(
+            "underlying_name",
+            "expiry_date",
+            "strike_price",
+            "option_type",
+            "timeframe",
+            "bar_ts",
+            name="uq_opt_history_contract_bar",
+        ),
         Index("ix_opt_history_inst_ts", "instrument_id", "bar_ts"),
         Index("ix_opt_history_lookup", "underlying_name", "expiry_date", "strike_price", "option_type", "bar_ts"),
     )
@@ -179,10 +199,45 @@ class OptionContractHistory(Base):
     close_price: Mapped[Decimal] = mapped_column(PriceNumeric, nullable=False)
     bid_price: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
     ask_price: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
+    # Quote-quality honesty (E1): quantities + per-leg exchange timestamp.
+    # Missing bid/ask is stored as NULL with has_two_sided_quote=False —
+    # never silently replaced by LTP.
+    bid_qty: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    ask_qty: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    quote_ts_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    quote_age_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    has_two_sided_quote: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     volume: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    # Per-bar traded volume (delta of cumulative day volume); NULL when the
+    # previous bar is unavailable (R8). `volume` keeps the cumulative value.
+    volume_delta: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     open_interest: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     implied_volatility: Mapped[Decimal | None] = mapped_column(PriceNumeric, nullable=True)
     data_source: Mapped[str] = mapped_column(String(64), nullable=False, default="nse_bhavcopy")
+    provenance: Mapped[str] = mapped_column(String(16), nullable=False, default="LIVE")
+
+
+class RecordingGap(Base):
+    """A market minute the recorder failed to capture for an underlying (E3).
+
+    Written when a cycle detects that one or more expected minutes between
+    the previous recorded snapshot and the current bar are absent, so data
+    sparsity is measurable instead of silent.
+    """
+
+    __tablename__ = "recording_gaps"
+    __table_args__ = (
+        UniqueConstraint("underlying_name", "gap_start_ts", name="uq_recording_gaps_underlying_start"),
+        Index("ix_recording_gaps_underlying_ts", "underlying_name", "gap_start_ts"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    underlying_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    gap_start_ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    gap_end_ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    missing_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reason: Mapped[str] = mapped_column(String(64), nullable=False, default="MISSED_CYCLE")
+    detected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
 
 class MarketSession(Base, UUIDPrimaryKeyMixin, TimestampMixin):

@@ -254,9 +254,40 @@ export interface FiiDiiSnapshotItem {
   fii_index_fut_net_inr: string;
   fii_index_opt_net_inr: string;
   combined_net_inr?: string;
+  fii_idx_fut_long_contracts?: number | null;
+  fii_idx_fut_short_contracts?: number | null;
+  fii_idx_fut_net_contracts?: number | null;
+  fii_idx_opt_net_bullish_contracts?: number | null;
+  participant_oi_source?: string | null;
   net_bias: string;
   source?: "NSE_AUTO" | "MANUAL";
   notes: string | null;
+}
+
+export interface IntelSyncHealth {
+  last_sync_attempt_at: string | null;
+  last_sync_success_at: string | null;
+  last_sync_error: string | null;
+  consecutive_sync_failures: number;
+  stale_alert: boolean;
+  stale_reason?: string | null;
+}
+
+export interface FiiPositioning {
+  status: string;
+  bucket: string;
+  net_contracts?: number | null;
+  day_change_contracts?: number | null;
+  cum_5d_change_contracts?: number | null;
+  net_zscore_60?: number | null;
+  opt_net_bullish_contracts?: number | null;
+}
+
+export interface IntelSyncHealthResponse {
+  sync_health: IntelSyncHealth;
+  fii_status: string | null;
+  age_trading_days: number | null;
+  positioning: FiiPositioning | null;
 }
 
 export interface MarketEventItem {

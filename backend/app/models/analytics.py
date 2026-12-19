@@ -5,7 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, Uuid
+from sqlalchemy import DateTime, ForeignKey, Index, String, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.time_utils import utc_now
@@ -38,7 +38,10 @@ class IndicatorSnapshot(Base):
 
 class GreeksSnapshot(Base):
     __tablename__ = "greeks_snapshots"
-    __table_args__ = (Index("ix_greeks_inst_ts", "instrument_id", "snapshot_ts"),)
+    __table_args__ = (
+        UniqueConstraint("instrument_id", "snapshot_ts", name="uq_greeks_inst_ts"),
+        Index("ix_greeks_inst_ts", "instrument_id", "snapshot_ts"),
+    )
 
     snapshot_ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)

@@ -8,7 +8,7 @@ export interface FactorBreakdown {
   volume_delivery: number;
   sector_regime: number;
   fundamental: number;
-  news_sentiment: number;
+  news_sentiment: number | null; // null = factor excluded (no sentiment input)
   nim_adjustment?: number;
   regime_label?: string;
 }

@@ -56,6 +56,14 @@ celery_app.conf.update(
             "task": "workers.market.nightly_backfill",
             "schedule": crontab(minute=30, hour=18, day_of_week="mon-fri"),
         },
+        "nightly-contract-gap-backfill-1900-ist": {
+            "task": "workers.market.contract_gap_backfill",
+            "schedule": crontab(minute=0, hour=19, day_of_week="mon-fri"),
+        },
+        "weekly-recorder-archive-sun-0200-ist": {
+            "task": "workers.market.recorder_archive",
+            "schedule": crontab(minute=0, hour=2, day_of_week="sun"),
+        },
         "sync-scrip-master-0845-ist": {
             "task": "workers.market.sync_scrip_master",
             "schedule": crontab(minute=45, hour=8, day_of_week="mon-fri"),

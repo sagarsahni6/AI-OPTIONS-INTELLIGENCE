@@ -252,9 +252,7 @@ class PaperTradingEngine:
         stress_per_lot: Decimal | None = None
         if side.upper() == "SELL":
             spot_ref = (
-                inst.strike_price
-                if (inst.strike_price is not None and inst.strike_price > Decimal("0"))
-                else quote.ltp
+                inst.strike_price if (inst.strike_price is not None and inst.strike_price > Decimal("0")) else quote.ltp
             )
             stress_per_lot = compute_stress_loss_per_lot(
                 legs=[
@@ -366,7 +364,7 @@ class PaperTradingEngine:
                 severity="WARNING",
                 title="Paper Order Rejected by Risk Engine",
                 message=f"{inst.trading_symbol}: {', '.join(risk_out.failed_rules)}",
-                dedup_key=f"paper-reject-{inst.trading_symbol}-{utc_now().strftime('%Y%m%d%H%M%S')}",
+                dedup_key=f"paper-reject-{inst.trading_symbol}-{utc_now().strftime('%Y%m%d%H%M')}",
             )
             await db.commit()
             raise SafetyViolationError(
@@ -565,9 +563,7 @@ class PaperTradingEngine:
                 base_px = (quote.bid_price or quote.ltp) if pos.side == "BUY" else (quote.ask_price or quote.ltp)
                 slip_pts = round_to_tick(base_px * (self.slippage_bps / Decimal("10000")))
                 exit_px = (
-                    max(Decimal("0.05"), base_px - slip_pts)
-                    if pos.side.upper() == "BUY"
-                    else (base_px + slip_pts)
+                    max(Decimal("0.05"), base_px - slip_pts) if pos.side.upper() == "BUY" else (base_px + slip_pts)
                 )
 
             entry_charges = calculate_option_trade_charges(
@@ -649,6 +645,24 @@ class PaperTradingEngine:
             )
             if update_daily_risk:
                 await self._update_daily_risk_after_close(db, user_id=user_id, profile=profile, realized_delta=net_pnl)
+            await self.notifier.emit(
+                db,
+                user_id=user_id,
+                event_type=NotificationType.POSITION_EXITED,
+                severity="INFO",
+                title=f"Paper Position Exited: {pos.trading_symbol}",
+                message=f"{pos.trading_symbol} closed @ ₹{exit_px} ({exit_reason}) · Net P&L ₹{net_pnl}",
+                dedup_key=f"paper-exit-{pos.id}",
+                payload={
+                    "mode": "PAPER",
+                    "instrument": resolved_underlying,
+                    "trading_symbol": pos.trading_symbol,
+                    "strategy_code": pos.strategy_code,
+                    "exit_reason": exit_reason,
+                    "exit_price": str(exit_px),
+                    "net_pnl_inr": str(net_pnl),
+                },
+            )
             await db.commit()
             return {
                 "position_id": str(pos.id),
@@ -888,9 +902,7 @@ class PaperTradingEngine:
 
                 # Progressive 4-Stage Profit Lock (strictly monotonic: SL never widens loss)
                 init_sl = (
-                    pos.initial_stop_loss_price
-                    if pos.initial_stop_loss_price is not None
-                    else pos.stop_loss_price
+                    pos.initial_stop_loss_price if pos.initial_stop_loss_price is not None else pos.stop_loss_price
                 )
                 charge_pad = max(Decimal("0.05"), round_to_tick(pos.average_entry_price * Decimal("0.0025")))
                 if init_sl is not None:
@@ -968,6 +980,12 @@ class PaperTradingEngine:
                             pos.stop_loss_price = new_sl
 
             reason: str | None = None
+            est_mtm = self.compute_position_mtm(
+                side=pos.side,
+                quantity=pos.quantity,
+                average_entry_price=pos.average_entry_price,
+                current_price=ltp,
+            )
             if sl_hit:
                 reason = "STOP_LOSS_TRIGGERED"
                 await self.notifier.emit(
@@ -976,8 +994,14 @@ class PaperTradingEngine:
                     event_type=NotificationType.STOP_LOSS_TRIGGERED,
                     severity="WARNING",
                     title="Paper Stop-Loss Triggered",
-                    message=f"{pos.trading_symbol} hit SL @ ₹{ltp}",
+                    message=f"{pos.trading_symbol} hit SL @ ₹{ltp} · Est. P&L ₹{est_mtm}",
                     dedup_key=f"sl-{pos.id}",
+                    payload={
+                        "instrument": pos.underlying_name,
+                        "trading_symbol": pos.trading_symbol,
+                        "net_pnl_inr": str(est_mtm),
+                        "mode": "PAPER",
+                    },
                 )
             elif tgt_hit:
                 reason = "TARGET_REACHED"
@@ -986,8 +1010,14 @@ class PaperTradingEngine:
                     user_id=user_id,
                     event_type=NotificationType.TARGET_REACHED,
                     title="Paper Target Reached",
-                    message=f"{pos.trading_symbol} hit target @ ₹{ltp}",
+                    message=f"{pos.trading_symbol} hit target @ ₹{ltp} · Est. P&L ₹{est_mtm}",
                     dedup_key=f"tgt-{pos.id}",
+                    payload={
+                        "instrument": pos.underlying_name,
+                        "trading_symbol": pos.trading_symbol,
+                        "net_pnl_inr": str(est_mtm),
+                        "mode": "PAPER",
+                    },
                 )
             elif pos.expiry_date and pos.expiry_date < now_ist.date():
                 reason = "EXPIRY_SETTLEMENT"
@@ -1009,15 +1039,37 @@ class PaperTradingEngine:
                 if roll_hit:
                     reason = roll_hit
 
+            if reason is None and pos.stop_loss_price is not None and pos.initial_stop_loss_price is not None:
+                initial_dist = abs(pos.average_entry_price - pos.initial_stop_loss_price)
+                remaining_dist = abs(ltp - pos.stop_loss_price)
+                if initial_dist > Decimal("0") and remaining_dist <= initial_dist * Decimal("0.20"):
+                    await self.notifier.emit(
+                        db,
+                        user_id=user_id,
+                        event_type=NotificationType.NEAR_STOP_LOSS,
+                        severity="WARNING",
+                        title="Paper Position Near Stop-Loss",
+                        message=(
+                            f"{pos.trading_symbol} is within 20% of its stop-loss "
+                            f"(LTP ₹{ltp}, SL ₹{pos.stop_loss_price}) · Est. P&L ₹{est_mtm}"
+                        ),
+                        dedup_key=f"near-sl-{pos.id}-{now_ist.date().isoformat()}",
+                        payload={
+                            "instrument": pos.underlying_name,
+                            "trading_symbol": pos.trading_symbol,
+                            "paper_position_id": str(pos.id),
+                            "net_pnl_inr": str(est_mtm),
+                            "mode": "PAPER",
+                        },
+                    )
+
             if reason:
                 try:
                     exit_override: Decimal | None = None
                     if reason == "STOP_LOSS_TRIGGERED" and pos.stop_loss_price is not None:
                         # Broker SL-M parity: fill at the gapped executable price,
                         # never better than the stop.
-                        _q = await self.broker.get_quote(
-                            pos.exchange or "NFO", pos.symbol_token, pos.trading_symbol
-                        )
+                        _q = await self.broker.get_quote(pos.exchange or "NFO", pos.symbol_token, pos.trading_symbol)
                         exit_override = simulate_broker_sl_fill(
                             side=pos.side,
                             stop_price=pos.stop_loss_price,
@@ -1087,9 +1139,7 @@ class PaperTradingEngine:
             ):
                 be_floor = max(
                     Decimal("60.00"),
-                    (b_tgt * Decimal("0.05")).quantize(Decimal("0.01"))
-                    if (b_tgt and b_tgt > 0)
-                    else Decimal("60.00"),
+                    (b_tgt * Decimal("0.05")).quantize(Decimal("0.01")) if (b_tgt and b_tgt > 0) else Decimal("60.00"),
                 )
                 if b_sl is None or b_sl < be_floor:
                     b_sl = be_floor
@@ -1709,9 +1759,7 @@ class PaperTradingEngine:
 
         if spot is None or len(legs) != 4:
             return False
-        basket_orders = (
-            await db.scalars(select(PaperOrder).where(PaperOrder.basket_id == basket_id))
-        ).all()
+        basket_orders = (await db.scalars(select(PaperOrder).where(PaperOrder.basket_id == basket_id))).all()
         prior_rolls = [o for o in basket_orders if bool((o.metadata_payload or {}).get("roll"))]
         original_credit = compute_basket_net_credit_inr(legs_meta)
         payoff_legs = [

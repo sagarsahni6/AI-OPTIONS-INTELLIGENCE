@@ -34,7 +34,9 @@ class QuantEdgeContext:
     orb_status: str | None = None
     vix_level: Decimal | None = None
     vix_change_pct: Decimal | None = None
+    vix_provenance: str | None = None
     constituent_breadth_score: float | None = None
+    breadth_provenance: str | None = None
     expiry_dte_days: int | None = None
     learning_calibration_pts: float = 0.0
     expected_value_inr: Decimal | None = None
@@ -44,6 +46,16 @@ class QuantEdgeContext:
     vwap_upper_1sd: Decimal | None = None
     vwap_lower_1sd: Decimal | None = None
     fii_net_bias: str | None = None
+    # Continuous 5-session cumulative cash-flow score in [-1, 1] (E3).
+    # Preferred over the binary bias vote when available.
+    fii_flow_score: float | None = None
+    # FII futures positioning bucket (E1) — shadow-measured conditioner,
+    # deliberately carries no scoring weight until ledger evidence exists.
+    fii_positioning_bucket: str | None = None
+    fii_age_trading_days: int | None = None
+    # Intraday institutional proxies (E5) — shadow tags only, no weight yet.
+    intraday_oi_buildup: str | None = None
+    futures_basis_pts: float | None = None
     gamma_blast_accelerators: int = 0
     gamma_blast_active: bool = False
     gamma_blast_structure: str | None = None
@@ -267,29 +279,32 @@ def _evaluate_macro_pulse_edge(
     vetoes: list[str] = []
     vix_chg = float(ctx.vix_change_pct) if ctx.vix_change_pct is not None else None
     breadth = ctx.constituent_breadth_score
+    # Provenance gating (E6): hard vetoes require LIVE quotes. Mock/stale
+    # provenance downgrades to points-only so shadow evidence is not
+    # polluted by vetoes no live session would have produced. A missing
+    # provenance (legacy callers/tests) is treated as LIVE for compat.
+    vix_live = (ctx.vix_provenance or "LIVE").upper() == "LIVE"
+    breadth_live = (ctx.breadth_provenance or "LIVE").upper() == "LIVE"
 
     if vix_chg is not None and vix_chg >= 5.0:
         if spec.category == "DEFINED_RISK_SELLING" and spec.strategy_code != "CALENDAR_IV_TERM_SPREAD":
             pts -= 5.0
-            vetoes.append("VIX_SPIKE_CREDIT_HAZARD")
+            if vix_live:
+                vetoes.append("VIX_SPIKE_CREDIT_HAZARD")
         elif spec.strategy_code == "LOW_IV_BB_SQUEEZE_STRADDLE":
             pts += 3.0
 
     if breadth is not None:
-        if direction == "BULLISH":
-            if breadth >= 30.0:
-                pts += 2.5
-            elif breadth <= -45.0:
-                pts -= 4.5
-                if spec.category in {"BUYING", "SCALPING"} and len(legs) == 1:
-                    vetoes.append("OPPOSING_HEAVYWEIGHT_BREADTH")
-        elif direction == "BEARISH":
-            if breadth <= -30.0:
-                pts += 2.5
-            elif breadth >= 45.0:
-                pts -= 4.5
-                if spec.category in {"BUYING", "SCALPING"} and len(legs) == 1:
-                    vetoes.append("OPPOSING_HEAVYWEIGHT_BREADTH")
+        # Breadth is a divergence guard, not confirmation: the index
+        # confirming itself earns no points (E3/E6 de-duplication).
+        if direction == "BULLISH" and breadth <= -45.0:
+            pts -= 4.5
+            if breadth_live and spec.category in {"BUYING", "SCALPING"} and len(legs) == 1:
+                vetoes.append("OPPOSING_HEAVYWEIGHT_BREADTH")
+        elif direction == "BEARISH" and breadth >= 45.0:
+            pts -= 4.5
+            if breadth_live and spec.category in {"BUYING", "SCALPING"} and len(legs) == 1:
+                vetoes.append("OPPOSING_HEAVYWEIGHT_BREADTH")
 
     if spec.strategy_code == "EXPIRY_ZERO_DTE_DECAY" and ctx.expiry_dte_days is not None and ctx.expiry_dte_days > 0:
         vetoes.append("REQUIRES_ZERO_DTE_EXPIRY")
@@ -319,7 +334,8 @@ def _evaluate_macro_pulse_edge(
             and breadth > 15.0
         ):
             pts -= 5.0
-            vetoes.append("TRAP_BREAKOUT_DIVERGENCE")
+            if breadth_live:
+                vetoes.append("TRAP_BREAKOUT_DIVERGENCE")
         if ctx.rolling_oi_conflict:
             pts -= 3.5
             vetoes.append("ROLLING_OI_TRAP_CONFLICT")
@@ -383,10 +399,9 @@ def _evaluate_structure_fit(
         if vwap_dist_pct <= 0.45:
             pts += 3.5
 
-    if spot > 0 and ctx.max_pain_strike is not None and spec.category == "DEFINED_RISK_SELLING":
-        mp_dist_pct = abs(spot - float(ctx.max_pain_strike)) / spot * 100.0
-        if mp_dist_pct <= 0.45 and vp.get("price_position") == "INSIDE_VA":
-            pts += 2.5
+    # Max-pain proximity carries no scoring points: its intraday predictive
+    # value is contested, so it is recorded as a shadow tag (intel_tags) and
+    # measured in the ledger before it may ever earn weight again.
 
     if direction == "BULLISH" and ctx.supertrend_direction == "BULLISH" and vp.get("price_position") != "BELOW_VA":
         pts += 1.0
@@ -411,8 +426,15 @@ def _evaluate_structure_fit(
         elif (direction == "BULLISH" and mh < 0) or (direction == "BEARISH" and mh > 0):
             pts -= 2.0
 
-    if ctx.fii_net_bias in {"BULLISH", "BEARISH"} and direction in {"BULLISH", "BEARISH"}:
-        pts += 1.5 if ctx.fii_net_bias == direction else -1.5
+    # FII/DII flow votes exactly once, here in deterministic scoring, on a
+    # continuous 5-session scale capped at ±1.5 pts (E3). The binary bias
+    # remains a fallback for callers without flow history.
+    if direction in {"BULLISH", "BEARISH"}:
+        dir_sign = 1.0 if direction == "BULLISH" else -1.0
+        if ctx.fii_flow_score is not None:
+            pts += 1.5 * max(-1.0, min(1.0, ctx.fii_flow_score)) * dir_sign
+        elif ctx.fii_net_bias in {"BULLISH", "BEARISH"}:
+            pts += 1.5 if ctx.fii_net_bias == direction else -1.5
 
     if spec.strategy_code == "EXPIRY_GAMMA_BLAST":
         if "ENTRY_MAX_DTE_2" in ctx.entry_rule_failures:

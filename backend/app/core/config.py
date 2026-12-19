@@ -222,6 +222,15 @@ class Settings(BaseSettings):
     market_data_stale_ms: int = 5000
     ws_max_tokens_per_session: int = Field(default=1000, ge=10, le=1000)
     option_chain_record_interval_seconds: int = Field(default=60, ge=15, le=600)
+    # History-recorder hardening (audit E2/E6/E8/E10)
+    recorder_expiries_to_record: int = Field(default=2, ge=1, le=4)
+    recorder_strike_radius: int = Field(default=12, ge=1, le=25)
+    record_paper_chains: bool = False
+    recorder_stall_alert_seconds: int = Field(default=180, ge=30, le=3600)
+    recorder_min_completeness_pct: float = Field(default=95.0, ge=0.0, le=100.0)
+    recorder_tick_option_radius: int = Field(default=4, ge=0, le=10)
+    recorder_archive_after_days: int = Field(default=180, ge=30, le=3650)
+    recorder_archive_dir: str = "data/recorder_archive"
     stock_fno_watchlist_symbols: str = "RELIANCE,HDFCBANK,ICICIBANK,INFY,TCS,SBIN"
     tick_persist_flush_interval_seconds: float = Field(default=2.0, ge=0.2, le=30.0)
     min_symbol_data_quality_score: float = Field(default=50.0, ge=0.0, le=100.0)
@@ -233,6 +242,14 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     telegram_webhook_secret: str = ""
+    # Public HTTPS URL Telegram should POST callbacks to (…/api/v1/notifications/telegram/webhook).
+    # When set (with token + webhook secret), the app registers it via setWebhook on startup.
+    telegram_webhook_url: str = ""
+    # Extra Telegram user ids allowed to use bot buttons/commands (comma-separated).
+    # The configured chat id is always allowed; for private chats chat id == user id.
+    telegram_allowed_user_ids: str = ""
+    # Delivery outbox tuning: max attempts before a delivery is marked DEAD.
+    telegram_delivery_max_attempts: int = Field(default=6, ge=1, le=20)
     smart_limit_chase_enabled: bool = True
     adaptive_learning_enabled: bool = True
     after_hours_testing_override: bool = False

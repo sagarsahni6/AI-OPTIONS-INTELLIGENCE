@@ -25,7 +25,8 @@ import { apiRequest, getStoredAccessToken, setStoredTokens } from "@/lib/api";
 import { RiskLimitsSchema, RiskStatusSchema, apiRequestParsed } from "@/lib/schemas";
 import { formatInr, formatIstTime } from "@/lib/format";
 import { usePolling } from "@/lib/polling";
-import type { FiiDiiSnapshotItem, MarketEventsResponse, RiskCockpitResponse, ScalingLadderItem } from "@/types/v2";
+import type { FiiDiiSnapshotItem,
+  IntelSyncHealthResponse, MarketEventsResponse, RiskCockpitResponse, ScalingLadderItem } from "@/types/v2";
 import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
 
 interface RiskStatus {
@@ -289,6 +290,7 @@ export default function RiskPage() {
   const [confirmEdit, setConfirmEdit] = useState(false);
   const [limitsBusy, setLimitsBusy] = useState(false);
   const [fiiList, setFiiList] = useState<FiiDiiSnapshotItem[]>([]);
+  const [intelHealth, setIntelHealth] = useState<IntelSyncHealthResponse | null>(null);
   const [marketEvents, setMarketEvents] = useState<MarketEventsResponse | null>(null);
   const [fiiCash, setFiiCash] = useState("0.00");
   const [diiCash, setDiiCash] = useState("0.00");
@@ -341,11 +343,12 @@ export default function RiskPage() {
       setLoading(false);
       return;
     }
-    const [s, l, e, fii, evs, lad, ck, feas] = await Promise.allSettled([
+    const [s, l, e, fii, ih, evs, lad, ck, feas] = await Promise.allSettled([
       apiRequestParsed<RiskStatus>("/risk/status", RiskStatusSchema),
       apiRequestParsed<RiskLimits>("/risk/limits", RiskLimitsSchema),
       apiRequest<RiskEventRow[]>("/risk/events"),
       apiRequest<FiiDiiSnapshotItem[]>("/intel/fii-dii"),
+      apiRequest<IntelSyncHealthResponse>("/intel/sync-health"),
       apiRequest<MarketEventsResponse>("/intel/events"),
       apiRequest<ScalingLadderItem[]>("/strategies/scaling-ladder"),
       apiRequest<RiskCockpitResponse>("/risk/cockpit"),
@@ -375,6 +378,7 @@ export default function RiskPage() {
         setFiiFut(fii.value[0].fii_index_fut_net_inr);
       }
     }
+    if (ih.status === "fulfilled") setIntelHealth(ih.value);
     if (evs.status === "fulfilled") setMarketEvents(evs.value);
     if (lad.status === "fulfilled") setLadderSummary(lad.value);
     if (ck.status === "fulfilled") {
@@ -1421,6 +1425,52 @@ export default function RiskPage() {
               Auto-syncs official NSE Cash FII/DII &amp; Index Futures OI on startup and hourly (EOD published
               ~18:30 IST). Use the inputs below only for a manual override.
             </p>
+            {intelHealth && (
+              <div
+                className="rounded-md border border-terminal-border bg-terminal-bg px-2.5 py-2 space-y-1"
+                aria-label="FII DII sync health"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusPill tone={intelHealth.sync_health.stale_alert ? "loss" : "profit"}>
+                    {intelHealth.sync_health.stale_alert ? "SYNC STALE" : "SYNC HEALTHY"}
+                  </StatusPill>
+                  <span className="text-terminal-secondary">
+                    Status {intelHealth.fii_status ?? "Unavailable"}
+                    {intelHealth.age_trading_days != null &&
+                      ` · ${intelHealth.age_trading_days} trading day(s) old`}
+                  </span>
+                  {intelHealth.sync_health.consecutive_sync_failures > 0 && (
+                    <span className="text-loss">
+                      {intelHealth.sync_health.consecutive_sync_failures} consecutive sync failure(s)
+                    </span>
+                  )}
+                </div>
+                {intelHealth.sync_health.stale_alert && intelHealth.sync_health.stale_reason && (
+                  <p role="alert" className="text-data font-semibold text-loss">
+                    {intelHealth.sync_health.stale_reason}
+                  </p>
+                )}
+                {intelHealth.positioning && (
+                  <p className="text-terminal-secondary">
+                    FII index-futures positioning:{" "}
+                    <span className="font-semibold text-terminal-text">
+                      {intelHealth.positioning.bucket.replaceAll("_", " ")}
+                    </span>
+                    {intelHealth.positioning.net_contracts != null &&
+                      ` · net ${intelHealth.positioning.net_contracts.toLocaleString("en-IN")} contracts`}
+                    {intelHealth.positioning.day_change_contracts != null &&
+                      ` · Δ1d ${intelHealth.positioning.day_change_contracts.toLocaleString("en-IN")}`}
+                    {intelHealth.positioning.net_zscore_60 != null &&
+                      ` · 60-session z ${intelHealth.positioning.net_zscore_60.toFixed(2)}`}
+                  </p>
+                )}
+                {intelHealth.sync_health.last_sync_success_at && (
+                  <p className="text-meta text-terminal-muted">
+                    Last successful sync {intelHealth.sync_health.last_sync_success_at}
+                  </p>
+                )}
+              </div>
+            )}
             <form onSubmit={saveFiiDii} className="grid grid-cols-3 gap-2 font-mono" noValidate>
               {(
                 [
@@ -1472,6 +1522,13 @@ export default function RiskPage() {
                       {f.net_bias}
                     </span>
                   </div>
+                  {f.fii_idx_fut_net_contracts != null && (
+                    <div className="text-meta font-sans text-terminal-muted">
+                      FII idx fut net {f.fii_idx_fut_net_contracts.toLocaleString("en-IN")} contracts
+                      {f.fii_idx_opt_net_bullish_contracts != null &&
+                        ` · opt net bullish ${f.fii_idx_opt_net_bullish_contracts.toLocaleString("en-IN")}`}
+                    </div>
+                  )}
                   {f.notes && <div className="text-meta font-sans text-terminal-muted">{f.notes}</div>}
                 </div>
               ))}

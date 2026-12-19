@@ -267,9 +267,17 @@ class LivePositionMonitor:
                     event_type=NotificationType.STOP_LOSS_TRIGGERED,
                     severity="WARNING",
                     title="Live Stop-Loss Triggered",
-                    message=f"{pos.trading_symbol} hit live SL ₹{pos.stop_loss_price} @ LTP ₹{ltp}",
+                    message=(
+                        f"{pos.trading_symbol} hit live SL ₹{pos.stop_loss_price} "
+                        f"@ LTP ₹{ltp} · Est. P&L ₹{pos.unrealized_pnl_inr}"
+                    ),
                     dedup_key=f"live-sl-{pos.id}",
-                    payload={"position_id": str(pos.id), "trading_symbol": pos.trading_symbol, "mode": "LIVE"},
+                    payload={
+                        "position_id": str(pos.id),
+                        "trading_symbol": pos.trading_symbol,
+                        "net_pnl_inr": str(pos.unrealized_pnl_inr),
+                        "mode": "LIVE",
+                    },
                 )
             elif tgt_hit:
                 reason = "LIVE_TARGET_REACHED"
@@ -278,9 +286,17 @@ class LivePositionMonitor:
                     user_id=user_id,
                     event_type=NotificationType.TARGET_REACHED,
                     title="Live Target Reached",
-                    message=f"{pos.trading_symbol} hit live Target ₹{pos.target_price} @ LTP ₹{ltp}",
+                    message=(
+                        f"{pos.trading_symbol} hit live Target ₹{pos.target_price} "
+                        f"@ LTP ₹{ltp} · Est. P&L ₹{pos.unrealized_pnl_inr}"
+                    ),
                     dedup_key=f"live-tgt-{pos.id}",
-                    payload={"position_id": str(pos.id), "trading_symbol": pos.trading_symbol, "mode": "LIVE"},
+                    payload={
+                        "position_id": str(pos.id),
+                        "trading_symbol": pos.trading_symbol,
+                        "net_pnl_inr": str(pos.unrealized_pnl_inr),
+                        "mode": "LIVE",
+                    },
                 )
             elif expiry_date is not None and expiry_date < now_ist.date():
                 reason = "LIVE_EXPIRY_SETTLEMENT"
@@ -309,6 +325,29 @@ class LivePositionMonitor:
                 )
                 if roll_live:
                     reason = roll_live
+
+            if reason is None and pos.initial_stop_loss_price is not None and pos.stop_loss_price > Decimal("0"):
+                initial_dist = abs(pos.average_entry_price - pos.initial_stop_loss_price)
+                remaining_dist = abs(ltp - pos.stop_loss_price)
+                if initial_dist > Decimal("0") and remaining_dist <= initial_dist * Decimal("0.20"):
+                    await self.notifier.emit(
+                        db,
+                        user_id=user_id,
+                        event_type=NotificationType.NEAR_STOP_LOSS,
+                        severity="WARNING",
+                        title="Live Position Near Stop-Loss",
+                        message=(
+                            f"{pos.trading_symbol} is within 20% of its live stop-loss "
+                            f"(LTP ₹{ltp}, SL ₹{pos.stop_loss_price}) · Est. P&L ₹{pos.unrealized_pnl_inr}"
+                        ),
+                        dedup_key=f"live-near-sl-{pos.id}-{now_ist.date().isoformat()}",
+                        payload={
+                            "position_id": str(pos.id),
+                            "trading_symbol": pos.trading_symbol,
+                            "net_pnl_inr": str(pos.unrealized_pnl_inr),
+                            "mode": "LIVE",
+                        },
+                    )
 
             if reason is None and pos.basket_id is not None:
                 live_baskets.setdefault(pos.basket_id, []).append((pos, inst))
@@ -485,9 +524,7 @@ class LivePositionMonitor:
                     "original_max_loss_inr": decision.original_max_loss_inr,
                     "post_roll_max_loss_inr": decision.post_roll_max_loss_inr,
                     "new_strikes": (
-                        [candidate.get("new_short_strike"), candidate.get("new_long_strike")]
-                        if candidate
-                        else None
+                        [candidate.get("new_short_strike"), candidate.get("new_long_strike")] if candidate else None
                     ),
                     "rolls_used": len(prior),
                 },

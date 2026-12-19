@@ -1,24 +1,74 @@
+"""1-minute market-history recorder: option chains, contract bars, Greeks.
+
+Hardened per the 2026-12-19 History Recorder audit:
+
+- E1: recorded IV/rho wired to the keys the analyzer actually emits;
+  missing bid/ask stored as NULL with an explicit two-sided-quote flag
+  (never silently replaced by LTP); bid/ask quantities and per-leg
+  exchange quote timestamps persisted in the typed tables.
+- E2: nearest ``recorder_expiries_to_record`` expiries recorded per cycle;
+  typed contract history covers ATM ± ``recorder_strike_radius`` plus any
+  strike with OI or volume activity.
+- E3: cycles are anchored to wall-clock minute boundaries by the caller;
+  build start/finish and per-leg quote-timestamp spread are stored, and
+  missed minutes are written to the ``recording_gaps`` ledger.
+- E5: single-writer lease (Redis with process-local fallback) plus
+  dialect-aware ``ON CONFLICT DO NOTHING`` inserts backed by unique
+  constraints, so the in-process loop and Celery beat cannot double-write.
+- E6: PAPER/mock chains are skipped unless ``record_paper_chains`` is set,
+  so mock data cannot silently enter the recorded-evidence tables.
+- E8: :func:`get_recorder_health` / :func:`check_recorder_stall` expose
+  snapshot age + per-underlying completeness and emit a deduped
+  MARKET_DATA_STALE alert (Telegram via the notification service) when
+  recording stalls during market hours.
+- E10: :func:`record_tick_contract_bars` persists true tick-aggregated
+  1-minute contract bars (real OHLC + traded-volume delta) for the
+  near-ATM contracts the streamer subscribes to.
+
+Recording is fail-soft throughout: a bad underlying, a lost lease or a
+constraint race logs and continues; it must never crash the trading loop.
+"""
+
 from __future__ import annotations
 
-from datetime import datetime, time, timedelta
+import uuid
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import desc, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.service import AnalyticsService
 from app.brokers.base import BrokerAdapter
 from app.core.config import get_settings
+from app.core.locks import release_lease, renew_lease, try_acquire_lease
 from app.core.logging import get_logger
 from app.core.time_utils import IST, to_utc, utc_now
 from app.greeks.bsm import time_to_expiry_years
 from app.models.analytics import GreeksSnapshot, VolatilitySnapshot
-from app.models.market import Instrument, MarketCandle, OptionChainSnapshot, OptionContractHistory
+from app.models.market import (
+    Instrument,
+    MarketCandle,
+    OptionChainSnapshot,
+    OptionContractHistory,
+    RecordingGap,
+)
 
 logger = get_logger(__name__)
 
 _CORE_INDEX_UNDERLYINGS: tuple[str, ...] = ("NIFTY", "BANKNIFTY", "FINNIFTY")
+
+RECORDER_LEASE_KEY = "market_data:history_recorder"
+_RECORDER_OWNER = f"recorder:{uuid.uuid4().hex[:12]}"
+
+# NSE regular session (IST). Recording follows monitors_active (which adds a
+# post-close buffer); completeness is measured against the regular session.
+_SESSION_OPEN_IST = time(9, 15)
+_SESSION_CLOSE_IST = time(15, 30)
+_SESSION_MINUTES = 375
 
 
 def _floor_1m_utc(dt: datetime) -> datetime:
@@ -29,6 +79,72 @@ def _floor_1m_utc(dt: datetime) -> datetime:
 def _floor_5m_utc(dt: datetime) -> datetime:
     dt_utc = to_utc(dt)
     return dt_utc.replace(minute=(dt_utc.minute // 5) * 5, second=0, microsecond=0)
+
+
+def seconds_until_next_minute_boundary(now: datetime | None = None) -> float:
+    """Seconds to sleep so the next recorder cycle starts on a minute edge (E3)."""
+    current = to_utc(now or utc_now())
+    nxt = current.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    return max(0.05, (nxt - current).total_seconds())
+
+
+def _dec_or_none(value: Any) -> Decimal | None:
+    if value is None or value == "":
+        return None
+    try:
+        return Decimal(str(value))
+    except Exception:
+        return None
+
+
+def _int_or_none(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(float(str(value))) if isinstance(value, str) else int(value)
+    except Exception:
+        return None
+
+
+def _parse_quote_ts(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return to_utc(value)
+    try:
+        return to_utc(datetime.fromisoformat(str(value).replace("Z", "+00:00")))
+    except Exception:
+        return None
+
+
+def _leg_iv(leg: dict[str, Any]) -> Decimal | None:
+    """IV from the enriched leg (analyzer emits ``iv``; tolerate the long name)."""
+    return _dec_or_none(leg.get("iv") if leg.get("iv") is not None else leg.get("implied_volatility"))
+
+
+def _insert_ignore(db: AsyncSession, model: Any, values: dict[str, Any], index_elements: list[str]) -> Any:
+    """Dialect-aware INSERT ... ON CONFLICT DO NOTHING (E5).
+
+    Falls back to a plain ORM add on dialects without upsert support.
+    """
+    dialect = db.bind.dialect.name if db.bind is not None else ""
+    if dialect == "postgresql":
+        return pg_insert(model).values(**values).on_conflict_do_nothing(index_elements=index_elements)
+    if dialect == "sqlite":
+        return sqlite_insert(model).values(**values).on_conflict_do_nothing(index_elements=index_elements)
+    return None
+
+
+async def _add_ignore_conflict(
+    db: AsyncSession, model: Any, values: dict[str, Any], index_elements: list[str]
+) -> bool:
+    """Insert ignoring uniqueness conflicts; returns True when a row was added."""
+    stmt = _insert_ignore(db, model, values, index_elements)
+    if stmt is None:
+        db.add(model(**values))
+        return True
+    result = await db.execute(stmt)
+    return bool(getattr(result, "rowcount", 0))
 
 
 async def resolve_tracked_underlyings(
@@ -92,6 +208,7 @@ async def _upsert_spot_candle(
     spot_px: Decimal,
     provenance: str,
 ) -> bool:
+    """Recorder spot candle — provisional until broker backfill overwrites it (E4)."""
     existing = await db.scalar(
         select(MarketCandle).where(
             MarketCandle.instrument_id == spot_inst_id,
@@ -110,14 +227,275 @@ async def _upsert_spot_candle(
                 low_price=spot_px,
                 close_price=spot_px,
                 volume=0,
-                provenance=provenance,
+                provenance="RECORDER_PROVISIONAL",
             )
         )
         return True
+    if existing.provenance != "RECORDER_PROVISIONAL":
+        # A broker-authoritative bar already exists; never degrade it.
+        return False
     existing.high_price = max(existing.high_price, spot_px)
     existing.low_price = min(existing.low_price, spot_px)
     existing.close_price = spot_px
     return False
+
+
+async def _record_gap_if_any(
+    db: AsyncSession, *, underlying_name: str, bar_ts: datetime
+) -> int:
+    """Write a RecordingGap row when minutes before ``bar_ts`` were missed (E3)."""
+    prev_ts = await db.scalar(
+        select(func.max(OptionChainSnapshot.snapshot_ts)).where(
+            OptionChainSnapshot.underlying_name == underlying_name,
+            OptionChainSnapshot.snapshot_ts < bar_ts,
+        )
+    )
+    if prev_ts is None:
+        return 0
+    prev_utc = to_utc(prev_ts)
+    if prev_utc.astimezone(IST).date() != bar_ts.astimezone(IST).date():
+        return 0  # first bar of a new session — overnight is not a gap
+    gap_start = prev_utc + timedelta(minutes=1)
+    if gap_start >= bar_ts:
+        return 0
+    missing = int((bar_ts - gap_start).total_seconds() // 60)
+    if missing <= 0:
+        return 0
+    added = await _add_ignore_conflict(
+        db,
+        RecordingGap,
+        {
+            "id": uuid.uuid4(),
+            "underlying_name": underlying_name,
+            "gap_start_ts": gap_start,
+            "gap_end_ts": bar_ts - timedelta(minutes=1),
+            "missing_minutes": missing,
+            "reason": "MISSED_CYCLE",
+            "detected_at": utc_now(),
+        },
+        ["underlying_name", "gap_start_ts"],
+    )
+    if added:
+        logger.warning(
+            "history_recording_gap",
+            underlying=underlying_name,
+            gap_start=gap_start.isoformat(),
+            missing_minutes=missing,
+        )
+    return missing
+
+
+async def _record_one_expiry(
+    db: AsyncSession,
+    *,
+    chain: dict[str, Any],
+    u_name: str,
+    spot_inst: Instrument,
+    bar_ts: datetime,
+    timeframe: str,
+    strike_radius: int,
+    build_started_ts: datetime,
+    build_finished_ts: datetime,
+    vol_ctx: dict[str, Any] | None = None,
+) -> tuple[int, int, int]:
+    """Persist one expiry's chain snapshot + contract bars + Greeks. Returns counts."""
+    spot_px = Decimal(str(chain["spot_price"]))
+    exp_dt = datetime.fromisoformat(f"{chain['expiry_date']}T00:00:00").date()
+    prov = str(chain.get("provenance") or "LIVE")
+    strikes = list(chain.get("strikes") or [])
+    if not strikes:
+        return 0, 0, 0
+
+    # Per-leg quote timestamp spread for this snapshot (E3/R6).
+    quote_ts_values: list[datetime] = []
+    for row in strikes:
+        for opt_type in ("CE", "PE"):
+            leg = row.get(opt_type)
+            if isinstance(leg, dict):
+                qts = _parse_quote_ts(leg.get("quote_ts_utc"))
+                if qts is not None:
+                    quote_ts_values.append(qts)
+
+    chains_saved = 0
+    added = await _add_ignore_conflict(
+        db,
+        OptionChainSnapshot,
+        {
+            "id": uuid.uuid4(),
+            "snapshot_ts": bar_ts,
+            "underlying_instrument_id": spot_inst.id,
+            "underlying_name": u_name,
+            "expiry_date": exp_dt,
+            "spot_price": spot_px,
+            "atm_strike": Decimal(str(chain["atm_strike"])),
+            "pcr_oi": _dec_or_none(chain.get("pcr_oi")),
+            "pcr_volume": _dec_or_none(chain.get("pcr_volume")),
+            "chain_payload": {
+                "timeframe": timeframe,
+                "synthetic_forward_price": chain.get("synthetic_forward_price"),
+                "atm_iv": chain.get("atm_iv"),
+                "next_expiry_atm_iv": chain.get("next_expiry_atm_iv"),
+                "iv_term_spread": chain.get("iv_term_spread"),
+                "iv_skew_25d": chain.get("iv_skew_25d"),
+                "pcr_oi": chain.get("pcr_oi"),
+                "pcr_volume": chain.get("pcr_volume"),
+                "total_net_gex": chain.get("total_net_gex"),
+                "gamma_flip_strike": chain.get("gamma_flip_strike"),
+                "oi_resistance_strike": chain.get("oi_resistance_strike"),
+                "oi_support_strike": chain.get("oi_support_strike"),
+                "oi_resistance_walls": chain.get("oi_resistance_walls"),
+                "oi_support_walls": chain.get("oi_support_walls"),
+                "wall_headroom": chain.get("wall_headroom"),
+                "expected_move_points": chain.get("expected_move_points"),
+                "iv_percentile": (vol_ctx or {}).get("iv_percentile"),
+                "iv_rank": (vol_ctx or {}).get("iv_rank"),
+                "hv_20_pct": (vol_ctx or {}).get("hv_20_pct"),
+                "parkinson_hv_pct": (vol_ctx or {}).get("parkinson_hv_pct"),
+                "vrp_pct": (vol_ctx or {}).get("iv_hv_spread"),
+                "iv_history_status": (vol_ctx or {}).get("iv_history_status"),
+                "strikes": strikes,
+            },
+            "provenance": prov,
+            "build_started_ts": build_started_ts,
+            "build_finished_ts": build_finished_ts,
+            "quotes_min_ts": min(quote_ts_values) if quote_ts_values else None,
+            "quotes_max_ts": max(quote_ts_values) if quote_ts_values else None,
+        },
+        ["underlying_name", "expiry_date", "snapshot_ts"],
+    )
+    if added:
+        chains_saved = 1
+
+    atm_idx = int(chain.get("atm_index") or (len(strikes) // 2))
+    lo = max(0, atm_idx - strike_radius)
+    hi = min(len(strikes), atm_idx + strike_radius + 1)
+
+    inst_rows = (
+        await db.scalars(
+            select(Instrument).where(
+                Instrument.underlying_name == u_name,
+                Instrument.expiry_date == exp_dt,
+                Instrument.instrument_type.in_(["OPTIDX", "OPTSTK"]),
+            )
+        )
+    ).all()
+    inst_by_sym = {i.trading_symbol: i for i in inst_rows}
+    t_exp_years = Decimal(str(round(time_to_expiry_years(exp_dt, as_of_utc=bar_ts), 6)))
+
+    # Previous cumulative volumes (same IST day) for per-bar volume deltas (R8).
+    day_start_utc = to_utc(
+        datetime.combine(bar_ts.astimezone(IST).date(), _SESSION_OPEN_IST, tzinfo=IST)
+    )
+    prev_rows = (
+        await db.execute(
+            select(
+                OptionContractHistory.strike_price,
+                OptionContractHistory.option_type,
+                OptionContractHistory.volume,
+                OptionContractHistory.bar_ts,
+            )
+            .where(
+                OptionContractHistory.underlying_name == u_name,
+                OptionContractHistory.expiry_date == exp_dt,
+                OptionContractHistory.timeframe == timeframe,
+                OptionContractHistory.bar_ts >= day_start_utc,
+                OptionContractHistory.bar_ts < bar_ts,
+            )
+            .order_by(OptionContractHistory.bar_ts.asc())
+        )
+    ).all()
+    prev_volume: dict[tuple[Decimal, str], int] = {}
+    for p_strike, p_type, p_vol, _p_ts in prev_rows:
+        prev_volume[(Decimal(str(p_strike)), str(p_type))] = int(p_vol or 0)
+
+    contracts_saved = 0
+    greeks_saved = 0
+    for idx, row in enumerate(strikes):
+        in_slice = lo <= idx < hi
+        strike_val = Decimal(str(row["strike_price"]))
+        for opt_type in ("CE", "PE"):
+            leg = row.get(opt_type)
+            if not isinstance(leg, dict):
+                continue
+            oi_val = _int_or_none(leg.get("open_interest")) or 0
+            vol_val = _int_or_none(leg.get("volume")) or 0
+            # E2: typed history covers the ATM slice plus any active strike.
+            if not in_slice and oi_val <= 0 and vol_val <= 0:
+                continue
+            t_sym = str(leg.get("trading_symbol") or "")
+            target_inst = inst_by_sym.get(t_sym)
+            target_inst_id = target_inst.id if target_inst is not None else spot_inst.id
+            ltp = _dec_or_none(leg.get("ltp")) or Decimal("0.05")
+            bid = _dec_or_none(leg.get("bid_price"))
+            ask = _dec_or_none(leg.get("ask_price"))
+            two_sided = bool(bid is not None and ask is not None and bid > 0 and ask >= bid)
+            quote_ts = _parse_quote_ts(leg.get("quote_ts_utc"))
+            quote_age_ms = (
+                int((build_finished_ts - quote_ts).total_seconds() * 1000) if quote_ts is not None else None
+            )
+            iv_dec = _leg_iv(leg)
+            prev_vol = prev_volume.get((strike_val, opt_type))
+            volume_delta = max(0, vol_val - prev_vol) if prev_vol is not None else None
+
+            added_bar = await _add_ignore_conflict(
+                db,
+                OptionContractHistory,
+                {
+                    "id": uuid.uuid4(),
+                    "bar_ts": bar_ts,
+                    "instrument_id": target_inst_id,
+                    "underlying_name": u_name,
+                    "expiry_date": exp_dt,
+                    "strike_price": strike_val,
+                    "option_type": opt_type,
+                    "timeframe": timeframe,
+                    "open_price": ltp,
+                    "high_price": ltp,
+                    "low_price": ltp,
+                    "close_price": ltp,
+                    "bid_price": bid,
+                    "ask_price": ask,
+                    "bid_qty": _int_or_none(leg.get("bid_qty")),
+                    "ask_qty": _int_or_none(leg.get("ask_qty")),
+                    "quote_ts_utc": quote_ts,
+                    "quote_age_ms": quote_age_ms,
+                    "has_two_sided_quote": two_sided,
+                    "volume": vol_val,
+                    "volume_delta": volume_delta,
+                    "open_interest": oi_val,
+                    "implied_volatility": iv_dec,
+                    "data_source": "LIVE_STREAM_RECORDER",
+                    "provenance": prov,
+                },
+                ["underlying_name", "expiry_date", "strike_price", "option_type", "timeframe", "bar_ts"],
+            )
+            if added_bar:
+                contracts_saved += 1
+
+            if target_inst is not None:
+                added_g = await _add_ignore_conflict(
+                    db,
+                    GreeksSnapshot,
+                    {
+                        "id": uuid.uuid4(),
+                        "snapshot_ts": bar_ts,
+                        "instrument_id": target_inst.id,
+                        "spot_price": spot_px,
+                        "implied_volatility": iv_dec,
+                        "delta": _dec_or_none(leg.get("delta")),
+                        "gamma": _dec_or_none(leg.get("gamma")),
+                        "theta": _dec_or_none(leg.get("theta")),
+                        "vega": _dec_or_none(leg.get("vega")),
+                        "rho": _dec_or_none(leg.get("rho")),
+                        "time_to_expiry_years": t_exp_years,
+                        "pricing_model": "BSM_EUROPEAN",
+                    },
+                    ["instrument_id", "snapshot_ts"],
+                )
+                if added_g:
+                    greeks_saved += 1
+
+    return chains_saved, contracts_saved, greeks_saved
 
 
 async def record_market_history_snapshot(
@@ -125,212 +503,397 @@ async def record_market_history_snapshot(
     broker: BrokerAdapter,
     *,
     underlyings: tuple[str, ...] | None = None,
-    strike_radius: int = 8,
+    strike_radius: int | None = None,
     timeframe: str = "1m",
     now_override_utc: datetime | None = None,
+    acquire_lease: bool = True,
 ) -> dict[str, Any]:
     """Capture 1m option-chain snapshots, Greeks time-series, contract bars & volatility history."""
-    analytics = AnalyticsService(broker)
-    now = now_override_utc or utc_now()
-    bar_ts = _floor_1m_utc(now) if timeframe == "1m" else _floor_5m_utc(now)
-    bar_ts_5m = _floor_5m_utc(now)
-    target_underlyings = await resolve_tracked_underlyings(db, explicit_underlyings=underlyings)
+    settings = get_settings()
+    if strike_radius is None:
+        strike_radius = int(settings.recorder_strike_radius)
 
-    contracts_saved = 0
-    chains_saved = 0
-    greeks_saved = 0
-    candles_saved = 0
-    recorded_underlyings: list[str] = []
+    lease_held = False
+    if acquire_lease:
+        lease_held = await try_acquire_lease(RECORDER_LEASE_KEY, _RECORDER_OWNER, ttl_seconds=90)
+        if not lease_held:
+            return {
+                "status": "skipped_lease_held",
+                "bar_ts_utc": _floor_1m_utc(now_override_utc or utc_now()).isoformat(),
+                "timeframe": timeframe,
+                "recorded_underlyings": [],
+                "chains_saved": 0,
+                "contracts_saved": 0,
+                "greeks_saved": 0,
+                "candles_saved": 0,
+            }
 
-    for sym in target_underlyings:
-        u_name = sym.strip().upper()
-        try:
-            spot_inst = await analytics.market_svc.get_instrument(db, u_name)
-            chain = await analytics.get_enriched_option_chain(db, u_name, include_term_structure=True)
-            vol_ctx = await analytics.get_volatility(db, u_name, preloaded_chain=chain)
-            spot_px = Decimal(str(chain["spot_price"]))
-            exp_dt = datetime.fromisoformat(f"{chain['expiry_date']}T00:00:00").date()
-            prov = str(chain.get("provenance") or "LIVE")
+    try:
+        analytics = AnalyticsService(broker)
+        cycle_started = utc_now()
+        now = now_override_utc or cycle_started
+        bar_ts = _floor_1m_utc(now) if timeframe == "1m" else _floor_5m_utc(now)
+        bar_ts_5m = _floor_5m_utc(now)
+        target_underlyings = await resolve_tracked_underlyings(db, explicit_underlyings=underlyings)
+        expiries_to_record = max(1, int(settings.recorder_expiries_to_record))
 
-            # Persist minute-resolution spot candle + maintain aligned 5m replay candle
-            if await _upsert_spot_candle(
-                db,
-                spot_inst_id=spot_inst.id,
-                timeframe=timeframe,
-                candle_ts=bar_ts,
-                spot_px=spot_px,
-                provenance=prov,
-            ):
-                candles_saved += 1
-            if timeframe != "5m":
-                await _upsert_spot_candle(
+        contracts_saved = 0
+        chains_saved = 0
+        greeks_saved = 0
+        candles_saved = 0
+        gaps_detected = 0
+        recorded_underlyings: list[str] = []
+        skipped_paper: list[str] = []
+
+        for sym in target_underlyings:
+            u_name = sym.strip().upper()
+            try:
+                build_started = utc_now()
+                spot_inst = await analytics.market_svc.get_instrument(db, u_name)
+                chain = await analytics.get_enriched_option_chain(db, u_name, include_term_structure=True)
+                prov = str(chain.get("provenance") or "LIVE")
+                if prov != "LIVE" and not settings.record_paper_chains:
+                    skipped_paper.append(u_name)
+                    logger.info("history_record_skipped_non_live", underlying=u_name, provenance=prov)
+                    continue
+
+                gaps_detected += await _record_gap_if_any(db, underlying_name=u_name, bar_ts=bar_ts)
+
+                spot_px = Decimal(str(chain["spot_price"]))
+                if await _upsert_spot_candle(
                     db,
                     spot_inst_id=spot_inst.id,
-                    timeframe="5m",
-                    candle_ts=bar_ts_5m,
+                    timeframe=timeframe,
+                    candle_ts=bar_ts,
                     spot_px=spot_px,
                     provenance=prov,
-                )
-
-            strikes = list(chain.get("strikes") or [])
-            if not strikes:
-                continue
-
-            # Persist full 1-minute OptionChainSnapshot (bid/ask, OI, volume, IV, Greeks per strike)
-            existing_chain_snap = await db.scalar(
-                select(OptionChainSnapshot.id).where(
-                    OptionChainSnapshot.underlying_name == u_name,
-                    OptionChainSnapshot.expiry_date == exp_dt,
-                    OptionChainSnapshot.snapshot_ts == bar_ts,
-                )
-            )
-            if existing_chain_snap is None:
-                db.add(
-                    OptionChainSnapshot(
-                        snapshot_ts=bar_ts,
-                        underlying_instrument_id=spot_inst.id,
-                        underlying_name=u_name,
-                        expiry_date=exp_dt,
-                        spot_price=spot_px,
-                        atm_strike=Decimal(str(chain["atm_strike"])),
-                        pcr_oi=Decimal(str(chain["pcr_oi"])) if chain.get("pcr_oi") is not None else None,
-                        pcr_volume=Decimal(str(chain["pcr_volume"])) if chain.get("pcr_volume") is not None else None,
-                        chain_payload={
-                            "timeframe": timeframe,
-                            "atm_iv": chain.get("atm_iv"),
-                            "next_expiry_atm_iv": chain.get("next_expiry_atm_iv"),
-                            "iv_term_spread": chain.get("iv_term_spread"),
-                            "iv_skew_25d": chain.get("iv_skew_25d"),
-                            "pcr_oi": chain.get("pcr_oi"),
-                            "pcr_volume": chain.get("pcr_volume"),
-                            "total_net_gex": chain.get("total_net_gex"),
-                            "gamma_flip_strike": chain.get("gamma_flip_strike"),
-                            "oi_resistance_strike": chain.get("oi_resistance_strike"),
-                            "oi_support_strike": chain.get("oi_support_strike"),
-                            "oi_resistance_walls": chain.get("oi_resistance_walls"),
-                            "oi_support_walls": chain.get("oi_support_walls"),
-                            "wall_headroom": chain.get("wall_headroom"),
-                            "expected_move_points": chain.get("expected_move_points"),
-                            "iv_percentile": vol_ctx.get("iv_percentile"),
-                            "iv_rank": vol_ctx.get("iv_rank"),
-                            "hv_20_pct": vol_ctx.get("hv_20_pct"),
-                            "parkinson_hv_pct": vol_ctx.get("parkinson_hv_pct"),
-                            "vrp_pct": vol_ctx.get("iv_hv_spread"),
-                            "iv_history_status": vol_ctx.get("iv_history_status"),
-                            "strikes": strikes,
-                        },
+                ):
+                    candles_saved += 1
+                if timeframe != "5m":
+                    await _upsert_spot_candle(
+                        db,
+                        spot_inst_id=spot_inst.id,
+                        timeframe="5m",
+                        candle_ts=bar_ts_5m,
+                        spot_px=spot_px,
                         provenance=prov,
                     )
+
+                build_finished = utc_now()
+                try:
+                    vol_ctx = await analytics.get_volatility(db, u_name, preloaded_chain=chain)
+                except Exception:
+                    vol_ctx = {}
+                c_saved, k_saved, g_saved = await _record_one_expiry(
+                    db,
+                    chain=chain,
+                    u_name=u_name,
+                    spot_inst=spot_inst,
+                    bar_ts=bar_ts,
+                    timeframe=timeframe,
+                    strike_radius=strike_radius,
+                    build_started_ts=build_started,
+                    build_finished_ts=build_finished,
+                    vol_ctx=vol_ctx,
                 )
-                chains_saved += 1
+                chains_saved += c_saved
+                contracts_saved += k_saved
+                greeks_saved += g_saved
 
-            atm_idx = int(chain.get("atm_index") or (len(strikes) // 2))
-            lo = max(0, atm_idx - strike_radius)
-            hi = min(len(strikes), atm_idx + strike_radius + 1)
-            slice_rows = strikes[lo:hi]
+                # E2: record the next expiry chain(s) too.
+                avail = [str(e) for e in (chain.get("available_expiries") or [])]
+                nearest = str(chain.get("expiry_date") or "")
+                extra_expiries = [e for e in avail if e and e != nearest][: expiries_to_record - 1]
+                for extra_exp in extra_expiries:
+                    try:
+                        extra_started = utc_now()
+                        extra_chain = await analytics.get_enriched_option_chain(
+                            db,
+                            u_name,
+                            expiry_date=date.fromisoformat(extra_exp),
+                            include_term_structure=False,
+                        )
+                        if str(extra_chain.get("provenance") or "LIVE") != "LIVE" and not settings.record_paper_chains:
+                            continue
+                        c2, k2, g2 = await _record_one_expiry(
+                            db,
+                            chain=extra_chain,
+                            u_name=u_name,
+                            spot_inst=spot_inst,
+                            bar_ts=bar_ts,
+                            timeframe=timeframe,
+                            strike_radius=strike_radius,
+                            build_started_ts=extra_started,
+                            build_finished_ts=utc_now(),
+                        )
+                        chains_saved += c2
+                        contracts_saved += k2
+                        greeks_saved += g2
+                    except Exception as exc:
+                        logger.warning(
+                            "history_record_extra_expiry_failed",
+                            underlying=u_name,
+                            expiry=extra_exp,
+                            error=str(exc),
+                        )
 
-            inst_rows = (
-                await db.scalars(
-                    select(Instrument).where(
-                        Instrument.underlying_name == u_name,
-                        Instrument.expiry_date == exp_dt,
-                        Instrument.instrument_type.in_(["OPTIDX", "OPTSTK"]),
+                recorded_underlyings.append(u_name)
+                if lease_held:
+                    await renew_lease(RECORDER_LEASE_KEY, _RECORDER_OWNER, ttl_seconds=90)
+            except Exception as exc:
+                logger.warning("history_record_underlying_failed", underlying=u_name, error=str(exc))
+                await db.rollback()
+                continue
+
+        await db.commit()
+        return {
+            "status": "recorded",
+            "bar_ts_utc": bar_ts.isoformat(),
+            "timeframe": timeframe,
+            "recorded_underlyings": recorded_underlyings,
+            "skipped_non_live_underlyings": skipped_paper,
+            "chains_saved": chains_saved,
+            "contracts_saved": contracts_saved,
+            "greeks_saved": greeks_saved,
+            "candles_saved": candles_saved,
+            "gaps_detected_minutes": gaps_detected,
+            "cycle_duration_ms": int((utc_now() - cycle_started).total_seconds() * 1000),
+        }
+    finally:
+        if lease_held:
+            await release_lease(RECORDER_LEASE_KEY, _RECORDER_OWNER)
+
+
+async def record_tick_contract_bars(
+    db: AsyncSession,
+    *,
+    bars: list[dict[str, Any]],
+) -> int:
+    """Persist tick-aggregated true-OHLC 1m contract bars (E10).
+
+    Each bar dict: instrument_id, underlying_name, expiry_date, strike_price,
+    option_type, bar_ts, open/high/low/close, bid/ask (+qty), volume_delta,
+    open_interest, implied_volatility (optional), provenance. Existing
+    recorder bars for the same minute are upgraded in place (tick bars carry
+    real extremes and traded volume); backfilled bars are never downgraded.
+    """
+    saved = 0
+    for bar in bars:
+        try:
+            bar_ts = _floor_1m_utc(bar["bar_ts"])
+            existing = await db.scalar(
+                select(OptionContractHistory).where(
+                    OptionContractHistory.underlying_name == bar["underlying_name"],
+                    OptionContractHistory.expiry_date == bar["expiry_date"],
+                    OptionContractHistory.strike_price == bar["strike_price"],
+                    OptionContractHistory.option_type == bar["option_type"],
+                    OptionContractHistory.timeframe == "1m",
+                    OptionContractHistory.bar_ts == bar_ts,
+                )
+            )
+            bid = _dec_or_none(bar.get("bid_price"))
+            ask = _dec_or_none(bar.get("ask_price"))
+            two_sided = bool(bid is not None and ask is not None and bid > 0 and ask >= bid)
+            if existing is None:
+                db.add(
+                    OptionContractHistory(
+                        bar_ts=bar_ts,
+                        instrument_id=bar["instrument_id"],
+                        underlying_name=bar["underlying_name"],
+                        expiry_date=bar["expiry_date"],
+                        strike_price=bar["strike_price"],
+                        option_type=bar["option_type"],
+                        timeframe="1m",
+                        open_price=bar["open_price"],
+                        high_price=bar["high_price"],
+                        low_price=bar["low_price"],
+                        close_price=bar["close_price"],
+                        bid_price=bid,
+                        ask_price=ask,
+                        bid_qty=_int_or_none(bar.get("bid_qty")),
+                        ask_qty=_int_or_none(bar.get("ask_qty")),
+                        quote_ts_utc=_parse_quote_ts(bar.get("quote_ts_utc")),
+                        has_two_sided_quote=two_sided,
+                        volume=int(bar.get("cumulative_volume") or 0),
+                        volume_delta=_int_or_none(bar.get("volume_delta")),
+                        open_interest=int(bar.get("open_interest") or 0),
+                        implied_volatility=_dec_or_none(bar.get("implied_volatility")),
+                        data_source="TICK_AGGREGATED",
+                        provenance=str(bar.get("provenance") or "LIVE"),
                     )
                 )
-            ).all()
-            inst_by_sym = {i.trading_symbol: i for i in inst_rows}
-            t_exp_years = Decimal(str(round(time_to_expiry_years(exp_dt, as_of_utc=bar_ts), 6)))
-
-            for row in slice_rows:
-                strike_val = Decimal(str(row["strike_price"]))
-                for opt_type in ("CE", "PE"):
-                    leg = row.get(opt_type)
-                    if not isinstance(leg, dict):
-                        continue
-                    t_sym = str(leg.get("trading_symbol") or "")
-                    target_inst_id = inst_by_sym[t_sym].id if t_sym in inst_by_sym else spot_inst.id
-                    ltp = Decimal(str(leg.get("ltp") or "0.05"))
-                    bid = Decimal(str(leg["bid_price"])) if leg.get("bid_price") is not None else ltp
-                    ask = Decimal(str(leg["ask_price"])) if leg.get("ask_price") is not None else ltp
-                    iv_dec = (
-                        Decimal(str(leg["implied_volatility"])) if leg.get("implied_volatility") is not None else None
-                    )
-
-                    exists = await db.scalar(
-                        select(OptionContractHistory.id).where(
-                            OptionContractHistory.underlying_name == u_name,
-                            OptionContractHistory.expiry_date == exp_dt,
-                            OptionContractHistory.strike_price == strike_val,
-                            OptionContractHistory.option_type == opt_type,
-                            OptionContractHistory.timeframe == timeframe,
-                            OptionContractHistory.bar_ts == bar_ts,
-                        )
-                    )
-                    if exists is None:
-                        db.add(
-                            OptionContractHistory(
-                                bar_ts=bar_ts,
-                                instrument_id=target_inst_id,
-                                underlying_name=u_name,
-                                expiry_date=exp_dt,
-                                strike_price=strike_val,
-                                option_type=opt_type,
-                                timeframe=timeframe,
-                                open_price=ltp,
-                                high_price=ltp,
-                                low_price=ltp,
-                                close_price=ltp,
-                                bid_price=bid,
-                                ask_price=ask,
-                                volume=int(leg.get("volume") or 0),
-                                open_interest=int(leg.get("open_interest") or 0),
-                                implied_volatility=iv_dec,
-                                data_source="LIVE_STREAM_RECORDER",
-                            )
-                        )
-                        contracts_saved += 1
-
-                    # Persist per-contract GreeksSnapshot in TimescaleDB hypertable
-                    if target_inst_id != spot_inst.id:
-                        exists_g = await db.scalar(
-                            select(GreeksSnapshot.id).where(
-                                GreeksSnapshot.instrument_id == target_inst_id,
-                                GreeksSnapshot.snapshot_ts == bar_ts,
-                            )
-                        )
-                        if exists_g is None:
-                            db.add(
-                                GreeksSnapshot(
-                                    snapshot_ts=bar_ts,
-                                    instrument_id=target_inst_id,
-                                    spot_price=spot_px,
-                                    implied_volatility=iv_dec,
-                                    delta=Decimal(str(leg["delta"])) if leg.get("delta") is not None else None,
-                                    gamma=Decimal(str(leg["gamma"])) if leg.get("gamma") is not None else None,
-                                    theta=Decimal(str(leg["theta"])) if leg.get("theta") is not None else None,
-                                    vega=Decimal(str(leg["vega"])) if leg.get("vega") is not None else None,
-                                    rho=Decimal(str(leg["rho"])) if leg.get("rho") is not None else None,
-                                    time_to_expiry_years=t_exp_years,
-                                    pricing_model="BSM_EUROPEAN",
-                                )
-                            )
-                            greeks_saved += 1
-
-            recorded_underlyings.append(u_name)
+                saved += 1
+            elif existing.data_source == "LIVE_STREAM_RECORDER":
+                existing.open_price = bar["open_price"]
+                existing.high_price = bar["high_price"]
+                existing.low_price = bar["low_price"]
+                existing.close_price = bar["close_price"]
+                if bid is not None:
+                    existing.bid_price = bid
+                if ask is not None:
+                    existing.ask_price = ask
+                existing.has_two_sided_quote = two_sided or existing.has_two_sided_quote
+                delta = _int_or_none(bar.get("volume_delta"))
+                if delta is not None:
+                    existing.volume_delta = delta
+                existing.data_source = "TICK_AGGREGATED"
+                saved += 1
         except Exception as exc:
-            logger.warning("history_record_underlying_failed", underlying=u_name, error=str(exc))
+            logger.warning("tick_contract_bar_persist_failed", error=str(exc))
             continue
-
     await db.commit()
+    return saved
+
+
+def _expected_session_minutes(now_utc: datetime) -> int:
+    """Regular-session minutes elapsed today (IST), capped at the full session."""
+    now_ist = to_utc(now_utc).astimezone(IST)
+    open_dt = datetime.combine(now_ist.date(), _SESSION_OPEN_IST, tzinfo=IST)
+    close_dt = datetime.combine(now_ist.date(), _SESSION_CLOSE_IST, tzinfo=IST)
+    if now_ist <= open_dt:
+        return 0
+    elapsed = int((min(now_ist, close_dt) - open_dt).total_seconds() // 60)
+    return max(0, min(_SESSION_MINUTES, elapsed))
+
+
+async def get_recorder_health(db: AsyncSession, *, now_utc: datetime | None = None) -> dict[str, Any]:
+    """Recorder liveness + per-underlying completeness for today (E8).
+
+    Consumed by the system health endpoint and the Telegram stall alert;
+    also safe for the Telegram workstream to poll directly.
+    """
+    now = to_utc(now_utc or utc_now())
+    settings = get_settings()
+    market_open = is_nse_market_hours(now)
+    expected = _expected_session_minutes(now)
+    day_start_utc = to_utc(datetime.combine(now.astimezone(IST).date(), _SESSION_OPEN_IST, tzinfo=IST))
+
+    last_ts = await db.scalar(select(func.max(OptionChainSnapshot.snapshot_ts)))
+    last_age = int((now - to_utc(last_ts)).total_seconds()) if last_ts is not None else None
+
+    underlyings: list[dict[str, Any]] = []
+    try:
+        tracked = await resolve_tracked_underlyings(db)
+    except Exception:
+        tracked = _CORE_INDEX_UNDERLYINGS
+    for u_name in tracked:
+        u_last = await db.scalar(
+            select(func.max(OptionChainSnapshot.snapshot_ts)).where(
+                OptionChainSnapshot.underlying_name == u_name
+            )
+        )
+        recorded_today = int(
+            await db.scalar(
+                select(func.count(func.distinct(OptionChainSnapshot.snapshot_ts))).where(
+                    OptionChainSnapshot.underlying_name == u_name,
+                    OptionChainSnapshot.snapshot_ts >= day_start_utc,
+                    OptionChainSnapshot.snapshot_ts <= now,
+                )
+            )
+            or 0
+        )
+        gaps_today = int(
+            await db.scalar(
+                select(func.coalesce(func.sum(RecordingGap.missing_minutes), 0)).where(
+                    RecordingGap.underlying_name == u_name,
+                    RecordingGap.gap_start_ts >= day_start_utc,
+                )
+            )
+            or 0
+        )
+        completeness = (100.0 * recorded_today / expected) if expected > 0 else None
+        underlyings.append(
+            {
+                "underlying_name": u_name,
+                "last_snapshot_ts": to_utc(u_last).isoformat() if u_last else None,
+                "age_seconds": int((now - to_utc(u_last)).total_seconds()) if u_last else None,
+                "recorded_minutes_today": recorded_today,
+                "expected_minutes_today": expected,
+                "completeness_pct": round(completeness, 2) if completeness is not None else None,
+                "gap_minutes_today": gaps_today,
+            }
+        )
+
+    from app.market_data.tick_store import get_tick_writer_stats
+
+    stall_threshold = int(settings.recorder_stall_alert_seconds)
+    stalled = bool(market_open and (last_age is None or last_age > stall_threshold))
+    low_completeness = [
+        u["underlying_name"]
+        for u in underlyings
+        if u["completeness_pct"] is not None
+        and expected >= 45  # only judge completeness after 10:00 IST
+        and u["completeness_pct"] < float(settings.recorder_min_completeness_pct)
+    ]
     return {
-        "bar_ts_utc": bar_ts.isoformat(),
-        "timeframe": timeframe,
-        "recorded_underlyings": recorded_underlyings,
-        "chains_saved": chains_saved,
-        "contracts_saved": contracts_saved,
-        "greeks_saved": greeks_saved,
-        "candles_saved": candles_saved,
+        "market_open": market_open,
+        "last_snapshot_ts": to_utc(last_ts).isoformat() if last_ts else None,
+        "last_snapshot_age_seconds": last_age,
+        "stall_threshold_seconds": stall_threshold,
+        "stalled": stalled,
+        "low_completeness_underlyings": low_completeness,
+        "expected_minutes_today": expected,
+        "underlyings": underlyings,
+        "tick_writer": get_tick_writer_stats(),
+        "checked_at_utc": now.isoformat(),
     }
+
+
+async def check_recorder_stall(db: AsyncSession, *, now_utc: datetime | None = None) -> dict[str, Any]:
+    """Health check + deduped stall alert emission (E8). Fail-soft."""
+    health = await get_recorder_health(db, now_utc=now_utc)
+    health["alert_emitted"] = False
+    if not health["market_open"]:
+        return health
+    reasons: list[str] = []
+    if health["stalled"]:
+        age = health["last_snapshot_age_seconds"]
+        reasons.append(
+            f"no chain snapshot for {age}s (threshold {health['stall_threshold_seconds']}s)"
+            if age is not None
+            else "no chain snapshot recorded yet this session"
+        )
+    if health["low_completeness_underlyings"]:
+        reasons.append(
+            "recording completeness below threshold for: "
+            + ", ".join(health["low_completeness_underlyings"])
+        )
+    if not reasons:
+        return health
+    try:
+        from app.core.config import UserRole
+        from app.models.user import User
+        from app.notifications.service import NotificationService, NotificationType
+
+        now = to_utc(now_utc or utc_now())
+        dedup_key = f"recorder_stall:{now.astimezone(IST).date().isoformat()}:{now.hour:02d}"
+        recipients = (
+            await db.scalars(
+                select(User).where(User.role.in_([UserRole.ADMIN.value, UserRole.TRADER.value]))
+            )
+        ).all()
+        svc = NotificationService()
+        emitted = 0
+        for user in recipients:
+            event = await svc.emit(
+                db,
+                user_id=user.id,
+                event_type=NotificationType.MARKET_DATA_STALE,
+                title="History recorder stalled",
+                message="; ".join(reasons),
+                dedup_key=dedup_key,
+                severity="CRITICAL",
+                payload={"recorder_health": health},
+            )
+            if event is not None:
+                emitted += 1
+        await db.commit()
+        health["alert_emitted"] = emitted > 0
+        health["alert_reasons"] = reasons
+    except Exception as exc:
+        logger.warning("recorder_stall_alert_failed", error=str(exc))
+        await db.rollback()
+    return health
 
 
 async def get_recorded_history_stats(db: AsyncSession) -> dict[str, Any]:
@@ -374,11 +937,15 @@ async def get_recorded_history_stats(db: AsyncSession) -> dict[str, Any]:
     )
     total_chain_snaps = int(await db.scalar(select(func.count(OptionChainSnapshot.id))) or 0)
     total_greeks_snaps = int(await db.scalar(select(func.count(GreeksSnapshot.id))) or 0)
+    total_gap_minutes = int(
+        await db.scalar(select(func.coalesce(func.sum(RecordingGap.missing_minutes), 0))) or 0
+    )
     return {
         "underlyings": items,
         "total_option_bars": sum(i["option_bars_count"] for i in items),
         "total_chain_snapshots": total_chain_snaps,
         "total_greeks_snapshots": total_greeks_snaps,
+        "total_gap_minutes": total_gap_minutes,
         "latest_volatility_snapshot_ts": latest_vol_ts.isoformat() if latest_vol_ts else None,
         "ist_market_hours_now": is_nse_market_hours(),
     }

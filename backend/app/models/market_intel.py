@@ -4,7 +4,7 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, String, Text, UniqueConstraint, Uuid
+from sqlalchemy import BigInteger, Boolean, Date, DateTime, ForeignKey, Index, String, Text, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.time_utils import utc_now
@@ -16,10 +16,19 @@ class FiiDiiSnapshot(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __table_args__ = (UniqueConstraint("trade_date", name="uq_fii_dii_trade_date"),)
 
     trade_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    # NOTE: despite the historical ``_inr`` suffix, NSE reports these flows in
+    # ₹ crore and every writer must use ₹ crore (validated in intel.service).
     fii_net_cash_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
     dii_net_cash_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
     fii_index_fut_net_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
     fii_index_opt_net_inr: Mapped[Decimal] = mapped_column(MoneyNumeric, nullable=False, default=Decimal("0.00"))
+    # Participant-wise OI (NSE fao_participant_oi archive), in contracts.
+    # NULL means "not recorded" — never fabricated as zero positioning.
+    fii_idx_fut_long_contracts: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    fii_idx_fut_short_contracts: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    fii_idx_fut_net_contracts: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    fii_idx_opt_net_bullish_contracts: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    participant_oi_source: Mapped[str | None] = mapped_column(String(32), nullable=True)
     net_bias: Mapped[str] = mapped_column(String(16), nullable=False, default="NEUTRAL")
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_by_user_id: Mapped[uuid.UUID | None] = mapped_column(

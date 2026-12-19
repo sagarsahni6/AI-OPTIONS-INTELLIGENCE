@@ -16,6 +16,7 @@ class HealthResponse(BaseModel):
     timestamp_utc: datetime
     timestamp_ist: str
     market_session: dict[str, Any] = Field(default_factory=dict)
+    recorder: dict[str, Any] = Field(default_factory=dict)
 
 
 class ReadinessResponse(BaseModel):

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -14,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.nim.client import NvidiaNIMClient
 from app.brokers.base import BrokerAdapter, BrokerCandle
 from app.core.cache import shared_cache
-from app.core.config import DataProvenance, get_settings
+from app.core.config import get_settings
 from app.core.exceptions import BrokerError
 from app.core.logging import get_logger
 from app.core.time_utils import utc_now
@@ -84,41 +83,11 @@ class EquityDeliveryScanner:
         min_score: float = 65.0,
         limit: int = 15,
     ) -> list[DeliveryScanResult]:
-        """Synchronous deterministic fallback scan (useful for unit tests or offline previews)."""
-        universe = get_delivery_universe(
-            custom_watchlist=custom_watchlist,
-            sector_filter=sector_filter,
-            breakout_radar=(horizon == DeliveryHorizon.BREAKOUT_RADAR),
-        )
-        results: list[DeliveryScanResult] = []
-        for candidate in universe:
-            inputs, price, atr14 = self._extract_offline_features(candidate)
-            signal_score = self.ensemble.score_candidate(
-                symbol=candidate.symbol,
-                sector=candidate.sector,
-                horizon=horizon,
-                inputs=inputs,
-            )
-            if signal_score.ai_score < min_score:
-                continue
-            risk_plan = self.risk_manager.build_risk_plan(
-                entry_price=price,
-                atr14=atr14,
-                horizon=horizon,
-                nifty_regime_label=inputs.regime_label,
-            )
-            results.append(
-                DeliveryScanResult(
-                    score=signal_score,
-                    risk_plan=risk_plan,
-                    trading_symbol=f"{candidate.symbol}-EQ",
-                    exchange=candidate.exchange,
-                    symbol_token="",
-                    data_provenance=DataProvenance.PAPER.value,
-                )
-            )
-        results.sort(key=lambda r: r.score.ai_score, reverse=True)
-        return results[:limit]
+        """Offline scan: no live quotes/delivery data exist offline, so there
+        are no honest candidates to score. Returns [] rather than scoring
+        hash-fabricated factor inputs. Use scan_live for real candidates."""
+        del horizon, custom_watchlist, sector_filter, min_score, limit
+        return []
 
     async def scan_live(
         self,
@@ -467,9 +436,12 @@ class EquityDeliveryScanner:
         inputs: FactorInputs,
         sb: NewsAndSocialBundle | None,
     ) -> FactorInputs:
-        if sb is None or sb.source_status == "UNAVAILABLE":
+        if sb is None or sb.source_status == "UNAVAILABLE" or sb.combined_sentiment_score is None:
             return inputs
-        blended_sent = _clamp((inputs.news_sentiment_score * 0.35) + (sb.combined_sentiment_score * 0.65))
+        if inputs.news_sentiment_score is None:
+            blended_sent = _clamp(sb.combined_sentiment_score)
+        else:
+            blended_sent = _clamp((inputs.news_sentiment_score * 0.35) + (sb.combined_sentiment_score * 0.65))
         return FactorInputs(
             technical_score=inputs.technical_score,
             volume_delivery_score=inputs.volume_delivery_score,
@@ -656,7 +628,6 @@ class EquityDeliveryScanner:
         sector_score = _clamp(
             nifty_regime_score
             + (12.0 if rel_strength >= 0.03 else (6.0 if rel_strength > 0 else -8.0))
-            + (6.0 if fii_bias == "BULLISH" else (-6.0 if fii_bias == "BEARISH" else 0.0))
         )
 
         fundamental_score = self.ensemble.compute_fundamental_score(candidate.fundamentals)
@@ -782,40 +753,4 @@ class EquityDeliveryScanner:
             round(price, 2),
             round(atr14, 2),
             provenance,
-        )
-
-    def _extract_offline_features(
-        self, candidate: EquityCandidate
-    ) -> tuple[FactorInputs, float, float]:
-        digest = int(hashlib.sha256(candidate.symbol.encode("utf-8")).hexdigest()[:8], 16)
-        base_price = 450.0 + (digest % 3200)
-        atr14 = round(base_price * (0.014 + ((digest % 12) * 0.001)), 2)
-
-        tech = self.ensemble.compute_technical_score(
-            price=base_price,
-            ema20=base_price * (0.985 if digest % 3 != 0 else 1.01),
-            ema50=base_price * (0.965 if digest % 4 != 0 else 1.02),
-            ema200=base_price * 0.92,
-            rsi14=52.0 + (digest % 18),
-        )
-        vol_del = self.ensemble.compute_volume_delivery_score(
-            delivery_pct=48.0 + (digest % 25),
-            avg_delivery_pct_20d=40.0 + (digest % 10),
-            volume_ratio=1.15 + ((digest % 8) * 0.1),
-        )
-        sector_regime = 60.0 + (digest % 32)
-        fundamental = self.ensemble.compute_fundamental_score(candidate.fundamentals)
-        sentiment = 55.0 + ((digest >> 5) % 38)
-
-        return (
-            FactorInputs(
-                technical_score=tech,
-                volume_delivery_score=vol_del,
-                sector_regime_score=sector_regime,
-                fundamental_score=fundamental,
-                news_sentiment_score=sentiment,
-                regime_label="BULLISH_TREND",
-            ),
-            round(base_price, 2),
-            atr14,
         )

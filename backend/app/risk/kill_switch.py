@@ -34,9 +34,7 @@ async def get_or_create_risk_profile(db: AsyncSession, user_id: uuid.UUID) -> Ri
     # back — a rollback would expire every loaded object in the session
     # (including current_user) and surface later as MissingGreenlet.
     insert_fn = pg_insert if db.bind is not None and db.bind.dialect.name == "postgresql" else sqlite_insert
-    await db.execute(
-        insert_fn(RiskProfile).values(user_id=user_id).on_conflict_do_nothing(index_elements=["user_id"])
-    )
+    await db.execute(insert_fn(RiskProfile).values(user_id=user_id).on_conflict_do_nothing(index_elements=["user_id"]))
     profile = await db.scalar(select(RiskProfile).where(RiskProfile.user_id == user_id))
     if profile is None:  # pragma: no cover - row must exist after upsert
         raise RuntimeError("RiskProfile upsert did not produce a row")
@@ -208,9 +206,8 @@ async def activate_kill_switch(
         )
     )
     settings_now = get_settings()
-    if (
-        (settings_now.live_execution_enabled or settings_now.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED)
-        and (trigger_source.upper() != "MANUAL" or uncertain_count > 0 or bool(flatten_errors))
+    if (settings_now.live_execution_enabled or settings_now.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED) and (
+        trigger_source.upper() != "MANUAL" or uncertain_count > 0 or bool(flatten_errors)
     ):
         from app.strategies.scaling_ladder import trigger_safety_incident_live_lock
 
@@ -238,6 +235,29 @@ async def activate_kill_switch(
             "uncertain_order_ids": uncertain_order_ids,
             "flattened_positions_count": len(flattened_positions),
             "flattened_positions": flattened_positions,
+            "flatten_errors": flatten_errors,
+        },
+    )
+    await NotificationService().emit(
+        db,
+        user_id=user_id,
+        event_type=NotificationType.KILL_SWITCH_ACTIVATED,
+        severity="CRITICAL",
+        title="Kill Switch Activated",
+        message=(
+            f"Kill switch activated ({trigger_source}): {reason}. "
+            f"Cancelled {cancelled_count} order(s), {uncertain_count} uncertain, "
+            f"flattened {len(flattened_positions)} position(s)"
+            + (f", {len(flatten_errors)} flatten error(s)" if flatten_errors else "")
+            + "."
+        ),
+        dedup_key=f"kill-switch-on-{utc_now().strftime('%Y%m%d%H%M%S')}",
+        payload={
+            "trigger_source": trigger_source,
+            "reason": reason,
+            "cancelled_orders_count": cancelled_count,
+            "uncertain_cancellations": uncertain_count,
+            "flattened_positions_count": len(flattened_positions),
             "flatten_errors": flatten_errors,
         },
     )
@@ -279,6 +299,16 @@ async def deactivate_kill_switch(
         actor_user_id=user_id,
         resource_id=str(profile.id),
         details={"reason": reason},
+    )
+    await NotificationService().emit(
+        db,
+        user_id=user_id,
+        event_type=NotificationType.KILL_SWITCH_DEACTIVATED,
+        severity="WARNING",
+        title="Kill Switch Deactivated",
+        message=f"Kill switch deactivated: {reason}. Trading guards are back to normal limits.",
+        dedup_key=f"kill-switch-off-{utc_now().strftime('%Y%m%d%H%M%S')}",
+        payload={"reason": reason},
     )
     await db.commit()
     return {"kill_switch_active": False, "reason": reason}
@@ -389,6 +419,23 @@ async def record_daily_realized_pnl(
 
     notifier = NotificationService()
     daily_limit = (profile.capital_inr * profile.daily_loss_limit_pct / Decimal("100")).quantize(Decimal("0.01"))
+    if daily_limit > Decimal("0") and snap.realized_pnl_inr < Decimal("0"):
+        daily_used_pct = (-snap.realized_pnl_inr / daily_limit * Decimal("100")).quantize(Decimal("0.1"))
+        for threshold in (60, 85):
+            if daily_used_pct >= Decimal(threshold) and snap.realized_pnl_inr > -daily_limit:
+                await notifier.emit(
+                    db,
+                    user_id=user_id,
+                    event_type=NotificationType.DAILY_RISK_APPROACHED,
+                    severity="CRITICAL" if threshold >= 85 else "WARNING",
+                    title=f"Daily Loss {daily_used_pct}% of Limit ({mode_key})",
+                    message=(
+                        f"{mode_key} realized P&L ₹{snap.realized_pnl_inr} has used {daily_used_pct}% "
+                        f"of the daily loss limit -₹{daily_limit}. Lockout at 100%."
+                    ),
+                    dedup_key=f"{mode_key.lower()}-daily-approach-{threshold}-{today_ist.isoformat()}",
+                    payload={"mode": mode_key, "used_pct": str(daily_used_pct), "threshold": threshold},
+                )
     if snap.realized_pnl_inr <= -daily_limit:
         snap.daily_lockout_triggered = True
         await notifier.emit(
@@ -414,6 +461,23 @@ async def record_daily_realized_pnl(
     ).all()
     weekly_pnl = snap.realized_pnl_inr + sum((s.realized_pnl_inr for s in past_snaps), Decimal("0.00"))
     weekly_limit = (profile.capital_inr * profile.weekly_loss_limit_pct / Decimal("100")).quantize(Decimal("0.01"))
+    if weekly_limit > Decimal("0") and weekly_pnl < Decimal("0") and weekly_pnl > -weekly_limit:
+        weekly_used_pct = (-weekly_pnl / weekly_limit * Decimal("100")).quantize(Decimal("0.1"))
+        for threshold in (60, 85):
+            if weekly_used_pct >= Decimal(threshold):
+                await notifier.emit(
+                    db,
+                    user_id=user_id,
+                    event_type=NotificationType.DAILY_RISK_APPROACHED,
+                    severity="CRITICAL" if threshold >= 85 else "WARNING",
+                    title=f"Weekly Loss {weekly_used_pct}% of Limit ({mode_key})",
+                    message=(
+                        f"{mode_key} 7-day realized P&L ₹{weekly_pnl} has used {weekly_used_pct}% "
+                        f"of the weekly loss limit -₹{weekly_limit}. Lockout at 100%."
+                    ),
+                    dedup_key=f"{mode_key.lower()}-weekly-approach-{threshold}-{today_ist.isoformat()}",
+                    payload={"mode": mode_key, "used_pct": str(weekly_used_pct), "threshold": threshold},
+                )
     if weekly_pnl <= -weekly_limit:
         snap.weekly_lockout_triggered = True
         await notifier.emit(

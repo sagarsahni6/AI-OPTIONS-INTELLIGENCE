@@ -35,6 +35,7 @@ from app.models.market import (
     MarketTick,
     OptionChainSnapshot,
     OptionContractHistory,
+    RecordingGap,
 )
 from app.models.market_intel import FiiDiiSnapshot, MarketEventEntry
 from app.models.ml import MLShadowPrediction
@@ -131,6 +132,7 @@ __all__ = [
     "NotificationEvent",
     "OptionChainSnapshot",
     "OptionContractHistory",
+    "RecordingGap",
     "PaperAccount",
     "PaperExecution",
     "PaperOrder",
