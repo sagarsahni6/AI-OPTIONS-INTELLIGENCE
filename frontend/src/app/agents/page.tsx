@@ -14,24 +14,29 @@ import {
   Shield,
   ShieldAlert,
 } from "lucide-react";
+import {
+  AgentScorecardV2,
+  KilledAgentBanner,
+  formatSkill,
+  groundingLabel,
+  isKilledAgent,
+  skillTone,
+  statusTierLabel,
+  statusTierTone,
+  type AgentScorecardStats,
+  type ReliabilityBin,
+} from "@/components/agents/AgentScorecardV2";
 import { AppShell } from "@/components/common/AppShell";
 import { ConfirmAction } from "@/components/common/ConfirmAction";
 import { EmptyState, NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
-import {
-  Button,
-  PanelError,
-  SectionHeader,
-  SkeletonRows,
-  StaleChip,
-  StatusPill,
-  type PillTone,
-} from "@/components/common/ui";
+import { Button, PanelError, SectionHeader, SkeletonRows, StaleChip, StatusPill, type PillTone, IconButton } from "@/components/common/ui";
 import { useLiveStream } from "@/hooks/useLiveStream";
 import { useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
 import { formatInr, formatNumber } from "@/lib/format";
 import { usePolling } from "@/lib/polling";
 import { AGENT_INFLUENCE_LABELS, type AgentInfluence, type GateDiagnosticsMeta } from "@/types/v2";
+import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
 
 interface AgentCard {
   id: string;
@@ -42,14 +47,26 @@ interface AgentCard {
   is_enabled: boolean;
   is_core_locked?: boolean;
   prompt_version?: string;
-  hit_rate_pct?: number;
+  hit_rate_pct?: number | null;
   directional_calls?: number;
   winning_calls?: number;
+  settled_observations?: number;
+  brier_score?: number | null;
+  base_rate_pct?: number | null;
+  brier_skill?: number | null;
+  rolling_200_brier_skill?: number | null;
+  reliability_bins?: ReliabilityBin[] | null;
+  grounding_failure_rate?: number | null;
+  numeric_claims?: number;
+  ungrounded_numbers?: number;
   vetoes_issued?: number;
   veto_saves?: number;
+  veto_evaluated?: number;
   veto_precision_pct?: number | null;
+  veto_precision_status?: string;
   adaptive_weight_multiplier?: number;
   advisory_only?: boolean;
+  killed?: boolean;
   status_tier?: string;
   latest_status: string;
   latest_model_id: string | null;
@@ -156,18 +173,17 @@ interface LearningScoreboard {
     net_pnl_inr: string;
     calibration_pts: number;
   }>;
-  agents: Array<{
-    agent_key: string;
-    directional_calls: number;
-    winning_calls: number;
-    hit_rate_pct: number;
-    vetoes_issued?: number;
-    veto_saves?: number;
-    veto_precision_pct?: number | null;
-    adaptive_weight_multiplier: number;
-    advisory_only?: boolean;
-    status_tier?: string;
-  }>;
+  agents: Array<
+    AgentScorecardStats & {
+      agent_key: string;
+      directional_calls: number;
+      winning_calls: number;
+      adaptive_weight_multiplier: number;
+    }
+  >;
+  advisory_only_agents?: string[];
+  killed_agents?: string[];
+  calibration_by_strategy?: Record<string, number>;
   quarantined_pairs?: Array<{
     strategy_code: string;
     market_regime: string;
@@ -213,6 +229,20 @@ interface DeliveryAgentCard {
 
 const LOW_SAMPLE_N = 30;
 
+/**
+ * Gate diagnostics as emitted by the pipeline additionally carry consensus
+ * bloc accounting (effective independent votes, panel bloc, demoted
+ * agents). Read defensively: render when present, omit when absent.
+ */
+type GateDiagnosticsExt = GateDiagnosticsMeta & {
+  effective_independent_votes?: number | null;
+  panel_bloc_keys?: string[];
+  panel_bloc_effective_votes?: number | null;
+  panel_bloc_weight_scale?: number | null;
+  killed_agents?: string[];
+  advisory_only_agents?: string[];
+};
+
 function influenceOf(agent: Pick<AgentCard, "is_enabled" | "advisory_only">): AgentInfluence {
   if (!agent.is_enabled) return "OFF";
   if (agent.advisory_only) return "ADVISORY";
@@ -255,7 +285,7 @@ function guardianTone(action: string | null | undefined): PillTone {
 
 function ConfidenceBar({ confidence, bias }: { confidence: number | undefined; bias: string | undefined }) {
   if (confidence === undefined || !Number.isFinite(confidence)) {
-    return <span className="text-[11px] text-terminal-muted">No run yet — confidence unavailable</span>;
+    return <span className="text-data text-terminal-muted">No run yet — confidence unavailable</span>;
   }
   const pct = Math.max(0, Math.min(100, confidence));
   return (
@@ -269,11 +299,11 @@ function ConfidenceBar({ confidence, bias }: { confidence: number | undefined; b
         className="h-2 flex-1 rounded bg-terminal-surface border border-terminal-border overflow-hidden"
       >
         <div
-          className={`h-full ${biasTone(bias) === "loss" ? "bg-rose-500" : biasTone(bias) === "profit" ? "bg-emerald-500" : "bg-slate-400"}`}
+          className={`h-full ${biasTone(bias) === "loss" ? "bg-loss-solid" : biasTone(bias) === "profit" ? "bg-profit-solid" : "bg-terminal-muted"}`}
           style={{ width: `${pct}%` }}
         />
       </div>
-      <span className="text-[11px] font-mono font-semibold tabular-nums text-terminal-text">{pct}%</span>
+      <span className="text-data font-mono font-semibold tabular-nums text-terminal-text">{pct}%</span>
     </div>
   );
 }
@@ -283,7 +313,7 @@ type AgentsTab = "OPTIONS" | "DELIVERY" | "ML";
 const TAB_DEFS: Array<{ id: AgentsTab; label: string; influence: string }> = [
   { id: "OPTIONS", label: "Options Agents", influence: "Votes feed CANDIDATE decisions that can be staged for live approval" },
   { id: "DELIVERY", label: "Delivery Agents", influence: "Verdicts feed equity-delivery signals (paper and live CNC after approval)" },
-  { id: "ML", label: "ML Meta-Models", influence: "Shadow models are recorded only; promoted models adjust quality scores" },
+  { id: "ML", label: "ML Meta-Models", influence: "Shadow models are recorded only; promoted adjust quality scores" },
 ];
 
 export default function AgentsPage() {
@@ -417,6 +447,14 @@ export default function AgentsPage() {
   };
 
   const quarantinedPairs = overview?.quarantined_pairs || scoreboard?.quarantined_pairs || [];
+  // Scoreboard rows carry the full scorecard-v2 fields (rolling skill,
+  // reliability bins); agent cards carry a subset. Merge by agent_key,
+  // preferring the scoreboard where it reports a value.
+  const scoreboardByKey = useMemo(() => {
+    const map = new Map<string, NonNullable<LearningScoreboard["agents"]>[number]>();
+    for (const row of scoreboard?.agents ?? []) map.set(row.agent_key, row);
+    return map;
+  }, [scoreboard]);
   const gateThresholds = useMemo(() => {
     const row = overview?.latest_analyses.find(
       (r) => r.gate_diagnostics && (r.gate_diagnostics.min_quorum !== undefined || r.gate_diagnostics.min_agreement_required !== undefined)
@@ -446,7 +484,7 @@ export default function AgentsPage() {
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <StaleChip updatedAt={updatedAt} staleAfterMs={45000} warnAfterMs={32000} />
             <span
-              className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-[11px] font-mono font-semibold ${
+              className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-data font-mono font-semibold ${
                 wsConnected
                   ? "border-profit-border bg-profit-bg text-profit"
                   : "border-terminal-border bg-terminal-surface text-terminal-muted"
@@ -480,7 +518,7 @@ export default function AgentsPage() {
             action={
               <Link
                 href="/login?next=/agents"
-                className="inline-flex items-center min-h-[40px] px-3.5 rounded-md bg-sky-700 hover:bg-sky-800 text-white text-xs font-semibold"
+                className="inline-flex items-center min-h-[40px] px-3.5 rounded-md bg-info-solid hover:bg-info-solid-hover text-white text-xs font-semibold"
               >
                 Sign in
               </Link>
@@ -500,27 +538,11 @@ export default function AgentsPage() {
                 className="flex flex-wrap gap-1 rounded-lg border border-terminal-border bg-terminal-surface p-1"
               >
                 {TAB_DEFS.map((tab, i) => (
-                  <button
-                    key={tab.id}
-                    ref={(el) => {
+                  <Button variant="tab" className={`flex-1 `} key={tab.id} ref={(el) => {
                       tabRefs.current[i] = el;
-                    }}
-                    type="button"
-                    role="tab"
-                    id={`agents-tab-${tab.id.toLowerCase()}`}
-                    aria-selected={activeTab === tab.id}
-                    aria-controls={`agents-panel-${tab.id.toLowerCase()}`}
-                    tabIndex={activeTab === tab.id ? 0 : -1}
-                    onClick={() => setActiveTab(tab.id)}
-                    onKeyDown={(e) => onTabKeyDown(e, i)}
-                    className={`flex-1 min-w-[140px] min-h-[44px] rounded-md px-3 text-xs font-semibold transition-colors ${
-                      activeTab === tab.id
-                        ? "bg-terminal-panel text-terminal-text shadow-panel"
-                        : "text-terminal-muted hover:text-terminal-text"
-                    }`}
-                  >
+                    }} role="tab" id={`agents-tab-${tab.id.toLowerCase()}`} aria-selected={activeTab === tab.id} aria-controls={`agents-panel-${tab.id.toLowerCase()}`} tabIndex={activeTab === tab.id ? 0 : -1} onClick={() => setActiveTab(tab.id)} onKeyDown={(e) => onTabKeyDown(e, i)}>
                     {tab.label}
-                  </button>
+                  </Button>
                 ))}
               </div>
               <p className="mt-1.5 text-xs text-terminal-muted" aria-live="polite">
@@ -544,7 +566,7 @@ export default function AgentsPage() {
                       <SectionHeader
                         title={`Live Gate & Consensus Matrix (${overview.latest_analyses.length} Instruments)`}
                         actions={
-                          <span className="text-[11px] font-mono text-terminal-muted">
+                          <span className="text-data font-mono text-terminal-muted">
                             {gateThresholds
                               ? `Quorum ≥ ${gateThresholds.min_quorum ?? "—"}/${gateThresholds.primary_count ?? "—"} agents · Agreement ≥ ${gateThresholds.min_agreement_required ?? "—"}% (from API)`
                               : "Gate thresholds: Unavailable from API"}
@@ -561,47 +583,46 @@ export default function AgentsPage() {
                           title="No gate telemetry yet"
                           description="Run a Multi-Agent Scan on the AI Scanner to populate consensus and quorum gate telemetry."
                           action={
-                            <Link href="/ai-scanner" className="text-xs font-semibold text-sky-700 dark:text-sky-400 hover:underline">
+                            <Link href="/ai-scanner" className="text-xs font-semibold text-info hover:underline">
                               Open AI Scanner →
                             </Link>
                           }
                         />
                       ) : (
                         <div className="overflow-x-auto rounded border border-terminal-border">
-                          <table className="w-full text-left text-xs font-mono tabular-nums min-w-[640px]">
-                            <caption className="sr-only">
-                              Latest gate and consensus results per instrument, including full block reasons.
-                            </caption>
-                            <thead className="terminal-table-head">
-                              <tr>
-                                <th scope="col" className="px-2.5 py-2">Symbol</th>
-                                <th scope="col" className="px-2.5 py-2">Decision</th>
-                                <th scope="col" className="px-2.5 py-2">Regime / Bias</th>
-                                <th scope="col" className="px-2.5 py-2">Quorum / Agreement</th>
-                                <th scope="col" className="px-2.5 py-2">Gate Notes (full)</th>
-                              </tr>
-                            </thead>
+                          <Table caption="Latest gate and consensus results per instrument, including full block reasons." className="min-w-[640px]">
+                            
+                            <TableHead>
+                              <Tr>
+                                <Th scope="col" className="">Symbol</Th>
+                                <Th scope="col" className="">Decision</Th>
+                                <Th scope="col" className="">Regime / Bias</Th>
+                                <Th scope="col" className="">Quorum / Agreement</Th>
+                                <Th scope="col" className="">Gate Notes (full)</Th>
+                              </Tr>
+                            </TableHead>
                             <tbody className="divide-y divide-terminal-border">
                               {overview.latest_analyses.map((row) => {
-                                const gd = row.gate_diagnostics || {};
+                                const gd = (row.gate_diagnostics || {}) as GateDiagnosticsExt;
+                                const blocKeys = gd.panel_bloc_keys ?? [];
                                 const blocks = [
                                   ...(gd.hard_blockers ?? []),
                                   ...(gd.block_reasons ?? []),
                                 ];
                                 return (
-                                  <tr key={row.id}>
-                                    <th scope="row" className="px-2.5 py-2 font-semibold text-terminal-text text-left">
+                                  <Tr key={row.id}>
+                                    <Th scope="row" className="font-semibold text-terminal-text text-left">
                                       {row.instrument}
-                                    </th>
-                                    <td className="px-2.5 py-2">
+                                    </Th>
+                                    <Td className="">
                                       <StatusPill tone={decisionTone(row.decision)}>
                                         {row.decision} ({row.confidence}%)
                                       </StatusPill>
-                                    </td>
-                                    <td className="px-2.5 py-2 text-terminal-secondary">
+                                    </Td>
+                                    <Td className="text-terminal-secondary">
                                       {row.market_regime} · {row.bias}
-                                    </td>
-                                    <td className="px-2.5 py-2">
+                                    </Td>
+                                    <Td className="">
                                       <div>
                                         Quorum:{" "}
                                         {gd.quorum_pct !== undefined
@@ -624,11 +645,46 @@ export default function AgentsPage() {
                                           </span>
                                         )}
                                       </div>
+                                      {typeof gd.effective_independent_votes === "number" && (
+                                        <div>
+                                          Effective independent votes:{" "}
+                                          <span className="font-semibold text-terminal-text">
+                                            {gd.effective_independent_votes}
+                                          </span>
+                                          {gd.primary_count !== undefined &&
+                                          gd.effective_independent_votes < gd.primary_count
+                                            ? ` of ${gd.primary_count} agents (correlated votes discounted)`
+                                            : gd.primary_count !== undefined
+                                              ? ` of ${gd.primary_count} agents`
+                                              : ""}
+                                        </div>
+                                      )}
+                                      {blocKeys.length > 0 && (
+                                        <div className="text-warn">
+                                          Panel bloc: {blocKeys.length} correlated agents (
+                                          {blocKeys.join(", ")}) counted as{" "}
+                                          {gd.panel_bloc_effective_votes ?? "—"} vote(s) — bloc-capped
+                                          {typeof gd.panel_bloc_weight_scale === "number" &&
+                                          gd.panel_bloc_weight_scale < 1
+                                            ? ` (weight ×${gd.panel_bloc_weight_scale})`
+                                            : ""}
+                                        </div>
+                                      )}
+                                      {gd.killed_agents && gd.killed_agents.length > 0 && (
+                                        <div className="text-loss">
+                                          Killed agents excluded from consensus: {gd.killed_agents.join(", ")}
+                                        </div>
+                                      )}
+                                      {gd.advisory_only_agents && gd.advisory_only_agents.length > 0 && (
+                                        <div className="text-warn">
+                                          Advisory-only (reduced weight): {gd.advisory_only_agents.join(", ")}
+                                        </div>
+                                      )}
                                       {gd.missing_mandatory && gd.missing_mandatory.length > 0 && (
                                         <div className="text-loss">Missing mandatory: {gd.missing_mandatory.join(", ")}</div>
                                       )}
-                                    </td>
-                                    <td className="px-2.5 py-2 text-[11px] font-sans text-terminal-secondary align-top">
+                                    </Td>
+                                    <Td className="text-data font-sans text-terminal-secondary align-top">
                                       {blocks.length > 0 ? (
                                         <ul className="list-disc pl-4 space-y-0.5">
                                           {blocks.map((b, i) => (
@@ -644,12 +700,12 @@ export default function AgentsPage() {
                                       ) : (
                                         "All gates passed"
                                       )}
-                                    </td>
-                                  </tr>
+                                    </Td>
+                                  </Tr>
                                 );
                               })}
                             </tbody>
-                          </table>
+                          </Table>
                         </div>
                       )}
                     </div>
@@ -658,7 +714,7 @@ export default function AgentsPage() {
                       <SectionHeader
                         title={
                           <span className="inline-flex items-center gap-1.5">
-                            <ShieldAlert className="w-4 h-4 text-sky-600" aria-hidden="true" />
+                            <ShieldAlert className="w-4 h-4 text-info" aria-hidden="true" />
                             Active Position Guardian
                           </span>
                         }
@@ -668,7 +724,7 @@ export default function AgentsPage() {
                           </span>
                         }
                       />
-                      <div className="grid grid-cols-3 gap-2 text-center text-[11px] font-mono">
+                      <div className="grid grid-cols-3 gap-2 text-center text-data font-mono">
                         <div className="rounded border border-terminal-border bg-terminal-bg p-2">
                           <div className="text-terminal-muted">Baskets</div>
                           <div className="font-semibold text-terminal-text">
@@ -712,7 +768,7 @@ export default function AgentsPage() {
                           {overview.open_positions_summary.baskets.slice(0, 4).map((b) => (
                             <div
                               key={b.group_key}
-                              className="flex items-center justify-between gap-2 rounded border border-terminal-border px-2.5 py-1.5 text-[11px] font-mono"
+                              className="flex items-center justify-between gap-2 rounded border border-terminal-border px-2.5 py-1.5 text-data font-mono"
                             >
                               <span className="font-semibold break-words">
                                 [{b.mode}] {b.underlying} · {b.strategy_code}
@@ -745,24 +801,61 @@ export default function AgentsPage() {
                       const isOpen = Boolean(expanded[a.agent_key]);
                       const detailsId = `agent-details-${a.agent_key}`;
                       const calls = a.directional_calls ?? 0;
-                      const vetoes = a.vetoes_issued ?? 0;
                       const mult = a.adaptive_weight_multiplier ?? 1.0;
                       const influence = influenceOf(a);
                       const lowSample = calls < LOW_SAMPLE_N;
                       const confidence = a.latest_output?.confidence;
                       const bias = a.latest_output?.bias;
+                      const sbRow = scoreboardByKey.get(a.agent_key);
+                      const stats: AgentScorecardStats = {
+                        hit_rate_pct: sbRow?.hit_rate_pct ?? a.hit_rate_pct ?? null,
+                        directional_calls: sbRow?.directional_calls ?? a.directional_calls ?? null,
+                        settled_observations: sbRow?.settled_observations ?? a.settled_observations ?? null,
+                        brier_score: sbRow?.brier_score ?? a.brier_score ?? null,
+                        base_rate_pct: sbRow?.base_rate_pct ?? a.base_rate_pct ?? null,
+                        brier_skill: sbRow?.brier_skill ?? a.brier_skill ?? null,
+                        rolling_200_brier_skill:
+                          sbRow?.rolling_200_brier_skill ?? a.rolling_200_brier_skill ?? null,
+                        reliability_bins: sbRow?.reliability_bins ?? a.reliability_bins ?? null,
+                        grounding_failure_rate:
+                          sbRow?.grounding_failure_rate ?? a.grounding_failure_rate ?? null,
+                        numeric_claims: sbRow?.numeric_claims ?? a.numeric_claims ?? null,
+                        ungrounded_numbers: sbRow?.ungrounded_numbers ?? a.ungrounded_numbers ?? null,
+                        vetoes_issued: sbRow?.vetoes_issued ?? a.vetoes_issued ?? null,
+                        veto_saves: sbRow?.veto_saves ?? a.veto_saves ?? null,
+                        veto_evaluated: sbRow?.veto_evaluated ?? a.veto_evaluated ?? null,
+                        veto_precision_pct: sbRow?.veto_precision_pct ?? a.veto_precision_pct ?? null,
+                        veto_precision_status:
+                          sbRow?.veto_precision_status ?? a.veto_precision_status ?? null,
+                        adaptive_weight_multiplier:
+                          sbRow?.adaptive_weight_multiplier ?? a.adaptive_weight_multiplier ?? null,
+                        advisory_only: sbRow?.advisory_only ?? a.advisory_only ?? null,
+                        killed: sbRow?.killed ?? a.killed ?? null,
+                        status_tier: sbRow?.status_tier ?? a.status_tier ?? null,
+                        min_observations_required: sbRow?.min_observations_required ?? null,
+                      };
+                      const killed = isKilledAgent(stats, scoreboard?.killed_agents, a.agent_key);
 
                       return (
-                        <div key={a.agent_key} className="terminal-card p-4 space-y-2.5">
+                        <div
+                          key={a.agent_key}
+                          className={`terminal-card p-4 ${killed ? "border-loss-border" : ""}`}
+                        >
+                          {killed && (
+                            <div className="mb-2.5">
+                              <KilledAgentBanner stats={stats} />
+                            </div>
+                          )}
+                          <div className={`space-y-2.5 ${killed ? "opacity-70" : ""}`}>
                           <div className="flex items-start justify-between gap-2">
                             <div>
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="text-sm font-semibold text-terminal-text">{a.name}</span>
-                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-terminal-bg border border-terminal-border text-terminal-muted">
+                                <span className="text-meta font-mono px-1.5 py-0.5 rounded bg-terminal-bg border border-terminal-border text-terminal-muted">
                                   {a.prompt_version || "v1"}
                                 </span>
                               </div>
-                              <div className="text-[11px] font-mono font-medium text-sky-700 dark:text-sky-400">
+                              <div className="text-data font-mono font-medium text-info">
                                 {a.agent_key} · {a.model_profile}
                               </div>
                             </div>
@@ -776,36 +869,33 @@ export default function AgentsPage() {
                                   CORE — always on
                                 </StatusPill>
                               ) : (
-                                <button
-                                  type="button"
-                                  aria-pressed={a.is_enabled}
-                                  aria-label={`${a.name} ${a.is_enabled ? "enabled. Press to disable" : "disabled. Press to enable"}`}
-                                  onClick={() => handleToggleAgent(a)}
-                                  disabled={togglingKey === a.agent_key}
-                                  className={`inline-flex items-center gap-1 min-h-[40px] px-2.5 rounded border text-[11px] font-mono font-semibold disabled:opacity-50 ${
-                                    a.is_enabled
-                                      ? "border-profit-border bg-profit-bg text-profit"
-                                      : "border-terminal-border bg-terminal-surface text-terminal-secondary"
-                                  }`}
-                                >
+                                <Button variant="toggle" size="sm" pressed={a.is_enabled} aria-label={`${a.name} ${a.is_enabled ? "enabled. Press to disable" : "disabled. Press to enable"}`} onClick={() => handleToggleAgent(a)} busy={togglingKey === a.agent_key} busyLabel="…" className="font-mono">
                                   <Power className="w-3.5 h-3.5" aria-hidden="true" />
-                                  {togglingKey === a.agent_key ? "…" : a.is_enabled ? "ON" : "OFF"}
-                                </button>
+                                  {a.is_enabled ? "ON" : "OFF"}
+                                </Button>
                               )}
                             </div>
                           </div>
 
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <StatusPill tone={influenceTone(influence)}>
-                              {AGENT_INFLUENCE_LABELS[influence]}
-                              {influence === "ADVISORY" ? ` (weight ×${mult})` : ""}
-                            </StatusPill>
-                            {a.status_tier && <StatusPill tone="neutral">{a.status_tier}</StatusPill>}
+                            {killed ? (
+                              <StatusPill tone="loss">Killed — weight ×0, no vote</StatusPill>
+                            ) : (
+                              <StatusPill tone={influenceTone(influence)}>
+                                {AGENT_INFLUENCE_LABELS[influence]}
+                                {influence === "ADVISORY" ? ` (weight ×${mult})` : ""}
+                              </StatusPill>
+                            )}
+                            {stats.status_tier && (
+                              <StatusPill tone={statusTierTone(stats.status_tier)}>
+                                Tier: {statusTierLabel(stats.status_tier)}
+                              </StatusPill>
+                            )}
                             {bias && <StatusPill tone={biasTone(bias)}>Bias: {bias}</StatusPill>}
                           </div>
 
                           <ConfidenceBar confidence={confidence} bias={bias} />
-                          <div className="text-[11px] font-mono tabular-nums text-terminal-secondary">
+                          <div className="text-data font-mono tabular-nums text-terminal-secondary">
                             Calibration:{" "}
                             {confidence !== undefined && Number.isFinite(confidence)
                               ? `${confidence}% conf`
@@ -819,21 +909,18 @@ export default function AgentsPage() {
 
                           <p className="text-xs text-terminal-muted leading-relaxed">{a.role_description}</p>
 
-                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono tabular-nums">
+                          <div className="flex flex-wrap items-center gap-1.5 text-data font-mono tabular-nums">
                             <span className={`px-2 py-0.5 rounded border border-terminal-border bg-terminal-bg ${lowSample ? "text-terminal-muted" : "text-terminal-secondary"}`}>
                               Hit rate: {calls > 0 ? `${a.hit_rate_pct ?? "—"}%` : "—"} (n={calls})
                             </span>
                             <span className="px-2 py-0.5 rounded border border-terminal-border bg-terminal-bg text-terminal-secondary">
                               Weight ×{mult}
                             </span>
-                            {vetoes > 0 && (
-                              <span className={`px-2 py-0.5 rounded border border-info-border bg-info-bg text-info ${vetoes < LOW_SAMPLE_N ? "opacity-80" : ""}`}>
-                                Veto precision: {a.veto_precision_pct ?? "—"}% ({a.veto_saves ?? 0}/{vetoes}, n={vetoes})
-                              </span>
-                            )}
                           </div>
 
-                          <div className="grid grid-cols-2 gap-2 text-[11px] font-mono border-t border-terminal-border pt-2.5 tabular-nums">
+                          <AgentScorecardV2 stats={stats} />
+
+                          <div className="grid grid-cols-2 gap-2 text-data font-mono border-t border-terminal-border pt-2.5 tabular-nums">
                             <div>
                               <span className="text-terminal-muted">Model: </span>
                               <span className="text-terminal-text font-medium break-words block">
@@ -861,7 +948,7 @@ export default function AgentsPage() {
                           </div>
 
                           {a.latest_error && (
-                            <div role="alert" className="rounded border border-loss-border bg-loss-bg px-2 py-1 text-[11px] font-mono text-loss break-words">
+                            <div role="alert" className="rounded border border-loss-border bg-loss-bg px-2 py-1 text-data font-mono text-loss break-words">
                               Error: {a.latest_error}
                             </div>
                           )}
@@ -870,15 +957,9 @@ export default function AgentsPage() {
                             <div className="rounded-md border border-terminal-border bg-terminal-bg p-2.5 text-xs text-terminal-secondary space-y-1.5">
                               <div className="flex items-start justify-between gap-2">
                                 <span className="leading-relaxed">{a.latest_output.summary}</span>
-                                <button
-                                  type="button"
-                                  aria-expanded={isOpen}
-                                  aria-controls={detailsId}
-                                  onClick={() =>
+                                <Button variant="ghost" className="shrink-0 text-data font-mono" aria-expanded={isOpen} aria-controls={detailsId} onClick={() =>
                                     setExpanded((prev) => ({ ...prev, [a.agent_key]: !prev[a.agent_key] }))
-                                  }
-                                  className="shrink-0 inline-flex items-center gap-0.5 min-h-[40px] px-2 text-[11px] font-mono font-semibold text-sky-700 dark:text-sky-400 hover:underline"
-                                >
+                                  }>
                                   {isOpen ? (
                                     <>
                                       Hide <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
@@ -888,22 +969,22 @@ export default function AgentsPage() {
                                       Details <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
                                     </>
                                   )}
-                                </button>
+                                </Button>
                               </div>
 
                               {a.latest_output.validation_verdict && (
-                                <div className="text-[11px] font-mono font-semibold text-warn">
+                                <div className="text-data font-mono font-semibold text-warn">
                                   Verdict: {a.latest_output.validation_verdict}
                                 </div>
                               )}
                               {a.latest_output.guardian_action && (
-                                <div className="text-[11px] font-mono font-semibold text-info">
+                                <div className="text-data font-mono font-semibold text-info">
                                   Guardian Action: {a.latest_output.guardian_action}
                                 </div>
                               )}
 
                               {isOpen && (
-                                <div id={detailsId} className="border-t border-terminal-border pt-2 space-y-1 text-[11px]">
+                                <div id={detailsId} className="border-t border-terminal-border pt-2 space-y-1 text-data">
                                   {a.latest_output.key_observations && a.latest_output.key_observations.length > 0 && (
                                     <div>
                                       <div className="font-mono font-semibold text-terminal-muted">Observations</div>
@@ -928,6 +1009,7 @@ export default function AgentsPage() {
                               )}
                             </div>
                           )}
+                          </div>
                         </div>
                       );
                     })}
@@ -952,9 +1034,32 @@ export default function AgentsPage() {
                         </StatusPill>
                       }
                     />
-                    <p className="text-[11px] text-terminal-muted">
+                    <p className="text-data text-terminal-muted">
                       Statistics with n &lt; {LOW_SAMPLE_N} are greyed — treat them as indicative only.
+                      Brier skill &gt; 0 beats the base-rate forecast; an agent whose rolling-200
+                      Brier skill falls to ≤ 0 is killed (weight ×0, excluded from consensus).
                     </p>
+
+                    {scoreboard.killed_agents && scoreboard.killed_agents.length > 0 && (
+                      <div
+                        role="alert"
+                        className="rounded border border-loss-border bg-loss-bg p-2.5 text-xs"
+                      >
+                        <div className="font-mono font-semibold text-loss mb-1">
+                          Killed agents — rolling-200 Brier skill ≤ 0 (weight ×0, no vote)
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {scoreboard.killed_agents.map((k) => (
+                            <span
+                              key={k}
+                              className="font-mono text-data px-2 py-0.5 rounded border border-loss-border bg-terminal-panel text-terminal-text"
+                            >
+                              {k}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
                     {quarantinedPairs.length > 0 && (
                       <div className="rounded border border-warn-border bg-warn-bg p-2.5 text-xs">
@@ -966,7 +1071,7 @@ export default function AgentsPage() {
                           {quarantinedPairs.map((q) => (
                             <span
                               key={`${q.strategy_code}:${q.market_regime}`}
-                              className="font-mono text-[11px] px-2 py-0.5 rounded border border-warn-border bg-terminal-panel text-terminal-text tabular-nums"
+                              className="font-mono text-data px-2 py-0.5 rounded border border-warn-border bg-terminal-panel text-terminal-text tabular-nums"
                             >
                               {q.strategy_code} @ {q.market_regime} · WR {q.win_rate_pct}% · PF {q.profit_factor} (n={q.trades})
                             </span>
@@ -977,61 +1082,72 @@ export default function AgentsPage() {
 
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs font-mono tabular-nums">
                       <div className="overflow-x-auto rounded border border-terminal-border">
-                        <table className="w-full text-left min-w-[420px]">
-                          <caption className="sr-only">Strategy scoreboard with sample sizes</caption>
-                          <thead className="terminal-table-head">
-                            <tr>
-                              <th scope="col" className="px-2.5 py-2">Strategy</th>
-                              <th scope="col" className="px-2.5 py-2">Win rate (n)</th>
-                              <th scope="col" className="px-2.5 py-2">PF / Net</th>
-                              <th scope="col" className="px-2.5 py-2">Calib Pts</th>
-                            </tr>
-                          </thead>
+                        <Table caption="Strategy scoreboard with sample sizes" className="min-w-[420px]">
+                          
+                          <TableHead>
+                            <Tr>
+                              <Th scope="col" className="">Strategy</Th>
+                              <Th scope="col" className="">Win rate (n)</Th>
+                              <Th scope="col" className="">PF / Net</Th>
+                              <Th scope="col" className="">Calib Pts</Th>
+                            </Tr>
+                          </TableHead>
                           <tbody className="divide-y divide-terminal-border">
                             {scoreboard.strategies.length === 0 ? (
-                              <tr>
-                                <td colSpan={4} className="px-2.5 py-4 text-center text-terminal-muted font-sans">
+                              <Tr>
+                                <Td colSpan={4} className="text-center text-terminal-muted font-sans">
                                   No closed journal trades in window yet.
-                                </td>
-                              </tr>
+                                </Td>
+                              </Tr>
                             ) : (
-                              scoreboard.strategies.slice(0, 10).map((s) => (
-                                <tr key={s.strategy_code} className={s.trades < LOW_SAMPLE_N ? "text-terminal-muted" : ""}>
-                                  <th scope="row" className="px-2.5 py-1.5 font-semibold text-left">{s.strategy_code}</th>
-                                  <td className="px-2.5 py-1.5">
+                              scoreboard.strategies.slice(0, 10).map((s) => {
+                                const calPts =
+                                  s.calibration_pts ??
+                                  scoreboard.calibration_by_strategy?.[s.strategy_code];
+                                return (
+                                <Tr key={s.strategy_code} className={s.trades < LOW_SAMPLE_N ? "text-terminal-muted" : ""}>
+                                  <Th scope="row" className="font-semibold text-left">{s.strategy_code}</Th>
+                                  <Td className="">
                                     {s.win_rate_pct}% (n={s.trades})
-                                  </td>
-                                  <td className="px-2.5 py-1.5">
+                                  </Td>
+                                  <Td className="">
                                     {s.profit_factor} · {formatInr(s.net_pnl_inr, 0, { signed: true })}
-                                  </td>
-                                  <td className="px-2.5 py-1.5">
-                                    {s.calibration_pts >= 0 ? `+${s.calibration_pts}` : s.calibration_pts}
-                                  </td>
-                                </tr>
-                              ))
+                                  </Td>
+                                  <Td className="">
+                                    {calPts === undefined || calPts === null
+                                      ? "Unavailable"
+                                      : calPts >= 0
+                                        ? `+${calPts}`
+                                        : calPts}
+                                  </Td>
+                                </Tr>
+                                );
+                              })
                             )}
                           </tbody>
-                        </table>
+                        </Table>
                       </div>
                       <div className="overflow-x-auto rounded border border-terminal-border">
-                        <table className="w-full text-left min-w-[460px]">
-                          <caption className="sr-only">Agent scoreboard with sample sizes and influence labels</caption>
-                          <thead className="terminal-table-head">
-                            <tr>
-                              <th scope="col" className="px-2.5 py-2">AI Agent</th>
-                              <th scope="col" className="px-2.5 py-2">Hit rate (n)</th>
-                              <th scope="col" className="px-2.5 py-2">Veto precision (n)</th>
-                              <th scope="col" className="px-2.5 py-2">Weight ×</th>
-                              <th scope="col" className="px-2.5 py-2">Influence</th>
-                            </tr>
-                          </thead>
+                        <Table caption="Agent scoreboard v2: hit rate, Brier skill vs base rate, rolling-200 skill, grounding failure rate, veto precision and influence" className="min-w-[760px]">
+                          <TableHead>
+                            <Tr>
+                              <Th scope="col" className="">AI Agent</Th>
+                              <Th scope="col" className="">Hit rate (n)</Th>
+                              <Th scope="col" className="">Brier skill</Th>
+                              <Th scope="col" className="">Rolling-200</Th>
+                              <Th scope="col" className="">Grounding failures</Th>
+                              <Th scope="col" className="">Veto precision</Th>
+                              <Th scope="col" className="">Weight ×</Th>
+                              <Th scope="col" className="">Tier / Influence</Th>
+                            </Tr>
+                          </TableHead>
                           <tbody className="divide-y divide-terminal-border">
                             {scoreboard.agents.length === 0 ? (
-                              <tr>
-                                <td colSpan={5} className="px-2.5 py-4 text-center text-terminal-muted font-sans">
+                              <Tr>
+                                <Td colSpan={8} className="text-center text-terminal-muted font-sans">
                                   Collecting matched AI call outcomes.
-                                </td>
-                              </tr>
+                                </Td>
+                              </Tr>
                             ) : (
                               scoreboard.agents.map((ag) => {
                                 const card = agents?.find((c) => c.agent_key === ag.agent_key);
@@ -1040,25 +1156,67 @@ export default function AgentsPage() {
                                   : ag.advisory_only
                                     ? "ADVISORY"
                                     : "LIVE_INFLUENCING";
+                                const killed = isKilledAgent(ag, scoreboard.killed_agents, ag.agent_key);
+                                const vetoStatus = (ag.veto_precision_status ?? "").toUpperCase();
+                                const grounding = groundingLabel(ag);
                                 return (
-                                  <tr key={ag.agent_key} className={ag.directional_calls < LOW_SAMPLE_N ? "text-terminal-muted" : ""}>
-                                    <th scope="row" className="px-2.5 py-1.5 font-semibold text-left">{ag.agent_key}</th>
-                                    <td className="px-2.5 py-1.5">
-                                      {ag.hit_rate_pct}% (n={ag.directional_calls})
-                                    </td>
-                                    <td className="px-2.5 py-1.5">
-                                      {ag.veto_precision_pct ?? "—"}% (n={ag.vetoes_issued ?? 0})
-                                    </td>
-                                    <td className="px-2.5 py-1.5">{ag.adaptive_weight_multiplier}x</td>
-                                    <td className="px-2.5 py-1.5">
-                                      <StatusPill tone={influenceTone(influence)}>{AGENT_INFLUENCE_LABELS[influence]}</StatusPill>
-                                    </td>
-                                  </tr>
+                                  <Tr
+                                    key={ag.agent_key}
+                                    className={`${ag.directional_calls < LOW_SAMPLE_N ? "text-terminal-muted" : ""} ${killed ? "opacity-70" : ""}`}
+                                  >
+                                    <Th scope="row" className="font-semibold text-left">
+                                      {ag.agent_key}
+                                      {killed && (
+                                        <span className="block text-data font-semibold text-loss">
+                                          KILLED — Brier skill ≤ 0
+                                        </span>
+                                      )}
+                                    </Th>
+                                    <Td className="">
+                                      {ag.hit_rate_pct ?? "—"}% (n={ag.directional_calls})
+                                    </Td>
+                                    <Td className={`font-semibold ${skillTone(ag.brier_skill)}`}>
+                                      {formatSkill(ag.brier_skill)}
+                                    </Td>
+                                    <Td className={`font-semibold ${skillTone(ag.rolling_200_brier_skill)}`}>
+                                      {ag.rolling_200_brier_skill === null ||
+                                      ag.rolling_200_brier_skill === undefined
+                                        ? `Unavailable (n=${ag.settled_observations ?? 0}/200)`
+                                        : formatSkill(ag.rolling_200_brier_skill)}
+                                    </Td>
+                                    <Td className={`${grounding.toneClass}`}>
+                                      {grounding.text.replace("Grounding failures: ", "").replace("Grounding: ", "")}
+                                    </Td>
+                                    <Td className="">
+                                      {vetoStatus === "AVAILABLE" && ag.veto_precision_pct !== null && ag.veto_precision_pct !== undefined
+                                        ? `${ag.veto_precision_pct}% (n=${ag.veto_evaluated ?? ag.vetoes_issued ?? 0} evaluated)`
+                                        : vetoStatus === "NO_VETOES"
+                                          ? "No vetoes issued"
+                                          : "Unavailable"}
+                                    </Td>
+                                    <Td className="">{ag.adaptive_weight_multiplier}x</Td>
+                                    <Td className="">
+                                      <span className="flex flex-wrap gap-1">
+                                        {ag.status_tier && (
+                                          <StatusPill tone={statusTierTone(ag.status_tier)}>
+                                            {statusTierLabel(ag.status_tier)}
+                                          </StatusPill>
+                                        )}
+                                        {killed ? (
+                                          <StatusPill tone="loss">Killed — no vote</StatusPill>
+                                        ) : (
+                                          <StatusPill tone={influenceTone(influence)}>
+                                            {AGENT_INFLUENCE_LABELS[influence]}
+                                          </StatusPill>
+                                        )}
+                                      </span>
+                                    </Td>
+                                  </Tr>
                                 );
                               })
                             )}
                           </tbody>
-                        </table>
+                        </Table>
                       </div>
                     </div>
                   </div>
@@ -1084,12 +1242,12 @@ export default function AgentsPage() {
                     <SectionHeader
                       title={
                         <span className="inline-flex items-center gap-2">
-                          <Bot className="w-4 h-4 text-emerald-600" aria-hidden="true" />
+                          <Bot className="w-4 h-4 text-profit" aria-hidden="true" />
                           Equity Delivery AI Agents ({deliveryAgents.length} Specialists)
                         </span>
                       }
                       actions={
-                        <Link href="/equity-delivery" className="text-xs font-semibold text-sky-700 dark:text-sky-400 hover:underline">
+                        <Link href="/equity-delivery" className="text-xs font-semibold text-info hover:underline">
                           Open Equity Delivery Terminal →
                         </Link>
                       }
@@ -1112,9 +1270,9 @@ export default function AgentsPage() {
                             {ag.latest_output?.verdict && <StatusPill tone="info">{ag.latest_output.verdict}</StatusPill>}
                           </div>
                           <ConfidenceBar confidence={ag.latest_output?.confidence} bias={ag.latest_output?.bias} />
-                          <div className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400">{ag.specialty}</div>
-                          <p className="text-[11px] text-terminal-muted break-words">{ag.latest_output?.summary || ag.role_description}</p>
-                          <div className="text-[11px] font-mono text-terminal-muted pt-1 border-t border-terminal-border/60 flex flex-wrap justify-between gap-1">
+                          <div className="text-data font-medium text-violet">{ag.specialty}</div>
+                          <p className="text-data text-terminal-muted break-words">{ag.latest_output?.summary || ag.role_description}</p>
+                          <div className="text-data font-mono text-terminal-muted pt-1 border-t border-terminal-border/60 flex flex-wrap justify-between gap-1">
                             <span>{ag.model_profile}</span>
                             <span>
                               {ag.latest_symbol
@@ -1122,7 +1280,7 @@ export default function AgentsPage() {
                                 : ag.prompt_version}
                             </span>
                           </div>
-                          <div className="text-[11px] font-mono text-terminal-muted">
+                          <div className="text-data font-mono text-terminal-muted">
                             {ag.latest_used_nim ? "NIM" : "Deterministic"} · Latency {ag.latest_latency_ms ?? "—"}ms ·{" "}
                             {ag.latest_model_id || "Model unavailable"}
                           </div>
@@ -1149,7 +1307,7 @@ export default function AgentsPage() {
         tone="danger"
         confirmLabel="Disable agent"
         busy={togglingKey !== null}
-        requireCheckboxLabel="I understand this agent will stop voting and quorum coverage will drop."
+        requireCheckboxLabel="I understand this agent will stop voting and quorum coverage drop."
         body={
           pendingToggleOff ? (
             <div className="space-y-2">

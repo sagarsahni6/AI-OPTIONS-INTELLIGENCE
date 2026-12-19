@@ -44,6 +44,44 @@ def _get_scan_lock() -> asyncio.Lock:
     return lock
 
 
+def _votes_from_result(result: dict[str, Any]) -> tuple[list[dict[str, Any]], float | None]:
+    """Agent votes + effective independent votes from an orchestrator result.
+
+    Prefers the serialized ``agent_votes``; falls back to deriving votes from
+    raw ``agent_outputs`` envelopes (older cached payloads). Never fabricates
+    votes for agents that did not run.
+    """
+    votes = result.get("agent_votes")
+    if not isinstance(votes, list):
+        votes = []
+        sign = {"BULLISH": 1.0, "BEARISH": -1.0, "NEUTRAL": 0.0}
+        for key, env in sorted((result.get("agent_outputs") or {}).items()):
+            if not isinstance(env, dict):
+                continue
+            bias = str(env.get("bias") or "NEUTRAL").upper()
+            try:
+                confidence = max(0, min(100, int(env.get("confidence") or 0)))
+            except (TypeError, ValueError):
+                confidence = 0
+            votes.append(
+                {
+                    "agent_key": key,
+                    "recommendation": bias,
+                    "confidence": confidence,
+                    "score": round(confidence * sign.get(bias, 0.0), 1),
+                    "recommended_strategy_code": env.get("recommended_strategy_code"),
+                }
+            )
+    effective = result.get("effective_independent_votes")
+    if effective is None:
+        effective = (result.get("consensus") or {}).get("effective_independent_votes")
+    try:
+        effective_val = float(effective) if effective is not None else None
+    except (TypeError, ValueError):
+        effective_val = None
+    return list(votes), effective_val
+
+
 async def notify_from_analysis(
     db: AsyncSession,
     *,
@@ -55,6 +93,7 @@ async def notify_from_analysis(
     notifier = NotificationService()
     analysis = result.get("analysis") or {}
     opp = result.get("opportunity") or {}
+    agent_votes, effective_votes = _votes_from_result(result)
     sym = str(analysis.get("instrument") or "UNKNOWN")
     decision = str(analysis.get("decision") or "WAIT")
     score = float(opp.get("quality_score") or 0.0)
@@ -106,6 +145,8 @@ async def notify_from_analysis(
                     "legs": opp.get("legs") or [],
                     "expiry_date": opp.get("expiry_date"),
                     "analysis_id": analysis.get("analysis_id"),
+                    "agent_votes": agent_votes,
+                    "effective_independent_votes": effective_votes,
                     "source": "ai_scan",
                 },
             )
@@ -133,6 +174,8 @@ async def notify_from_analysis(
                         "flags": flags,
                         "market_regime": analysis.get("market_regime"),
                         "analysis_id": analysis.get("analysis_id"),
+                        "agent_votes": agent_votes,
+                        "effective_independent_votes": effective_votes,
                         "source": "ai_scan",
                     },
                 )

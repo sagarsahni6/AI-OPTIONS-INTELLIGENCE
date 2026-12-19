@@ -4,6 +4,7 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import { useRouter } from "next/navigation";
 import { X } from "lucide-react";
 import type { DataProvenance } from "@/types/trading";
+import { Button, IconButton } from "@/components/common/ui";
 import {
   alertUrgency,
   getDesktopNotificationStatus,
@@ -26,9 +27,13 @@ export interface TerminalToast {
   onOpen?: () => void;
 }
 
+export type TableDensity = "comfortable" | "compact";
+
 interface TerminalContextValue {
   theme: TerminalTheme;
   toggleTheme: () => void;
+  density: TableDensity;
+  toggleDensity: () => void;
   soundMuted: boolean;
   toggleSound: () => void;
   desktopAlertsStatus: NotificationPermission | "unsupported";
@@ -39,6 +44,7 @@ interface TerminalContextValue {
 }
 
 const THEME_STORAGE_KEY = "ai_options_theme";
+const DENSITY_STORAGE_KEY = "ai_options_density";
 const MAX_VISIBLE_TOASTS = 4;
 const MAX_KEPT_TOASTS = 12;
 const AUTO_DISMISS_MS = 6500;
@@ -46,6 +52,8 @@ const AUTO_DISMISS_MS = 6500;
 const TerminalContext = createContext<TerminalContextValue>({
   theme: "light",
   toggleTheme: () => {},
+  density: "comfortable",
+  toggleDensity: () => {},
   soundMuted: false,
   toggleSound: () => {},
   desktopAlertsStatus: "unsupported",
@@ -102,6 +110,7 @@ function isCriticalToast(t: Pick<TerminalToast, "severity" | "event_type">): boo
 export function TerminalProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const [theme, setTheme] = useState<TerminalTheme>("light");
+  const [density, setDensity] = useState<TableDensity>("comfortable");
   const [soundMuted, setSoundMuted] = useState(false);
   const [desktopAlertsStatus, setDesktopAlertsStatus] = useState<
     NotificationPermission | "unsupported"
@@ -114,12 +123,24 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
   const dismissTimersRef = useRef(new Map<string, number>());
 
   useEffect(() => {
-    // The pre-paint script in layout.tsx already applied the correct theme
-    // class before first paint (M8); adopt it instead of re-deciding here.
-    const initialTheme: TerminalTheme = document.documentElement.classList.contains("dark")
-      ? "dark"
-      : "light";
+    // The pre-paint script in layout.tsx applies the theme class before
+    // first paint (M8), but React hydration can patch the <html> className
+    // back to the server-rendered value and drop it. Re-apply from storage
+    // (the source of truth) so the theme survives reloads.
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    const initialTheme: TerminalTheme =
+      stored === "dark" || stored === "light"
+        ? stored
+        : document.documentElement.classList.contains("dark")
+          ? "dark"
+          : "light";
+    document.documentElement.classList.toggle("dark", initialTheme === "dark");
     setTheme(initialTheme);
+    const storedDensity = window.localStorage.getItem(DENSITY_STORAGE_KEY);
+    if (storedDensity === "compact" || storedDensity === "comfortable") {
+      setDensity(storedDensity);
+      document.documentElement.dataset.density = storedDensity;
+    }
     setSoundMuted(isAlertSoundMuted());
     setDesktopAlertsStatus(getDesktopNotificationStatus());
   }, []);
@@ -129,6 +150,15 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
       const next: TerminalTheme = prev === "dark" ? "light" : "dark";
       window.localStorage.setItem(THEME_STORAGE_KEY, next);
       document.documentElement.classList.toggle("dark", next === "dark");
+      return next;
+    });
+  }, []);
+
+  const toggleDensity = useCallback(() => {
+    setDensity((prev) => {
+      const next: TableDensity = prev === "compact" ? "comfortable" : "compact";
+      window.localStorage.setItem(DENSITY_STORAGE_KEY, next);
+      document.documentElement.dataset.density = next;
       return next;
     });
   }, []);
@@ -240,35 +270,22 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
         }`}
       >
         <div className="flex items-start justify-between gap-2">
-          <div className="font-mono font-semibold text-[11px] uppercase tracking-wider">{t.title}</div>
-          <button
-            type="button"
-            aria-label={critical ? "Acknowledge alert" : "Dismiss alert"}
-            onClick={() => dismissToast(t.id)}
-            className="p-1 rounded opacity-75 hover:opacity-100 shrink-0 min-h-[32px] min-w-[32px] flex items-center justify-center"
-          >
+          <div className="font-mono font-semibold text-data uppercase tracking-wider">{t.title}</div>
+          <IconButton label={critical ? "Acknowledge alert" : "Dismiss alert"} className="shrink-0" onClick={() => dismissToast(t.id)}>
             <X className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
+          </IconButton>
         </div>
         <p className="mt-1 leading-snug text-terminal-secondary">{t.body}</p>
         <div className="mt-2 flex flex-wrap items-center gap-2">
           {t.href && (
-            <button
-              type="button"
-              onClick={() => openToast(t)}
-              className="inline-flex items-center rounded-md bg-sky-700 hover:bg-sky-800 px-2.5 min-h-[40px] text-[11px] font-semibold text-white transition-colors"
-            >
+            <Button variant="primary" className="text-data" onClick={() => openToast(t)}>
               Open
-            </button>
+            </Button>
           )}
           {critical && (
-            <button
-              type="button"
-              onClick={() => dismissToast(t.id)}
-              className="inline-flex items-center rounded-md border border-loss-border bg-terminal-panel px-2.5 min-h-[40px] text-[11px] font-semibold text-loss transition-colors"
-            >
+            <Button variant="outline" className="text-data" onClick={() => dismissToast(t.id)}>
               Acknowledge
-            </button>
+            </Button>
           )}
         </div>
       </div>
@@ -280,6 +297,8 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
       value={{
         theme,
         toggleTheme,
+        density,
+        toggleDensity,
         soundMuted,
         toggleSound,
         desktopAlertsStatus,
@@ -300,14 +319,9 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
             {standardToasts.map(renderToast)}
           </div>
           {(hiddenCount > 0 || showAllToasts) && (
-            <button
-              type="button"
-              onClick={() => setShowAllToasts((v) => !v)}
-              aria-expanded={showAllToasts}
-              className="rounded-md border border-terminal-border bg-terminal-panel px-2.5 min-h-[40px] text-[11px] font-semibold text-terminal-secondary shadow-panel"
-            >
+            <Button variant="outline" className="text-data" onClick={() => setShowAllToasts((v) => !v)} aria-expanded={showAllToasts}>
               {showAllToasts ? "Show fewer alerts" : `View all alerts (${hiddenCount} more)`}
-            </button>
+            </Button>
           )}
         </div>
       )}

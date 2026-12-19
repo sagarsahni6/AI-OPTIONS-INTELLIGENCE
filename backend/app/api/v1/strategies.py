@@ -28,8 +28,8 @@ from app.models.user import User
 from app.notifications.scanner import notify_from_strategy_candidates
 from app.risk.kill_switch import get_or_create_risk_profile
 from app.shadow.calibration import train_and_persist_calibrator
+from app.shadow.service import list_shadow_candidates, shadow_summary
 from app.shadow.service import record_generated_candidates as shadow_record_candidates
-from app.shadow.service import shadow_summary
 from app.strategies.engine import StrategyEngine, evaluate_budget_fit
 from app.strategies.promotion import (
     list_strategy_shadow_statuses,
@@ -453,6 +453,30 @@ async def get_shadow_ledger_summary(
 ) -> dict[str, Any]:
     """Counterfactual shadow-ledger analytics: expectancy, veto quality, calibration."""
     return await shadow_summary(db)
+
+
+@router.get("/shadow/candidates")
+async def get_shadow_ledger_candidates(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    decision: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    strategy_code: str | None = Query(default=None),
+    underlying: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Paginated shadow-ledger drill-down (caller's rows + unowned system rows)."""
+    return await list_shadow_candidates(
+        db,
+        user_id=current_user.id,
+        decision=decision,
+        status=status,
+        strategy_code=strategy_code,
+        underlying=underlying,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.post("/shadow/calibrate")

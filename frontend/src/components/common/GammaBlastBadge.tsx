@@ -10,10 +10,10 @@ const ACCEL_LABELS: Record<string, string> = {
 
 function radarStyle(status: string): string {
   if (status === "ACTIVE") {
-    return "border-violet-300 bg-violet-50 text-violet-900";
+    return "border-violet-border bg-violet-bg text-violet";
   }
   if (status === "WATCHING") {
-    return "border-amber-200 bg-amber-50 text-amber-900";
+    return "border-warn-border bg-warn-bg text-warn";
   }
   return "border-terminal-border bg-terminal-surface text-terminal-muted";
 }
@@ -40,7 +40,7 @@ export function GammaBlastBadge({
     <span
       title={signal.trigger_reason}
       aria-label={`Gamma Blast ${signal.status.toLowerCase()}: high-risk expiry strategy. ${signal.trigger_reason}`}
-      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] font-mono font-semibold uppercase tracking-wide ${radarStyle(
+      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-data font-mono font-semibold uppercase tracking-wide ${radarStyle(
         signal.status,
       )}`}
     >
@@ -65,7 +65,7 @@ export function GammaBlastRadarPanel({ signal }: { signal?: GammaBlastSignal | n
   return (
     <div
       className={`terminal-card px-3.5 py-2.5 space-y-2 text-xs tabular-nums ${
-        signal.status === "ACTIVE" ? "border-violet-300 bg-violet-50/40 dark:border-violet-700/70 dark:bg-violet-950/40" : ""
+        signal.status === "ACTIVE" ? "border-violet-border bg-violet-bg" : ""
       }`}
     >
       {/* Plain-English risk warning first — the Greek shorthand below is
@@ -78,7 +78,7 @@ export function GammaBlastRadarPanel({ signal }: { signal?: GammaBlastSignal | n
         <span className="text-terminal-secondary">
           Defined-risk structure ({structLabel}); confirm max loss in the order ticket before staging.
         </span>
-        <Link href="/risk" className="font-semibold text-sky-700 dark:text-sky-400 hover:underline">
+        <Link href="/risk" className="font-semibold text-info hover:underline">
           View risk limits
         </Link>
       </div>
@@ -94,7 +94,7 @@ export function GammaBlastRadarPanel({ signal }: { signal?: GammaBlastSignal | n
             {accs.map((acc) => (
               <span
                 key={acc}
-                className="px-1.5 py-0.5 rounded border border-violet-200 bg-white text-violet-800 text-[10px] font-semibold"
+                className="px-1.5 py-0.5 rounded border border-violet-border bg-terminal-panel text-violet text-meta font-semibold"
               >
                 {ACCEL_LABELS[acc] ?? acc}
               </span>
@@ -102,9 +102,9 @@ export function GammaBlastRadarPanel({ signal }: { signal?: GammaBlastSignal | n
           </div>
         )}
       </div>
-      <div className="flex flex-wrap items-center gap-3 text-[11px] text-terminal-muted">
+      <div className="flex flex-wrap items-center gap-3 text-data text-terminal-muted">
         {signal.accuracy_tier && signal.dte_eligible && (
-          <span className="px-1.5 py-0.5 rounded border border-sky-200 bg-sky-50 text-sky-900 font-semibold text-[10px]">
+          <span className="px-1.5 py-0.5 rounded border border-info-border bg-info-bg text-info font-semibold text-meta">
             {signal.accuracy_tier.replaceAll("_", " ")} ({signal.confirmations_passed ?? 0})
           </span>
         )}
@@ -112,10 +112,10 @@ export function GammaBlastRadarPanel({ signal }: { signal?: GammaBlastSignal | n
           <span>Γ/θ: {signal.convexity_efficiency.toFixed(2)}</span>
         )}
         {signal.rolling_oi_velocity_ok === true && (
-          <span className="text-emerald-700 font-semibold">Roll ΔOI✓</span>
+          <span className="text-profit font-semibold">Roll ΔOI✓</span>
         )}
         {signal.next_wall_clear === false && (
-          <span className="text-rose-700 font-semibold">Wall Blocked</span>
+          <span className="text-loss font-semibold">Wall Blocked</span>
         )}
         <span>Peak Γ: {signal.peak_atm_gamma.toFixed(5)}</span>
         <span className="text-terminal-secondary font-medium">{structLabel}</span>

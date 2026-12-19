@@ -51,6 +51,7 @@ from app.risk.profit_gates import (
 )
 from app.risk.state import compute_live_risk_state, compute_stress_loss_per_lot
 from app.strategies.scaling_ladder import resolve_live_ladder_lot_cap, trigger_safety_incident_live_lock
+from app.websocket.hub import publish_order_update
 
 logger = get_logger(__name__)
 
@@ -237,6 +238,8 @@ class LiveOrderExecutor:
                 cleanup_actions.append(
                     {
                         "leg_index": idx,
+                        "order_id": str(flat_row.id),
+                        "trading_symbol": flat_row.trading_symbol,
                         "action": "FLATTEN",
                         "side": close_side,
                         "order_type": "LIMIT",
@@ -864,6 +867,13 @@ class LiveOrderExecutor:
                     if avg_px is not None:
                         leg_row.average_fill_price = avg_px
                     await db.commit()
+                await publish_order_update(
+                    user_id,
+                    order_id=leg_row.id,
+                    status=leg_row.status,
+                    trading_symbol=leg_row.trading_symbol,
+                    updated_at=leg_row.updated_at,
+                )
 
                 leg_ok = (
                     res.accepted
@@ -955,6 +965,14 @@ class LiveOrderExecutor:
                 details={"aborted": aborted, "legs": leg_results, "cleanup": cleanup_actions},
             )
             await db.commit()
+            for _cleanup in cleanup_actions:
+                if _cleanup.get("order_id"):
+                    await publish_order_update(
+                        user_id,
+                        order_id=_cleanup["order_id"],
+                        status=str(_cleanup.get("status") or "PENDING_SUBMIT"),
+                        trading_symbol=str(_cleanup.get("trading_symbol") or ""),
+                    )
             return {
                 "basket_id": str(basket_id),
                 "is_multi_leg": True,
@@ -1076,6 +1094,13 @@ class LiveOrderExecutor:
             details={"status": order_row.status, "broker_order_id": res.broker_order_id, "chase": chase_meta},
         )
         await db.commit()
+        await publish_order_update(
+            user_id,
+            order_id=order_row.id,
+            status=order_row.status,
+            trading_symbol=order_row.trading_symbol,
+            updated_at=order_row.updated_at,
+        )
         return {
             "order_id": str(order_row.id),
             "broker_order_id": order_row.broker_order_id,

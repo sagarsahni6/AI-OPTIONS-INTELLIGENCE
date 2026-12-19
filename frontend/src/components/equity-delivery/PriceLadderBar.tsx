@@ -42,57 +42,57 @@ export function PriceLadderBar({
     <div className="w-44 space-y-1.5" role="img" aria-label={summary}>
       <div className="relative h-2 rounded-full bg-terminal-border/60 overflow-visible" aria-hidden="true">
         <div
-          className="absolute top-0 bottom-0 rounded-l-full bg-rose-500/35"
+          className="absolute top-0 bottom-0 rounded-l-full bg-loss/35"
           style={{ left: `${slPos}%`, width: `${Math.max(2, entryPos - slPos)}%` }}
         />
         <div
-          className="absolute top-0 bottom-0 rounded-r-full bg-emerald-500/30"
+          className="absolute top-0 bottom-0 rounded-r-full bg-profit/30"
           style={{ left: `${entryPos}%`, width: `${Math.max(2, 100 - entryPos)}%` }}
         />
         <span
           title={`T1 ${formatInr(target1)}`}
-          className="absolute -top-0.5 w-0.5 h-3 bg-emerald-500/80"
+          className="absolute -top-0.5 w-0.5 h-3 bg-profit/80"
           style={{ left: `${t1Pos}%` }}
         />
         <span
           title={`Entry ${formatInr(entry)}`}
-          className="absolute -top-0.5 w-0.5 h-3 bg-sky-500/90"
+          className="absolute -top-0.5 w-0.5 h-3 bg-info/90"
           style={{ left: `${entryPos}%` }}
         />
         <span
           title={`LTP ${formatInr(ltp)}`}
-          className={`absolute -top-1 w-2.5 h-4 rounded-sm border border-white dark:border-slate-950 shadow ${
-            inProfit ? "bg-emerald-500" : "bg-rose-500"
+          className={`absolute -top-1 w-2.5 h-4 rounded-sm border border-terminal-border border-terminal-border-strong shadow ${
+            inProfit ? "bg-profit-solid" : "bg-loss-solid"
           }`}
           style={{ left: `calc(${ltpPos}% - 5px)` }}
         />
       </div>
       {/* Labelled level chips: readable without hover or pointer (M11). */}
-      <div className="flex flex-wrap gap-1 text-[10px] font-mono tabular-nums" aria-hidden="true">
-        <span className="rounded border border-rose-500/40 bg-rose-500/10 px-1 py-0.5 text-rose-700 dark:text-rose-300">
+      <div className="flex flex-wrap gap-1 text-data font-mono tabular-nums" aria-hidden="true">
+        <span className="rounded border border-loss/40 bg-loss/10 px-1 py-0.5 text-loss">
           SL {formatInr(stopLoss, 0)}
         </span>
-        <span className="rounded border border-sky-500/40 bg-sky-500/10 px-1 py-0.5 text-sky-700 dark:text-sky-300">
+        <span className="rounded border border-info/40 bg-info/10 px-1 py-0.5 text-info">
           Entry {formatInr(entry, 0)}
         </span>
         <span
           className={`rounded border px-1 py-0.5 font-semibold ${
             inProfit
-              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-              : "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+              ? "border-profit/40 bg-profit/10 text-profit"
+              : "border-loss/40 bg-loss/10 text-loss"
           }`}
         >
           LTP {formatInr(ltp, 0)} ({ltpVsEntryPct >= 0 ? "+" : ""}
           {ltpVsEntryPct.toFixed(1)}%)
         </span>
-        <span className="rounded border border-emerald-500/40 bg-emerald-500/10 px-1 py-0.5 text-emerald-700 dark:text-emerald-300">
+        <span className="rounded border border-profit/40 bg-profit/10 px-1 py-0.5 text-profit">
           T1 {formatInr(target1, 0)}
         </span>
-        <span className="rounded border border-emerald-500/40 bg-emerald-500/10 px-1 py-0.5 text-emerald-700 dark:text-emerald-300">
+        <span className="rounded border border-profit/40 bg-profit/10 px-1 py-0.5 text-profit">
           T2 {formatInr(target2, 0)}
         </span>
       </div>
-      <div className="text-[10px] font-mono text-terminal-muted" aria-hidden="true">
+      <div className="text-data font-mono text-terminal-muted" aria-hidden="true">
         SL distance {slDistPct.toFixed(2)}% below LTP
       </div>
     </div>

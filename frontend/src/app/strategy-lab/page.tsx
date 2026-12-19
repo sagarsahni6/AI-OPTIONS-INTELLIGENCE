@@ -12,6 +12,8 @@ import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
 import { useTerminal } from "@/components/common/TerminalProvider";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
+import { humaniseCode, vetoContextFromBreakdown, vetoCopy } from "@/lib/veto-copy";
+import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
 import type {
   ScalingLadderItem,
   SimulatedPayoffResponse,
@@ -55,6 +57,7 @@ interface GeneratedCandidate {
   reward_to_risk: string;
   breakevens: string[];
   prob_of_profit_pct?: string | null;
+  expected_value_inr?: string | null;
   return_on_margin_pct?: string | null;
   net_greeks?: Record<string, string>;
   legs?: Array<
@@ -64,39 +67,6 @@ interface GeneratedCandidate {
     }
   >;
   score_breakdown: Record<string, unknown>;
-}
-
-/** Plain-English rendering of raw veto/blocker codes (M21/M22). */
-function humaniseCode(code: string): string {
-  const exceeds = code.match(/^(?:REQUESTED|TARGET_LOTS)_(\d+)L?_EXCEEDS_(?:STEP|STAGE_MAX)_(\d+)L?$/);
-  if (exceeds) {
-    return `Requested ${exceeds[1]} lots exceeds the next step maximum of ${exceeds[2]} lots`;
-  }
-  const needsTrades = code.match(/^(?:INSUFFICIENT|NEEDS?)_?(\d+)?_?PAPER_TRADES?(?:_(\d+))?$/);
-  if (needsTrades) {
-    const n = needsTrades[1] ?? needsTrades[2];
-    return n ? `Needs at least ${n} paper trades before scaling` : "Not enough paper trades yet";
-  }
-  const map: Record<string, string> = {
-    NEGATIVE_EXPECTANCY: "Paper expectancy is negative — the strategy is losing money on paper",
-    DRAWDOWN_TOO_HIGH: "Paper drawdown is above the allowed limit",
-    MAX_DRAWDOWN_EXCEEDED: "Paper drawdown is above the allowed limit",
-    SAFETY_INCIDENT: "A safety incident lock is active — manual review required in the Risk Center",
-    LIVE_SAFETY_REVIEW_REQUIRED: "Manual safety review required in the Risk Center before scaling",
-    DEMOTED: "Strategy was auto-demoted after poor live expectancy",
-    INSUFFICIENT_LIVE_TRADES: "Not enough live trades at the current stage yet",
-    INSUFFICIENT_PAPER_DAYS: "Not enough paper-trading days yet",
-    CAPITAL_INSUFFICIENT: "Capital is insufficient for the requested size",
-    MARGIN_INSUFFICIENT: "Margin is insufficient for the requested size",
-    REGIME_MISMATCH: "Current market regime does not match this strategy",
-    LOW_QUALITY_SCORE: "Signal quality score is below the entry threshold",
-    RISK_VETO: "Blocked by the deterministic risk engine",
-  };
-  if (map[code]) return map[code];
-  return code
-    .replaceAll("_", " ")
-    .toLowerCase()
-    .replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
 /** Approximate net delta of the simulator legs (L6 direction derivation). */
@@ -134,6 +104,7 @@ export default function StrategyLabPage() {
   const [underlying, setUnderlying] = useState("NIFTY");
   const [generated, setGenerated] = useState<GeneratedCandidate[]>([]);
   const [regime, setRegime] = useState<string>("");
+  const [generatedSpot, setGeneratedSpot] = useState<number>(0);
   const [loading, setLoading] = useState(false);
   const [calibrating, setCalibrating] = useState(false);
   const [calibration, setCalibration] = useState<{
@@ -513,12 +484,14 @@ export default function StrategyLabPage() {
     try {
       const res = await apiRequest<{
         market_regime: string;
+        spot_price?: string | number;
         candidates: GeneratedCandidate[];
       }>("/strategies/generate", {
         method: "POST",
         body: JSON.stringify({ underlying, timeframe: "5m" }),
       });
       setRegime(res.market_regime);
+      setGeneratedSpot(Number(res.spot_price) || 0);
       setGenerated(res.candidates);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Generation failed");
@@ -571,23 +544,13 @@ export default function StrategyLabPage() {
                   </option>
                 ))}
               </select>
-              <button
-                type="button"
-                onClick={handleGenerate}
-                disabled={loading}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-sky-700 hover:bg-sky-800 disabled:opacity-60 text-white font-sans font-semibold shadow-panel transition-colors"
-              >
+              <Button variant="primary" className="font-sans" onClick={handleGenerate} disabled={loading}>
                 <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>{loading ? "Generating..." : "Evaluate & Score Candidates"}</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleCalibrateGammaBlast}
-                disabled={calibrating}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-violet-300 bg-violet-50 hover:bg-violet-100 disabled:opacity-60 text-violet-900 font-sans font-semibold transition-colors"
-              >
+              </Button>
+              <Button variant="ghost" className="font-sans" onClick={handleCalibrateGammaBlast} disabled={calibrating}>
                 <span>{calibrating ? "Calibrating..." : "Calibrate Gamma Blast"}</span>
-              </button>
+              </Button>
             </div>
           }
         />
@@ -596,7 +559,7 @@ export default function StrategyLabPage() {
         {error?.includes("/login") && (
           <Link
             href="/login?next=/strategy-lab"
-            className="inline-flex min-h-[40px] items-center rounded-md bg-sky-700 hover:bg-sky-800 px-4 py-2 text-xs font-semibold text-white"
+            className="inline-flex min-h-[40px] items-center rounded-md bg-info-solid hover:bg-info-solid-hover px-4 py-2 text-xs font-semibold text-white"
           >
             Sign in to view Strategy Lab
           </Link>
@@ -604,19 +567,19 @@ export default function StrategyLabPage() {
         {actionNotice && <NoticeBanner message={actionNotice} tone="info" />}
 
         {calibration && (
-          <div className="terminal-card p-3.5 text-xs font-mono space-y-1.5 border-violet-200 bg-violet-50/40">
+          <div className="terminal-card p-3.5 text-xs font-mono space-y-1.5 border-violet-border bg-violet/40">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-semibold text-violet-900">
+              <span className="font-semibold text-violet">
                 Gamma Blast Walk-Forward Calibration ({calibration.underlying_name} ·{" "}
                 {calibration.candidates_evaluated} grid configs)
               </span>
-              <span className="text-violet-800 font-semibold">
+              <span className="text-violet font-semibold">
                 Optimal: SL {(Number(calibration.recommended_params.stop_loss_pct) * 100).toFixed(0)}% · Target{" "}
                 {(Number(calibration.recommended_params.target_pct) * 100).toFixed(0)}% · Trail{" "}
                 {calibration.recommended_params.trailing_sl_pct}%
               </span>
             </div>
-            <div className="flex flex-wrap gap-4 text-[11px] text-terminal-secondary tabular-nums">
+            <div className="flex flex-wrap gap-4 text-data text-terminal-secondary tabular-nums">
               <span>
                 In-Sample ({calibration.in_sample.trades} trades): {formatInr(calibration.in_sample.net_pnl_inr, 2, { signed: true })} (PF{" "}
                 {calibration.in_sample.profit_factor})
@@ -635,41 +598,26 @@ export default function StrategyLabPage() {
               <h2 className="text-sm font-semibold text-terminal-text">
                 Interactive Payoff Builder &amp; What-If Greeks Simulator
               </h2>
-              <p className="text-[11px] text-terminal-muted">
+              <p className="text-data text-terminal-muted">
                 Test custom multi-leg payoff scenarios across spot shocks, IV shifts &amp; days-to-expiry decay, then queue directly to SHADOW mode (Phase 3/5 promotion gates unchanged).
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 font-mono">
-              <button
-                type="button"
-                onClick={runPayoffSimulation}
-                disabled={simBusy}
-                className="px-3 py-1.5 rounded-md bg-sky-700 hover:bg-sky-800 disabled:opacity-60 text-white font-semibold"
-              >
+              <Button variant="primary" onClick={runPayoffSimulation} disabled={simBusy}>
                 {simBusy ? "Simulating..." : "Simulate Payoff & Greeks"}
-              </button>
-              <button
-                type="button"
-                onClick={loadTuesdayZeroDte}
-                disabled={zeroDteLoading}
-                className="px-3 py-1.5 rounded-md border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface text-terminal-text font-semibold"
-              >
+              </Button>
+              <Button variant="outline" onClick={loadTuesdayZeroDte} disabled={zeroDteLoading}>
                 {zeroDteLoading ? "Loading 0DTE..." : "Tuesday 0DTE Playbook"}
-              </button>
-              <button
-                type="button"
-                onClick={loadStockFnoScanner}
-                disabled={stockFnoLoading}
-                className="px-3 py-1.5 rounded-md border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface text-terminal-text font-semibold"
-              >
+              </Button>
+              <Button variant="outline" onClick={loadStockFnoScanner} disabled={stockFnoLoading}>
                 {stockFnoLoading ? "Scanning Stocks..." : "Stock F&O Scanner"}
-              </button>
+              </Button>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <StatusPill tone={simSeedTone}>{simSeedTone === "profit" ? "Live-chain seeded" : "Fallback values"}</StatusPill>
-            <span className="text-[11px] text-terminal-secondary">{simSeedLabel}</span>
+            <span className="text-data text-terminal-secondary">{simSeedLabel}</span>
             <Button variant="outline" busy={seedingSim} onClick={() => void seedSimulationFromChain()}>
               Re-seed from live chain
             </Button>
@@ -677,7 +625,7 @@ export default function StrategyLabPage() {
 
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 font-mono">
             <label className="space-y-1">
-              <span className="text-[10px] text-terminal-muted">STRATEGY CODE</span>
+              <span className="text-meta text-terminal-muted">STRATEGY CODE</span>
               <input
                 type="text"
                 value={simStrategyCode}
@@ -686,7 +634,7 @@ export default function StrategyLabPage() {
               />
             </label>
             <label className="space-y-1">
-              <span className="text-[10px] text-terminal-muted">SPOT PRICE</span>
+              <span className="text-meta text-terminal-muted">SPOT PRICE</span>
               <input
                 type="number"
                 value={simSpot}
@@ -695,7 +643,7 @@ export default function StrategyLabPage() {
               />
             </label>
             <label className="space-y-1">
-              <span className="text-[10px] text-terminal-muted">SPOT SHOCK %</span>
+              <span className="text-meta text-terminal-muted">SPOT SHOCK %</span>
               <input
                 type="number"
                 step="0.5"
@@ -705,7 +653,7 @@ export default function StrategyLabPage() {
               />
             </label>
             <label className="space-y-1">
-              <span className="text-[10px] text-terminal-muted">IV SHOCK (PTS)</span>
+              <span className="text-meta text-terminal-muted">IV SHOCK (PTS)</span>
               <input
                 type="number"
                 step="0.5"
@@ -715,7 +663,7 @@ export default function StrategyLabPage() {
               />
             </label>
             <label className="space-y-1">
-              <span className="text-[10px] text-terminal-muted">DAYS FORWARD</span>
+              <span className="text-meta text-terminal-muted">DAYS FORWARD</span>
               <input
                 type="number"
                 min={0}
@@ -727,7 +675,7 @@ export default function StrategyLabPage() {
             </label>
           </div>
 
-          <div className="space-y-1.5 font-mono text-[11px]">
+          <div className="space-y-1.5 font-mono text-data">
             {simLegs.map((lg, idx) => (
               <div key={idx} className="grid grid-cols-3 sm:grid-cols-8 gap-1.5 items-center">
                 <select
@@ -807,28 +755,20 @@ export default function StrategyLabPage() {
                   placeholder="DTE"
                   className="terminal-input"
                 />
-                <button
-                  type="button"
-                  onClick={() => setSimLegs((prev) => (prev.length > 1 ? prev.filter((_, rIdx) => rIdx !== idx) : prev))}
-                  className="px-2 py-1 rounded border border-rose-200 bg-rose-50 text-rose-700 font-semibold"
-                >
+                <Button variant="danger-outline" onClick={() => setSimLegs((prev) => (prev.length > 1 ? prev.filter((_, rIdx) => rIdx !== idx) : prev))}>
                   Remove
-                </button>
+                </Button>
               </div>
             ))}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() =>
+              <Button variant="outline" onClick={() =>
                   setSimLegs((prev) => [
                     ...prev,
                     { option_type: "CE", side: "BUY", strike: simSpot, premium: "80", quantity: "65", iv_pct: "15", dte_days: "7" },
                   ])
-                }
-                className="px-2.5 py-1 rounded border border-terminal-border bg-terminal-bg hover:bg-terminal-surface text-terminal-text font-semibold"
-              >
+                }>
                 + Add Leg
-              </button>
+              </Button>
               <div className="flex flex-wrap items-center gap-2 font-sans">
                 <label className="flex items-center gap-1.5 text-terminal-secondary cursor-pointer">
                   <input
@@ -838,7 +778,7 @@ export default function StrategyLabPage() {
                   />
                   <span>Queue into PAPER/SHADOW validation</span>
                 </label>
-                <span className="text-[11px] text-terminal-secondary">
+                <span className="text-data text-terminal-secondary">
                   Derived direction:{" "}
                   <strong>
                     {directionFromNetDelta(
@@ -856,14 +796,9 @@ export default function StrategyLabPage() {
                   )}
                   )
                 </span>
-                <button
-                  type="button"
-                  onClick={sendLabToShadow}
-                  disabled={!shadowConfirm}
-                  className="min-h-[40px] px-3 py-2 rounded bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-semibold"
-                >
+                <Button variant="success" onClick={sendLabToShadow} disabled={!shadowConfirm}>
                   Send to Shadow Mode
-                </button>
+                </Button>
               </div>
             </div>
           </div>
@@ -877,39 +812,41 @@ export default function StrategyLabPage() {
               strike_price: lg.strike,
               entry_price: lg.premium,
               lot_size: Math.max(1, Number(lg.quantity || 65)),
+              iv_pct: lg.iv_pct,
+              dte_days: lg.dte_days,
             }))}
             height={130}
           />
 
           {simResult && (
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 rounded border border-terminal-border bg-terminal-bg p-2.5 font-mono text-[11px] tabular-nums">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 rounded border border-terminal-border bg-terminal-bg p-2.5 font-mono text-data tabular-nums">
               <div>
-                <div className="text-[10px] text-terminal-muted">SHOCKED MTM</div>
-                <div className={`font-semibold ${simResult.shocked_mtm_pnl_inr >= 0 ? "text-emerald-700" : "text-rose-700"}`}>
+                <div className="text-meta text-terminal-muted">SHOCKED MTM</div>
+                <div className={`font-semibold ${simResult.shocked_mtm_pnl_inr >= 0 ? "text-profit" : "text-loss"}`}>
                   {formatInr(simResult.shocked_mtm_pnl_inr, 2, { signed: true })} (@ {simResult.shocked_spot})
                 </div>
               </div>
               <div>
-                <div className="text-[10px] text-terminal-muted">MAX LOSS / PROFIT</div>
+                <div className="text-meta text-terminal-muted">MAX LOSS / PROFIT</div>
                 <div className="text-terminal-text font-semibold">
                   {simResult.max_loss_inr ? formatInr(simResult.max_loss_inr) : "Uncapped"} / {simResult.max_profit_inr ? formatInr(simResult.max_profit_inr) : "Uncapped"}
                 </div>
               </div>
               <div>
-                <div className="text-[10px] text-terminal-muted">DELTA / GAMMA</div>
+                <div className="text-meta text-terminal-muted">DELTA / GAMMA</div>
                 <div className="text-terminal-text font-semibold">
                   {simResult.portfolio_greeks.delta} / {simResult.portfolio_greeks.gamma}
                 </div>
               </div>
               <div>
-                <div className="text-[10px] text-terminal-muted">THETA / VEGA</div>
+                <div className="text-meta text-terminal-muted">THETA / VEGA</div>
                 <div className="text-terminal-text font-semibold">
                   {formatInr(simResult.portfolio_greeks.theta_per_day_inr, 2, { signed: true })}/d · {formatInr(simResult.portfolio_greeks.vega_per_1pct_inr, 2, { signed: true })}/1%
                 </div>
               </div>
               <div>
-                <div className="text-[10px] text-terminal-muted">BREAKEVENS</div>
-                <div className="text-sky-700 font-semibold truncate">
+                <div className="text-meta text-terminal-muted">BREAKEVENS</div>
+                <div className="text-info font-semibold truncate">
                   {simResult.breakevens.length > 0 ? simResult.breakevens.join(", ") : "-"}
                 </div>
               </div>
@@ -919,10 +856,10 @@ export default function StrategyLabPage() {
           {(zeroDte || stockFnoScan) && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-terminal-border">
               {zeroDte && (
-                <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1.5 font-mono text-[11px]">
+                <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1.5 font-mono text-data">
                   <div className="flex justify-between font-semibold text-terminal-text">
                     <span>Tuesday 0DTE Playbook ({zeroDte.underlying_name} · {zeroDte.structure_mode})</span>
-                    <span className={zeroDte.ready_for_0dte_entry ? "text-emerald-700" : "text-amber-700"}>
+                    <span className={zeroDte.ready_for_0dte_entry ? "text-profit" : "text-warn"}>
                       {zeroDte.ready_for_0dte_entry ? "0DTE READY" : `BLOCKED (${zeroDte.dte_days} DTE)`}
                     </span>
                   </div>
@@ -933,16 +870,16 @@ export default function StrategyLabPage() {
                     Max Loss {formatInr(zeroDte.max_loss_per_lot_inr)} · ELM Margin {formatInr(zeroDte.elm_margin_inr)} · Net Γ {zeroDte.per_trade_greeks.net_gamma} · Net Θ {formatInr(zeroDte.per_trade_greeks.net_theta_per_day_inr, 2, { signed: true })}
                   </div>
                   {zeroDte.blockers.length > 0 && (
-                    <div className="text-amber-800">Blockers: {zeroDte.blockers.map(humaniseCode).join(" · ")}</div>
+                    <div className="text-warn">Blockers: {zeroDte.blockers.map(humaniseCode).join(" · ")}</div>
                   )}
                 </div>
               )}
 
               {stockFnoScan && (
-                <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1.5 font-mono text-[11px]">
+                <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1.5 font-mono text-data">
                   <div className="flex justify-between font-semibold text-terminal-text">
                     <span>Stock F&amp;O Momentum ({stockFnoScan.candidates_count} setups)</span>
-                    <span className="text-emerald-700">
+                    <span className="text-profit">
                       {stockFnoScan.routed_through_risk_engine ? "RISK-ENGINE GATED" : "UNVERIFIED"}
                     </span>
                   </div>
@@ -951,7 +888,7 @@ export default function StrategyLabPage() {
                       <span className="text-terminal-text">
                         {it.underlying_name} ({it.strategy_code}, Score {it.quality_score})
                       </span>
-                      <span className={it.risk_passed ? "text-emerald-700" : "text-rose-700"}>
+                      <span className={it.risk_passed ? "text-profit" : "text-loss"}>
                         {it.risk_passed ? `PASS ${it.computed_lots}L (ML ${formatInr(it.max_loss_inr)})` : `BLOCKED: ${it.risk_failed_rules.join(",")}`}
                       </span>
                     </div>
@@ -964,7 +901,7 @@ export default function StrategyLabPage() {
 
         {generated.length > 0 && (
           <div className="space-y-2.5">
-            <div className="text-xs font-mono font-semibold text-sky-800">
+            <div className="text-xs font-mono font-semibold text-info">
               Evaluated Regime: {regime} ({generated.length} strategies matched)
             </div>
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
@@ -975,14 +912,14 @@ export default function StrategyLabPage() {
                       <div className="text-sm font-semibold text-terminal-text">
                         {c.strategy_name}
                       </div>
-                      <div className="text-[11px] font-mono text-terminal-muted">
+                      <div className="text-data font-mono text-terminal-muted">
                         {c.strategy_code} v{c.strategy_version} · {c.trading_style} · {c.direction}
                       </div>
                     </div>
                     <div className="text-right font-mono">
-                      <div className="text-sm font-bold text-sky-700">{c.quality_score}/100</div>
+                      <div className="text-sm font-bold text-info">{c.quality_score}/100</div>
                       <div
-                        className={`text-[10px] font-semibold ${c.status === "CANDIDATE" ? "text-emerald-700" : "text-amber-700"
+                        className={`text-meta font-semibold ${c.status === "CANDIDATE" ? "text-profit" : "text-warn"
                           }`}
                       >
                         {c.status}
@@ -994,24 +931,24 @@ export default function StrategyLabPage() {
                       </div>
                     </div>
                   </div>
-                  <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                  <div className="flex flex-wrap gap-1.5 text-meta font-mono">
                     {c.score_breakdown?.quant_edge_pts !== undefined && (
-                      <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200">
+                      <span className="px-1.5 py-0.5 rounded bg-info-bg text-info border border-info-border">
                         Quant Edge: {String(c.score_breakdown.quant_edge_pts)}/20
                       </span>
                     )}
                     {Boolean(c.score_breakdown?.gex_regime) && (
-                      <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                      <span className="px-1.5 py-0.5 rounded bg-terminal-surface text-terminal-secondary border border-terminal-border">
                         GEX: {String(c.score_breakdown.gex_regime)}
                       </span>
                     )}
                     {c.score_breakdown?.vrp_pct !== undefined && c.score_breakdown?.vrp_pct !== null && (
-                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+                      <span className="px-1.5 py-0.5 rounded bg-violet-bg text-violet border border-violet-border">
                         VRP: {String(c.score_breakdown.vrp_pct)}%
                       </span>
                     )}
                     {Boolean(c.score_breakdown?.oi_flow_bias) && (
-                      <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                      <span className="px-1.5 py-0.5 rounded bg-profit-bg text-profit border border-profit-border">
                         OI Flow: {String(c.score_breakdown.oi_flow_bias)}
                       </span>
                     )}
@@ -1019,17 +956,25 @@ export default function StrategyLabPage() {
                   {((c.veto_reasons && c.veto_reasons.length > 0) ||
                     (Array.isArray(c.score_breakdown?.veto_reasons) &&
                       (c.score_breakdown.veto_reasons as string[]).length > 0)) && (
-                      <div className="rounded border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                      <div className="rounded border border-warn-border bg-warn-bg px-2.5 py-1.5 text-data text-warn">
                         <span className="font-semibold">Vetoed — why: </span>
                         {(
                           c.veto_reasons ||
                           (c.score_breakdown.veto_reasons as string[])
                         )
-                          .map(humaniseCode)
+                          .map((code) =>
+                            vetoCopy(
+                              code,
+                              vetoContextFromBreakdown(c.score_breakdown, {
+                                expected_value_inr: c.expected_value_inr,
+                                max_loss_per_lot_inr: c.max_loss_per_lot_inr,
+                              })
+                            )
+                          )
                           .join(" · ")}
                       </div>
                     )}
-                  <div className="grid grid-cols-3 gap-2 text-[11px] font-mono tabular-nums pt-2 border-t border-terminal-border text-terminal-secondary">
+                  <div className="grid grid-cols-3 gap-2 text-data font-mono tabular-nums pt-2 border-t border-terminal-border text-terminal-secondary">
                     <div>
                       <span className="text-terminal-muted">Entry: </span>
                       <span className="text-terminal-text font-semibold">
@@ -1038,17 +983,40 @@ export default function StrategyLabPage() {
                     </div>
                     <div>
                       <span className="text-terminal-muted">SL: </span>
-                      <span className="text-rose-700 font-semibold">{c.stop_loss_price}</span>
+                      <span className="text-loss font-semibold">{c.stop_loss_price}</span>
                     </div>
                     <div>
                       <span className="text-terminal-muted">Target: </span>
-                      <span className="text-emerald-700 font-semibold">{c.target_price}</span>
+                      <span className="text-profit font-semibold">{c.target_price}</span>
                     </div>
                     <div>Max Loss/Lot: {formatInr(c.max_loss_per_lot_inr)}</div>
                     <div>Margin/Lot: {formatInr(c.estimated_margin_per_lot_inr)}</div>
                     <div>R:R: {c.reward_to_risk}</div>
                     {c.prob_of_profit_pct && <div>POP: {c.prob_of_profit_pct}%</div>}
                     {c.return_on_margin_pct && <div>ROM: {c.return_on_margin_pct}%</div>}
+                    <div>
+                      EV:{" "}
+                      {c.expected_value_inr !== null && c.expected_value_inr !== undefined ? (
+                        <span className={Number(c.expected_value_inr) >= 0 ? "text-profit font-semibold" : "text-loss font-semibold"}>
+                          {formatInr(c.expected_value_inr, 0, { signed: true })}
+                        </span>
+                      ) : (
+                        <span className="font-semibold">EV unavailable</span>
+                      )}
+                    </div>
+                    <div>
+                      {String(c.score_breakdown?.calibration_status ?? "UNAVAILABLE") === "AVAILABLE" ? (
+                        <>
+                          <span className="font-semibold text-profit">Calibrated</span>
+                          {c.score_breakdown?.calibrated_ev_inr !== null &&
+                            c.score_breakdown?.calibrated_ev_inr !== undefined && (
+                              <> · Cal EV {formatInr(String(c.score_breakdown.calibrated_ev_inr), 0, { signed: true })}</>
+                            )}
+                        </>
+                      ) : (
+                        <span className="font-semibold">Uncalibrated</span>
+                      )}
+                    </div>
                     {c.net_greeks && (
                       <div>
                         Δ {c.net_greeks.net_delta} · Θ {c.net_greeks.net_theta_per_day}
@@ -1057,13 +1025,13 @@ export default function StrategyLabPage() {
                   </div>
                   {c.legs && c.legs.length > 0 && (
                     <>
-                      <PayoffChart legs={c.legs} breakevens={c.breakevens} height={115} />
+                      <PayoffChart legs={c.legs} breakevens={c.breakevens} spotPrice={generatedSpot || undefined} height={115} />
                       <div className="space-y-2 pt-1">
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                          <div className="rounded border border-sky-300 bg-sky-50 px-2.5 py-1.5 text-[11px] font-semibold text-sky-900">
+                          <div className="rounded border border-info-border bg-info-bg px-2.5 py-1.5 text-data font-semibold text-info">
                             PAPER — simulated fills, no real money
                           </div>
-                          <div className="rounded border border-rose-400 bg-rose-50 px-2.5 py-1.5 text-[11px] font-semibold text-rose-900">
+                          <div className="rounded border border-loss-solid bg-loss-bg px-2.5 py-1.5 text-data font-semibold text-loss">
                             LIVE-CAPABLE — staging creates an approval that can execute with real money
                           </div>
                         </div>
@@ -1086,14 +1054,14 @@ export default function StrategyLabPage() {
                           </Button>
                         </div>
                         {stagedProposal?.candidateId === c.candidate_id && (
-                          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                          <div className="flex flex-wrap items-center gap-2 text-data">
                             <StatusPill tone="profit">Proposal staged</StatusPill>
                             <span className="text-terminal-secondary">
                               {stagedProposal.symbol} is waiting for review — nothing has executed yet.
                             </span>
                             <Link
                               href={`/approvals?proposal_id=${encodeURIComponent(stagedProposal.proposalId)}`}
-                              className="inline-flex min-h-[40px] items-center rounded-md bg-sky-700 hover:bg-sky-800 px-3 py-2 font-semibold text-white"
+                              className="inline-flex min-h-[40px] items-center rounded-md bg-info-solid hover:bg-info-solid-hover px-3 py-2 font-semibold text-white"
                             >
                               Review proposal in Approvals
                             </Link>
@@ -1111,30 +1079,22 @@ export default function StrategyLabPage() {
         <div className="terminal-card overflow-x-auto">
           <div className="px-4 py-2.5 border-b border-terminal-border flex flex-wrap items-center justify-between gap-2 bg-terminal-bg/60">
             <div className="flex items-center gap-2 text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted">
-              <TrendingUp className="w-3.5 h-3.5 text-sky-700" aria-hidden="true" />
+              <TrendingUp className="w-3.5 h-3.5 text-info" aria-hidden="true" />
               <span>Phase 5 Scaling Ladder Enforcement ({ladderRows.length})</span>
             </div>
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+            <div className="flex flex-wrap items-center gap-1.5 text-data font-mono">
               {(["ALL", "READY", "LIVE", "DEMOTED"] as const).map((tab) => (
-                <button
-                  key={tab}
-                  type="button"
-                  onClick={() => setLadderFilter(tab)}
-                  className={`px-2 py-0.5 rounded border ${ladderFilter === tab
-                      ? "bg-sky-700 border-sky-700 text-white font-semibold"
-                      : "bg-terminal-panel border-terminal-border text-terminal-secondary hover:bg-terminal-surface"
-                    }`}
-                >
+                <Button variant="tab" size="sm" pressed={ladderFilter === tab} key={tab} onClick={() => setLadderFilter(tab)}>
                   {tab}
-                </button>
+                </Button>
               ))}
             </div>
           </div>
 
           {ladderRows.some((r) => r.safety_lock.live_safety_review_required) && (
-            <div className="px-4 py-2.5 bg-rose-50 border-b border-rose-200 flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-rose-900">
+            <div className="px-4 py-2.5 bg-loss-bg border-b border-loss-border flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-loss">
               <div className="flex items-center gap-2">
-                <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0" aria-hidden="true" />
+                <ShieldAlert className="w-4 h-4 text-loss shrink-0" aria-hidden="true" />
                 <span>
                   SAFETY INCIDENT LIVE LOCK ACTIVE:{" "}
                   {ladderRows[0]?.safety_lock.incident_reason ?? "Manual safety review required"}
@@ -1142,7 +1102,7 @@ export default function StrategyLabPage() {
               </div>
               <Link
                 href="/risk"
-                className="px-2.5 py-1 rounded bg-rose-700 text-white font-sans font-semibold hover:bg-rose-800"
+                className="inline-flex min-h-[40px] items-center px-2.5 py-1 rounded bg-loss-solid text-white font-sans font-semibold hover:bg-loss-solid-hover"
               >
                 Review &amp; Clear on /risk
               </Link>
@@ -1179,26 +1139,26 @@ export default function StrategyLabPage() {
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-semibold text-terminal-text">{row.strategy_code}</span>
                         <span
-                          className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${row.current_stage === "PAPER_SHADOW"
-                              ? "bg-slate-100 border-slate-300 text-slate-800"
+                          className={`px-2 py-0.5 rounded text-meta font-semibold border ${row.current_stage === "PAPER_SHADOW"
+                              ? "bg-terminal-surface border-terminal-border-strong text-terminal-secondary"
                               : row.current_stage === "LIVE_MICRO_1_LOT"
-                                ? "bg-indigo-50 border-indigo-200 text-indigo-800"
+                                ? "bg-violet-bg border-violet-border text-violet"
                                 : row.current_stage === "LIVE_SMALL_2_3_LOTS"
-                                  ? "bg-teal-50 border-teal-200 text-teal-800"
-                                  : "bg-emerald-50 border-emerald-200 text-emerald-800"
+                                  ? "bg-profit-bg border-profit-border text-profit"
+                                  : "bg-profit-bg border-profit-border text-profit"
                             }`}
                         >
                           {row.current_stage} · {row.allowed_max_lots}L MAX
                         </span>
                         {row.demotion.is_demoted && (
-                          <span className="px-2 py-0.5 rounded text-[10px] font-semibold border bg-rose-50 border-rose-300 text-rose-800">
+                          <span className="px-2 py-0.5 rounded text-meta font-semibold border bg-loss-bg border-loss-border text-loss">
                             AUTO-DEMOTED TO SHADOW
                           </span>
                         )}
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
-                        <label className="inline-flex items-center gap-1 text-[11px] text-terminal-muted">
+                        <label className="inline-flex items-center gap-1 text-data text-terminal-muted">
                           <span>Target Lots ({row.allowed_max_lots + 1}–{row.next_allowed_lots})</span>
                           <input
                             type="number"
@@ -1218,29 +1178,21 @@ export default function StrategyLabPage() {
                             className="terminal-input w-16 py-0.5 text-center"
                           />
                         </label>
-                        <button
-                          type="button"
-                          disabled={!canScaleUp || scalingBusyCode === row.strategy_code}
+                        <Button
+                          variant={canScaleUp ? "success" : "outline"}
+                          busy={scalingBusyCode === row.strategy_code}
+                          busyLabel="Advancing…"
+                          disabled={!canScaleUp}
                           onClick={() => requestScaleUp(row)}
-                          className={`inline-flex min-h-[40px] items-center gap-1 px-3 py-2 rounded text-[11px] font-sans font-semibold transition-colors ${canScaleUp
-                              ? "bg-emerald-700 hover:bg-emerald-800 text-white"
-                              : "bg-slate-200 text-slate-600 cursor-not-allowed border border-slate-300"
-                            }`}
                         >
                           {!canScaleUp && <Lock className="w-3 h-3" aria-hidden="true" />}
-                          <span>
-                            {scalingBusyCode === row.strategy_code
-                              ? "Advancing..."
-                              : canScaleUp
-                                ? `Scale Up -> ${row.next_stage}`
-                                : `Scale-Up Blocked`}
-                          </span>
-                        </button>
+                          <span>{canScaleUp ? `Scale Up -> ${row.next_stage}` : "Scale-Up Blocked"}</span>
+                        </Button>
                       </div>
                     </div>
 
                     <div className="space-y-1">
-                      <div className="flex flex-wrap justify-between text-[11px] text-terminal-secondary tabular-nums">
+                      <div className="flex flex-wrap justify-between text-data text-terminal-secondary tabular-nums">
                         <span>{row.current_stage_label}</span>
                         <span>
                           Next: {row.next_stage} ({row.next_allowed_lots}L) · {progressPct}% gate progress
@@ -1256,19 +1208,19 @@ export default function StrategyLabPage() {
                         className="h-2.5 w-full rounded-full bg-terminal-surface overflow-hidden"
                       >
                         <div
-                          className={`h-full rounded-full ${row.eligible_for_next_stage ? "bg-emerald-600" : "bg-sky-600"
+                          className={`h-full rounded-full ${row.eligible_for_next_stage ? "bg-profit-solid" : "bg-info-solid"
                             }`}
                           style={{ width: `${Math.max(3, progressPct)}%` }}
                         />
                       </div>
-                      <div className="text-[11px] text-terminal-secondary">
+                      <div className="text-data text-terminal-secondary">
                         {row.paper_summary.trades}/50 paper trades · {row.paper_summary.days}/42 paper days ·{" "}
                         {row.live_stage_summary.trades} live trades at this stage · next step allows up to{" "}
                         {row.next_allowed_lots} lot(s)
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap gap-3 text-[11px] text-terminal-muted tabular-nums">
+                    <div className="flex flex-wrap gap-3 text-data text-terminal-muted tabular-nums">
                       <span>
                         Paper: {row.paper_summary.days}d/42d · {row.paper_summary.trades}/50 trades · Exp {formatInr(row.paper_summary.net_expectancy_inr, 2, { signed: true })} · MaxDD {row.paper_summary.max_drawdown_pct}%/&lt;8%
                       </span>
@@ -1286,7 +1238,7 @@ export default function StrategyLabPage() {
                     </div>
 
                     {(row.blockers.length > 0 || targetViolates) && (
-                      <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                      <div className="text-data text-warn bg-warn-bg border border-warn-border rounded px-2 py-1">
                         Gate Blockers:{" "}
                         {[
                           ...row.blockers.map(humaniseCode),
@@ -1309,64 +1261,60 @@ export default function StrategyLabPage() {
           <div className="px-4 py-2.5 border-b border-terminal-border text-xs font-mono font-semibold uppercase tracking-wider text-terminal-muted bg-terminal-bg/60">
             Versioned Strategy Registry ({strategies.length})
           </div>
-          <table className="w-full text-left text-xs font-mono">
-            <thead className="terminal-table-head">
-              <tr>
-                <th scope="col" className="px-3 py-2.5">Code</th>
-                <th scope="col" className="px-3 py-2.5">Category</th>
-                <th scope="col" className="px-3 py-2.5">Style</th>
-                <th scope="col" className="px-3 py-2.5">Defined Risk</th>
-                <th scope="col" className="px-3 py-2.5">Regimes</th>
-                <th scope="col" className="px-3 py-2.5">Max Hold</th>
-                <th scope="col" className="px-3 py-2.5">Action</th>
-              </tr>
-            </thead>
+          <Table caption="Versioned strategy registry with stage, paper evidence and scaling eligibility">
+            <TableHead>
+              <Tr>
+                <Th scope="col" className="">Code</Th>
+                <Th scope="col" className="">Category</Th>
+                <Th scope="col" className="">Style</Th>
+                <Th scope="col" className="">Defined Risk</Th>
+                <Th scope="col" className="">Regimes</Th>
+                <Th scope="col" className="">Max Hold</Th>
+                <Th scope="col" className="">Action</Th>
+              </Tr>
+            </TableHead>
             <tbody className="divide-y divide-terminal-border">
               {strategies.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="px-3 py-8 text-center text-terminal-muted font-sans">
+                <Tr>
+                  <Td colSpan={7} className="text-center text-terminal-muted font-sans">
                     No strategies loaded.
-                  </td>
-                </tr>
+                  </Td>
+                </Tr>
               ) : (
                 strategies.map((s) => (
-                  <tr key={s.id} className="hover:bg-terminal-surface/60 transition-colors">
-                    <td className="px-3 py-2 font-semibold text-terminal-text">
+                  <Tr key={s.id} className="hover:bg-terminal-surface/60 transition-colors">
+                    <Td className="font-semibold text-terminal-text">
                       {s.strategy_code}{" "}
                       <span className="text-terminal-muted font-normal">v{s.active_version}</span>
-                    </td>
-                    <td className="px-3 py-2 text-sky-700 font-medium">{s.category}</td>
-                    <td className="px-3 py-2 text-terminal-secondary">{s.trading_style}</td>
-                    <td className="px-3 py-2">
+                    </Td>
+                    <Td className="text-info font-medium">{s.category}</Td>
+                    <Td className="text-terminal-secondary">{s.trading_style}</Td>
+                    <Td className="">
                       <span
-                        className={`inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold border ${s.is_defined_risk
-                            ? "bg-emerald-50 border-emerald-200 text-emerald-800"
-                            : "bg-rose-50 border-rose-200 text-rose-800"
+                        className={`inline-flex px-1.5 py-0.5 rounded text-meta font-semibold border ${s.is_defined_risk
+                            ? "bg-profit-bg border-profit-border text-profit"
+                            : "bg-loss-bg border-loss-border text-loss"
                           }`}
                       >
                         {s.is_defined_risk ? "YES" : "NO"}
                       </span>
-                    </td>
-                    <td className="px-3 py-2 text-terminal-muted">
+                    </Td>
+                    <Td className="text-terminal-muted">
                       {s.eligible_regimes.join(", ")}
-                    </td>
-                    <td className="px-3 py-2 text-terminal-secondary">
+                    </Td>
+                    <Td className="text-terminal-secondary">
                       {s.max_holding_minutes}m
-                    </td>
-                    <td className="px-3 py-2">
-                      <button
-                        type="button"
-                        onClick={() => runQuickBacktest(s.strategy_code)}
-                        className="px-2 py-0.5 rounded border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface text-sky-700 text-[11px] font-sans font-semibold"
-                      >
+                    </Td>
+                    <Td className="">
+                      <Button variant="outline" className="text-data font-sans" onClick={() => runQuickBacktest(s.strategy_code)}>
                         Run Backtest
-                      </button>
-                    </td>
-                  </tr>
+                      </Button>
+                    </Td>
+                  </Tr>
                 ))
               )}
             </tbody>
-          </table>
+          </Table>
         </div>
 
         <ConfirmAction

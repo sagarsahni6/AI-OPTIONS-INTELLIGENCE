@@ -9,19 +9,13 @@ import { ConfirmAction } from "@/components/common/ConfirmAction";
 import { GammaBlastBadge } from "@/components/common/GammaBlastBadge";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { EmptyState, NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
-import {
-  Button,
-  PanelError,
-  PayoffRiskStrip,
-  SkeletonRows,
-  StaleChip,
-  StatusPill,
-  type PillTone,
-} from "@/components/common/ui";
+import { Button, PanelError, PayoffRiskStrip, SkeletonRows, StaleChip, StatusPill, type PillTone } from "@/components/common/ui";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
 import { formatInr, formatIstTime, formatNumber } from "@/lib/format";
 import { useNow } from "@/lib/polling";
+import { vetoContextFromBreakdown, vetoCopy } from "@/lib/veto-copy";
 import type { GateDiagnosticsMeta, ScreenerItem, ScreenerResponse } from "@/types/v2";
+import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
 
 interface ScanCandidate {
   strategy_code: string;
@@ -68,6 +62,13 @@ interface ScanOpportunityMeta {
   proposal_ttl_seconds: number;
 }
 
+interface AgentVote {
+  agent_key: string;
+  recommendation: string;
+  confidence: number;
+  score: number;
+}
+
 interface ConsensusMeta {
   consensus_bias: string;
   weighted_score: number;
@@ -77,6 +78,9 @@ interface ConsensusMeta {
   bearish_weight_pct: number;
   neutral_weight_pct: number;
   disagreements: string[];
+  // Present only when the backend serializes per-agent votes (C7).
+  agent_votes?: AgentVote[] | null;
+  effective_independent_votes?: number | null;
 }
 
 interface ScanResultItem {
@@ -87,6 +91,9 @@ interface ScanResultItem {
   consensus?: ConsensusMeta;
   opportunity?: ScanOpportunityMeta;
   analysis: ScanAnalysis;
+  // Present only when the backend serializes per-agent votes (C7).
+  agent_votes?: AgentVote[] | null;
+  effective_independent_votes?: number | null;
 }
 
 interface StrategyCandidateLeg {
@@ -122,6 +129,7 @@ interface StrategyCandidateRow {
   max_exposure_inr?: string | null;
   invalidation_rules?: string[];
   legs_spec?: StrategyCandidateLeg[];
+  score_breakdown?: Record<string, unknown> | null;
   created_at: string;
 }
 
@@ -184,7 +192,7 @@ function ConsensusPanel({ item }: { item: ScanResultItem }) {
   const gd = item.analysis.gate_diagnostics;
   if (!consensus) {
     return (
-      <div className="rounded-md border border-terminal-border bg-terminal-bg p-2.5 text-[11px] font-mono text-terminal-muted">
+      <div className="rounded-md border border-terminal-border bg-terminal-bg p-2.5 text-data font-mono text-terminal-muted">
         Agent consensus: Unavailable from API for this analysis.
       </div>
     );
@@ -200,7 +208,7 @@ function ConsensusPanel({ item }: { item: ScanResultItem }) {
   const votesId = `votes-${item.run_id}`;
 
   return (
-    <div className="rounded-md border border-terminal-border bg-terminal-bg p-2.5 text-[11px] font-mono space-y-2">
+    <div className="rounded-md border border-terminal-border bg-terminal-bg p-2.5 text-data font-mono space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-terminal-muted">Agent consensus (weighted)</span>
         <span className="font-semibold text-info tabular-nums">
@@ -214,9 +222,9 @@ function ConsensusPanel({ item }: { item: ScanResultItem }) {
         aria-label={`Consensus weights: bullish ${bull.toFixed(1)} percent, bearish ${bear.toFixed(1)} percent, neutral ${neut.toFixed(1)} percent`}
         className="flex h-3.5 w-full overflow-hidden rounded border border-terminal-border"
       >
-        <div className="bg-emerald-500" style={{ width: `${(bull / total) * 100}%` }} />
-        <div className="bg-slate-400" style={{ width: `${(neut / total) * 100}%` }} />
-        <div className="bg-rose-500" style={{ width: `${(bear / total) * 100}%` }} />
+        <div className="bg-profit-solid" style={{ width: `${(bull / total) * 100}%` }} />
+        <div className="bg-terminal-muted" style={{ width: `${(neut / total) * 100}%` }} />
+        <div className="bg-loss-solid" style={{ width: `${(bear / total) * 100}%` }} />
       </div>
       <div className="flex flex-wrap gap-x-4 gap-y-0.5 tabular-nums">
         <span className="text-profit">▲ Bullish {bull.toFixed(1)}%</span>
@@ -259,52 +267,183 @@ function ConsensusPanel({ item }: { item: ScanResultItem }) {
         )}
       </div>
 
-      <button
-        type="button"
-        aria-expanded={votesOpen}
-        aria-controls={votesId}
-        onClick={() => setVotesOpen((v) => !v)}
-        className="inline-flex items-center min-h-[40px] px-2 text-[11px] font-semibold text-sky-700 dark:text-sky-400 hover:underline"
-      >
+      <Button variant="ghost" className="text-data" aria-expanded={votesOpen} aria-controls={votesId} onClick={() => setVotesOpen((v) => !v)}>
         {votesOpen ? "Hide agent votes" : "Show agent votes"}
-      </button>
+      </Button>
       {votesOpen && (
         <div id={votesId} className="overflow-x-auto rounded border border-terminal-border">
-          <table className="w-full text-left text-[11px] tabular-nums">
-            <caption className="px-2 py-1.5 text-left text-terminal-muted">
-              Dissenting agent votes from this payload. Agreeing agents are aggregated in the weight
+          <Table caption="Dissenting agent votes from this payload. Agreeing agents are aggregated in the weight
               bar above; the API does not return their individual votes here — see the Agents page
-              for latest per-agent outputs.
-            </caption>
-            <thead className="terminal-table-head">
-              <tr>
-                <th scope="col" className="px-2 py-1.5">Agent</th>
-                <th scope="col" className="px-2 py-1.5">Vote</th>
-                <th scope="col" className="px-2 py-1.5">Vs consensus ({consensus.consensus_bias})</th>
-              </tr>
-            </thead>
+              for latest per-agent outputs." className="text-data">
+            
+            <TableHead>
+              <Tr>
+                <Th scope="col" className="">Agent</Th>
+                <Th scope="col" className="">Vote</Th>
+                <Th scope="col" className="">Vs consensus ({consensus.consensus_bias})</Th>
+              </Tr>
+            </TableHead>
             <tbody className="divide-y divide-terminal-border">
               {dissent.length === 0 ? (
-                <tr>
-                  <td colSpan={3} className="px-2 py-2 text-terminal-muted font-sans">
+                <Tr>
+                  <Td colSpan={3} className="text-terminal-muted font-sans">
                     No dissenting votes — all directional agents agreed with the consensus.
-                  </td>
-                </tr>
+                  </Td>
+                </Tr>
               ) : (
                 dissent.map((d) => (
-                  <tr key={`${d.agent}-${d.bias}`}>
-                    <th scope="row" className="px-2 py-1.5 font-semibold text-left">{d.agent}</th>
-                    <td className="px-2 py-1.5">
+                  <Tr key={`${d.agent}-${d.bias}`}>
+                    <Th scope="row" className="font-semibold text-left">{d.agent}</Th>
+                    <Td className="">
                       <StatusPill tone={d.bias === "BULLISH" ? "profit" : d.bias === "BEARISH" ? "loss" : "neutral"}>
                         {d.bias}
                       </StatusPill>
-                    </td>
-                    <td className="px-2 py-1.5 text-warn font-semibold">Dissent</td>
-                  </tr>
+                    </Td>
+                    <Td className="text-warn font-semibold">Dissent</Td>
+                  </Tr>
                 ))
               )}
             </tbody>
-          </table>
+          </Table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** "trend_following_agent" → "Trend Following"; falls back to the raw key. */
+function agentShortName(agentKey: string): string {
+  const parts = agentKey.split(/[_\-\s]+/).filter(Boolean);
+  const trimmed =
+    parts.length > 1 && parts[parts.length - 1].toLowerCase() === "agent"
+      ? parts.slice(0, -1)
+      : parts;
+  if (trimmed.length === 0) return agentKey;
+  return trimmed
+    .map((p) => (p.length <= 3 ? p.toUpperCase() : p.charAt(0).toUpperCase() + p.slice(1).toLowerCase()))
+    .join(" ");
+}
+
+/** Normalize a vote recommendation to the consensus bias vocabulary. */
+function voteDirection(recommendation: string): "BULLISH" | "BEARISH" | "NEUTRAL" {
+  const r = recommendation.trim().toUpperCase();
+  if (r.includes("BULL") || r === "BUY" || r === "LONG" || r.includes("LONG")) return "BULLISH";
+  if (r.includes("BEAR") || r === "SELL" || r === "SHORT" || r.includes("SHORT")) return "BEARISH";
+  return "NEUTRAL";
+}
+
+/** Confidence as a 0–100 percentage; accepts a 0–1 fraction defensively. */
+function confidencePct(confidence: number): number | null {
+  if (!Number.isFinite(confidence)) return null;
+  const pct = confidence > 0 && confidence <= 1 ? confidence * 100 : confidence;
+  return Math.max(0, Math.min(100, pct));
+}
+
+function AgentVoteChip({ vote, stance }: { vote: AgentVote; stance: "agree" | "dissent" | "neutral" }) {
+  const dir = voteDirection(vote.recommendation);
+  const conf = confidencePct(vote.confidence);
+  const arrow = dir === "BULLISH" ? "▲" : dir === "BEARISH" ? "▼" : "■";
+  const tone: PillTone = dir === "BULLISH" ? "profit" : dir === "BEARISH" ? "loss" : "neutral";
+  return (
+    <span
+      className={`inline-flex flex-wrap items-center gap-1.5 rounded-md border px-2 py-1 text-data font-mono tabular-nums ${
+        stance === "agree"
+          ? "border-profit-border bg-profit-bg/50"
+          : stance === "dissent"
+            ? "border-warn-border bg-warn-bg/50"
+            : "border-terminal-border bg-terminal-panel"
+      }`}
+    >
+      <span className="font-semibold text-terminal-text">{agentShortName(vote.agent_key)}</span>
+      <StatusPill tone={tone}>
+        {arrow} {vote.recommendation}
+      </StatusPill>
+      <span className="text-terminal-secondary">
+        {conf !== null ? `${conf.toFixed(0)}% conf` : "conf Unavailable"}
+        {Number.isFinite(vote.score) ? ` · score ${formatNum(vote.score, 2)}` : ""}
+      </span>
+      <span className={`font-semibold ${stance === "agree" ? "text-profit" : stance === "dissent" ? "text-warn" : "text-terminal-muted"}`}>
+        {stance === "agree" ? "Agrees" : stance === "dissent" ? "Dissent" : "Neutral"}
+      </span>
+    </span>
+  );
+}
+
+/**
+ * Per-agent vote chips for one symbol (C7). Renders nothing when the payload
+ * carries neither agent_votes nor effective_independent_votes — honest absence.
+ */
+function AgentVotesPanel({ item }: { item: ScanResultItem }) {
+  const votes = item.agent_votes ?? item.consensus?.agent_votes ?? null;
+  const effective =
+    item.effective_independent_votes ?? item.consensus?.effective_independent_votes ?? null;
+  const hasVotes = Array.isArray(votes) && votes.length > 0;
+  if (!hasVotes && (effective === null || effective === undefined)) return null;
+
+  const consensusDir = item.consensus ? voteDirection(item.consensus.consensus_bias) : null;
+  const agreeing: AgentVote[] = [];
+  const dissenting: AgentVote[] = [];
+  const neutral: AgentVote[] = [];
+  if (hasVotes) {
+    for (const v of votes) {
+      const dir = voteDirection(v.recommendation);
+      if (dir === "NEUTRAL" || consensusDir === null || consensusDir === "NEUTRAL") {
+        if (consensusDir !== null && consensusDir !== "NEUTRAL" && dir === "NEUTRAL") neutral.push(v);
+        else if (consensusDir === "NEUTRAL" && dir === "NEUTRAL") agreeing.push(v);
+        else if (consensusDir === "NEUTRAL") dissenting.push(v);
+        else neutral.push(v);
+      } else if (dir === consensusDir) {
+        agreeing.push(v);
+      } else {
+        dissenting.push(v);
+      }
+    }
+  }
+
+  return (
+    <div className="rounded-md border border-terminal-border bg-terminal-bg p-2.5 text-data font-mono space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-terminal-muted">Agent votes</span>
+        {effective !== null && effective !== undefined && Number.isFinite(effective) && (
+          <span className="font-semibold text-info tabular-nums">
+            Effective independent votes: {formatNum(effective, 2)}
+          </span>
+        )}
+      </div>
+      {hasVotes && (
+        <div className="space-y-2">
+          {agreeing.length > 0 && (
+            <div className="space-y-1">
+              <div className="font-semibold text-profit">
+                Agreeing with consensus{item.consensus ? ` (${item.consensus.consensus_bias})` : ""} ({agreeing.length})
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {agreeing.map((v) => (
+                  <AgentVoteChip key={v.agent_key} vote={v} stance="agree" />
+                ))}
+              </div>
+            </div>
+          )}
+          {dissenting.length > 0 && (
+            <div className="space-y-1">
+              <div className="font-semibold text-warn">Dissenting ({dissenting.length})</div>
+              <div className="flex flex-wrap gap-1.5">
+                {dissenting.map((v) => (
+                  <AgentVoteChip key={v.agent_key} vote={v} stance="dissent" />
+                ))}
+              </div>
+            </div>
+          )}
+          {neutral.length > 0 && (
+            <div className="space-y-1">
+              <div className="font-semibold text-terminal-muted">Neutral ({neutral.length})</div>
+              <div className="flex flex-wrap gap-1.5">
+                {neutral.map((v) => (
+                  <AgentVoteChip key={v.agent_key} vote={v} stance="neutral" />
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -529,7 +668,7 @@ function AIScannerContent() {
     if (legs.length === 0) {
       setStageErrors((prev) => ({
         ...prev,
-        [key]: "No tradable legs stored on this candidate — run a live scan to refresh legs. No proposal was created.",
+        [key]: "No tradable legs stored on this candidate — run a live scan to refresh legs. proposal was created.",
       }));
       setStageTarget(null);
       return;
@@ -566,7 +705,7 @@ function AIScannerContent() {
     } catch (e) {
       setStageErrors((prev) => ({
         ...prev,
-        [key]: e instanceof Error ? e.message : "Could not stage proposal from strategy setup. No proposal was created.",
+        [key]: e instanceof Error ? e.message : "Could not stage proposal from strategy setup. No was created.",
       }));
       setStageTarget(null);
     } finally {
@@ -807,7 +946,7 @@ function AIScannerContent() {
       <div className="space-y-4">
         <PageHeader
           title="AI Market Scanner"
-          subtitle="Multi-agent evaluation gated by Independent Validation — sorted by validated opportunity quality, not raw confidence"
+          subtitle="Multi-agent evaluation gated by Independent Validation — sorted validated opportunity quality, not raw confidence"
           badge={
             provenanceSummary ? (
               <span className="inline-flex flex-wrap items-center gap-1.5">
@@ -829,47 +968,21 @@ function AIScannerContent() {
                 aria-label="Scanner method"
                 className="inline-flex rounded-md border border-terminal-border bg-terminal-surface p-0.5 text-xs font-mono"
               >
-                <button
-                  ref={(el) => {
+                <Button variant="tab" ref={(el) => {
                     tabRefs.current[0] = el;
-                  }}
-                  type="button"
-                  role="tab"
-                  id="scanner-tab-ai"
-                  aria-selected={activeTab === "AI"}
-                  aria-controls="scanner-panel-ai"
-                  tabIndex={activeTab === "AI" ? 0 : -1}
-                  onClick={() => selectTab("AI")}
-                  onKeyDown={(e) => onTabKeyDown(e, 0)}
-                  className={`px-2.5 min-h-[40px] rounded ${
-                    activeTab === "AI" ? "bg-terminal-panel text-sky-700 font-semibold shadow-panel" : "text-terminal-muted"
-                  }`}
-                >
+                  }} role="tab" id="scanner-tab-ai" aria-selected={activeTab === "AI"} aria-controls="scanner-panel-ai" tabIndex={activeTab === "AI" ? 0 : -1} onClick={() => selectTab("AI")} onKeyDown={(e) => onTabKeyDown(e, 0)}>
                   AI Multi-Agent · LLM-gated
                   {provenanceSummary?.newest ? ` · data ${formatIstTime(provenanceSummary.newest)}` : ""}
-                </button>
-                <button
-                  ref={(el) => {
+                </Button>
+                <Button variant="tab" ref={(el) => {
                     tabRefs.current[1] = el;
-                  }}
-                  type="button"
-                  role="tab"
-                  id="scanner-tab-screener"
-                  aria-selected={activeTab === "SCREENER"}
-                  aria-controls="scanner-panel-screener"
-                  tabIndex={activeTab === "SCREENER" ? 0 : -1}
-                  onClick={() => {
+                  }} role="tab" id="scanner-tab-screener" aria-selected={activeTab === "SCREENER"} aria-controls="scanner-panel-screener" tabIndex={activeTab === "SCREENER" ? 0 : -1} onClick={() => {
                     selectTab("SCREENER");
                     if (screenerItems === null) void loadScreener();
-                  }}
-                  onKeyDown={(e) => onTabKeyDown(e, 1)}
-                  className={`px-2.5 min-h-[40px] rounded ${
-                    activeTab === "SCREENER" ? "bg-terminal-panel text-sky-700 font-semibold shadow-panel" : "text-terminal-muted"
-                  }`}
-                >
+                  }} onKeyDown={(e) => onTabKeyDown(e, 1)}>
                   Multi-Asset Screener · deterministic
                   {screenerLoadedAt ? ` · loaded ${formatIstTime(screenerLoadedAt)}` : ""}
-                </button>
+                </Button>
               </div>
               <Button
                 variant="primary"
@@ -885,7 +998,7 @@ function AIScannerContent() {
         />
 
         {provenanceSummary && provenanceSummary.oldest !== null && provenanceSummary.newest !== null && (
-          <p className="text-[11px] font-mono text-terminal-muted tabular-nums">
+          <p className="text-data font-mono text-terminal-muted tabular-nums">
             Data provenance across all {provenanceSummary.count} analyses: newest {formatIstTime(provenanceSummary.newest)},
             oldest {formatIstTime(provenanceSummary.oldest)}. Freshness: {provenanceSummary.freshnessText}.
             {provenanceSummary.hasStale && " Some analyses are stale — rescan before staging."}
@@ -904,22 +1017,12 @@ function AIScannerContent() {
               </div>
               <div className="flex flex-wrap gap-1.5" role="group" aria-label="Asset class filter">
                 {(["ALL", "OPTIONS", "FUTURES", "EQUITY"] as const).map((cls) => (
-                  <button
-                    key={cls}
-                    type="button"
-                    aria-pressed={assetFilter === cls}
-                    onClick={() => {
+                  <Button variant="tab" pressed={assetFilter === cls} className={`font-mono `} key={cls} onClick={() => {
                       setAssetFilter(cls);
                       void loadScreener(cls);
-                    }}
-                    className={`px-2.5 min-h-[40px] rounded text-xs font-mono font-semibold border transition-colors ${
-                      assetFilter === cls
-                        ? "bg-sky-700 border-sky-700 text-white"
-                        : "bg-terminal-panel border-terminal-border text-terminal-secondary hover:bg-terminal-surface"
-                    }`}
-                  >
+                    }}>
                     {cls}
-                  </button>
+                  </Button>
                 ))}
               </div>
             </div>
@@ -934,7 +1037,7 @@ function AIScannerContent() {
               <EmptyState
                 icon={Radar}
                 title="Deterministic Multi-Asset Screener"
-                description="Scans NIFTY, BANKNIFTY, FINNIFTY, RELIANCE, and TCS across Options, Futures, and Cash Equity using MTF confluence, OI buildup, Order Flow, Volume Profile, and capital feasibility. No LLM involved."
+                description="Scans NIFTY, BANKNIFTY, FINNIFTY, RELIANCE, and TCS across Options, Futures, Cash Equity using MTF confluence, OI buildup, Order Flow, Volume Profile, capital feasibility. No LLM involved."
                 action={
                   <Button variant="primary" onClick={() => void loadScreener()}>
                     Run screener
@@ -951,37 +1054,35 @@ function AIScannerContent() {
             )}
             {screenerItems !== null && screenerItems.length > 0 && (
               <div className="terminal-card overflow-x-auto">
-                <table className="w-full text-left text-xs font-mono tabular-nums min-w-[760px]">
-                  <caption className="sr-only">
-                    Deterministic multi-asset screener results with per-row provenance.
-                  </caption>
-                  <thead className="terminal-table-head">
-                    <tr>
-                      <th scope="col" className="px-3 py-2.5">Underlying</th>
-                      <th scope="col" className="px-3 py-2.5">Spot / Regime</th>
-                      <th scope="col" className="px-3 py-2.5">MTF Score</th>
-                      <th scope="col" className="px-3 py-2.5">OI / Order Flow</th>
-                      <th scope="col" className="px-3 py-2.5">Top Setup</th>
-                      <th scope="col" className="px-3 py-2.5">R:R / Risk</th>
-                      <th scope="col" className="px-3 py-2.5">Capital Fit</th>
-                      <th scope="col" className="px-3 py-2.5">Score</th>
-                    </tr>
-                  </thead>
+                <Table caption="Deterministic multi-asset screener results with per-row provenance." className="min-w-[760px]">
+                  
+                  <TableHead>
+                    <Tr>
+                      <Th scope="col" className="">Underlying</Th>
+                      <Th scope="col" className="">Spot / Regime</Th>
+                      <Th scope="col" className="">MTF Score</Th>
+                      <Th scope="col" className="">OI / Order Flow</Th>
+                      <Th scope="col" className="">Top Setup</Th>
+                      <Th scope="col" className="">R:R / Risk</Th>
+                      <Th scope="col" className="">Capital Fit</Th>
+                      <Th scope="col" className="">Score</Th>
+                    </Tr>
+                  </TableHead>
                   <tbody className="divide-y divide-terminal-border">
                     {screenerItems.map((it) => (
-                      <tr key={it.underlying_name} className="hover:bg-terminal-surface/60">
-                        <th scope="row" className="px-3 py-2.5 font-bold text-terminal-text text-left">
+                      <Tr key={it.underlying_name} className="hover:bg-terminal-surface/60">
+                        <Th scope="row" className="font-bold text-terminal-text text-left">
                           <div>{it.underlying_name}</div>
                           <div className="flex flex-wrap items-center gap-1 mt-0.5">
                             <ProvenanceBadge label={it.provenance} />
                             <GammaBlastBadge signal={it.gamma_blast} compact />
                           </div>
-                        </th>
-                        <td className="px-3 py-2.5 text-terminal-secondary">
+                        </Th>
+                        <Td className="text-terminal-secondary">
                           <div>{formatInr(it.spot_price)}</div>
-                          <div className="text-[10px] text-terminal-muted">{it.regime}</div>
-                        </td>
-                        <td className="px-3 py-2.5">
+                          <div className="text-meta text-terminal-muted">{it.regime}</div>
+                        </Td>
+                        <Td className="">
                           <span
                             className={`font-semibold ${
                               it.mtf_bias === "BULLISH"
@@ -993,39 +1094,39 @@ function AIScannerContent() {
                           >
                             {it.mtf_bias} ({it.mtf_alignment_score})
                           </span>
-                        </td>
-                        <td className="px-3 py-2.5 text-[11px] text-terminal-secondary">
+                        </Td>
+                        <Td className="text-data text-terminal-secondary">
                           <div>{it.oi_dominant_positioning}</div>
                           <div className="text-terminal-muted">Flow: {it.order_flow_pressure}</div>
-                        </td>
-                        <td className="px-3 py-2.5">
-                          <div className="font-semibold text-sky-700">
+                        </Td>
+                        <Td className="">
+                          <div className="font-semibold text-info">
                             {it.top_strategy || "WAIT"}
                           </div>
-                          <div className="text-[10px] text-terminal-muted">
+                          <div className="text-meta text-terminal-muted">
                             {it.top_asset_class} · {it.top_holding_mode}
                           </div>
-                        </td>
-                        <td className="px-3 py-2.5 text-terminal-secondary">
+                        </Td>
+                        <Td className="text-terminal-secondary">
                           <div>{it.top_reward_to_risk ?? "-"}</div>
-                          <div className="text-[10px] text-loss">
+                          <div className="text-meta text-loss">
                             Max loss {formatInr(it.top_max_loss_inr)}
                           </div>
-                        </td>
-                        <td className="px-3 py-2.5">
+                        </Td>
+                        <Td className="">
                           <StatusPill tone={it.capital_feasible ? "profit" : "warn"}>
                             {it.capital_feasible ? "FITS" : "LOW CAP"}
                           </StatusPill>
-                        </td>
-                        <td className="px-3 py-2.5 font-bold text-terminal-text">
+                        </Td>
+                        <Td className="font-bold text-terminal-text">
                           {it.composite_score}
-                        </td>
-                      </tr>
+                        </Td>
+                      </Tr>
                     ))}
                   </tbody>
-                </table>
+                </Table>
                 <div className="px-4 py-2.5 border-t border-terminal-border bg-terminal-bg/50 flex justify-end text-xs">
-                  <Link href="/strategy-lab" className="text-sky-700 font-semibold hover:underline">
+                  <Link href="/strategy-lab" className="text-info font-semibold hover:underline">
                     Build Full Payoff &amp; Stage on Strategy Lab →
                   </Link>
                 </div>
@@ -1040,7 +1141,7 @@ function AIScannerContent() {
           <EmptyState
             icon={Radar}
             title="Ready to Run Multi-Agent Scan"
-            description="Run a scan across NIFTY, BANKNIFTY, and FINNIFTY to inspect market regime, independent validation verdicts, and invalidation-bound strategy candidates."
+            description="Run a scan across NIFTY, BANKNIFTY, and FINNIFTY to inspect market regime, independent validation verdicts, invalidation-bound strategy candidates."
             action={
               <Button variant="primary" busy={loading} onClick={() => void runScan()}>
                 Run Multi-Agent Scan
@@ -1050,21 +1151,21 @@ function AIScannerContent() {
         ) : (
           <div role="tabpanel" id="scanner-panel-ai" aria-labelledby="scanner-tab-ai" className="space-y-4">
             {openedCandidate && (
-              <div className="terminal-card p-4 space-y-3 ring-2 ring-sky-500 border-sky-400">
+              <div className="terminal-card p-4 space-y-3 ring-2 ring-info border-info-solid">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded bg-sky-100 text-sky-800 border border-sky-300">
+                      <span className="text-meta font-mono font-bold uppercase px-2 py-0.5 rounded bg-info-bg text-info border border-info-border">
                         Opened From Notification
                       </span>
                       <span className="text-base font-mono font-bold text-terminal-text">
                         {openedCandidate.underlying_name}
                       </span>
-                      <span className="text-xs font-mono font-semibold text-sky-700">
+                      <span className="text-xs font-mono font-semibold text-info">
                         {openedCandidate.direction}
                       </span>
                     </div>
-                    <div className="text-[11px] font-mono text-terminal-muted mt-0.5">
+                    <div className="text-data font-mono text-terminal-muted mt-0.5">
                       {openedCandidate.strategy_name || openedCandidate.strategy_code} ·{" "}
                       {openedCandidate.holding_mode || "INTRADAY"} · Score{" "}
                       {formatNum(openedCandidate.quality_score, 2)}/100
@@ -1080,7 +1181,7 @@ function AIScannerContent() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono tabular-nums">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-data font-mono tabular-nums">
                   <div className="rounded-md bg-terminal-bg border border-terminal-border p-2">
                     <span className="text-terminal-muted">Entry: </span>
                     <span className="text-terminal-text font-semibold">
@@ -1110,10 +1211,60 @@ function AIScannerContent() {
                       {formatInr(openedCandidate.estimated_margin_per_lot_inr)}
                     </span>
                   </div>
+                  <div className="rounded-md bg-terminal-bg border border-terminal-border p-2">
+                    <span className="text-terminal-muted">EV: </span>
+                    {openedCandidate.score_breakdown?.expected_value_inr !== null &&
+                    openedCandidate.score_breakdown?.expected_value_inr !== undefined ? (
+                      <span
+                        className={
+                          Number(openedCandidate.score_breakdown.expected_value_inr) >= 0
+                            ? "text-profit font-semibold"
+                            : "text-loss font-semibold"
+                        }
+                      >
+                        {formatInr(String(openedCandidate.score_breakdown.expected_value_inr), 0, { signed: true })}
+                      </span>
+                    ) : (
+                      <span className="font-semibold">EV unavailable</span>
+                    )}
+                  </div>
+                  <div className="rounded-md bg-terminal-bg border border-terminal-border p-2">
+                    {String(openedCandidate.score_breakdown?.calibration_status ?? "UNAVAILABLE") === "AVAILABLE" ? (
+                      <>
+                        <span className="font-semibold text-profit">Calibrated</span>
+                        {openedCandidate.score_breakdown?.calibrated_ev_inr !== null &&
+                          openedCandidate.score_breakdown?.calibrated_ev_inr !== undefined && (
+                            <span className="text-terminal-text">
+                              {" "}
+                              · Cal EV {formatInr(String(openedCandidate.score_breakdown.calibrated_ev_inr), 0, { signed: true })}
+                            </span>
+                          )}
+                      </>
+                    ) : (
+                      <span className="font-semibold">Uncalibrated</span>
+                    )}
+                  </div>
                 </div>
 
+                {Array.isArray(openedCandidate.score_breakdown?.veto_reasons) &&
+                  (openedCandidate.score_breakdown.veto_reasons as string[]).length > 0 && (
+                    <div className="rounded-md border border-warn-border bg-warn-bg px-3 py-2 text-data text-warn">
+                      <span className="font-semibold">Vetoed — why: </span>
+                      {(openedCandidate.score_breakdown.veto_reasons as string[])
+                        .map((code) =>
+                          vetoCopy(
+                            code,
+                            vetoContextFromBreakdown(openedCandidate.score_breakdown, {
+                              max_loss_per_lot_inr: openedCandidate.max_loss_per_lot_inr,
+                            })
+                          )
+                        )
+                        .join(" · ")}
+                    </div>
+                  )}
+
                 {openedCandidate.capital_feasible === false && openedCandidate.sizing_note && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warn-border bg-warn-bg px-3 py-2 text-[11px] text-warn">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warn-border bg-warn-bg px-3 py-2 text-data text-warn">
                     <span>
                       Risk Gate Note: {openedCandidate.sizing_note}. Increase capital or risk % to stage 1 lot.
                     </span>
@@ -1124,7 +1275,7 @@ function AIScannerContent() {
                 )}
 
                 {(openedCandidate.legs_spec?.length ?? 0) > 0 && (
-                  <div className="flex flex-wrap gap-2 text-[11px] font-mono">
+                  <div className="flex flex-wrap gap-2 text-data font-mono">
                     {openedCandidate.legs_spec!.map((leg, idx) => (
                       <span
                         key={`${leg.trading_symbol}-${idx}`}
@@ -1173,7 +1324,7 @@ function AIScannerContent() {
                   </Button>
                   <Link
                     href="/strategy-lab"
-                    className="ml-auto text-xs font-semibold text-sky-700 hover:underline"
+                    className="ml-auto text-xs font-semibold text-info hover:underline"
                   >
                     Open in Strategy Lab →
                   </Link>
@@ -1201,7 +1352,7 @@ function AIScannerContent() {
                     <div
                       key={item.run_id}
                       className={`terminal-card p-4 space-y-3 ${
-                        isHighlighted ? "ring-2 ring-sky-500 border-sky-400" : ""
+                        isHighlighted ? "ring-2 ring-info border-info-solid" : ""
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2">
@@ -1209,15 +1360,15 @@ function AIScannerContent() {
                           <div className="flex flex-wrap items-center gap-2 text-base font-mono font-bold text-terminal-text">
                             <span>{a.instrument}</span>
                             {opp?.direction && (
-                              <span className="text-xs font-semibold text-sky-700">{opp.direction}</span>
+                              <span className="text-xs font-semibold text-info">{opp.direction}</span>
                             )}
                             {isHighlighted && (
-                              <span className="text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 border border-sky-300">
+                              <span className="text-meta font-semibold uppercase px-1.5 py-0.5 rounded bg-info-bg text-info border border-info-border">
                                 From Alert
                               </span>
                             )}
                           </div>
-                          <div className="text-[11px] font-mono text-terminal-muted tabular-nums">
+                          <div className="text-data font-mono text-terminal-muted tabular-nums">
                             {a.market_regime} · {opp?.strategy_code || "NO_STRATEGY"} · Score{" "}
                             {formatNum(opp?.quality_score ?? 0, 2)}
                           </div>
@@ -1235,7 +1386,7 @@ function AIScannerContent() {
                       <p className="text-xs text-terminal-secondary leading-relaxed">{a.explanation}</p>
 
                       {opp?.capital_feasible === false && opp.sizing_note && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warn-border bg-warn-bg px-2.5 py-1.5 text-[11px] text-warn">
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warn-border bg-warn-bg px-2.5 py-1.5 text-data text-warn">
                           <span>Risk Gate: {opp.sizing_note}</span>
                           <Link href="/risk" className="font-semibold underline shrink-0">
                             Risk Center →
@@ -1243,7 +1394,7 @@ function AIScannerContent() {
                         </div>
                       )}
 
-                      <div className="grid grid-cols-2 gap-2 text-[11px] font-mono tabular-nums">
+                      <div className="grid grid-cols-2 gap-2 text-data font-mono tabular-nums">
                         <div className="rounded-md bg-terminal-bg border border-terminal-border p-2">
                           <span className="text-terminal-muted">Entry Range: </span>
                           <span className="text-terminal-text font-semibold">{opp?.entry_range ?? "-"}</span>
@@ -1288,14 +1439,14 @@ function AIScannerContent() {
                       </div>
 
                       {expiresAt !== null && a.decision === "CANDIDATE" && (
-                        <div className="text-[11px] font-mono">
+                        <div className="text-data font-mono">
                           <TtlCountdown expiresAtMs={expiresAt} label="Staging window" />
                         </div>
                       )}
 
                       {a.strategy_candidates.length > 0 && (
                         <div className="space-y-1.5 border-t border-terminal-border pt-2.5">
-                          <div className="text-[11px] font-mono font-semibold uppercase text-terminal-muted">
+                          <div className="text-data font-mono font-semibold uppercase text-terminal-muted">
                             Strategy Candidates
                           </div>
                           {a.strategy_candidates.map((c) => (
@@ -1306,7 +1457,7 @@ function AIScannerContent() {
                               <div className="flex justify-between gap-2 font-mono font-semibold text-info">
                                 <span className="inline-flex items-center gap-1">
                                   {c.strategy_code === "EXPIRY_GAMMA_BLAST" && (
-                                    <Zap className="w-3.5 h-3.5 text-violet-700 shrink-0" aria-hidden="true" />
+                                    <Zap className="w-3.5 h-3.5 text-violet shrink-0" aria-hidden="true" />
                                   )}
                                   {c.strategy_code}
                                 </span>
@@ -1315,7 +1466,7 @@ function AIScannerContent() {
                                 </span>
                               </div>
                               <div className="text-terminal-secondary">{c.rationale}</div>
-                              <div className="text-[11px] font-medium text-warn">
+                              <div className="text-data font-medium text-warn">
                                 Invalidation: {c.invalidation_rule}
                               </div>
                             </div>
@@ -1325,11 +1476,13 @@ function AIScannerContent() {
 
                       <ConsensusPanel item={item} />
 
+                      <AgentVotesPanel item={item} />
+
                       {renderMlAndRagPanel(item)}
 
                       {a.risk_flags.length > 0 && (
-                        <div className="text-[11px] font-mono font-medium text-warn bg-warn-bg border border-warn-border rounded px-2 py-1 break-words">
-                          Flags: {a.risk_flags.join(", ")}
+                        <div className="text-data font-mono font-medium text-warn bg-warn-bg border border-warn-border rounded px-2 py-1 break-words">
+                          Flags: {a.risk_flags.map((f) => vetoCopy(f)).join(" · ")}
                         </div>
                       )}
 
@@ -1394,7 +1547,7 @@ function AIScannerContent() {
         tone="default"
         confirmLabel="Stage proposal (no order yet)"
         busy={stagingKey !== null}
-        requireCheckboxLabel="I understand staging only creates a proposal; a separate approval on /approvals is required before any order."
+        requireCheckboxLabel="I understand staging only creates a proposal; separate approval on /approvals is required before any order."
         body={stageModalBody()}
         onConfirm={() => void confirmStage()}
         onCancel={() => setStageTarget(null)}
@@ -1485,7 +1638,7 @@ function renderMlAndRagPanel(item: unknown) {
   if (rawProb === null && memCount === 0) return null;
 
   return (
-    <div className="rounded-md border border-terminal-border bg-terminal-bg p-2.5 text-[11px] font-mono space-y-1.5">
+    <div className="rounded-md border border-terminal-border bg-terminal-bg p-2.5 text-data font-mono space-y-1.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         {rawProb !== null && (
           <span className="font-semibold text-profit">

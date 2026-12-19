@@ -9,6 +9,7 @@ import { Button, PanelError, SectionHeader, StatusPill } from "@/components/comm
 import { ApiError, apiRequest, getStoredAccessToken } from "@/lib/api";
 import { formatInr } from "@/lib/format";
 import { useNow } from "@/lib/polling";
+import QRCode from "qrcode";
 import type { UserProfile } from "@/types/trading";
 
 interface ModelProfileRow {
@@ -161,6 +162,7 @@ export default function SettingsPage() {
 
   const [mfaSecret, setMfaSecret] = useState<string | null>(null);
   const [mfaUri, setMfaUri] = useState<string | null>(null);
+  const [mfaQrDataUrl, setMfaQrDataUrl] = useState<string | null>(null);
   const [mfaSecretHidden, setMfaSecretHidden] = useState(false);
   const [mfaExpiresAt, setMfaExpiresAt] = useState<number | null>(null);
   const [mfaCode, setMfaCode] = useState("");
@@ -315,6 +317,26 @@ export default function SettingsPage() {
     return () => window.clearTimeout(t);
   }, [mfaSecret, mfaExpiresAt]);
 
+  // Render the otpauth QR locally (A8); the data URL never leaves the page
+  // and is cleared with the secret when it auto-hides.
+  useEffect(() => {
+    if (!mfaUri || mfaSecretHidden) {
+      setMfaQrDataUrl(null);
+      return;
+    }
+    let cancelled = false;
+    QRCode.toDataURL(mfaUri, { width: 192, margin: 1 })
+      .then((url) => {
+        if (!cancelled) setMfaQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setMfaQrDataUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mfaUri, mfaSecretHidden]);
+
   const pendingMode: ModeState = useMemo(
     () => ({ tradingMode: tradingModeInput, brokerAdapter: brokerAdapterInput, liveEnabled: liveEnabledInput }),
     [tradingModeInput, brokerAdapterInput, liveEnabledInput]
@@ -359,7 +381,7 @@ export default function SettingsPage() {
         blockers.push(`Your role is ${profile.role}; only ADMIN may enable live execution.`);
       }
       if (profile && !profile.mfa_enabled) {
-        blockers.push("MFA is not enabled on your account — enable TOTP MFA first.");
+        blockers.push("MFA is not enabled on your account — enable TOTP first.");
       }
     }
     return blockers;
@@ -424,9 +446,9 @@ export default function SettingsPage() {
       setModeConfirmOpen(true);
     } catch (err) {
       if (err instanceof ApiError && err.code === "MFA_NOT_INITIALIZED") {
-        setStepUpError("MFA is not enabled on this account. Enable TOTP MFA in the Broker Vault & MFA section first.");
+        setStepUpError("MFA is not enabled on this account. Enable TOTP in the Broker Vault & section first.");
       } else if (err instanceof ApiError && err.code === "INVALID_MFA_CODE") {
-        setStepUpError("That code was not accepted. Enter the current 6-digit code (codes rotate every 30 seconds).");
+        setStepUpError("That code was not accepted. Enter the current 6-digit (codes rotate every 30 seconds).");
       } else {
         setStepUpError(err instanceof Error ? err.message : "MFA step-up verification failed");
       }
@@ -584,7 +606,7 @@ export default function SettingsPage() {
 
   async function deleteVaultCreds() {
     if (!/^\d{6}$/.test(vaultDeleteMfaCode.trim())) {
-      setVaultDeleteError("Enter the current 6-digit MFA code to clear the vault.");
+      setVaultDeleteError("Enter the current 6-digit MFA code to clear vault.");
       return;
     }
     setVaultDeleteBusy(true);
@@ -627,7 +649,7 @@ export default function SettingsPage() {
         setNeedsCurrentCode(true);
         setMfaError("MFA is already enabled. Enter your current TOTP code to rotate the secret.");
       } else if (err instanceof ApiError && err.code === "INVALID_MFA_CODE") {
-        setMfaError("That current code was not accepted. Enter the current 6-digit code and retry.");
+        setMfaError("That current code was not accepted. Enter the 6-digit and retry.");
       } else {
         setMfaError(err instanceof Error ? err.message : "MFA setup error");
       }
@@ -657,7 +679,7 @@ export default function SettingsPage() {
     } catch (err) {
       setMfaError(
         err instanceof ApiError && err.code === "INVALID_MFA_CODE"
-          ? "That code was not accepted. Check the secret was entered correctly and enter the current 6-digit code."
+          ? "That code was not accepted. Check the secret entered correctly and enter current 6-digit code."
           : err instanceof Error
             ? err.message
             : "MFA verification failed"
@@ -776,7 +798,7 @@ export default function SettingsPage() {
             <form onSubmit={saveModelConfig} noValidate>
               <fieldset disabled={signedOut} className="space-y-2.5 text-xs">
                 <div className="flex items-center justify-between gap-2 pb-1">
-                  <span className="text-[11px] font-mono text-terminal-muted">
+                  <span className="text-data font-mono text-terminal-muted">
                     Verified Catalog: {discoveredModels.length} model(s)
                   </span>
                   <Button
@@ -872,7 +894,7 @@ export default function SettingsPage() {
                     placeholder="Model ID from GET /v1/models"
                     className="terminal-input w-full font-mono min-h-[40px]"
                   />
-                  <p id="settings-model-hint" className="mt-1 text-[11px] text-terminal-muted">
+                  <p id="settings-model-hint" className="mt-1 text-data text-terminal-muted">
                     {discoveredModels.length > 0
                       ? "Must match a model in the discovered catalog."
                       : "Catalog not loaded yet — sync to validate against verified models."}
@@ -928,7 +950,7 @@ export default function SettingsPage() {
                   return (
                     <div key={p.profile_name} className="flex flex-wrap justify-between gap-2">
                       <span className="text-terminal-muted">
-                        {p.profile_name} <span className="text-[10px] text-profit">[{prov}]</span>
+                        {p.profile_name} <span className="text-meta text-profit">[{prov}]</span>
                       </span>
                       <span className="text-info font-semibold break-all">
                         {p.model_id} · temp {p.temperature} · {p.max_tokens} tok
@@ -967,7 +989,7 @@ export default function SettingsPage() {
             {signedOut && <SignedOutSectionBanner />}
             {sectionErrors.broker && <PanelError message={sectionErrors.broker} />}
             {sectionNotices.broker && <NoticeBanner message={sectionNotices.broker} tone="success" />}
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-terminal-muted">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-data font-mono text-terminal-muted">
               <span>
                 Active Client: {activeClientMasked ?? "Unavailable"}
                 {vaultClientMasked ? ` · Vault: ${vaultClientMasked}` : ""}
@@ -1203,9 +1225,20 @@ export default function SettingsPage() {
                       <div className="space-y-2">
                         <div className="font-mono bg-warn-bg p-2.5 rounded border border-warn-border text-warn space-y-1.5">
                           <div>
-                            Add this secret to your authenticator app (manual entry). It auto-hides in{" "}
+                            Scan the QR code with your authenticator app, or add the secret manually.
+                            Both auto-hide in{" "}
                             <span className="font-semibold tabular-nums">{mfaSecondsLeft}s</span>.
                           </div>
+                          {mfaQrDataUrl && (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              src={mfaQrDataUrl}
+                              alt="QR code to enrol this TOTP secret in your authenticator app"
+                              width={192}
+                              height={192}
+                              className="rounded border border-warn-border bg-white p-1"
+                            />
+                          )}
                           <div className="break-all font-semibold text-sm tracking-wider">{groupedSecret}</div>
                           <div className="flex flex-wrap gap-2">
                             <Button variant="outline" onClick={() => void copyText(mfaSecret, "secret")}>
@@ -1217,9 +1250,9 @@ export default function SettingsPage() {
                               </Button>
                             )}
                           </div>
-                          <p className="font-sans text-[11px]">
-                            No QR code is shown (no QR library in this build) — manual entry with the
-                            secret or otpauth URI enrols the same account.
+                          <p className="font-sans text-data">
+                            The QR code, secret and otpauth URI all enrol the same account — use
+                            whichever your authenticator prefers.
                           </p>
                         </div>
                       </div>
@@ -1284,7 +1317,7 @@ export default function SettingsPage() {
           <fieldset disabled={signedOut} className="space-y-3">
             <div className="grid sm:grid-cols-4 gap-2.5 text-xs font-mono">
               <div>
-                <label htmlFor="tg-bot-token" className="block text-[11px] text-terminal-muted font-sans mb-1">
+                <label htmlFor="tg-bot-token" className="block text-data text-terminal-muted font-sans mb-1">
                   Bot Token {tgTokenSet ? "(configured — leave blank to keep)" : ""}
                 </label>
                 <input
@@ -1299,7 +1332,7 @@ export default function SettingsPage() {
                 />
               </div>
               <div>
-                <label htmlFor="tg-chat-id" className="block text-[11px] text-terminal-muted font-sans mb-1">
+                <label htmlFor="tg-chat-id" className="block text-data text-terminal-muted font-sans mb-1">
                   Telegram Chat ID
                 </label>
                 <input
@@ -1313,7 +1346,7 @@ export default function SettingsPage() {
                 />
               </div>
               <div className="sm:col-span-2">
-                <label htmlFor="tg-webhook-secret" className="block text-[11px] text-terminal-muted font-sans mb-1">
+                <label htmlFor="tg-webhook-secret" className="block text-data text-terminal-muted font-sans mb-1">
                   Webhook Secret
                 </label>
                 <input
@@ -1503,7 +1536,7 @@ export default function SettingsPage() {
                     </div>
                     <p className="text-terminal-muted">{chk.description}</p>
                     {chk.is_satisfied ? (
-                      <div className="text-[11px] text-terminal-secondary space-y-0.5">
+                      <div className="text-data text-terminal-secondary space-y-0.5">
                         <div>
                           Attested {formatIstDateTime(chk.verified_at)}
                           {profile ? ` by ${profile.email}` : " for this account"}
@@ -1512,7 +1545,7 @@ export default function SettingsPage() {
                       </div>
                     ) : (
                       chk.evidence_note && (
-                        <div className="text-[11px] text-terminal-secondary break-words">
+                        <div className="text-data text-terminal-secondary break-words">
                           Last note: {chk.evidence_note}
                         </div>
                       )
@@ -1537,7 +1570,7 @@ export default function SettingsPage() {
                               ? "Why is this being revoked?"
                               : "What did you check? (ticket, screenshot, test run…)"
                           }
-                          className="terminal-input flex-1 min-w-[180px] text-[11px] font-mono min-h-[40px]"
+                          className="terminal-input flex-1 min-w-[180px] text-data font-mono min-h-[40px]"
                         />
                         <Button
                           variant={chk.is_satisfied ? "danger" : "primary"}
@@ -1773,7 +1806,7 @@ export default function SettingsPage() {
         requireText={isLiveTransition ? "LIVE" : undefined}
         requireCheckboxLabel={
           isLiveTransition
-            ? "I understand real orders can be placed with real money once proposals are approved."
+            ? "I understand real orders can be placed with money once proposals are approved."
             : "I understand this changes how orders are routed from now on."
         }
         body={
@@ -1846,7 +1879,7 @@ export default function SettingsPage() {
         busy={attestingCode !== null}
         requireCheckboxLabel={
           pendingAttest?.satisfied
-            ? "I attest this check is genuinely satisfied and the evidence below is accurate."
+            ? "I attest this check is genuinely satisfied and the evidence below accurate."
             : "I understand revoking locks live execution until this check is re-verified."
         }
         body={
@@ -1855,7 +1888,7 @@ export default function SettingsPage() {
               <p>
                 {pendingAttest.satisfied
                   ? "Verifying this SEBI/NSE check helps unlock live execution. It is recorded with your identity, timestamp and evidence."
-                  : "Revoking marks this check PENDING and locks live execution until it is verified again. Your reason is recorded."}
+                  : "Revoking marks this check PENDING and locks live execution until it is verified again. Your reason recorded."}
               </p>
               <p>
                 {pendingAttest.satisfied ? "Evidence" : "Reason"}:{" "}
@@ -1878,7 +1911,7 @@ export default function SettingsPage() {
         tone="danger"
         confirmLabel="Clear vault & use .env"
         busy={vaultDeleteBusy}
-        requireCheckboxLabel="I understand the encrypted vault credentials will be deactivated and .env credentials take over."
+        requireCheckboxLabel="I understand the encrypted vault credentials will be deactivated and .env take over."
         body={
           <div className="space-y-3">
             <p>
@@ -2046,7 +2079,7 @@ function MLAndMultiProviderPanel({
       {healthError && <PanelError message={healthError} onRetry={() => void loadHealth()} />}
 
       {extHealth?.providers && (
-        <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+        <div className="flex flex-wrap gap-1.5 text-meta font-mono">
           {Object.entries(extHealth.providers).map(([prov, ok]) => (
             <StatusPill key={prov} tone={ok ? "profit" : "neutral"}>
               {prov}: {ok ? "READY" : "OFF"}
@@ -2063,7 +2096,7 @@ function MLAndMultiProviderPanel({
               id="provider-choice"
               value={providerChoice}
               onChange={(e) => setProviderChoice(e.target.value)}
-              className="terminal-input font-mono text-[11px] w-full min-h-[40px]"
+              className="terminal-input font-mono text-data w-full min-h-[40px]"
             >
               <option value="nvidia_nim">nvidia_nim</option>
               <option value="gemini">gemini</option>
@@ -2080,14 +2113,14 @@ function MLAndMultiProviderPanel({
               value={overrideModelId}
               onChange={(e) => setOverrideModelId(e.target.value)}
               placeholder="Provider model ID..."
-              className="terminal-input font-mono text-[11px] w-full min-h-[40px]"
+              className="terminal-input font-mono text-data w-full min-h-[40px]"
             />
           </div>
           <Button variant="outline" busy={assigning} busyLabel="Routing…" onClick={() => void assignProviderModel()}>
             Route {selectedProfile}
           </Button>
         </div>
-        <p className="text-[11px] text-terminal-muted">
+        <p className="text-data text-terminal-muted">
           Routing uses the temperature ({temperature}) and max tokens ({maxTokens}) set above.
           {providerChoice !== "nvidia_nim"
             ? " The NIM catalog validation does not apply to this provider — double-check the model ID."
@@ -2095,7 +2128,7 @@ function MLAndMultiProviderPanel({
         </p>
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-          <div className="text-[11px] font-mono text-terminal-muted space-y-0.5 tabular-nums">
+          <div className="text-data font-mono text-terminal-muted space-y-0.5 tabular-nums">
             {mlEntries.length > 0
               ? mlEntries.map(([name, info]) => (
                   <div key={name}>
@@ -2120,7 +2153,7 @@ function MLAndMultiProviderPanel({
       {mlNote && (
         <div
           role={mlNote.tone === "error" ? "alert" : "status"}
-          className={`text-[11px] font-mono break-words ${mlNote.tone === "error" ? "text-loss" : "text-profit"}`}
+          className={`text-data font-mono break-words ${mlNote.tone === "error" ? "text-loss" : "text-profit"}`}
         >
           {mlNote.text}
         </div>

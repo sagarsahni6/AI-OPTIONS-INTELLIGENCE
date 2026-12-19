@@ -143,6 +143,40 @@ def _build_mobile_review_summary(p: TradeProposal) -> dict[str, Any]:
     }
 
 
+def _adjustment_block(p: TradeProposal) -> dict[str, Any] | None:
+    """Structured condor-roll facts for the approval card, or null.
+
+    Proposals staged with structured facts return them verbatim. Legacy
+    adjustment proposals (staged before structured facts existed) return the
+    known rule/basket with honest nulls for everything else. Non-adjustment
+    proposals return null.
+    """
+    snap = dict(p.analysis_snapshot or {})
+    stored = snap.get("adjustment")
+    if isinstance(stored, dict) and stored:
+        return stored
+    rule = str(snap.get("adjustment_rule") or "").upper()
+    if rule != "ROLL_TESTED_SIDE":
+        return None
+    return {
+        "rule": rule,
+        "basket_id": snap.get("source_basket_id"),
+        "tested_strike": None,
+        "tested_option_type": None,
+        "tested_trading_symbol": None,
+        "short_delta": None,
+        "roll_credit_inr": None,
+        "original_credit_inr": None,
+        "max_loss_before_inr": None,
+        "max_loss_after_inr": None,
+        "rolls_used": None,
+        "max_rolls": 1,
+        "new_strikes": None,
+        "new_trading_symbols": None,
+        "trigger_reason": snap.get("trigger_reason"),
+    }
+
+
 def _serialize_proposal(p: TradeProposal) -> dict[str, Any]:
     return {
         "id": str(p.id),
@@ -165,6 +199,7 @@ def _serialize_proposal(p: TradeProposal) -> dict[str, Any]:
         "reward_to_risk": str(p.reward_to_risk),
         "legs_payload": p.legs_payload,
         "analysis_snapshot": p.analysis_snapshot,
+        "adjustment": _adjustment_block(p),
         "mobile_review": _build_mobile_review_summary(p),
         "data_timestamp": p.data_timestamp.isoformat(),
         "expires_at": p.expires_at.isoformat(),

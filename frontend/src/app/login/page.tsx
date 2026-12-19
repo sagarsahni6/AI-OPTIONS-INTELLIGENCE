@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Eye, EyeOff, Lock, ShieldCheck } from "lucide-react";
 import { ApiError, apiRequest, setCachedUserProfile, setStoredTokens } from "@/lib/api";
 import type { TokenResponse, UserProfile } from "@/types/trading";
+import { Button, IconButton } from "@/components/common/ui";
 
 /** Set once this browser has seen a successful sign-in or an ALREADY_BOOTSTRAPPED
  * response, so the first-time setup tab stops being offered (M29). The backend
@@ -36,7 +37,7 @@ function passwordStrength(pw: string): { score: number; label: string } {
 function FieldErrorText({ id, message }: { id: string; message?: string }) {
   if (!message) return null;
   return (
-    <p id={id} role="alert" className="mt-1 text-xs font-medium text-rose-700 dark:text-rose-300">
+    <p id={id} role="alert" className="mt-1 text-xs font-medium text-loss">
       {message}
     </p>
   );
@@ -54,16 +55,9 @@ function PasswordToggle({
   label: string;
 }) {
   return (
-    <button
-      type="button"
-      onClick={onToggle}
-      aria-pressed={shown}
-      aria-controls={controlsId}
-      aria-label={shown ? `Hide ${label}` : `Show ${label}`}
-      className="absolute inset-y-0 right-0 w-11 min-h-[44px] flex items-center justify-center text-terminal-muted hover:text-terminal-text"
-    >
+    <IconButton label={shown ? `Hide ${label}` : `Show ${label}`} className="absolute right-0" onClick={onToggle} aria-pressed={shown} aria-controls={controlsId}>
       {shown ? <EyeOff className="w-4 h-4" aria-hidden="true" /> : <Eye className="w-4 h-4" aria-hidden="true" />}
-    </button>
+    </IconButton>
   );
 }
 
@@ -100,12 +94,39 @@ function LoginFormContent() {
   const setupTabRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    try {
-      if (window.localStorage.getItem(ADMIN_EXISTS_KEY) === "1") setAdminExists(true);
-    } catch {
-      // Storage unavailable; bootstrap tab stays visible and the backend
-      // still rejects it with ALREADY_BOOTSTRAPPED once an admin exists.
-    }
+    // Server truth first (A7): a fresh browser on an initialized system must
+    // never see the bootstrap tab. localStorage is only a fallback hint if
+    // the status call fails; the backend still guards with ALREADY_BOOTSTRAPPED.
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await apiRequest<{ initialized: boolean; bootstrap_available: boolean }>(
+          "/auth/setup-status"
+        );
+        if (cancelled) return;
+        if (res.initialized) {
+          setAdminExists(true);
+          try {
+            window.localStorage.setItem(ADMIN_EXISTS_KEY, "1");
+          } catch {
+            // Non-fatal.
+          }
+          return;
+        }
+      } catch {
+        // Fall through to the localStorage hint below.
+      }
+      if (cancelled) return;
+      try {
+        if (window.localStorage.getItem(ADMIN_EXISTS_KEY) === "1") setAdminExists(true);
+      } catch {
+        // Storage unavailable; bootstrap tab stays visible and the backend
+        // still rejects it with ALREADY_BOOTSTRAPPED once an admin exists.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // H28: move focus to the MFA field as soon as the step appears.
@@ -238,19 +259,19 @@ function LoginFormContent() {
   const strength = passwordStrength(setupPassword);
 
   return (
-    <div className="min-h-screen bg-terminal-bg bg-[radial-gradient(ellipse_at_top,_rgba(2,132,199,0.08),_transparent_55%)] flex items-center justify-center p-4">
+    <div className="min-h-screen bg-terminal-bg bg-[radial-gradient(ellipse_at_top,_rgb(var(--info)/0.08),_transparent_55%)] flex items-center justify-center p-4">
       <div className="w-full max-w-md rounded-xl border border-terminal-border bg-terminal-panel p-6 shadow-panel-md space-y-5">
         <div className="flex items-start justify-between gap-3 border-b border-terminal-border pb-4">
           <div>
             <div className="flex items-center gap-2 text-sm font-bold text-terminal-text tracking-tight">
-              <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
+              <ShieldCheck className="w-4 h-4 text-profit shrink-0" aria-hidden="true" />
               <span>AI OPTIONS INTELLIGENCE</span>
             </div>
             <p className="text-xs text-terminal-muted mt-1">
               NSE F&amp;O Semi-Automated Trading Terminal
             </p>
           </div>
-          <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded border border-sky-200 bg-sky-50 text-sky-800 shrink-0">
+          <span className="text-meta font-mono font-semibold px-2 py-0.5 rounded border border-info-border bg-info-bg text-info shrink-0">
             PAPER DEFAULT
           </span>
         </div>
@@ -262,45 +283,19 @@ function LoginFormContent() {
             onKeyDown={onTabKeyDown}
             className="flex gap-1 bg-terminal-surface p-1 rounded-lg border border-terminal-border text-xs"
           >
-            <button
-              ref={loginTabRef}
-              type="button"
-              role="tab"
-              id="login-tab-signin"
-              aria-selected={mode === "login"}
-              aria-controls="login-panel-signin"
-              onClick={() => switchMode("login")}
-              className={`flex-1 min-h-[40px] rounded-md font-semibold transition-colors ${
-                mode === "login"
-                  ? "bg-terminal-panel text-terminal-text shadow-panel"
-                  : "text-terminal-muted hover:text-terminal-text"
-              }`}
-            >
+            <Button variant="tab" className={`flex-1 `} ref={loginTabRef} role="tab" id="login-tab-signin" aria-selected={mode === "login"} aria-controls="login-panel-signin" onClick={() => switchMode("login")}>
               Sign In
-            </button>
-            <button
-              ref={setupTabRef}
-              type="button"
-              role="tab"
-              id="login-tab-setup"
-              aria-selected={mode === "bootstrap"}
-              aria-controls="login-panel-setup"
-              onClick={() => switchMode("bootstrap")}
-              className={`flex-1 min-h-[40px] rounded-md font-semibold transition-colors ${
-                mode === "bootstrap"
-                  ? "bg-terminal-panel text-terminal-text shadow-panel"
-                  : "text-terminal-muted hover:text-terminal-text"
-              }`}
-            >
+            </Button>
+            <Button variant="tab" className={`flex-1 `} ref={setupTabRef} role="tab" id="login-tab-setup" aria-selected={mode === "bootstrap"} aria-controls="login-panel-setup" onClick={() => switchMode("bootstrap")}>
               First-Time Setup
-            </button>
+            </Button>
           </div>
         )}
 
         {error && (
           <div
             role="alert"
-            className="text-xs rounded-md border border-rose-200 bg-rose-50 text-rose-800 px-3 py-2 font-medium"
+            className="text-xs rounded-md border border-loss-border bg-loss-bg text-loss px-3 py-2 font-medium"
           >
             {error}
           </div>
@@ -308,7 +303,7 @@ function LoginFormContent() {
         {info && (
           <div
             role="status"
-            className="text-xs rounded-md border border-sky-200 bg-sky-50 text-sky-900 px-3 py-2 font-medium"
+            className="text-xs rounded-md border border-info-border bg-info-bg text-info px-3 py-2 font-medium"
           >
             {info}
           </div>
@@ -405,18 +400,14 @@ function LoginFormContent() {
                   Backup codes are not supported by this terminal. If you lost your authenticator,
                   ask an admin to reset MFA for your account.
                   {mfaFailures >= 3 &&
-                    " Repeated failures can trigger a temporary rate limit — wait a minute before retrying."}
+                    " Repeated failures can trigger a temporary rate limit — wait minute before retrying."}
                 </p>
               </div>
             )}
-            <button
-              type="submit"
-              disabled={submitting}
-              className="w-full flex items-center justify-center gap-2 rounded-md bg-sky-700 hover:bg-sky-800 disabled:opacity-60 text-white text-sm font-semibold min-h-[44px] transition-colors shadow-panel"
-            >
+            <Button variant="primary" className="w-full text-sm" type="submit" busy={submitting} busyLabel="Authenticating…">
               <Lock className="w-4 h-4" aria-hidden="true" />
-              <span>{submitting ? "Authenticating..." : needsMfa ? "Verify & Sign In" : "Sign In to Terminal"}</span>
-            </button>
+              <span>{needsMfa ? "Verify & Sign In" : "Sign In to Terminal"}</span>
+            </Button>
           </form>
         ) : (
           <form
@@ -539,10 +530,10 @@ function LoginFormContent() {
                   <div
                     className={`h-full transition-all ${
                       strength.score <= 1
-                        ? "bg-rose-500"
+                        ? "bg-loss-solid"
                         : strength.score === 2
-                          ? "bg-amber-500"
-                          : "bg-emerald-600"
+                          ? "bg-warn-solid"
+                          : "bg-profit-solid"
                     }`}
                     style={{ width: `${(strength.score / 5) * 100}%` }}
                   />
@@ -584,13 +575,9 @@ function LoginFormContent() {
               </div>
               <FieldErrorText id="setup-confirm-error" message={fieldErrors.confirmPassword} />
             </div>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="w-full rounded-md bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-sm font-semibold min-h-[44px] transition-colors shadow-panel"
-            >
-              {submitting ? "Initializing..." : "Initialize Primary Admin"}
-            </button>
+            <Button variant="success" className="w-full text-sm" type="submit" busy={submitting} busyLabel="Initializing…">
+              Initialize Primary Admin
+            </Button>
           </form>
         )}
       </div>

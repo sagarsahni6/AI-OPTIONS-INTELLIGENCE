@@ -3,6 +3,12 @@
 import React, { memo, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { CheckCircle2, CheckSquare, Copy, XCircle } from "lucide-react";
+import {
+  CondorRollPanel,
+  RollConfirmFacts,
+  getRollAdjustment,
+  type ProposalAdjustment,
+} from "@/components/approvals/CondorRollPanel";
 import { AppShell } from "@/components/common/AppShell";
 import { ConfirmAction } from "@/components/common/ConfirmAction";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
@@ -21,8 +27,10 @@ import {
 } from "@/components/common/TerminalUI";
 import { useKillSwitch, useTerminal } from "@/components/common/TerminalProvider";
 import { apiRequest, getStoredAccessToken, setStoredTokens } from "@/lib/api";
-import { formatInr, formatIstTime } from "@/lib/format";
+import { ApprovalsListSchema, RiskStatusSchema, apiRequestParsed } from "@/lib/schemas";
+import { formatInr, formatIstTime, orderTypeLabel } from "@/lib/format";
 import { useNow, usePolling } from "@/lib/polling";
+import { IconButton } from "@/components/common/ui";
 
 interface ProposalLeg {
   trading_symbol: string;
@@ -64,6 +72,8 @@ interface ProposalRow {
     payoff_preview: Array<{ spot: number; pnl_inr: number }>;
     requires_mfa_step_up: boolean;
   };
+  /** Structured condor-roll block (C4); absent on ordinary proposals. */
+  adjustment?: ProposalAdjustment | null;
   analysis_snapshot: {
     strategy_code?: string;
     holding_mode?: string;
@@ -71,6 +81,10 @@ interface ProposalRow {
     explanation?: string;
     contradictory_evidence?: string[];
     validation_status?: string;
+    adjustment?: ProposalAdjustment | null;
+    adjustment_rule?: string;
+    source_basket_id?: string;
+    trigger_reason?: string;
   };
 }
 
@@ -186,7 +200,7 @@ function HashCell({ hash }: { hash: string }) {
   }, [hash]);
 
   return (
-    <div className="text-[11px] font-mono text-terminal-muted space-y-1">
+    <div className="text-data font-mono text-terminal-muted space-y-1">
       <div className="flex flex-wrap items-center gap-2">
         <span>
           Binding hash:{" "}
@@ -194,23 +208,13 @@ function HashCell({ hash }: { hash: string }) {
             {expanded ? "" : `${hash.slice(0, 16)}…`}
           </span>
         </span>
-        <button
-          type="button"
-          onClick={() => void copy()}
-          aria-label="Copy full binding hash"
-          className="inline-flex min-h-[40px] items-center gap-1 rounded border border-terminal-border px-2 font-sans text-[11px] font-semibold text-terminal-secondary hover:bg-terminal-surface"
-        >
+        <IconButton label="Copy full binding hash" variant="outline" onClick={() => void copy()}>
           <Copy className="w-3 h-3" aria-hidden="true" />
           {copied ? "Copied" : "Copy"}
-        </button>
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((v) => !v)}
-          className="inline-flex min-h-[40px] items-center rounded border border-terminal-border px-2 font-sans text-[11px] font-semibold text-terminal-secondary hover:bg-terminal-surface"
-        >
+        </IconButton>
+        <Button variant="outline" className="font-sans text-data" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
           {expanded ? "Hide full hash" : "Show full hash"}
-        </button>
+        </Button>
       </div>
       {expanded && <p className="break-all text-terminal-secondary">{hash}</p>}
     </div>
@@ -284,6 +288,7 @@ const ProposalCard = memo(function ProposalCard({
   const [expired, setExpired] = useState(false);
   const onExpire = useCallback(() => setExpired(true), []);
   const contra = p.analysis_snapshot?.contradictory_evidence ?? [];
+  const roll = getRollAdjustment(p);
   const kind = modeKind(p.execution_mode);
   const mfaRequired = p.mobile_review ? p.mobile_review.requires_mfa_step_up : true;
   const isPendingHere = pendingAction !== null;
@@ -291,7 +296,7 @@ const ProposalCard = memo(function ProposalCard({
   const disabledReason = expired
     ? "EXPIRED — refreshing. Decisions are disabled for this proposal."
     : killSwitchActive
-      ? "Kill switch is active — live execution is blocked. Approve-only and reject remain available."
+      ? "Kill switch is active — live execution blocked. Approve-only and reject remain available."
       : mfaRequired && !mfaActive
         ? "Verify MFA above to enable decisions for this proposal."
         : anyDecisionBusy && !isPendingHere
@@ -311,7 +316,7 @@ const ProposalCard = memo(function ProposalCard({
 
   return (
     <article
-      className={`terminal-card overflow-hidden ${focused ? "ring-2 ring-sky-600" : ""}`}
+      className={`terminal-card overflow-hidden ${focused ? "ring-2 ring-info" : ""}`}
       aria-label={`Proposal ${p.trading_symbol}`}
     >
       {/* Mode ribbon (H10): never muted text — a full-width strip per card. */}
@@ -329,20 +334,25 @@ const ProposalCard = memo(function ProposalCard({
           : kind === "paper"
             ? "PAPER — simulated proposal, no real order"
             : `MODE: ${p.execution_mode || "UNKNOWN"} — verify before acting`}
-        {isSample && <span className="ml-2 rounded border border-current px-1.5 py-0.5 text-[10px]">SAMPLE</span>}
+        {isSample && <span className="ml-2 rounded border border-current px-1.5 py-0.5 text-meta">SAMPLE</span>}
       </div>
 
       <div className="p-4 space-y-3">
         <div className="flex items-start justify-between gap-2">
           <div>
-            <div className="text-sm font-mono font-semibold text-terminal-text flex flex-wrap items-center gap-2">
+            <h3
+              id={`proposal-heading-${p.id}`}
+              tabIndex={-1}
+              className="text-sm font-mono font-semibold text-terminal-text flex flex-wrap items-center gap-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-info-solid"
+            >
               <StatusPill tone={p.side === "BUY" ? "profit" : "loss"}>{p.side}</StatusPill>
               <span>
                 {p.quantity} × {p.trading_symbol}
               </span>
+              {roll.isRoll && <StatusPill tone="warn">CONDOR ROLL</StatusPill>}
               {isSample && <StatusPill tone="warn">SAMPLE — demo proposal</StatusPill>}
-            </div>
-            <div className="text-[11px] font-mono text-terminal-muted mt-1 flex flex-wrap items-center gap-1.5">
+            </h3>
+            <div className="text-data font-mono text-terminal-muted mt-1 flex flex-wrap items-center gap-1.5">
               <span>
                 {p.underlying_name} · Exp {p.expiry_date} · Strike {p.strike_price} {p.option_type} ·{" "}
                 {p.order_type}
@@ -389,6 +399,8 @@ const ProposalCard = memo(function ProposalCard({
           </div>
         </div>
 
+        <CondorRollPanel proposal={p} />
+
         {p.mobile_review && (
           <div className="space-y-2">
             <PayoffRiskStrip
@@ -398,7 +410,7 @@ const ProposalCard = memo(function ProposalCard({
               marginInr={num(p.estimated_margin_inr)}
               shocks={shocks.length > 0 ? shocks : undefined}
             />
-            <div className="text-[11px] font-mono text-terminal-secondary">
+            <div className="text-data font-mono text-terminal-secondary">
               {p.mobile_review.net_expectancy_inr === null ? (
                 <>Net expectancy <span className="font-semibold">Unavailable</span> (no measured EV for this proposal)</>
               ) : (
@@ -416,7 +428,7 @@ const ProposalCard = memo(function ProposalCard({
         )}
 
         {p.legs_payload && p.legs_payload.length > 0 && (
-          <div className="space-y-1 text-[11px] font-mono">
+          <div className="space-y-1 text-data font-mono">
             <div className="text-terminal-muted uppercase font-semibold">
               Order Legs ({p.legs_payload.length})
             </div>
@@ -445,7 +457,7 @@ const ProposalCard = memo(function ProposalCard({
         )}
 
         {contra.length > 0 && (
-          <div className="text-[11px] text-warn bg-warn-bg border border-warn-border rounded-md p-2">
+          <div className="text-data text-warn bg-warn-bg border border-warn-border rounded-md p-2">
             <span className="font-semibold">Contradictory Evidence: </span>
             {contra.join(" | ")}
           </div>
@@ -488,11 +500,11 @@ const ProposalCard = memo(function ProposalCard({
               </Button>
             </div>
             {disabledReason && (
-              <div className="text-[11px] font-mono font-semibold text-warn" role="status">
+              <div className="text-data font-mono font-semibold text-warn" role="status">
                 {disabledReason}
               </div>
             )}
-            <p className="text-[11px] text-terminal-muted">
+            <p className="text-data text-terminal-muted">
               “Approve only” records approval without trading. “Approve &amp; Execute Live” asks
               for one more confirmation, then places the real order.
             </p>
@@ -503,7 +515,39 @@ const ProposalCard = memo(function ProposalCard({
   );
 });
 
-/** Live-confirm body with its own expiry clock; closes the dialog at TTL 0 (C4). */
+/**
+ * TTL leaf for the live-confirm dialog (A3): owns the 1s clock so the
+ * dialog's fact list does not re-render every second. Fires onExpire once
+ * when the TTL crosses zero (unless a submit is in flight).
+ */
+function ConfirmTtlText({
+  expiresAt,
+  busy,
+  onExpire,
+}: {
+  expiresAt: string;
+  busy: boolean;
+  onExpire: () => void;
+}) {
+  const now = useNow(1000);
+  const ttlSec = Math.floor((new Date(expiresAt).getTime() - now) / 1000);
+  const firedRef = useRef(false);
+
+  useEffect(() => {
+    if (ttlSec <= 0 && !busy && !firedRef.current) {
+      firedRef.current = true;
+      onExpire();
+    }
+  }, [ttlSec, busy, onExpire]);
+
+  return (
+    <>
+      {formatExpiryIst(expiresAt)} (in {Math.max(0, ttlSec)}s)
+    </>
+  );
+}
+
+/** Live-confirm body; static facts — the expiry clock lives in ConfirmTtlText. */
 function LiveConfirmBody({
   proposal,
   ltpQuote,
@@ -519,17 +563,6 @@ function LiveConfirmBody({
   busy: boolean;
   onExpire: () => void;
 }) {
-  const now = useNow(1000);
-  const ttlSec = Math.floor((new Date(proposal.expires_at).getTime() - now) / 1000);
-  const firedRef = useRef(false);
-
-  useEffect(() => {
-    if (ttlSec <= 0 && !busy && !firedRef.current) {
-      firedRef.current = true;
-      onExpire();
-    }
-  }, [ttlSec, busy, onExpire]);
-
   return (
     <div className="space-y-3">
       <div className="rounded-md border border-live-border bg-live-bg px-3 py-2 font-semibold text-live">
@@ -541,7 +574,7 @@ function LiveConfirmBody({
         <dd className="font-semibold text-terminal-text text-right">{proposal.trading_symbol}</dd>
         <dt className="text-terminal-muted">Side / Qty</dt>
         <dd className="font-semibold text-terminal-text text-right">
-          {proposal.side} {proposal.quantity} × {proposal.order_type}
+          {proposal.side} {proposal.quantity} × {orderTypeLabel(proposal.order_type)}
         </dd>
         <dt className="text-terminal-muted">Entry</dt>
         <dd className="text-right">{formatInr(proposal.proposed_entry_price)}</dd>
@@ -580,11 +613,12 @@ function LiveConfirmBody({
         </dd>
         <dt className="text-terminal-muted">Expires</dt>
         <dd className="text-right">
-          {formatExpiryIst(proposal.expires_at)} (in {Math.max(0, ttlSec)}s)
+          <ConfirmTtlText expiresAt={proposal.expires_at} busy={busy} onExpire={onExpire} />
         </dd>
       </dl>
+      <RollConfirmFacts proposal={proposal} />
       {proposal.legs_payload && proposal.legs_payload.length > 0 && (
-        <div className="space-y-1 font-mono text-[11px]">
+        <div className="space-y-1 font-mono text-data">
           <div className="text-terminal-muted uppercase font-semibold">
             Legs ({proposal.legs_payload.length})
           </div>
@@ -670,8 +704,8 @@ export default function ApprovalsPage() {
     }
     try {
       const [list, rStatus] = await Promise.all([
-        apiRequest<ProposalRow[]>("/approvals"),
-        apiRequest<RiskStatusSummary>("/risk/status").then(
+        apiRequestParsed<ProposalRow[]>("/approvals", ApprovalsListSchema),
+        apiRequestParsed<RiskStatusSummary>("/risk/status", RiskStatusSchema).then(
           (v) => ({ ok: true as const, v }),
           (e: unknown) => ({
             ok: false as const,
@@ -792,7 +826,7 @@ export default function ApprovalsPage() {
       if (created?.id) {
         setSampleIds((prev) => new Set(prev).add(created.id as string));
       }
-      showNotice("SAMPLE proposal generated for demo review. It is labelled SAMPLE on its card.", "warning");
+      showNotice("SAMPLE proposal generated for demo review. It is labelled on its card.", "warning");
       await refresh();
     } catch (e) {
       showNotice(e instanceof Error ? e.message : "Could not generate sample proposal", "error");
@@ -801,6 +835,15 @@ export default function ApprovalsPage() {
       setSampleBusy(false);
     }
   }
+
+  // After a decision dialog closes, return focus to the proposal card
+  // heading so keyboard users keep their place in the list instead of
+  // being dropped at the top of the page (D4 walkthrough).
+  const focusProposalCard = useCallback((id: string) => {
+    requestAnimationFrame(() => {
+      document.getElementById(`proposal-heading-${id}`)?.focus();
+    });
+  }, []);
 
   const handleDecision = useCallback(
     async (proposal: ProposalRow, action: "approve" | "reject") => {
@@ -815,6 +858,7 @@ export default function ApprovalsPage() {
           body: JSON.stringify({ reason: `User ${action}d via Terminal UI after confirmation` }),
         });
         setDecisionConfirm(null);
+        focusProposalCard(proposal.id);
         showNotice(
           action === "approve"
             ? `Proposal approved only for ${proposal.trading_symbol} — no order was placed.`
@@ -834,7 +878,7 @@ export default function ApprovalsPage() {
         setPendingDecision(null);
       }
     },
-    [refresh, showNotice]
+    [refresh, showNotice, focusProposalCard]
   );
 
   const approveAndExecuteLive = useCallback(
@@ -881,6 +925,7 @@ export default function ApprovalsPage() {
           );
         }
         setLiveConfirmProposal(null);
+        focusProposalCard(proposal.id);
         await refresh();
       } catch (e) {
         showNotice(
@@ -894,7 +939,7 @@ export default function ApprovalsPage() {
         setPendingDecision(null);
       }
     },
-    [refresh, showNotice]
+    [refresh, showNotice, focusProposalCard]
   );
 
   const onApproveOnly = useCallback((p: ProposalRow) => {
@@ -920,7 +965,7 @@ export default function ApprovalsPage() {
           actions={
             <>
               <StaleChip updatedAt={lastUpdatedMs} staleAfterMs={20000} warnAfterMs={10000} />
-              <span className="text-[11px] font-mono text-terminal-muted">auto-refresh 8s</span>
+              <span className="text-data font-mono text-terminal-muted">auto-refresh 8s</span>
               <Button variant="outline" onClick={() => void refresh()}>
                 Refresh now
               </Button>
@@ -931,7 +976,7 @@ export default function ApprovalsPage() {
         {killActive && (
           <NoticeBanner
             tone="error"
-            message="Kill switch is ACTIVE: new trade proposals and live order submissions are blocked until it is deactivated in the Risk Center."
+            message="Kill switch is ACTIVE: new trade proposals and live order submissions are blocked until it deactivated in the Risk Center."
             action={{ label: "Open Risk Center", href: "/risk" }}
           />
         )}
@@ -969,7 +1014,7 @@ export default function ApprovalsPage() {
             <div className="font-semibold text-terminal-text">
               MFA Step-Up Verification (required for Approve &amp; Reject)
             </div>
-            <div className="text-[11px] text-terminal-muted font-mono" role="status">
+            <div className="text-data text-terminal-muted font-mono" role="status">
               <MfaCountdown expiresAtMs={mfaExpiresAtMs} />
             </div>
           </div>
@@ -1027,11 +1072,11 @@ export default function ApprovalsPage() {
           <EmptyState
             icon={CheckSquare}
             title="No trade proposals awaiting confirmation"
-            description="Run the AI Market Scanner to queue hash-bound trades for approval, or use the demo generator above to review the flow with a SAMPLE proposal."
+            description="Run the AI Market Scanner to queue hash-bound trades for approval, or use demo generator above review flow with a SAMPLE proposal."
             action={
               <Link
                 href="/ai-scanner"
-                className="inline-flex min-h-[40px] items-center rounded-md bg-sky-700 px-3 text-xs font-semibold text-white hover:bg-sky-800"
+                className="inline-flex min-h-[40px] items-center rounded-md bg-info-solid px-3 text-xs font-semibold text-white hover:bg-info-solid-hover"
               >
                 Open AI Scanner
               </Link>
@@ -1079,7 +1124,11 @@ export default function ApprovalsPage() {
           }
           cancelLabel="Cancel — decide later"
           busy={pendingDecision !== null}
-          onCancel={() => setDecisionConfirm(null)}
+          onCancel={() => {
+            const id = decisionConfirm?.proposal.id;
+            setDecisionConfirm(null);
+            if (id) focusProposalCard(id);
+          }}
           onConfirm={() => {
             if (decisionConfirm) void handleDecision(decisionConfirm.proposal, decisionConfirm.action);
           }}
@@ -1090,7 +1139,12 @@ export default function ApprovalsPage() {
                   {decisionConfirm.action === "reject"
                     ? "Rejecting ends this proposal. It cannot be approved afterwards, and no order is placed."
                     : "Approving only records your approval. No broker order is placed by this action — execution still needs the separate “Approve & Execute Live” step."}
+                  {getRollAdjustment(decisionConfirm.proposal).isRoll &&
+                    (decisionConfirm.action === "reject"
+                      ? " This is a condor roll proposal — rejecting it leaves the tested side un-rolled."
+                      : " This approves the condor roll restated below (tested strike, roll credit, max loss before/after).")}
                 </p>
+                <RollConfirmFacts proposal={decisionConfirm.proposal} />
                 <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono tabular-nums">
                   <dt className="text-terminal-muted">Symbol</dt>
                   <dd className="font-semibold text-terminal-text text-right">
@@ -1133,8 +1187,16 @@ export default function ApprovalsPage() {
           confirmLabel="Approve & place LIVE order"
           cancelLabel="Cancel — place no order"
           busy={pendingDecision?.action === "live"}
-          requireCheckboxLabel="I understand this places a real-money LIVE order immediately for the symbol, quantity and levels above."
-          onCancel={() => setLiveConfirmProposal(null)}
+          requireCheckboxLabel={
+            liveConfirmProposal && getRollAdjustment(liveConfirmProposal).isRoll
+              ? "I understand this places a real-money LIVE order immediately to roll the tested condor side, at the tested strike, roll credit and max loss before/after restated above."
+              : "I understand this places a real-money LIVE order immediately for the symbol, quantity and levels above."
+          }
+          onCancel={() => {
+            const id = liveConfirmProposal?.id;
+            setLiveConfirmProposal(null);
+            if (id) focusProposalCard(id);
+          }}
           onConfirm={() => {
             if (liveConfirmProposal) void approveAndExecuteLive(liveConfirmProposal);
           }}
@@ -1148,6 +1210,7 @@ export default function ApprovalsPage() {
                 busy={pendingDecision?.action === "live"}
                 onExpire={() => {
                   setLiveConfirmProposal(null);
+                  focusProposalCard(liveConfirmProposal.id);
                   showNotice(
                     `Proposal for ${liveConfirmProposal.trading_symbol} expired before confirmation. No order was placed.`,
                     "warning"

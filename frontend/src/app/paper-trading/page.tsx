@@ -18,12 +18,14 @@ import {
   pnlTone,
   type NoticeTone,
 } from "@/components/common/TerminalUI";
+import { TickValue } from "@/components/common/ui";
 import { useKillSwitch } from "@/components/common/TerminalProvider";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { isUserPositionsChannel, useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
 import { ApiError, apiRequest, getStoredAccessToken, subscribeAuthChanges } from "@/lib/api";
 import { formatInr } from "@/lib/format";
 import type { MarketSessionStatus } from "@/types/trading";
+import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
 
 interface PaperAccount {
   initial_capital_inr: string;
@@ -166,10 +168,10 @@ function SignedPnl({ value }: { value: string | number | null | undefined }) {
   if (n === null) return <span className="text-terminal-muted">Unavailable</span>;
   const arrow = n > 0 ? "▲" : n < 0 ? "▼" : "●";
   return (
-    <span className={`font-semibold tabular-nums ${pnlTone(n)}`}>
+    <TickValue value={n} className={`font-semibold tabular-nums ${pnlTone(n)}`}>
       <span aria-hidden="true">{arrow} </span>
       {formatInr(n, 2, { signed: true })}
-    </span>
+    </TickValue>
   );
 }
 
@@ -243,19 +245,19 @@ interface AutoTradeStatus {
 }
 
 const OUTCOME_BADGE_STYLES: Record<string, string> = {
-  EXECUTED: "bg-emerald-50 border-emerald-200 text-emerald-800",
-  TIME_STOP_EXPIRED: "bg-sky-50 border-sky-200 text-sky-800",
-  AI_REVERSAL_EXIT: "bg-indigo-50 border-indigo-200 text-indigo-800",
-  PARTIAL_SCALE_OUT: "bg-emerald-50 border-emerald-200 text-emerald-800",
-  WING_ROLLED: "bg-sky-50 border-sky-200 text-sky-800",
-  SKIPPED_CORRELATION_CAP: "bg-amber-50 border-amber-200 text-amber-800",
-  SKIPPED_MIDDAY_CHOP: "bg-amber-50 border-amber-200 text-amber-800",
-  LIFECYCLE_EXIT: "bg-sky-50 border-sky-200 text-sky-800",
-  SKIPPED_AI_VETO: "bg-rose-50 border-rose-200 text-rose-800",
-  SKIPPED_BIAS_CONFLICT: "bg-rose-50 border-rose-200 text-rose-800",
-  SKIPPED_RISK: "bg-rose-50 border-rose-200 text-rose-800",
-  SKIPPED_DRAWDOWN_GUARD: "bg-rose-50 border-rose-200 text-rose-800",
-  SKIPPED_KILL_SWITCH: "bg-rose-50 border-rose-200 text-rose-800",
+  EXECUTED: "bg-profit-bg border-profit-border text-profit",
+  TIME_STOP_EXPIRED: "bg-info-bg border-info-border text-info",
+  AI_REVERSAL_EXIT: "bg-violet-bg border-violet-border text-violet",
+  PARTIAL_SCALE_OUT: "bg-profit-bg border-profit-border text-profit",
+  WING_ROLLED: "bg-info-bg border-info-border text-info",
+  SKIPPED_CORRELATION_CAP: "bg-warn-bg border-warn-border text-warn",
+  SKIPPED_MIDDAY_CHOP: "bg-warn-bg border-warn-border text-warn",
+  LIFECYCLE_EXIT: "bg-info-bg border-info-border text-info",
+  SKIPPED_AI_VETO: "bg-loss-bg border-loss-border text-loss",
+  SKIPPED_BIAS_CONFLICT: "bg-loss-bg border-loss-border text-loss",
+  SKIPPED_RISK: "bg-loss-bg border-loss-border text-loss",
+  SKIPPED_DRAWDOWN_GUARD: "bg-loss-bg border-loss-border text-loss",
+  SKIPPED_KILL_SWITCH: "bg-loss-bg border-loss-border text-loss",
 };
 
 export default function PaperTradingPage() {
@@ -432,7 +434,7 @@ export default function PaperTradingPage() {
           })
           .catch(() => {
             // Optional ATM symbol seed: surface it on the ticket instead of failing silently.
-            setTicketQuoteError("ATM symbol seed unavailable — type a trading symbol manually.");
+            setTicketQuoteError("ATM symbol seed unavailable — type a trading manually.");
           });
       }
     } finally {
@@ -640,7 +642,7 @@ export default function PaperTradingPage() {
     ticketErrors.push("Lots must be a whole number between 1 and 20.");
   }
   if (orderType === "LIMIT" && (ticketEntryRef === null || ticketEntryRef <= 0)) {
-    ticketErrors.push("Enter a limit price greater than ₹0 for a LIMIT order.");
+    ticketErrors.push("Enter a limit price greater than ₹0 for LIMIT order.");
   }
   if (ticketSl !== null && ticketSl <= 0) ticketErrors.push("Stop-loss must be greater than ₹0.");
   if (ticketTgt !== null && ticketTgt <= 0) ticketErrors.push("Target must be greater than ₹0.");
@@ -1023,15 +1025,10 @@ export default function PaperTradingPage() {
           actions={
             <div className="flex flex-wrap items-center gap-2">
               <StaleChip updatedAt={lastSyncedMs} staleAfterMs={30000} warnAfterMs={15000} />
-              <button
-                type="button"
-                onClick={runMonitorNow}
-                disabled={busy}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-sky-200 bg-sky-50 hover:bg-sky-100 disabled:opacity-50 text-xs font-medium text-sky-800 shadow-panel transition-colors"
-              >
+              <Button variant="outline" className="font-medium" onClick={runMonitorNow} disabled={busy}>
                 <Activity className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>Sync MTM &amp; Trailing SL</span>
-              </button>
+              </Button>
               <Button variant="outline" disabled={busy} onClick={() => setResetConfirm(true)}>
                 <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>Reset Account</span>
@@ -1041,13 +1038,13 @@ export default function PaperTradingPage() {
         />
 
         {authRequired && (
-          <div className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div className="text-sky-900 font-medium">
+          <div className="rounded-lg border border-info-border bg-info-bg px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="text-info font-medium">
               Sign in required to load Paper Trading positions, orders, and Auto-Trade controls.
             </div>
             <Link
               href="/login?next=/paper-trading"
-              className="px-3 py-1.5 rounded-md bg-sky-700 hover:bg-sky-800 text-white font-semibold transition-colors shadow-panel"
+              className="px-3 py-1.5 rounded-md bg-info-solid hover:bg-info-solid-hover text-white font-semibold transition-colors shadow-panel"
             >
               Sign In to Paper Trading
             </Link>
@@ -1063,7 +1060,7 @@ export default function PaperTradingPage() {
         {(killSwitch.active || autoStatus?.diagnostics?.kill_switch_active) && (
           <NoticeBanner
             tone="error"
-            message="Kill switch is ACTIVE — auto-trade entries are halted by the risk engine. Manual paper tickets still simulate, but no auto-trade scan will place trades."
+            message="Kill switch is ACTIVE — auto-trade entries are halted by the risk engine. Manual paper tickets still simulate, but no scan will place trades."
             action={{ label: "Open Risk Center", href: "/risk" }}
           />
         )}
@@ -1071,43 +1068,43 @@ export default function PaperTradingPage() {
         {account && (
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 text-xs font-mono tabular-nums">
             <div className="terminal-card p-3">
-              <div className="text-[11px] text-terminal-muted">CASH BALANCE</div>
+              <div className="text-data text-terminal-muted">CASH BALANCE</div>
               <div className="text-terminal-text font-semibold mt-0.5">
                 {formatInr(account.cash_balance_inr)}
               </div>
             </div>
             <div className="terminal-card p-3">
-              <div className="text-[11px] text-terminal-muted">AVAILABLE</div>
-              <div className="text-emerald-700 font-semibold mt-0.5">
+              <div className="text-data text-terminal-muted">AVAILABLE</div>
+              <div className="text-profit font-semibold mt-0.5">
                 {formatInr(account.available_funds_inr)}
               </div>
             </div>
             <div className="terminal-card p-3">
-              <div className="text-[11px] text-terminal-muted">RESERVED MARGIN</div>
-              <div className="text-amber-700 font-semibold mt-0.5">
+              <div className="text-data text-terminal-muted">RESERVED MARGIN</div>
+              <div className="text-warn font-semibold mt-0.5">
                 {formatInr(account.reserved_margin_inr)}
               </div>
             </div>
             <div className="terminal-card p-3">
-              <div className="text-[11px] text-terminal-muted">UNREALIZED MTM</div>
+              <div className="text-data text-terminal-muted">UNREALIZED MTM</div>
               <div className="font-semibold mt-0.5">
                 <SignedPnl value={displayUnrealizedPnl} />
               </div>
             </div>
             <div className="terminal-card p-3">
-              <div className="text-[11px] text-terminal-muted">REALIZED P&amp;L</div>
+              <div className="text-data text-terminal-muted">REALIZED P&amp;L</div>
               <div className="font-semibold mt-0.5">
                 <SignedPnl value={account.realized_pnl_inr} />
               </div>
             </div>
             <div className="terminal-card p-3">
-              <div className="text-[11px] text-terminal-muted">NET P&amp;L</div>
+              <div className="text-data text-terminal-muted">NET P&amp;L</div>
               <div className="font-semibold mt-0.5">
                 <SignedPnl value={displayNetPnl} />
               </div>
             </div>
             <div className="terminal-card p-3">
-              <div className="text-[11px] text-terminal-muted">TOTAL CHARGES</div>
+              <div className="text-data text-terminal-muted">TOTAL CHARGES</div>
               <div className="text-terminal-secondary font-semibold mt-0.5">
                 {formatInr(account.total_charges_inr)}
               </div>
@@ -1253,7 +1250,7 @@ export default function PaperTradingPage() {
             </label>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-terminal-secondary">
+          <div className="flex flex-wrap items-center gap-2 text-data font-mono text-terminal-secondary">
             {ticketLtp !== null ? (
               <span>
                 LTP <strong className="text-terminal-text">{formatInr(ticketLtp)}</strong>
@@ -1267,39 +1264,35 @@ export default function PaperTradingPage() {
               </span>
             )}
             {suggestedSl !== null && suggestedTgt !== null && (
-              <button
-                type="button"
-                onClick={() => {
+              <Button variant="outline" className="font-sans" onClick={() => {
                   setStopLoss(suggestedSl.toFixed(2));
                   setTarget(suggestedTgt.toFixed(2));
-                }}
-                className="inline-flex min-h-[40px] items-center rounded border border-terminal-border px-2 font-sans font-semibold text-terminal-secondary hover:bg-terminal-surface"
-              >
+                }}>
                 Apply suggestion: SL {formatInr(suggestedSl)} · Target {formatInr(suggestedTgt)}
-              </button>
+              </Button>
             )}
           </div>
           {ticketQuoteError && symbol.trim() && (
-            <p className="text-[11px] text-terminal-muted">Quote lookup: {ticketQuoteError}</p>
+            <p className="text-data text-terminal-muted">Quote lookup: {ticketQuoteError}</p>
           )}
 
           {ticketErrors.length > 0 && symbol.trim() && (
             <div role="alert" className="rounded-md border border-loss-border bg-loss-bg px-3 py-2 space-y-0.5">
               {ticketErrors.map((err) => (
-                <p key={err} className="text-[11px] font-semibold text-loss">{err}</p>
+                <p key={err} className="text-data font-semibold text-loss">{err}</p>
               ))}
             </div>
           )}
           {tickWarnings.length > 0 && (
             <div className="rounded-md border border-warn-border bg-warn-bg px-3 py-2 space-y-0.5">
               {tickWarnings.map((w) => (
-                <p key={w} className="text-[11px] font-semibold text-warn">{w}</p>
+                <p key={w} className="text-data font-semibold text-warn">{w}</p>
               ))}
             </div>
           )}
 
           <div className="space-y-1.5">
-            <div className="text-[11px] font-medium text-terminal-muted">
+            <div className="text-data font-medium text-terminal-muted">
               Pre-trade summary
               {ticketQty !== null
                 ? ` — ${ticketLots} lot(s) × ${ticketQuote?.lotSize} = ${ticketQty} qty`
@@ -1310,10 +1303,10 @@ export default function PaperTradingPage() {
               maxGainInr={ticketMaxGain}
               marginInr={ticketPremium}
             />
-            <p className="text-[11px] text-terminal-muted">
+            <p className="text-data text-terminal-muted">
               {orderSide === "BUY"
                 ? "Margin shown is the estimated premium payable (entry × qty) for a long option/equity buy."
-                : "Margin for a SELL is computed by the paper engine's margin model and is unavailable pre-trade."}{" "}
+                : "Margin for a SELL is computed by the paper engine's margin model and unavailable pre-trade."}{" "}
               Charges: unavailable pre-trade — statutory charges are applied on fill and accumulate in Total Charges above.
               {ticketMaxLoss === null && " Max loss needs both an entry reference and a stop-loss."}
             </p>
@@ -1340,20 +1333,11 @@ export default function PaperTradingPage() {
               <span>Paper Positions</span>
               <div role="tablist" aria-label="Position status filter" className="flex rounded border border-terminal-border bg-terminal-bg p-0.5 normal-case">
                 {(["open", "closed"] as const).map((tab) => (
-                  <button
-                    key={tab}
-                    role="tab"
-                    aria-selected={posTab === tab}
-                    type="button"
-                    onClick={() => setPosTab(tab)}
-                    className={`min-h-[40px] px-3 rounded text-[11px] font-mono font-semibold transition ${
-                      posTab === tab ? "bg-sky-700 text-white" : "text-terminal-muted hover:text-terminal-text"
-                    }`}
-                  >
+                  <Button variant="tab" className={`text-data font-mono transition `} key={tab} role="tab" aria-selected={posTab === tab} onClick={() => setPosTab(tab)}>
                     {tab === "open"
                       ? `Open (${positions.filter((x) => x.status === "OPEN").length})`
                       : `Closed (${positions.filter((x) => x.status !== "OPEN").length})`}
-                  </button>
+                  </Button>
                 ))}
               </div>
             </div>
@@ -1363,31 +1347,29 @@ export default function PaperTradingPage() {
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[760px] text-left text-xs font-mono tabular-nums">
-                  <caption className="sr-only">
-                    Paper positions with stop-loss and target distances, P&L, timestamps and exit actions
-                  </caption>
-                  <thead className="terminal-table-head">
-                    <tr>
-                      <th scope="col" className="sticky left-0 z-10 bg-terminal-surface px-3 py-2.5">Symbol</th>
-                      <th scope="col" className="px-3 py-2.5">Side / Qty</th>
-                      <th scope="col" className="px-3 py-2.5">Entry / LTP</th>
-                      <th scope="col" className="px-3 py-2.5">SL (dist.)</th>
-                      <th scope="col" className="px-3 py-2.5">Target (dist.)</th>
-                      <th scope="col" className="px-3 py-2.5">P&amp;L</th>
-                      <th scope="col" className="px-3 py-2.5">Status / Time</th>
-                      <th scope="col" className="px-3 py-2.5">Action</th>
-                    </tr>
-                  </thead>
+                <Table caption="Paper positions with stop-loss and target distances, P&L, timestamps and exit actions" className="" mobileCards>
+                  
+                  <TableHead>
+                    <Tr>
+                      <Th scope="col" className="sticky left-0 z-10 bg-terminal-surface">Symbol</Th>
+                      <Th scope="col" className="">Side / Qty</Th>
+                      <Th scope="col" className="">Entry / LTP</Th>
+                      <Th scope="col" className="">SL (dist.)</Th>
+                      <Th scope="col" className="">Target (dist.)</Th>
+                      <Th scope="col" className="">P&amp;L</Th>
+                      <Th scope="col" className="">Status / Time</Th>
+                      <Th scope="col" className="">Action</Th>
+                    </Tr>
+                  </TableHead>
                   <tbody className="divide-y divide-terminal-border">
                     {positions.filter((x) => (posTab === "open" ? x.status === "OPEN" : x.status !== "OPEN")).length === 0 ? (
-                      <tr>
-                        <td colSpan={8} className="px-3 py-6 text-center text-terminal-muted font-sans">
+                      <Tr>
+                        <Td colSpan={8} className="text-center text-terminal-muted font-sans">
                           {posTab === "open"
                             ? "No paper positions open. Place a simulated trade with the ticket above."
                             : "No closed paper positions yet."}
-                        </td>
-                      </tr>
+                        </Td>
+                      </Tr>
                     ) : (
                       positions
                         .filter((x) => (posTab === "open" ? x.status === "OPEN" : x.status !== "OPEN"))
@@ -1397,24 +1379,24 @@ export default function PaperTradingPage() {
                           const tgt = numOrNull(p.target_price);
                           const rowBusy = rowBusyId === p.id || (p.basket_id ? rowBusyId === p.basket_id : false);
                           return (
-                            <tr key={p.id} className="hover:bg-terminal-surface/60 transition-colors">
-                              <th scope="row" className="sticky left-0 z-10 bg-terminal-panel px-3 py-2 font-semibold text-terminal-text">
+                            <Tr key={p.id} className="hover:bg-terminal-surface/60 transition-colors">
+                              <Th scope="row" className="sticky left-0 z-10 bg-terminal-panel font-semibold text-terminal-text">
                                 <div>{p.trading_symbol}</div>
                                 {(p.basket_id || p.holding_mode) && (
-                                  <div className="text-[10px] font-normal text-info">
+                                  <div className="text-meta font-normal text-info">
                                     {p.holding_mode || "INTRADAY"}
                                     {p.basket_id ? ` · Basket · ${p.strategy_code || "MULTI_LEG"}` : ""}
                                   </div>
                                 )}
-                              </th>
-                              <td className="px-3 py-2 text-terminal-secondary">
+                              </Th>
+                              <Td label="Side / Qty" className="text-terminal-secondary">
                                 {p.side} × {p.quantity}
-                              </td>
-                              <td className="px-3 py-2 text-terminal-secondary">
+                              </Td>
+                              <Td label="Entry / LTP" className="text-terminal-secondary">
                                 <div>{formatInr(p.average_entry_price)}</div>
-                                <div className="text-[10px] text-terminal-muted">LTP {formatInr(p.current_price)}</div>
-                              </td>
-                              <td className="px-3 py-2 text-terminal-secondary">
+                                <div className="text-data text-terminal-muted">LTP {formatInr(p.current_price)}</div>
+                              </Td>
+                              <Td label="SL (dist.)" className="text-terminal-secondary">
                                 {sl !== null ? (
                                   <>
                                     {formatInr(sl)}{" "}
@@ -1423,8 +1405,8 @@ export default function PaperTradingPage() {
                                 ) : (
                                   "Unavailable"
                                 )}
-                              </td>
-                              <td className="px-3 py-2 text-terminal-secondary">
+                              </Td>
+                              <Td label="Target (dist.)" className="text-terminal-secondary">
                                 {tgt !== null ? (
                                   <>
                                     {formatInr(tgt)}{" "}
@@ -1433,18 +1415,18 @@ export default function PaperTradingPage() {
                                 ) : (
                                   "Unavailable"
                                 )}
-                              </td>
-                              <td className="px-3 py-2">
+                              </Td>
+                              <Td label="P&L" className="">
                                 {p.status === "OPEN" ? (
                                   <SignedPnl value={p.unrealized_pnl_inr} />
                                 ) : (
                                   <SignedPnl value={p.realized_pnl_inr ?? "0.00"} />
                                 )}
-                                <span className="block text-[10px] text-terminal-muted">
+                                <span className="block text-meta text-terminal-muted">
                                   {p.status === "OPEN" ? "unrealized" : "realized"}
                                 </span>
-                              </td>
-                              <td className="px-3 py-2">
+                              </Td>
+                              <Td label="Status / Time" className="">
                                 <div className="flex flex-wrap items-center gap-1">
                                   <StatusPill tone={p.status === "OPEN" ? "info" : "neutral"}>{p.status}</StatusPill>
                                   {p.exit_reason && <StatusPill tone="warn">{p.exit_reason}</StatusPill>}
@@ -1459,13 +1441,13 @@ export default function PaperTradingPage() {
                                     )
                                   )}
                                 </div>
-                                <span className="block text-[10px] text-terminal-muted mt-1">
+                                <span className="block text-meta text-terminal-muted mt-1">
                                   {p.status === "OPEN"
                                     ? `Opened ${formatTsIst(p.opened_at)}`
                                     : `Closed ${formatTsIst(p.closed_at)}`}
                                 </span>
-                              </td>
-                              <td className="px-3 py-2">
+                              </Td>
+                              <Td label="Action" className="">
                                 {p.status === "OPEN" && (
                                   <div className="flex flex-wrap gap-1.5">
                                     {!p.basket_id &&
@@ -1505,13 +1487,13 @@ export default function PaperTradingPage() {
                                     </Button>
                                   </div>
                                 )}
-                              </td>
-                            </tr>
+                              </Td>
+                            </Tr>
                           );
                         })
                     )}
                   </tbody>
-                </table>
+                </Table>
               </div>
             )}
           </div>
@@ -1526,49 +1508,49 @@ export default function PaperTradingPage() {
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[640px] text-left text-xs font-mono tabular-nums">
-                  <caption className="sr-only">Paper orders with type, fill, price, status and creation time</caption>
-                  <thead className="terminal-table-head">
-                    <tr>
-                      <th scope="col" className="sticky left-0 z-10 bg-terminal-surface px-3 py-2.5">Symbol</th>
-                      <th scope="col" className="px-3 py-2.5">Side</th>
-                      <th scope="col" className="px-3 py-2.5">Type</th>
-                      <th scope="col" className="px-3 py-2.5">Fill</th>
-                      <th scope="col" className="px-3 py-2.5">Avg Price</th>
-                      <th scope="col" className="px-3 py-2.5">Status</th>
-                      <th scope="col" className="px-3 py-2.5">Time</th>
-                    </tr>
-                  </thead>
+                <Table caption="Paper orders with type, fill, price, status and creation time" className="" mobileCards>
+                  
+                  <TableHead>
+                    <Tr>
+                      <Th scope="col" className="sticky left-0 z-10 bg-terminal-surface">Symbol</Th>
+                      <Th scope="col" className="">Side</Th>
+                      <Th scope="col" className="">Type</Th>
+                      <Th scope="col" className="">Fill</Th>
+                      <Th scope="col" className="">Avg Price</Th>
+                      <Th scope="col" className="">Status</Th>
+                      <Th scope="col" className="">Time</Th>
+                    </Tr>
+                  </TableHead>
                   <tbody className="divide-y divide-terminal-border">
                     {orders.length === 0 ? (
-                      <tr>
-                        <td colSpan={7} className="px-3 py-6 text-center text-terminal-muted font-sans">
+                      <Tr>
+                        <Td colSpan={7} className="text-center text-terminal-muted font-sans">
                           No paper orders placed.
-                        </td>
-                      </tr>
+                        </Td>
+                      </Tr>
                     ) : (
                       orders.map((o) => (
-                        <tr key={o.id} className="hover:bg-terminal-surface/60 transition-colors">
-                          <th scope="row" className="sticky left-0 z-10 bg-terminal-panel px-3 py-2 font-semibold text-terminal-text">
+                        <Tr key={o.id} className="hover:bg-terminal-surface/60 transition-colors">
+                          <Th scope="row" className="sticky left-0 z-10 bg-terminal-panel font-semibold text-terminal-text">
                             {o.trading_symbol}
-                          </th>
-                          <td className="px-3 py-2 text-terminal-secondary">{o.side}</td>
-                          <td className="px-3 py-2 text-terminal-secondary">{o.order_type}</td>
-                          <td className="px-3 py-2 text-terminal-secondary">
+                          </Th>
+                          <Td label="Side" className="text-terminal-secondary">{o.side}</Td>
+                          <Td label="Type" className="text-terminal-secondary">{o.order_type}</Td>
+                          <Td label="Fill" className="text-terminal-secondary">
                             {o.filled_quantity}/{o.quantity}
-                          </td>
-                          <td className="px-3 py-2 text-terminal-secondary">
+                          </Td>
+                          <Td label="Avg Price" className="text-terminal-secondary">
                             {o.average_fill_price ? formatInr(o.average_fill_price) : "—"}
-                          </td>
-                          <td className="px-3 py-2">
+                          </Td>
+                          <Td label="Status" className="">
                             <StatusPill tone={orderStatusTone(o.status)}>{o.status}</StatusPill>
-                          </td>
-                          <td className="px-3 py-2 text-terminal-muted">{formatTsIst(o.created_at)}</td>
-                        </tr>
+                          </Td>
+                          <Td label="Time" className="text-terminal-muted">{formatTsIst(o.created_at)}</Td>
+                        </Tr>
                       ))
                     )}
                   </tbody>
-                </table>
+                </Table>
               </div>
             )}
           </div>
@@ -1578,16 +1560,16 @@ export default function PaperTradingPage() {
           <div className="terminal-card p-4 space-y-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
-                <Bot className="w-4 h-4 text-sky-700" aria-hidden="true" />
+                <Bot className="w-4 h-4 text-info" aria-hidden="true" />
                 <span className="font-semibold text-sm text-terminal-text">
                   Autonomous Paper Signal Engine
                 </span>
                 <span
-                  className={`px-2 py-0.5 rounded border text-[10px] font-mono font-semibold ${!autoStatus.paper_mode_active
-                    ? "bg-amber-50 border-amber-200 text-amber-800"
+                  className={`px-2 py-0.5 rounded border text-meta font-mono font-semibold ${!autoStatus.paper_mode_active
+                    ? "bg-warn-bg border-warn-border text-warn"
                     : autoStatus.config.enabled
-                      ? "bg-emerald-50 border-emerald-200 text-emerald-800"
-                      : "bg-slate-100 border-slate-300 text-slate-700"
+                      ? "bg-profit-bg border-profit-border text-profit"
+                      : "bg-terminal-surface border-terminal-border-strong text-terminal-secondary"
                     }`}
                 >
                   {!autoStatus.paper_mode_active
@@ -1601,123 +1583,99 @@ export default function PaperTradingPage() {
                 {!autoStatus.paper_mode_active && (
                   <Link
                     href="/settings"
-                    className="text-[11px] font-semibold text-sky-700 hover:underline"
+                    className="text-data font-semibold text-info hover:underline"
                   >
                     Switch to PAPER Mode →
                   </Link>
                 )}
-                <button
-                  type="button"
-                  aria-expanded={autoExpanded}
-                  onClick={() => setAutoExpanded((v) => !v)}
-                  className="inline-flex min-h-[40px] items-center gap-1 px-2.5 rounded-md border border-terminal-border bg-terminal-bg hover:bg-terminal-surface text-terminal-secondary font-medium transition-colors"
-                >
+                <Button variant="outline" className="font-medium" aria-expanded={autoExpanded} onClick={() => setAutoExpanded((v) => !v)}>
                   <span>{autoExpanded ? "Collapse" : "Expand"}</span>
                   {autoExpanded ? (
                     <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
                   ) : (
                     <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
                   )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowAdvancedAuto((v) => !v)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-terminal-border bg-terminal-bg hover:bg-terminal-surface text-terminal-secondary font-medium transition-colors"
-                >
-                  <ShieldCheck className="w-3.5 h-3.5 text-sky-700" aria-hidden="true" />
+                </Button>
+                <Button variant="outline" className="font-medium" onClick={() => setShowAdvancedAuto((v) => !v)}>
+                  <ShieldCheck className="w-3.5 h-3.5 text-info" aria-hidden="true" />
                   <span>Guardrails</span>
                   {showAdvancedAuto ? (
                     <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
                   ) : (
                     <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
                   )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void runAutoTradeNow()}
-                  disabled={autoBusy || !autoStatus.paper_mode_active || killSwitch.active || Boolean(autoStatus.diagnostics?.kill_switch_active)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-semibold shadow-panel transition-colors"
-                >
+                </Button>
+                <Button variant="success" onClick={() => void runAutoTradeNow()} disabled={autoBusy || !autoStatus.paper_mode_active || killSwitch.active || Boolean(autoStatus.diagnostics?.kill_switch_active)}>
                   <Play className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>{autoBusy ? "Scanning Signals..." : "Scan & Auto-Trade Now"}</span>
-                </button>
+                </Button>
               </div>
             </div>
 
             {autoExpanded && (
               <>
             {autoStatus.market_session && !autoStatus.market_session.workers_active && (
-              <div className="rounded-md border border-rose-200 bg-rose-50/90 dark:bg-rose-950/40 dark:border-rose-800/60 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="rounded-md border border-loss-border bg-loss-bg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-data">
                 <div className="space-y-0.5">
-                  <div className="font-mono font-semibold text-rose-800 dark:text-rose-300">
+                  <div className="font-mono font-semibold text-loss">
                     STOP ALL · MARKET CLOSED ({autoStatus.market_session.state})
                   </div>
-                  <div className="text-rose-700 dark:text-rose-300/90">
+                  <div className="text-loss">
                     {autoStatus.market_session.reason}. Auto-scanner, auto-trader, position monitors, SmartWebSocketV2 &amp; Celery polling are paused until {autoStatus.market_session.next_open_ist}.
                   </div>
                 </div>
-                <button
-                  type="button"
-                  disabled={autoBusy || autoStatus.live_execution_enabled}
-                  onClick={() => void toggleAfterHoursOverride(true)}
-                  className="px-2.5 py-1 rounded border border-rose-300 bg-white dark:bg-terminal-panel hover:bg-rose-100 text-rose-800 dark:text-rose-200 font-mono font-semibold transition-colors disabled:opacity-50"
-                >
+                <Button variant="danger-outline" className="font-mono" disabled={autoBusy || autoStatus.live_execution_enabled} onClick={() => void toggleAfterHoursOverride(true)}>
                   Enable After-Hours Override
-                </button>
+                </Button>
               </div>
             )}
 
             {autoStatus.market_session && !autoStatus.market_session.is_open && autoStatus.market_session.after_hours_override && (
-              <div className="rounded-md border border-sky-200 bg-sky-50/90 dark:bg-sky-950/40 dark:border-sky-800/60 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                <div className="font-mono text-sky-800 dark:text-sky-300">
+              <div className="rounded-md border border-info-border bg-info-bg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-data">
+                <div className="font-mono text-info">
                   AFTER-HOURS TESTING OVERRIDE ACTIVE · Market is {autoStatus.market_session.state}, simulated PAPER loops unlocked.
                 </div>
-                <button
-                  type="button"
-                  disabled={autoBusy}
-                  onClick={() => void toggleAfterHoursOverride(false)}
-                  className="px-2.5 py-1 rounded border border-sky-300 bg-white dark:bg-terminal-panel hover:bg-sky-100 text-sky-800 dark:text-sky-200 font-mono font-semibold transition-colors disabled:opacity-50"
-                >
+                <Button variant="outline" className="font-mono" disabled={autoBusy} onClick={() => void toggleAfterHoursOverride(false)}>
                   Restore Stop-All
-                </button>
+                </Button>
               </div>
             )}
 
             {autoStatus.diagnostics && (
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 rounded-md border border-terminal-border bg-terminal-bg/60 px-3 py-2 text-[11px] font-mono tabular-nums">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 rounded-md border border-terminal-border bg-terminal-bg/60 px-3 py-2 text-data font-mono tabular-nums">
                 <div>
-                  <span className="text-terminal-muted block font-sans text-[10px]">Open Slots</span>
+                  <span className="text-terminal-muted block font-sans text-meta">Open Slots</span>
                   <span
                     className={`font-semibold ${autoStatus.diagnostics.open_positions >= autoStatus.diagnostics.max_positions
-                      ? "text-amber-700"
-                      : "text-emerald-700"
+                      ? "text-warn"
+                      : "text-profit"
                       }`}
                   >
                     {autoStatus.diagnostics.open_positions}/{autoStatus.diagnostics.max_positions}
                   </span>
                   {autoStatus.diagnostics.open_positions >= autoStatus.diagnostics.max_positions && (
-                    <Link href="/risk" className="ml-1.5 text-[10px] font-sans text-sky-700 hover:underline">
+                    <Link href="/risk" className="ml-1.5 text-meta font-sans text-info hover:underline">
                       Raise
                     </Link>
                   )}
                 </div>
                 <div>
-                  <span className="text-terminal-muted block font-sans text-[10px]">Daily Auto Trades</span>
+                  <span className="text-terminal-muted block font-sans text-meta">Daily Auto Trades</span>
                   <span className="font-semibold text-terminal-text">
                     {autoStatus.diagnostics.daily_auto_trades}/{autoStatus.diagnostics.max_daily_auto_trades}
                   </span>
                 </div>
                 <div>
-                  <span className="text-terminal-muted block font-sans text-[10px]">Risk Budget / Trade</span>
+                  <span className="text-terminal-muted block font-sans text-meta">Risk Budget / Trade</span>
                   <span className="font-semibold text-terminal-text">
                     {formatInr(autoStatus.diagnostics.risk_budget_per_trade_inr)}
                   </span>
                 </div>
                 <div>
-                  <span className="text-terminal-muted block font-sans text-[10px]">Drawdown Pause</span>
+                  <span className="text-terminal-muted block font-sans text-meta">Drawdown Pause</span>
                   <span
                     className={`font-semibold ${autoStatus.diagnostics.drawdown_used_pct >= autoStatus.diagnostics.drawdown_pause_pct
-                      ? "text-rose-700"
+                      ? "text-loss"
                       : "text-terminal-text"
                       }`}
                   >
@@ -1726,7 +1684,7 @@ export default function PaperTradingPage() {
                   </span>
                 </div>
                 <div>
-                  <span className="text-terminal-muted block font-sans text-[10px]">Cooldowns</span>
+                  <span className="text-terminal-muted block font-sans text-meta">Cooldowns</span>
                   <span className="font-semibold text-terminal-secondary truncate block">
                     {Object.keys(autoStatus.diagnostics.active_cooldowns).length > 0
                       ? Object.entries(autoStatus.diagnostics.active_cooldowns)
@@ -1752,7 +1710,7 @@ export default function PaperTradingPage() {
                   <span>Auto-Trade Qualified CANDIDATE Signals</span>
                 </label>
                 <label className="space-y-1 font-mono">
-                  <span className="text-[11px] text-terminal-muted block font-sans">
+                  <span className="text-data text-terminal-muted block font-sans">
                     Min Confidence (%)
                   </span>
                   <input
@@ -1766,7 +1724,7 @@ export default function PaperTradingPage() {
                   />
                 </label>
                 <label className="space-y-1 font-mono">
-                  <span className="text-[11px] text-terminal-muted block font-sans">
+                  <span className="text-data text-terminal-muted block font-sans">
                     Holding Style
                   </span>
                   <select
@@ -1779,7 +1737,7 @@ export default function PaperTradingPage() {
                     <option value="SWING">SWING</option>
                   </select>
                 </label>
-                <div className="flex flex-col gap-1 text-[11px] text-terminal-secondary py-1">
+                <div className="flex flex-col gap-1 text-data text-terminal-secondary py-1">
                   <label className="inline-flex items-center gap-1.5 cursor-pointer">
                     <input
                       type="checkbox"
@@ -1797,22 +1755,18 @@ export default function PaperTradingPage() {
                     <span>Strategy Engine</span>
                   </label>
                 </div>
-                <button
-                  type="submit"
-                  disabled={autoBusy}
-                  className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface disabled:opacity-50 text-terminal-text font-semibold shadow-panel transition-colors"
-                >
+                <Button variant="outline" type="submit" disabled={autoBusy}>
                   <Save className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>Save Auto Settings</span>
-                </button>
+                </Button>
               </div>
 
               {autoErrors.length > 0 && (
                 <div role="alert" className="rounded-md border border-loss-border bg-loss-bg px-3 py-2 space-y-0.5">
                   {autoErrors.map((err) => (
-                    <p key={err} className="text-[11px] font-semibold text-loss">{err}</p>
+                    <p key={err} className="text-data font-semibold text-loss">{err}</p>
                   ))}
-                  <p className="text-[11px] text-loss">Values are kept exactly as typed — correct them and save again.</p>
+                  <p className="text-data text-loss">Values are kept exactly as typed — correct them and save again.</p>
                 </div>
               )}
 
@@ -1820,7 +1774,7 @@ export default function PaperTradingPage() {
                 <div className="rounded-md border border-terminal-border bg-terminal-bg/50 p-3 space-y-2.5">
                   <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5">
                     <label className="space-y-1 sm:col-span-2">
-                      <span className="text-[11px] text-terminal-muted block">Lot Sizing Mode</span>
+                      <span className="text-data text-terminal-muted block">Lot Sizing Mode</span>
                       <select
                         aria-label="Lot sizing mode"
                         value={autoLotMode}
@@ -1833,7 +1787,7 @@ export default function PaperTradingPage() {
                       </select>
                     </label>
                     <label className="space-y-1 font-mono">
-                      <span className="text-[11px] text-terminal-muted block font-sans">Max Lots</span>
+                      <span className="text-data text-terminal-muted block font-sans">Max Lots</span>
                       <input
                         type="number"
                         min={1}
@@ -1844,7 +1798,7 @@ export default function PaperTradingPage() {
                       />
                     </label>
                     <label className="space-y-1 font-mono">
-                      <span className="text-[11px] text-terminal-muted block font-sans">Trades/Scan</span>
+                      <span className="text-data text-terminal-muted block font-sans">Trades/Scan</span>
                       <input
                         type="number"
                         min={1}
@@ -1855,7 +1809,7 @@ export default function PaperTradingPage() {
                       />
                     </label>
                     <label className="space-y-1 font-mono">
-                      <span className="text-[11px] text-terminal-muted block font-sans">Min R:R</span>
+                      <span className="text-data text-terminal-muted block font-sans">Min R:R</span>
                       <input
                         type="number"
                         min={0.5}
@@ -1867,7 +1821,7 @@ export default function PaperTradingPage() {
                       />
                     </label>
                     <label className="space-y-1 font-mono">
-                      <span className="text-[11px] text-terminal-muted block font-sans">Min Liquidity</span>
+                      <span className="text-data text-terminal-muted block font-sans">Min Liquidity</span>
                       <input
                         type="number"
                         min={0}
@@ -1878,7 +1832,7 @@ export default function PaperTradingPage() {
                       />
                     </label>
                     <label className="space-y-1 font-mono">
-                      <span className="text-[11px] text-terminal-muted block font-sans">Trail SL %</span>
+                      <span className="text-data text-terminal-muted block font-sans">Trail SL %</span>
                       <input
                         type="number"
                         min={3}
@@ -1890,7 +1844,7 @@ export default function PaperTradingPage() {
                       />
                     </label>
                     <label className="space-y-1 font-mono">
-                      <span className="text-[11px] text-terminal-muted block font-sans">Cooldown (m)</span>
+                      <span className="text-data text-terminal-muted block font-sans">Cooldown (m)</span>
                       <input
                         type="number"
                         min={0}
@@ -1904,7 +1858,7 @@ export default function PaperTradingPage() {
 
                   <div className="grid grid-cols-1 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 items-end">
                     <label className="space-y-1 font-mono">
-                      <span className="text-[11px] text-terminal-muted block font-sans">Daily Cap</span>
+                      <span className="text-data text-terminal-muted block font-sans">Daily Cap</span>
                       <input
                         type="number"
                         min={1}
@@ -1915,7 +1869,7 @@ export default function PaperTradingPage() {
                       />
                     </label>
                     <label className="space-y-1 font-mono">
-                      <span className="text-[11px] text-terminal-muted block font-sans">DD Pause %</span>
+                      <span className="text-data text-terminal-muted block font-sans">DD Pause %</span>
                       <input
                         type="number"
                         min={10}
@@ -1927,35 +1881,23 @@ export default function PaperTradingPage() {
                     </label>
                     <div className="sm:col-span-2 lg:col-span-4 space-y-1 font-mono">
                       <div className="flex flex-wrap items-center justify-between gap-1.5 font-sans">
-                        <span className="text-[11px] text-terminal-muted">
+                        <span className="text-data text-terminal-muted">
                           Auto-Scan Watchlist ({parseWatchlistText(autoWatchlistText).length}/75 F&amp;O / EQ underlyings)
                         </span>
                         <div className="flex flex-wrap items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => setAutoWatchlistText(NIFTY_50_STOCKS.join(", "))}
-                            className="px-2 py-0.5 rounded border border-terminal-border bg-terminal-panel hover:bg-terminal-surface text-[10px] text-terminal-secondary hover:text-terminal-text transition-colors"
-                          >
+                          <Button variant="outline" className="text-meta" onClick={() => setAutoWatchlistText(NIFTY_50_STOCKS.join(", "))}>
                             Nifty 50 (50)
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
+                          </Button>
+                          <Button variant="outline" className="text-meta" onClick={() =>
                               setAutoWatchlistText(
                                 Array.from(new Set(["NIFTY", "BANKNIFTY", "FINNIFTY", ...NIFTY_50_STOCKS])).join(", ")
                               )
-                            }
-                            className="px-2 py-0.5 rounded border border-terminal-border bg-terminal-panel hover:bg-terminal-surface text-[10px] text-terminal-secondary hover:text-terminal-text transition-colors"
-                          >
+                            }>
                             Indices + Nifty 50 (53)
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setAutoWatchlistText(CORE_DEFAULT_WATCHLIST.join(", "))}
-                            className="px-2 py-0.5 rounded border border-terminal-border bg-terminal-panel hover:bg-terminal-surface text-[10px] text-terminal-muted hover:text-terminal-text transition-colors"
-                          >
+                          </Button>
+                          <Button variant="outline" className="text-meta" onClick={() => setAutoWatchlistText(CORE_DEFAULT_WATCHLIST.join(", "))}>
                             Core 8
-                          </button>
+                          </Button>
                         </div>
                       </div>
                       <textarea
@@ -1963,12 +1905,12 @@ export default function PaperTradingPage() {
                         aria-label="Auto-Scan Watchlist"
                         value={autoWatchlistText}
                         onChange={(e) => setAutoWatchlistText(e.target.value)}
-                        className="terminal-input w-full uppercase text-[11px] leading-relaxed"
+                        className="terminal-input w-full uppercase text-data leading-relaxed"
                       />
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap gap-4 pt-1 text-[11px] text-terminal-secondary">
+                  <div className="flex flex-wrap gap-4 pt-1 text-data text-terminal-secondary">
                     <label className="inline-flex items-center gap-1.5 cursor-pointer">
                       <input
                         type="checkbox"
@@ -2044,7 +1986,7 @@ export default function PaperTradingPage() {
                         className="terminal-input w-12 py-0.5 text-center"
                       />
                     </label>
-                    <span className="text-[11px] text-terminal-muted">
+                    <span className="text-data text-terminal-muted">
                       After-hours override is controlled from the market-closed banner above (single control).
                     </span>
                   </div>
@@ -2054,51 +1996,51 @@ export default function PaperTradingPage() {
 
             {autoStatus.recent_actions.length > 0 && (
               <div className="border-t border-terminal-border pt-2.5 space-y-1.5">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-terminal-muted">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-data font-mono text-terminal-muted">
                   <span>RECENT AUTO-TRADE EVALUATIONS</span>
                   {autoStatus.last_summary && <span>{autoStatus.last_summary}</span>}
                 </div>
                 <div className="overflow-x-auto rounded border border-terminal-border">
-                  <table className="w-full text-left text-[11px] font-mono tabular-nums">
-                    <thead className="terminal-table-head">
-                      <tr>
-                        <th className="px-2.5 py-1.5">Time IST</th>
-                        <th className="px-2.5 py-1.5">Setup</th>
-                        <th className="px-2.5 py-1.5">Source</th>
-                        <th className="px-2.5 py-1.5">Conf / Score</th>
-                        <th className="px-2.5 py-1.5">Outcome</th>
-                        <th className="px-2.5 py-1.5">Detail</th>
-                      </tr>
-                    </thead>
+                  <Table caption="Recent auto-trade evaluations with time, symbol and outcome" className="text-data">
+                    <TableHead>
+                      <Tr>
+                        <Th className="">Time IST</Th>
+                        <Th className="">Setup</Th>
+                        <Th className="">Source</Th>
+                        <Th className="">Conf / Score</Th>
+                        <Th className="">Outcome</Th>
+                        <Th className="">Detail</Th>
+                      </Tr>
+                    </TableHead>
                     <tbody className="divide-y divide-terminal-border">
                       {autoStatus.recent_actions.slice(0, 10).map((act, idx) => (
-                        <tr key={`${act.ts_utc}-${act.instrument}-${idx}`}>
-                          <td className="px-2.5 py-1.5 text-terminal-muted whitespace-nowrap">
+                        <Tr key={`${act.ts_utc}-${act.instrument}-${idx}`}>
+                          <Td className="text-terminal-muted whitespace-nowrap">
                             {act.ts_ist.slice(11, 19)}
-                          </td>
-                          <td className="px-2.5 py-1.5 font-semibold text-terminal-text">
+                          </Td>
+                          <Td className="font-semibold text-terminal-text">
                             {act.instrument} · {act.strategy_code}
-                          </td>
-                          <td className="px-2.5 py-1.5 text-terminal-secondary">{act.source}</td>
-                          <td className="px-2.5 py-1.5 font-semibold text-sky-700">
+                          </Td>
+                          <Td className="text-terminal-secondary">{act.source}</Td>
+                          <Td className="font-semibold text-info">
                             {act.score_pct > 0 ? `${act.score_pct.toFixed(1)}%` : "-"}
-                          </td>
-                          <td className="px-2.5 py-1.5">
+                          </Td>
+                          <Td className="">
                             <span
-                              className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${OUTCOME_BADGE_STYLES[act.status] ||
-                                "bg-amber-50 border-amber-200 text-amber-800"
+                              className={`px-1.5 py-0.5 rounded border text-meta font-semibold ${OUTCOME_BADGE_STYLES[act.status] ||
+                                "bg-warn-bg border-warn-border text-warn"
                                 }`}
                             >
                               {act.status}
                             </span>
-                          </td>
-                          <td className="px-2.5 py-1.5 font-sans text-terminal-secondary">
+                          </Td>
+                          <Td className="font-sans text-terminal-secondary">
                             {act.reason}
-                          </td>
-                        </tr>
+                          </Td>
+                        </Tr>
                       ))}
                     </tbody>
-                  </table>
+                  </Table>
                 </div>
               </div>
             )}
@@ -2181,12 +2123,12 @@ export default function PaperTradingPage() {
               <div className="space-y-3">
                 <p>
                   {posConfirm.kind === "scale"
-                    ? "This books roughly half the quantity at the current simulated price and trails the runner to breakeven."
+                    ? "This books roughly half the quantity at current simulated price and trails runner to breakeven."
                     : posConfirm.kind === "roll"
-                      ? "This rolls the untested short wing one strike step toward spot, changing the basket's risk profile."
+                      ? "This rolls the untested short wing one strike step toward spot, changing basket's risk profile."
                       : posConfirm.kind === "basket"
                         ? "This closes every leg of the basket at current simulated prices."
-                        : "This closes the full quantity at the current simulated price."}{" "}
+                        : "This closes the full quantity at current simulated price."}{" "}
                   Paper only — no real order is placed.
                 </p>
                 <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono tabular-nums">

@@ -6,6 +6,10 @@ import { AlertOctagon, ShieldCheck } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
 import { ConfirmAction } from "@/components/common/ConfirmAction";
 import {
+  TierFeasibilityPanel,
+  type FeasibilityResponse,
+} from "@/components/risk/TierFeasibilityPanel";
+import {
   Button,
   NoticeBanner,
   PageHeader,
@@ -18,9 +22,11 @@ import {
   type NoticeTone,
 } from "@/components/common/TerminalUI";
 import { apiRequest, getStoredAccessToken, setStoredTokens } from "@/lib/api";
+import { RiskLimitsSchema, RiskStatusSchema, apiRequestParsed } from "@/lib/schemas";
 import { formatInr, formatIstTime } from "@/lib/format";
 import { usePolling } from "@/lib/polling";
 import type { FiiDiiSnapshotItem, MarketEventsResponse, RiskCockpitResponse, ScalingLadderItem } from "@/types/v2";
+import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
 
 interface RiskStatus {
   capital_inr: string;
@@ -193,7 +199,7 @@ function validateDraft(draft: DraftLimits): Partial<Record<keyof DraftLimits, st
   const rpt = Number(draft.risk_per_trade_pct);
   const maxRpt = Number(draft.max_risk_per_trade_pct);
   if (Number.isFinite(rpt) && Number.isFinite(maxRpt) && rpt > maxRpt && !errors.risk_per_trade_pct) {
-    errors.risk_per_trade_pct = "Risk / Trade cannot exceed Max Risk / Trade.";
+    errors.risk_per_trade_pct = "Risk / Trade cannot exceed Max Trade.";
   }
   const daily = Number(draft.daily_loss_limit_pct);
   const weekly = Number(draft.weekly_loss_limit_pct);
@@ -224,11 +230,11 @@ function ConsumptionBar({
   if (pct === null) {
     return (
       <div className="space-y-1">
-        <div className="flex items-center justify-between gap-2 text-[11px]">
+        <div className="flex items-center justify-between gap-2 text-data">
           <span className="font-medium text-terminal-text">{label}</span>
           <span className="font-mono text-warn">Unavailable</span>
         </div>
-        <p className="text-[11px] text-terminal-muted">{unavailableNote ?? "The API does not report this value."}</p>
+        <p className="text-data text-terminal-muted">{unavailableNote ?? "The API does not report this value."}</p>
       </div>
     );
   }
@@ -237,7 +243,7 @@ function ConsumptionBar({
   const textTone = pct >= 85 ? "text-loss" : pct >= 60 ? "text-warn" : "text-terminal-text";
   return (
     <div className="space-y-1">
-      <div className="flex items-center justify-between gap-2 text-[11px]">
+      <div className="flex items-center justify-between gap-2 text-data">
         <span className="font-medium text-terminal-text">{label}</span>
         <span className={`font-mono tabular-nums font-semibold ${textTone}`}>
           {usedLabel} · {pct.toFixed(1)}%
@@ -256,7 +262,7 @@ function ConsumptionBar({
         <span aria-hidden="true" className="absolute -top-0.5 h-3.5 w-px bg-terminal-muted/70" style={{ left: "60%" }} />
         <span aria-hidden="true" className="absolute -top-0.5 h-3.5 w-px bg-terminal-muted/70" style={{ left: "85%" }} />
       </div>
-      <div className="flex justify-between text-[10px] font-mono text-terminal-muted">
+      <div className="flex justify-between text-meta font-mono text-terminal-muted">
         <span>0%</span>
         <span>60% caution</span>
         <span>85% critical</span>
@@ -304,6 +310,8 @@ export default function RiskPage() {
     blocksTrades: boolean;
   } | null>(null);
   const [deletingEventId, setDeletingEventId] = useState<string | null>(null);
+  const [feasibility, setFeasibility] = useState<FeasibilityResponse | null>(null);
+  const [feasibilityError, setFeasibilityError] = useState<string | null>(null);
   const [ladderSummary, setLadderSummary] = useState<ScalingLadderItem[]>([]);
   const [cockpit, setCockpit] = useState<RiskCockpitResponse | null>(null);
   const [cockpitError, setCockpitError] = useState<string | null>(null);
@@ -333,14 +341,15 @@ export default function RiskPage() {
       setLoading(false);
       return;
     }
-    const [s, l, e, fii, evs, lad, ck] = await Promise.allSettled([
-      apiRequest<RiskStatus>("/risk/status"),
-      apiRequest<RiskLimits>("/risk/limits"),
+    const [s, l, e, fii, evs, lad, ck, feas] = await Promise.allSettled([
+      apiRequestParsed<RiskStatus>("/risk/status", RiskStatusSchema),
+      apiRequestParsed<RiskLimits>("/risk/limits", RiskLimitsSchema),
       apiRequest<RiskEventRow[]>("/risk/events"),
       apiRequest<FiiDiiSnapshotItem[]>("/intel/fii-dii"),
       apiRequest<MarketEventsResponse>("/intel/events"),
       apiRequest<ScalingLadderItem[]>("/strategies/scaling-ladder"),
       apiRequest<RiskCockpitResponse>("/risk/cockpit"),
+      apiRequest<FeasibilityResponse>("/risk/feasibility"),
     ]);
 
     let coreOk = false;
@@ -373,6 +382,14 @@ export default function RiskPage() {
       setCockpitError(null);
     } else {
       setCockpitError(ck.reason instanceof Error ? ck.reason.message : "Risk cockpit unavailable");
+    }
+    if (feas.status === "fulfilled") {
+      setFeasibility(feas.value);
+      setFeasibilityError(null);
+    } else {
+      setFeasibilityError(
+        feas.reason instanceof Error ? feas.reason.message : "Feasibility preview unavailable"
+      );
     }
 
     const subFailures = [
@@ -620,7 +637,7 @@ export default function RiskPage() {
       for (const f of DRAFT_FIELDS) {
         payload[f.key] = f.integer ? Number(draft[f.key]) : draft[f.key].trim();
       }
-      const saved = await apiRequest<RiskLimits>("/risk/limits", {
+      const saved = await apiRequestParsed<RiskLimits>("/risk/limits", RiskLimitsSchema, {
         method: "PUT",
         body: JSON.stringify(payload),
       });
@@ -688,7 +705,7 @@ export default function RiskPage() {
           actions={
             <>
               <StaleChip updatedAt={lastUpdatedMs} staleAfterMs={25000} warnAfterMs={12000} />
-              <span className="text-[11px] font-mono text-terminal-muted">auto-refresh 10s</span>
+              <span className="text-data font-mono text-terminal-muted">auto-refresh 10s</span>
               {status ? (
                 <StatusPill tone={status.kill_switch_active ? "live" : "profit"}>
                   {status.kill_switch_active ? (
@@ -728,7 +745,7 @@ export default function RiskPage() {
               <>
                 {status?.daily_lockout_triggered && <StatusPill tone="loss">DAILY LOCKOUT</StatusPill>}
                 {status?.weekly_lockout_triggered && <StatusPill tone="loss">WEEKLY LOCKOUT</StatusPill>}
-                <span className="text-[11px] font-mono text-terminal-muted">
+                <span className="text-data font-mono text-terminal-muted">
                   as of {formatIstTime(lastUpdatedMs)}
                 </span>
               </>
@@ -829,7 +846,7 @@ export default function RiskPage() {
                 <h2 className="text-sm font-semibold text-terminal-text">
                   Unified Risk Cockpit (Single-Screen Control)
                 </h2>
-                <p className="text-[11px] text-terminal-muted">
+                <p className="text-data text-terminal-muted">
                   Live portfolio Greeks, spot/vol stress loss, margin utilization, drawdown ladder &amp; MFA controls.
                 </p>
               </div>
@@ -842,7 +859,7 @@ export default function RiskPage() {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 font-mono tabular-nums">
               <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1">
-                <div className="text-[11px] text-terminal-muted">
+                <div className="text-data text-terminal-muted">
                   PORTFOLIO GREEKS (SPOT {formatInr(greeks?.spot_ref_price, 2)})
                 </div>
                 <div className="text-terminal-text font-semibold">
@@ -858,12 +875,12 @@ export default function RiskPage() {
                     <> · Γ add-on ≈ {formatInr(gammaPer1Pct, 0, { signed: true })}</>
                   )}
                 </div>
-                <div className="text-[10px] font-sans text-terminal-muted">
+                <div className="text-meta font-sans text-terminal-muted">
                   Linear delta approximation at the reference spot; stress grid below is authoritative.
                 </div>
               </div>
               <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-2">
-                <div className="text-[11px] text-terminal-muted">
+                <div className="text-data text-terminal-muted">
                   MARGIN UTILIZATION ({marginPct !== null ? `${marginPct}%` : "Unavailable"})
                 </div>
                 <div className="text-terminal-text font-semibold">
@@ -880,7 +897,7 @@ export default function RiskPage() {
                 />
               </div>
               <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1">
-                <div className="text-[11px] text-terminal-muted">DRAWDOWN LADDER</div>
+                <div className="text-data text-terminal-muted">DRAWDOWN LADDER</div>
                 <div className="font-semibold text-warn">
                   Tier {cockpit.drawdown_ladder.current_tier} ({cockpit.drawdown_ladder.size_multiplier}x size)
                 </div>
@@ -894,7 +911,7 @@ export default function RiskPage() {
                     ? `${cockpit.drawdown_ladder.week_drawdown_pct}%`
                     : "Unavailable"}
                 </div>
-                <details className="text-[11px]">
+                <details className="text-data">
                   <summary className="cursor-pointer font-sans font-semibold text-terminal-secondary min-h-[40px] flex items-center">
                     Why this tier? (full reason)
                   </summary>
@@ -906,7 +923,7 @@ export default function RiskPage() {
                 </details>
               </div>
               <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1">
-                <div className="text-[11px] text-terminal-muted">MFA GOVERNANCE SWITCHES (server-reported)</div>
+                <div className="text-data text-terminal-muted">MFA GOVERNANCE SWITCHES (server-reported)</div>
                 <div className="text-terminal-text font-semibold">
                   Kill-switch deactivation MFA:{" "}
                   {cockpit.mfa_controls?.kill_switch_deactivate_requires_mfa === undefined ? (
@@ -927,7 +944,7 @@ export default function RiskPage() {
                     "NO"
                   )}
                 </div>
-                <div className="text-[11px] text-terminal-secondary">
+                <div className="text-data text-terminal-secondary">
                   Live stages: {cockpit.scaling_ladders.filter((x) => x.current_stage !== "PAPER_SHADOW").length} /{" "}
                   {cockpit.scaling_ladders.length} · as of {formatIstTime(lastUpdatedMs)}
                 </div>
@@ -935,10 +952,10 @@ export default function RiskPage() {
             </div>
 
             <div>
-              <div className="text-[11px] font-medium text-terminal-muted mb-1.5">
+              <div className="text-data font-medium text-terminal-muted mb-1.5">
                 Stress scenarios — estimated P&amp;L if spot and volatility move as labelled
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-1.5 font-mono text-[11px] tabular-nums">
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-1.5 font-mono text-data tabular-nums">
                 {cockpit.portfolio_stress.scenarios.map((sc) => (
                   <div
                     key={sc.scenario}
@@ -948,7 +965,7 @@ export default function RiskPage() {
                         : "border-terminal-border bg-terminal-bg"
                     }`}
                   >
-                    <div className="text-[10px] text-terminal-muted">{humanStressLabel(sc)}</div>
+                    <div className="text-meta text-terminal-muted">{humanStressLabel(sc)}</div>
                     <div
                       className={`font-semibold ${
                         Number(sc.estimated_pnl_inr) < 0 ? "text-loss" : "text-profit"
@@ -962,7 +979,7 @@ export default function RiskPage() {
             </div>
 
             {cockpit.margin_trajectory.length > 0 && (
-              <div className="space-y-1 font-mono text-[11px]">
+              <div className="space-y-1 font-mono text-data">
                 <div className="text-terminal-muted">RECENT MARGIN UTILIZATION TRAJECTORY</div>
                 <div className="flex flex-wrap gap-1.5">
                   {cockpit.margin_trajectory.map((m) => (
@@ -985,7 +1002,7 @@ export default function RiskPage() {
               <h2 className="text-sm font-semibold text-terminal-text">
                 Phase 5 Safety-Incident Lock &amp; Scaling Ladder Status
               </h2>
-              <p className="text-[11px] text-terminal-muted">
+              <p className="text-data text-terminal-muted">
                 Any live safety incident forces live trading OFF until cleared with fresh MFA step-up; trailing 30-trade negative expectancy auto-demotes strategies to shadow.
               </p>
             </div>
@@ -1032,13 +1049,13 @@ export default function RiskPage() {
                 Clear Safety Lock (Keep Live OFF)
               </Button>
               {(!confirmReview || reviewNotes.trim().length < 5) && (
-                <p className="text-[11px] text-terminal-muted">
+                <p className="text-data text-terminal-muted">
                   Tick the confirmation and enter resolution notes to enable clearing.
                 </p>
               )}
             </form>
           ) : (
-            <div className="text-[11px] font-mono text-profit bg-profit-bg border border-profit-border rounded px-2.5 py-1.5">
+            <div className="text-data font-mono text-profit bg-profit-bg border border-profit-border rounded px-2.5 py-1.5">
               SAFETY INCIDENT LOCK: CLEAR{" "}
               {status?.live_safety_reviewed_at ? `(Last reviewed: ${status.live_safety_reviewed_at})` : ""}
             </div>
@@ -1101,7 +1118,7 @@ export default function RiskPage() {
                 Deactivate
               </Button>
             </div>
-            <p className="text-[11px] text-terminal-muted">
+            <p className="text-data text-terminal-muted">
               Current state:{" "}
               <span className="font-mono font-semibold text-terminal-text">
                 {status
@@ -1137,7 +1154,7 @@ export default function RiskPage() {
               />
               <div className="space-y-2">
                 <div className="text-terminal-muted font-medium">
-                  Risk tier <span className="text-[10px]">(saved: {savedTier === "SMALL_ACCOUNT" ? "Small account" : "Standard"})</span>
+                  Risk tier <span className="text-meta">(saved: {savedTier === "SMALL_ACCOUNT" ? "Small account" : "Standard"})</span>
                 </div>
                 <div className="grid grid-cols-2 gap-2.5" role="radiogroup" aria-label="Risk tier">
                   {(
@@ -1154,35 +1171,23 @@ export default function RiskPage() {
                       },
                     ] as const
                   ).map((tier) => (
-                    <button
-                      key={tier.value}
-                      type="button"
-                      role="radio"
-                      aria-checked={draftTier === tier.value}
-                      disabled={limitsBusy}
-                      onClick={() => {
+                    <Button variant="card" key={tier.value} role="radio" aria-checked={draftTier === tier.value} disabled={limitsBusy} onClick={() => {
                         setDraftTier(tier.value);
                         setDraftTouched(true);
                         setDraft((d) => (d ? { ...d, ...TIER_PRESETS[tier.value] } : d));
-                      }}
-                      className={`text-left rounded-md border px-3 py-2 min-h-[44px] transition-colors ${
-                        draftTier === tier.value
-                          ? "border-sky-700 bg-sky-700/10 ring-1 ring-sky-700/40"
-                          : "border-terminal-border bg-terminal-panel hover:border-terminal-border-strong hover:bg-terminal-surface"
-                      }`}
-                    >
+                      }}>
                       <span className="block font-semibold text-terminal-text">{tier.title}</span>
-                      <span className="block text-[11px] text-terminal-muted">{tier.body}</span>
-                    </button>
+                      <span className="block text-data text-terminal-muted">{tier.body}</span>
+                    </Button>
                   ))}
                 </div>
-                <p className="text-[11px] text-terminal-muted">
+                <p className="text-data text-terminal-muted">
                   Switching tier loads its preset values below. Loosened limits (for example 0.5% → 2% per trade) take
                   effect from the next trading session; the tier&apos;s selectivity applies immediately. Fine-tune the
                   numbers after saving if you want values between presets.
                 </p>
                 {limits.pending_limits_effective_date && (
-                  <p className="text-[11px] font-semibold text-warn">
+                  <p className="text-data font-semibold text-warn">
                     Queued limit changes take effect on {limits.pending_limits_effective_date}.
                   </p>
                 )}
@@ -1194,7 +1199,7 @@ export default function RiskPage() {
                   return (
                     <label key={f.key} className="space-y-1">
                       <span className="text-terminal-muted font-medium block font-sans">
-                        {f.label} <span className="text-[10px]">({f.hint})</span>
+                        {f.label} <span className="text-meta">({f.hint})</span>
                       </span>
                       <input
                         type="number"
@@ -1213,7 +1218,7 @@ export default function RiskPage() {
                         className="terminal-input w-full min-h-[40px]"
                       />
                       {err && (
-                        <span id={errId} role="alert" className="block font-sans text-[11px] font-semibold text-loss">
+                        <span id={errId} role="alert" className="block font-sans text-data font-semibold text-loss">
                           {err}
                         </span>
                       )}
@@ -1225,7 +1230,7 @@ export default function RiskPage() {
               {(draftDiff.length > 0 || tierChanged) && (
                 <div className="rounded-md border border-warn-border bg-warn-bg px-3 py-2 space-y-1">
                   <div className="font-semibold text-warn">Pending changes (not saved yet)</div>
-                  <ul className="font-mono text-[11px] text-terminal-secondary space-y-0.5">
+                  <ul className="font-mono text-data text-terminal-secondary space-y-0.5">
                     {tierChanged && (
                       <li>
                         Risk tier: {savedTier} → <strong className="text-terminal-text">{draftTier}</strong>
@@ -1253,7 +1258,7 @@ export default function RiskPage() {
                 Update Risk Limits
               </Button>
               {!canSaveLimits && (
-                <p className="text-[11px] text-terminal-muted">
+                <p className="text-data text-terminal-muted">
                   {draftDiff.length === 0 && !tierChanged
                     ? "No changes to save."
                     : !draftValid
@@ -1268,6 +1273,14 @@ export default function RiskPage() {
             </section>
           )}
         </div>
+
+        <TierFeasibilityPanel
+          feasibility={feasibility}
+          error={feasibilityError}
+          loading={loading}
+          onRetry={() => void refreshAll()}
+          unsavedTierChange={tierChanged}
+        />
 
         {marketEvents?.event_risk_active && (
           <NoticeBanner
@@ -1299,7 +1312,7 @@ export default function RiskPage() {
                   className="terminal-input w-full min-h-[40px]"
                 />
                 {eventError && (
-                  <p id="event-title-error" role="alert" className="font-sans text-[11px] font-semibold text-loss">
+                  <p id="event-title-error" role="alert" className="font-sans text-data font-semibold text-loss">
                     {eventError}
                   </p>
                 )}
@@ -1349,11 +1362,11 @@ export default function RiskPage() {
                     <div>
                       <div className="font-semibold text-terminal-text">
                         {ev.title}{" "}
-                        <span className="text-[10px] text-warn">
+                        <span className="text-meta text-warn">
                           [{ev.category} · {ev.impact_level}]
                         </span>
                       </div>
-                      <div className="text-[10px] text-terminal-muted">
+                      <div className="text-meta text-terminal-muted">
                         {ev.event_date} · {ev.block_new_trades ? "BLOCKS TRADES" : "ADVISORY"}
                       </div>
                     </div>
@@ -1404,7 +1417,7 @@ export default function RiskPage() {
                 Sync Live from NSE
               </Button>
             </div>
-            <p className="text-[11px] text-terminal-muted">
+            <p className="text-data text-terminal-muted">
               Auto-syncs official NSE Cash FII/DII &amp; Index Futures OI on startup and hourly (EOD published
               ~18:30 IST). Use the inputs below only for a manual override.
             </p>
@@ -1429,7 +1442,7 @@ export default function RiskPage() {
                 </label>
               ))}
               {fiiError && (
-                <p role="alert" className="col-span-3 font-sans text-[11px] font-semibold text-loss">
+                <p role="alert" className="col-span-3 font-sans text-data font-semibold text-loss">
                   {fiiError}
                 </p>
               )}
@@ -1459,7 +1472,7 @@ export default function RiskPage() {
                       {f.net_bias}
                     </span>
                   </div>
-                  {f.notes && <div className="text-[10px] font-sans text-terminal-muted">{f.notes}</div>}
+                  {f.notes && <div className="text-meta font-sans text-terminal-muted">{f.notes}</div>}
                 </div>
               ))}
             </div>
@@ -1475,29 +1488,34 @@ export default function RiskPage() {
               <SkeletonRows rows={3} />
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[720px] text-left text-xs font-mono">
-                <caption className="sr-only">Risk engine events and rejections with severity and message</caption>
-                <thead className="terminal-table-head">
-                  <tr>
-                    <th scope="col" className="px-3 py-2.5">Timestamp</th>
-                    <th scope="col" className="px-3 py-2.5">Severity</th>
-                    <th scope="col" className="px-3 py-2.5">Event</th>
-                    <th scope="col" className="px-3 py-2.5">Message</th>
-                  </tr>
-                </thead>
+            <div
+              className="overflow-x-auto"
+              tabIndex={0}
+              role="region"
+              aria-label="Risk events and rejections table (scrollable)"
+            >
+              <Table caption="Risk engine events and rejections with severity and message" className="min-w-[720px]">
+                
+                <TableHead>
+                  <Tr>
+                    <Th scope="col" className="">Timestamp</Th>
+                    <Th scope="col" className="">Severity</Th>
+                    <Th scope="col" className="">Event</Th>
+                    <Th scope="col" className="">Message</Th>
+                  </Tr>
+                </TableHead>
                 <tbody className="divide-y divide-terminal-border">
                   {events.length === 0 ? (
-                    <tr>
-                      <td colSpan={4} className="px-3 py-6 text-center text-terminal-muted font-sans">
+                    <Tr>
+                      <Td colSpan={4} className="text-center text-terminal-muted font-sans">
                         No risk events recorded.
-                      </td>
-                    </tr>
+                      </Td>
+                    </Tr>
                   ) : (
                     events.map((ev) => (
-                      <tr key={ev.id} className="hover:bg-terminal-surface/60 transition-colors">
-                        <td className="px-3 py-2 text-terminal-secondary">{ev.occurred_at}</td>
-                        <td className="px-3 py-2">
+                      <Tr key={ev.id} className="hover:bg-terminal-surface/60 transition-colors">
+                        <Td className="text-terminal-secondary">{ev.occurred_at}</Td>
+                        <Td className="">
                           <StatusPill
                             tone={
                               ev.severity.toUpperCase().includes("CRITICAL") ||
@@ -1510,14 +1528,14 @@ export default function RiskPage() {
                           >
                             {ev.severity}
                           </StatusPill>
-                        </td>
-                        <td className="px-3 py-2 text-info font-semibold">{ev.event_type}</td>
-                        <td className="px-3 py-2 text-terminal-text font-sans">{ev.message}</td>
-                      </tr>
+                        </Td>
+                        <Td className="text-info font-semibold">{ev.event_type}</Td>
+                        <Td className="text-terminal-text font-sans">{ev.message}</Td>
+                      </Tr>
                     ))
                   )}
                 </tbody>
-              </table>
+              </Table>
             </div>
           )}
         </section>
@@ -1540,7 +1558,7 @@ export default function RiskPage() {
                 This immediately halts new proposals and orders and cancels open orders with
                 broker confirmation.
               </p>
-              <p className="font-mono text-[11px] text-terminal-muted">
+              <p className="font-mono text-data text-terminal-muted">
                 Reason (audit-logged): {ksReason.trim() || "—"} · State as of {formatIstTime(lastUpdatedMs)}
               </p>
               {ksError && (
@@ -1572,7 +1590,7 @@ export default function RiskPage() {
                 Deactivating removes the emergency halt. Only do this after the incident that
                 triggered it is resolved.
               </div>
-              <p className="font-mono text-[11px] text-terminal-muted">
+              <p className="font-mono text-data text-terminal-muted">
                 Reason (audit-logged): {ksReason.trim() || "—"} · Kill-switch state as of{" "}
                 {formatIstTime(lastUpdatedMs)} · Server MFA requirement:{" "}
                 {cockpit?.mfa_controls?.kill_switch_deactivate_requires_mfa === undefined
@@ -1599,7 +1617,7 @@ export default function RiskPage() {
                   placeholder="123456"
                   className="terminal-input w-full font-mono min-h-[44px]"
                 />
-                <p className="text-[11px] text-terminal-muted">
+                <p className="text-data text-terminal-muted">
                   The code is verified via the backend MFA step-up endpoint before the kill
                   switch is deactivated. A wrong or expired code leaves the kill switch active.
                 </p>

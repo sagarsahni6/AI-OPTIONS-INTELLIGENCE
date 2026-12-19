@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
 from app.audit.service import record_audit_log
 from app.brokers.base import BrokerAdapter
 from app.core.config import TradingMode, get_settings
@@ -22,9 +23,11 @@ from app.greeks.bsm import compute_option_greeks
 from app.market_data.ingestion.service import MarketDataService
 from app.models.market import Instrument, OptionChainSnapshot
 from app.models.paper import PaperAccount, PaperPosition
-from app.models.trading import Position
+from app.models.trading import Position, TradeProposal
 from app.models.user import SystemSetting
 from app.risk.exit_discipline import evaluate_premium_exit_discipline
+
+logger = get_logger(__name__)
 
 ADJUSTMENT_RULES_CATALOG: dict[str, dict[str, str]] = {
     "ROLL_TESTED_SIDE": {
@@ -307,6 +310,241 @@ async def scan_adjustment_candidates(
     return out
 
 
+def _dec_str_or_none(val: Any) -> str | None:
+    if val is None:
+        return None
+    try:
+        return str(Decimal(str(val)).quantize(Decimal("0.01")))
+    except Exception:
+        return None
+
+
+async def _count_prior_rolls(db: AsyncSession, *, user_id: uuid.UUID, basket_id: str) -> int:
+    """Prior ROLL_TESTED_SIDE proposals staged for this basket (rolls already used)."""
+    rows = (
+        await db.scalars(
+            select(TradeProposal)
+            .where(TradeProposal.user_id == user_id)
+            .order_by(desc(TradeProposal.created_at))
+            .limit(200)
+        )
+    ).all()
+    count = 0
+    for row in rows:
+        snap = row.analysis_snapshot or {}
+        if str(snap.get("source_basket_id") or "") == basket_id and str(
+            snap.get("adjustment_rule") or ""
+        ).upper() == "ROLL_TESTED_SIDE":
+            count += 1
+    return count
+
+
+async def _build_adjustment_facts(
+    db: AsyncSession,
+    broker: BrokerAdapter,
+    *,
+    user_id: uuid.UUID,
+    basket_id: str,
+    rule: str,
+    match: dict[str, Any],
+    tested_inst: Instrument,
+    roll_inst: Instrument,
+    adjustment_decision: dict[str, Any] | None,
+    now_utc: datetime | None,
+) -> dict[str, Any]:
+    """Structured condor-roll facts persisted on the proposal for approver review.
+
+    Every field is sourced from live basket state, broker quotes, payoff math,
+    or the threaded ``evaluate_condor_adjustment`` decision. Anything that
+    cannot be sourced at staging time stays null — never fabricated.
+    """
+    now = now_utc or utc_now()
+    today_ist = now.astimezone(IST).date()
+    facts: dict[str, Any] = {
+        "rule": rule,
+        "basket_id": basket_id,
+        "tested_strike": _dec_str_or_none(tested_inst.strike_price),
+        "tested_option_type": tested_inst.option_type,
+        "tested_trading_symbol": tested_inst.trading_symbol,
+        "short_delta": None,
+        "roll_credit_inr": None,
+        "original_credit_inr": _dec_str_or_none(match.get("net_entry_credit_inr")),
+        "max_loss_before_inr": None,
+        "max_loss_after_inr": None,
+        "rolls_used": await _count_prior_rolls(db, user_id=user_id, basket_id=basket_id),
+        "max_rolls": 1,
+        "new_strikes": [_dec_str_or_none(roll_inst.strike_price)],
+        "new_trading_symbols": [roll_inst.trading_symbol],
+        "trigger_reason": match.get("trigger_reason"),
+    }
+    if rule != "ROLL_TESTED_SIDE":
+        return facts
+
+    # Basket legs (live or paper, mirroring scan_adjustment_candidates grouping).
+    settings = get_settings()
+    mode_key = "LIVE" if settings.trading_mode.value.startswith("LIVE") else "PAPER"
+    basket_rows: list[Any] = []
+    try:
+        basket_uuid = uuid.UUID(basket_id)
+    except ValueError:
+        basket_uuid = None
+    if basket_uuid is not None:
+        if mode_key == "LIVE":
+            basket_rows = list(
+                (
+                    await db.scalars(
+                        select(Position).where(
+                            Position.user_id == user_id,
+                            Position.basket_id == basket_uuid,
+                            Position.status == "OPEN",
+                        )
+                    )
+                ).all()
+            )
+        else:
+            acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == user_id))
+            if acc is not None:
+                basket_rows = list(
+                    (
+                        await db.scalars(
+                            select(PaperPosition).where(
+                                PaperPosition.paper_account_id == acc.id,
+                                PaperPosition.basket_id == basket_uuid,
+                                PaperPosition.status == "OPEN",
+                            )
+                        )
+                    ).all()
+                )
+
+    mkt = MarketDataService(broker)
+    legs_meta: list[dict[str, Any]] = []
+    tested_pos: Any = None
+    wing_strike: Decimal | None = None
+    for row in basket_rows:
+        try:
+            inst = await mkt.get_instrument(db, row.trading_symbol)
+        except Exception as exc:
+            logger.debug("adjustment_facts_instrument_skipped", symbol=row.trading_symbol, error=str(exc))
+            continue
+        legs_meta.append(
+            {
+                "side": str(row.side).upper(),
+                "option_type": inst.option_type,
+                "strike_price": inst.strike_price,
+                "quantity": int(row.quantity),
+                "entry_price": Decimal(str(row.average_entry_price)),
+                "current_price": Decimal(str(row.current_price)),
+                "trading_symbol": row.trading_symbol,
+            }
+        )
+        if row.trading_symbol == tested_inst.trading_symbol:
+            tested_pos = row
+        if str(row.side).upper() == "BUY" and inst.option_type == tested_inst.option_type:
+            wing_strike = inst.strike_price
+    if wing_strike is not None:
+        facts["new_strikes"] = [_dec_str_or_none(roll_inst.strike_price), _dec_str_or_none(wing_strike)]
+
+    def _payoff_max_loss(specs: list[OptionLegSpec]) -> Decimal | None:
+        if not specs:
+            return None
+        summary = analyze_strategy_payoff(specs)
+        return summary.max_loss_inr
+
+    pre_specs = [
+        OptionLegSpec(
+            option_type=str(m["option_type"]),
+            side=str(m["side"]),
+            strike=Decimal(str(m["strike_price"])),
+            premium=Decimal(str(m["entry_price"])),
+            quantity=int(m["quantity"]),
+        )
+        for m in legs_meta
+        if m.get("option_type") in {"CE", "PE"} and m.get("strike_price") is not None
+    ]
+    facts["max_loss_before_inr"] = _dec_str_or_none(_payoff_max_loss(pre_specs))
+
+    # Tested short-leg delta from BSM at current spot/marks when available.
+    if tested_pos is not None and tested_inst.strike_price is not None:
+        try:
+            spot_inst = await mkt.get_instrument(db, tested_inst.underlying_name)
+            spot_q = await broker.get_quote(spot_inst.exchange, spot_inst.token, spot_inst.trading_symbol)
+            if spot_q.ltp > Decimal("0"):
+                greeks = compute_option_greeks(
+                    spot_price=spot_q.ltp,
+                    strike_price=tested_inst.strike_price,
+                    expiry_date=tested_inst.expiry_date or (today_ist + timedelta(days=3)),
+                    option_type=str(tested_inst.option_type),
+                    market_price=Decimal(str(tested_pos.current_price)),
+                    as_of_utc=to_utc(now),
+                )
+                facts["short_delta"] = round(abs(float(greeks.delta)), 4)
+        except Exception:
+            facts["short_delta"] = None
+    if facts["short_delta"] is None and match.get("max_short_leg_delta") is not None:
+        facts["short_delta"] = float(match["max_short_leg_delta"])
+
+    # Roll credit + post-roll max loss from live quotes (buy back tested short
+    # at ask, sell the roll strike at bid).
+    if tested_pos is not None:
+        try:
+            qty = Decimal(int(tested_pos.quantity))
+            tested_q = await broker.get_quote(tested_inst.exchange, tested_inst.token, tested_inst.trading_symbol)
+            roll_q = await broker.get_quote(roll_inst.exchange, roll_inst.token, roll_inst.trading_symbol)
+            buyback_px = tested_q.ask_price or tested_q.ltp
+            roll_px = roll_q.bid_price or roll_q.ltp
+            if buyback_px > Decimal("0") and roll_px > Decimal("0") and qty > Decimal("0"):
+                facts["roll_credit_inr"] = _dec_str_or_none((roll_px - buyback_px) * qty)
+                realized_close = (Decimal(str(tested_pos.average_entry_price)) - buyback_px) * qty
+                post_specs = [
+                    OptionLegSpec(
+                        option_type=str(m["option_type"]),
+                        side=str(m["side"]),
+                        strike=(
+                            roll_inst.strike_price
+                            if m["trading_symbol"] == tested_inst.trading_symbol
+                            else Decimal(str(m["strike_price"]))
+                        ),
+                        premium=(
+                            roll_px
+                            if m["trading_symbol"] == tested_inst.trading_symbol
+                            else Decimal(str(m["entry_price"]))
+                        ),
+                        quantity=int(m["quantity"]),
+                    )
+                    for m in legs_meta
+                    if m.get("option_type") in {"CE", "PE"} and m.get("strike_price") is not None
+                ]
+                post_max_loss = _payoff_max_loss(post_specs)
+                if post_max_loss is not None:
+                    facts["max_loss_after_inr"] = _dec_str_or_none(post_max_loss - realized_close)
+        except Exception:
+            logger.debug("adjustment_roll_quote_failed", basket_id=basket_id, exc_info=True)
+
+    # A threaded evaluate_condor_adjustment decision is authoritative for the
+    # untested-side roll math it already validated.
+    if adjustment_decision:
+        if adjustment_decision.get("tested_short_delta") is not None:
+            facts["short_delta"] = float(Decimal(str(adjustment_decision["tested_short_delta"])))
+        if adjustment_decision.get("tested_strike") is not None:
+            facts["tested_strike"] = _dec_str_or_none(adjustment_decision["tested_strike"])
+        if adjustment_decision.get("tested_option_type"):
+            facts["tested_option_type"] = str(adjustment_decision["tested_option_type"])
+        if adjustment_decision.get("roll_credit_inr") is not None:
+            facts["roll_credit_inr"] = _dec_str_or_none(adjustment_decision["roll_credit_inr"])
+        if adjustment_decision.get("original_credit_inr") is not None:
+            facts["original_credit_inr"] = _dec_str_or_none(adjustment_decision["original_credit_inr"])
+        if adjustment_decision.get("original_max_loss_inr") is not None:
+            facts["max_loss_before_inr"] = _dec_str_or_none(adjustment_decision["original_max_loss_inr"])
+        if adjustment_decision.get("post_roll_max_loss_inr") is not None:
+            facts["max_loss_after_inr"] = _dec_str_or_none(adjustment_decision["post_roll_max_loss_inr"])
+        new_strikes = adjustment_decision.get("new_strikes")
+        if isinstance(new_strikes, list) and new_strikes:
+            facts["new_strikes"] = [_dec_str_or_none(s) for s in new_strikes]
+        if adjustment_decision.get("rolls_used") is not None:
+            facts["rolls_used"] = int(adjustment_decision["rolls_used"])
+    return facts
+
+
 async def stage_adjustment_proposal(
     db: AsyncSession,
     broker: BrokerAdapter,
@@ -315,6 +553,7 @@ async def stage_adjustment_proposal(
     basket_id: str,
     adjustment_rule: str,
     now_utc: datetime | None = None,
+    adjustment_decision: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate a hash-bound pre-approved adjustment proposal executed via marketable-limit baskets."""
     rule = adjustment_rule.strip().upper()
@@ -387,6 +626,20 @@ async def stage_adjustment_proposal(
         target_strategy = "BULL_CALL_SPREAD" if tested_inst.option_type == "CE" else "BEAR_PUT_SPREAD"
         primary_sym = wing_inst.trading_symbol
 
+    replacement_inst = roll_inst if rule == "ROLL_TESTED_SIDE" else wing_inst
+    adjustment_facts = await _build_adjustment_facts(
+        db,
+        broker,
+        user_id=user_id,
+        basket_id=basket_id,
+        rule=rule,
+        match=match,
+        tested_inst=tested_inst,
+        roll_inst=replacement_inst,
+        adjustment_decision=adjustment_decision,
+        now_utc=now_utc,
+    )
+
     svc = ProposalApprovalService(broker)
     proposal = await svc.create_proposal(
         db,
@@ -401,6 +654,7 @@ async def stage_adjustment_proposal(
             "adjustment_rule": rule,
             "source_basket_id": basket_id,
             "trigger_reason": match["trigger_reason"],
+            "adjustment": adjustment_facts,
         },
     )
     return {
@@ -411,4 +665,5 @@ async def stage_adjustment_proposal(
         "legs": proposal.legs_payload,
         "max_loss_inr": str(proposal.max_loss_inr),
         "status": proposal.status,
+        "adjustment": adjustment_facts,
     }

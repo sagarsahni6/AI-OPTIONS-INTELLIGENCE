@@ -26,19 +26,19 @@ const TONE_STYLES: Record<
   { panel: string; iconWrap: string; confirm: string }
 > = {
   danger: {
-    panel: "border-rose-300 dark:border-rose-700/70",
-    iconWrap: "bg-rose-50 border-rose-200 text-rose-700 dark:bg-rose-950/55 dark:border-rose-700/70 dark:text-rose-300",
-    confirm: "bg-rose-700 hover:bg-rose-800 focus-visible:outline-rose-700",
+    panel: "border-loss-border",
+    iconWrap: "bg-loss-bg border-loss-border text-loss",
+    confirm: "bg-loss-solid hover:bg-loss-solid-hover focus-visible:outline-loss-solid",
   },
   live: {
-    panel: "border-rose-400 ring-1 ring-rose-300 dark:border-rose-600 dark:ring-rose-700/60",
-    iconWrap: "bg-rose-600 border-rose-600 text-white",
-    confirm: "bg-rose-700 hover:bg-rose-800 focus-visible:outline-rose-700",
+    panel: "border-loss-solid ring-1 ring-loss-border",
+    iconWrap: "bg-loss-solid border-loss-solid text-white",
+    confirm: "bg-loss-solid hover:bg-loss-solid-hover focus-visible:outline-loss-solid",
   },
   default: {
     panel: "border-terminal-border",
-    iconWrap: "bg-amber-50 border-amber-200 text-amber-700 dark:bg-amber-950/55 dark:border-amber-700/70 dark:text-amber-300",
-    confirm: "bg-sky-700 hover:bg-sky-800 focus-visible:outline-sky-700",
+    iconWrap: "bg-warn-bg border-warn-border text-warn",
+    confirm: "bg-info-solid hover:bg-info-solid-hover focus-visible:outline-info-solid",
   },
 };
 
@@ -66,12 +66,23 @@ export function ConfirmAction({
   const bodyId = useId();
   const panelRef = useRef<HTMLDivElement | null>(null);
   const cancelRef = useRef<HTMLButtonElement | null>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
   const [checked, setChecked] = useState(false);
   const [typed, setTyped] = useState("");
 
   // Reset gates each time the dialog opens; focus the safe button first.
+  // On close, focus returns to the control that opened the dialog (when
+  // it is still mounted) instead of dropping to <body> (D4).
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      const prev = prevFocusRef.current;
+      prevFocusRef.current = null;
+      if (prev && prev.isConnected) prev.focus();
+      return;
+    }
+    if (document.activeElement instanceof HTMLElement) {
+      prevFocusRef.current = document.activeElement;
+    }
     setChecked(false);
     setTyped("");
     const t = window.setTimeout(() => cancelRef.current?.focus(), 0);
@@ -93,7 +104,12 @@ export function ConfirmAction({
       if (focusables.length === 0) return;
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
+      // Pull focus back inside if it somehow sits outside the panel
+      // (e.g. on the backdrop), so Tab can never escape the modal.
+      if (!panelRef.current.contains(document.activeElement)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && document.activeElement === first) {
         e.preventDefault();
         last.focus();
       } else if (!e.shiftKey && document.activeElement === last) {
@@ -121,8 +137,9 @@ export function ConfirmAction({
     >
       <button
         type="button"
+        tabIndex={-1}
         aria-label="Cancel and close dialog"
-        className="absolute inset-0 bg-slate-950/50 backdrop-blur-[1px] cursor-default"
+        className="absolute inset-0 bg-scrim/50 backdrop-blur-[1px] cursor-default"
         onClick={() => {
           if (!busy) onCancel();
         }}
@@ -157,7 +174,7 @@ export function ConfirmAction({
                 checked={checked}
                 disabled={busy}
                 onChange={(e) => setChecked(e.target.checked)}
-                className="mt-0.5 rounded border-terminal-border-strong text-rose-700 focus:ring-rose-600"
+                className="mt-0.5 rounded border-terminal-border-strong text-loss focus:ring-loss"
               />
               <span className="font-medium">{requireCheckboxLabel}</span>
             </label>

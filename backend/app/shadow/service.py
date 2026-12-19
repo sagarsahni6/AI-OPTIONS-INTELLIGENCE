@@ -513,6 +513,203 @@ async def calibration_dataset(db: AsyncSession) -> list[dict[str, Any]]:
     return out
 
 
+def _dec_str(val: Decimal | None) -> str | None:
+    return format(val.normalize(), "f") if val is not None else None
+
+
+def _money_str(val: Decimal | None) -> str | None:
+    return str(val.quantize(Decimal("0.01"))) if val is not None else None
+
+
+def serialize_shadow_candidate(row: ShadowCandidate) -> dict[str, Any]:
+    """API serialization for one ledger row (Decimals as strings, never fabricated)."""
+    return {
+        "id": str(row.id),
+        "candidate_ref": row.candidate_ref,
+        "source": row.source,
+        "underlying_name": row.underlying_name,
+        "strategy_code": row.strategy_code,
+        "market_regime": row.market_regime,
+        "direction": row.direction,
+        "decision": row.decision,
+        "status": row.status,
+        "executed": bool(row.executed),
+        "veto_reasons": list(row.veto_reasons or []),
+        "entry_rule_failures": list(row.entry_rule_failures or []),
+        "quality_score": _dec_str(row.quality_score),
+        "expected_value_inr": _money_str(row.expected_value_inr),
+        "prob_of_profit_pct": _dec_str(row.prob_of_profit_pct),
+        "max_loss_per_lot_inr": _money_str(row.max_loss_per_lot_inr),
+        "max_profit_per_lot_inr": _money_str(row.max_profit_per_lot_inr),
+        "reward_to_risk": _dec_str(row.reward_to_risk),
+        "suggested_lots": int(row.suggested_lots or 0),
+        "capital_inr": _money_str(row.capital_inr),
+        "spot_price": _money_str(row.spot_price),
+        "holding_mode": row.holding_mode,
+        "entry_ts": row.entry_ts.isoformat() if row.entry_ts else None,
+        "exit_reason": row.exit_reason,
+        "exit_ts": row.exit_ts.isoformat() if row.exit_ts else None,
+        "gross_pnl_inr": _money_str(row.gross_pnl_inr),
+        "charges_inr": _money_str(row.charges_inr),
+        "slippage_inr": _money_str(row.slippage_inr),
+        "net_pnl_inr": _money_str(row.net_pnl_inr),
+        "r_multiple": _dec_str(row.r_multiple),
+        "settled_at": row.settled_at.isoformat() if row.settled_at else None,
+    }
+
+
+async def list_shadow_candidates(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    decision: str | None = None,
+    status: str | None = None,
+    strategy_code: str | None = None,
+    underlying: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Paginated ledger drill-down scoped to the caller's rows plus unowned rows.
+
+    Scope is ``user_id == caller OR user_id IS NULL`` (system/backtest rows are
+    shared evidence); another user's rows are never returned.
+    """
+    from sqlalchemy import func, or_
+
+    scope = or_(ShadowCandidate.user_id == user_id, ShadowCandidate.user_id.is_(None))
+    filters = [scope]
+    if decision:
+        filters.append(ShadowCandidate.decision == decision.strip().upper())
+    if status:
+        filters.append(ShadowCandidate.status == status.strip().upper())
+    if strategy_code:
+        filters.append(ShadowCandidate.strategy_code == strategy_code.strip().upper())
+    if underlying:
+        filters.append(ShadowCandidate.underlying_name == underlying.strip().upper())
+
+    total = int(
+        (
+            await db.scalar(select(func.count(ShadowCandidate.id)).where(*filters))
+        )
+        or 0
+    )
+    rows = list(
+        (
+            await db.scalars(
+                select(ShadowCandidate)
+                .where(*filters)
+                .order_by(ShadowCandidate.entry_ts.desc(), ShadowCandidate.created_at.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+        ).all()
+    )
+    return {
+        "items": [serialize_shadow_candidate(r) for r in rows],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+def compute_validation_block(settled_rows: list[ShadowCandidate]) -> dict[str, Any]:
+    """Shadow-validation gates (>=42 days, >=50 trades, positive expectancy, DD < 8%).
+
+    Definitions (documented, fail-closed):
+    - ``settled_trades`` ("paper trades") = SETTLED rows with ``executed=true``
+      only. The executed flag is set when a paper/live trade was actually
+      placed, so TAKEN-but-never-executed candidates do not inflate the count.
+    - ``shadow_days`` = distinct IST entry dates with at least one SETTLED row.
+    - Expectancy is the mean R / mean net PnL over paper trades.
+    - ``max_drawdown_r`` = peak-to-trough drawdown of the cumulative-R curve
+      (paper trades ordered by exit time). ``max_drawdown_pct`` uses the
+      cumulative-INR-PnL equity proxy ``equity = base_capital + cum_pnl`` where
+      ``base_capital`` is the first ``capital_inr`` recorded on a paper trade;
+      drawdown % is ``(peak_equity - equity) / peak_equity``. Without a known
+      capital base the % is reported as null (never fabricated) and the
+      drawdown gate fails closed.
+    """
+    settled = [r for r in settled_rows if r.status == "SETTLED"]
+    shadow_days = len({to_ist(r.entry_ts).date() for r in settled if r.entry_ts is not None})
+
+    paper_trades = [r for r in settled if r.executed]
+
+    def _trade_order_key(r: ShadowCandidate) -> datetime:
+        ts = r.exit_ts or r.settled_at or r.entry_ts
+        if ts is not None and ts.tzinfo is None:
+            ts = ts.replace(tzinfo=UTC)
+        return ts or datetime.min.replace(tzinfo=UTC)
+
+    paper_trades.sort(key=_trade_order_key)
+
+    r_values = [float(r.r_multiple) for r in paper_trades if r.r_multiple is not None]
+    net_values = [float(r.net_pnl_inr) for r in paper_trades if r.net_pnl_inr is not None]
+    net_expectancy_r = round(sum(r_values) / len(r_values), 4) if r_values else None
+    net_expectancy_inr = round(sum(net_values) / len(net_values), 2) if net_values else None
+
+    # Cumulative-R drawdown.
+    max_drawdown_r: float | None = None
+    if r_values:
+        cum_r = 0.0
+        peak_r = 0.0
+        worst_r = 0.0
+        for r in paper_trades:
+            if r.r_multiple is None:
+                continue
+            cum_r += float(r.r_multiple)
+            peak_r = max(peak_r, cum_r)
+            worst_r = max(worst_r, peak_r - cum_r)
+        max_drawdown_r = round(worst_r, 4)
+
+    # Cumulative-INR equity-proxy drawdown %.
+    base_capital: float | None = None
+    for r in paper_trades:
+        if r.capital_inr is not None and r.capital_inr > Decimal("0"):
+            base_capital = float(r.capital_inr)
+            break
+    max_drawdown_pct: float | None = None
+    drawdown_note: str | None = None
+    if net_values and base_capital is not None:
+        equity = base_capital
+        peak_equity = base_capital
+        worst_pct = 0.0
+        for r in paper_trades:
+            if r.net_pnl_inr is None:
+                continue
+            equity += float(r.net_pnl_inr)
+            peak_equity = max(peak_equity, equity)
+            if peak_equity > 0:
+                worst_pct = max(worst_pct, (peak_equity - equity) / peak_equity * 100.0)
+        max_drawdown_pct = round(worst_pct, 4)
+    elif net_values:
+        drawdown_note = "capital base unavailable on settled paper trades; drawdown % not computed"
+    else:
+        drawdown_note = "no settled paper trades yet"
+
+    expectancy_positive = bool(net_expectancy_r is not None and net_expectancy_r > 0)
+    drawdown_ok = bool(max_drawdown_pct is not None and max_drawdown_pct < 8.0)
+    gates = {
+        "days": {"current": shadow_days, "required": 42, "met": shadow_days >= 42},
+        "trades": {"current": len(paper_trades), "required": 50, "met": len(paper_trades) >= 50},
+        "expectancy_positive": expectancy_positive,
+        "drawdown_ok": drawdown_ok,
+    }
+    return {
+        "shadow_days": shadow_days,
+        "settled_trades": len(paper_trades),
+        "settled_total": len(settled),
+        "net_expectancy_r": net_expectancy_r,
+        "net_expectancy_inr": net_expectancy_inr,
+        "max_drawdown_r": max_drawdown_r,
+        "max_drawdown_pct": max_drawdown_pct,
+        "drawdown_note": drawdown_note,
+        "gates": gates,
+        "all_gates_met": bool(
+            gates["days"]["met"] and gates["trades"]["met"] and expectancy_positive and drawdown_ok
+        ),
+    }
+
+
 async def shadow_summary(db: AsyncSession) -> dict[str, Any]:
     """Ledger overview for the API: counts, expectancy, veto quality, calibration."""
     from app.shadow.calibration import MIN_SETTLED_OUTCOMES, active_calibrator_state
@@ -539,4 +736,5 @@ async def shadow_summary(db: AsyncSession) -> dict[str, Any]:
             "brier_skill": (state or {}).get("brier_skill"),
             "trained_at": (state or {}).get("trained_at"),
         },
+        "validation": compute_validation_block([r for r in all_rows if r.status == "SETTLED"]),
     }

@@ -14,7 +14,16 @@ import {
   type Time,
 } from "lightweight-charts";
 import { useTerminal } from "@/components/common/TerminalProvider";
+
+/** Read a semantic token (globals.css) as an rgb() string for canvas charts. */
+export function tokenColor(name: string, fallback: string): string {
+  if (typeof window === "undefined") return fallback;
+  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return v ? `rgb(${v})` : fallback;
+}
 import { formatInr, formatNumber } from "@/lib/format";
+import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
+import { Button } from "@/components/common/ui";
 
 export interface CandlePoint {
   candle_ts_utc: string;
@@ -136,6 +145,8 @@ export function CandlestickChart({
   const [chartEpoch, setChartEpoch] = useState(0);
   const [showTable, setShowTable] = useState(false);
   const tableId = useId();
+
+
   const { theme } = useTerminal();
 
   const { clean, dropped } = useMemo(() => cleanCandles(candles), [candles]);
@@ -150,25 +161,25 @@ export function CandlestickChart({
 
     const chart = createChart(container, {
       layout: {
-        background: { type: ColorType.Solid, color: isDark ? "#0f172a" : "#ffffff" },
-        textColor: isDark ? "#cbd5e1" : "#475569",
+        background: { type: ColorType.Solid, color: tokenColor("--terminal-panel", isDark ? "#0f172a" : "#ffffff") },
+        textColor: tokenColor("--terminal-secondary", isDark ? "#cbd5e1" : "#475569"),
       },
       localization: {
         timeFormatter: (time: Time) =>
           typeof time === "number" ? `${fmtIst(time, true)} IST` : String(time),
       },
       grid: {
-        vertLines: { color: isDark ? "#1e293b" : "#eef2f7" },
-        horzLines: { color: isDark ? "#1e293b" : "#eef2f7" },
+        vertLines: { color: tokenColor("--terminal-surface", isDark ? "#1e293b" : "#eef2f7") },
+        horzLines: { color: tokenColor("--terminal-surface", isDark ? "#1e293b" : "#eef2f7") },
       },
       crosshair: {
         vertLine: {
-          color: isDark ? "#64748b" : "#94a3b8",
-          labelBackgroundColor: isDark ? "#1e293b" : "#0f172a",
+          color: tokenColor("--terminal-muted", isDark ? "#64748b" : "#94a3b8"),
+          labelBackgroundColor: tokenColor("--terminal-text", isDark ? "#1e293b" : "#0f172a"),
         },
         horzLine: {
-          color: isDark ? "#64748b" : "#94a3b8",
-          labelBackgroundColor: isDark ? "#1e293b" : "#0f172a",
+          color: tokenColor("--terminal-muted", isDark ? "#64748b" : "#94a3b8"),
+          labelBackgroundColor: tokenColor("--terminal-text", isDark ? "#1e293b" : "#0f172a"),
         },
       },
       width: container.clientWidth,
@@ -176,7 +187,7 @@ export function CandlestickChart({
       timeScale: {
         timeVisible: true,
         secondsVisible: false,
-        borderColor: isDark ? "#334155" : "#dce3ec",
+        borderColor: tokenColor("--terminal-border", isDark ? "#334155" : "#dce3ec"),
         tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) => {
           if (typeof time !== "number") return String(time);
           const showDate =
@@ -187,20 +198,20 @@ export function CandlestickChart({
         },
       },
       rightPriceScale: {
-        borderColor: isDark ? "#334155" : "#dce3ec",
+        borderColor: tokenColor("--terminal-border", isDark ? "#334155" : "#dce3ec"),
       },
     });
 
     const candleSeries = chart.addSeries(CandlestickSeries, {
-      upColor: "#059669",
-      downColor: "#e11d48",
+      upColor: tokenColor("--profit-solid", "#059669"),
+      downColor: tokenColor("--loss-solid", "#e11d48"),
       borderVisible: false,
-      wickUpColor: "#059669",
-      wickDownColor: "#e11d48",
+      wickUpColor: tokenColor("--profit-solid", "#059669"),
+      wickDownColor: tokenColor("--loss-solid", "#e11d48"),
     });
 
     const volumeSeries = chart.addSeries(HistogramSeries, {
-      color: "#cbd5e1",
+      color: tokenColor("--terminal-border-strong", "#cbd5e1"),
       priceFormat: { type: "volume" },
       priceScaleId: "",
     });
@@ -208,9 +219,9 @@ export function CandlestickChart({
       scaleMargins: { top: 0.82, bottom: 0 },
     });
 
-    const ema9Series = chart.addSeries(LineSeries, { color: "#0284c7", lineWidth: 2, title: "EMA 9" });
-    const ema20Series = chart.addSeries(LineSeries, { color: "#d97706", lineWidth: 2, title: "EMA 20" });
-    const vwapSeries = chart.addSeries(LineSeries, { color: "#7c3aed", lineWidth: 2, title: "VWAP" });
+    const ema9Series = chart.addSeries(LineSeries, { color: tokenColor("--info-solid", "#0284c7"), lineWidth: 2, title: "EMA 9" });
+    const ema20Series = chart.addSeries(LineSeries, { color: tokenColor("--warn-solid", "#d97706"), lineWidth: 2, title: "EMA 20" });
+    const vwapSeries = chart.addSeries(LineSeries, { color: tokenColor("--violet-solid", "#7c3aed"), lineWidth: 2, title: "VWAP" });
 
     chartRef.current = chart;
     candleSeriesRef.current = candleSeries;
@@ -352,10 +363,10 @@ export function CandlestickChart({
           : "");
 
   const legend: Array<{ label: string; color: string; value: string | null }> = [
-    { label: "EMA 9", color: "#0284c7", value: cleanEma9.length ? formatInr(cleanEma9[cleanEma9.length - 1].value) : null },
-    { label: "EMA 20", color: "#d97706", value: cleanEma20.length ? formatInr(cleanEma20[cleanEma20.length - 1].value) : null },
-    { label: "VWAP", color: "#7c3aed", value: cleanVwap.length ? formatInr(cleanVwap[cleanVwap.length - 1].value) : null },
-    { label: "Volume", color: "#94a3b8", value: last ? formatNumber(last.volume, 0) : null },
+    { label: "EMA 9", color: tokenColor("--info-solid", "#0284c7"), value: cleanEma9.length ? formatInr(cleanEma9[cleanEma9.length - 1].value) : null },
+    { label: "EMA 20", color: tokenColor("--warn-solid", "#d97706"), value: cleanEma20.length ? formatInr(cleanEma20[cleanEma20.length - 1].value) : null },
+    { label: "VWAP", color: tokenColor("--violet-solid", "#7c3aed"), value: cleanVwap.length ? formatInr(cleanVwap[cleanVwap.length - 1].value) : null },
+    { label: "Volume", color: tokenColor("--terminal-muted", "#94a3b8"), value: last ? formatNumber(last.volume, 0) : null },
   ];
 
   const tableRows = clean.slice(-30).reverse();
@@ -363,11 +374,11 @@ export function CandlestickChart({
   return (
     <div className="w-full rounded-lg border border-terminal-border bg-terminal-panel overflow-hidden">
       <div className="flex flex-wrap items-center gap-1.5 px-3 py-2 border-b border-terminal-border">
-        <span className="text-[11px] font-mono font-semibold text-terminal-muted mr-1">LEGEND</span>
+        <span className="text-data font-mono font-semibold text-terminal-muted mr-1">LEGEND</span>
         {legend.map((item) => (
           <span
             key={item.label}
-            className="inline-flex items-center gap-1.5 rounded border border-terminal-border bg-terminal-bg px-2 py-0.5 text-[11px] font-mono text-terminal-secondary tabular-nums"
+            className="inline-flex items-center gap-1.5 rounded border border-terminal-border bg-terminal-bg px-2 py-0.5 text-data font-mono text-terminal-secondary tabular-nums"
           >
             <span
               aria-hidden="true"
@@ -383,7 +394,7 @@ export function CandlestickChart({
           .map((p) => (
             <span
               key={`${p.title}-${p.price}`}
-              className="inline-flex items-center gap-1.5 rounded border border-terminal-border bg-terminal-bg px-2 py-0.5 text-[11px] font-mono text-terminal-secondary tabular-nums"
+              className="inline-flex items-center gap-1.5 rounded border border-terminal-border bg-terminal-bg px-2 py-0.5 text-data font-mono text-terminal-secondary tabular-nums"
             >
               <span
                 aria-hidden="true"
@@ -393,15 +404,9 @@ export function CandlestickChart({
               {p.title} {formatInr(p.price)}
             </span>
           ))}
-        <button
-          type="button"
-          aria-expanded={showTable}
-          aria-controls={tableId}
-          onClick={() => setShowTable((v) => !v)}
-          className="ml-auto inline-flex items-center min-h-[40px] px-3 rounded-md border border-terminal-border-strong bg-terminal-panel hover:bg-terminal-surface text-xs font-semibold text-terminal-secondary"
-        >
+        <Button variant="outline" className="ml-auto" aria-expanded={showTable} aria-controls={tableId} onClick={() => setShowTable((v) => !v)}>
           {showTable ? "Hide data table" : "Show data table"}
-        </button>
+        </Button>
       </div>
 
       <div className="relative w-full">
@@ -422,44 +427,42 @@ export function CandlestickChart({
       </div>
 
       {dropped > 0 && clean.length > 0 && (
-        <div className="px-3 py-1.5 text-[11px] font-mono text-warn bg-warn-bg border-t border-warn-border">
+        <div className="px-3 py-1.5 text-data font-mono text-warn bg-warn-bg border-t border-warn-border">
           {dropped} invalid candle row(s) filtered (non-finite or duplicate timestamps).
         </div>
       )}
 
       {showTable && (
         <div id={tableId} className="border-t border-terminal-border overflow-x-auto max-h-72 overflow-y-auto">
-          <table className="w-full text-left text-xs font-mono tabular-nums">
-            <caption className="px-3 py-2 text-left text-[11px] text-terminal-muted">
-              Most recent {tableRows.length} candles (IST), newest first. Full series: {clean.length} candles.
-            </caption>
-            <thead className="terminal-table-head">
-              <tr>
-                <th scope="col" className="px-3 py-2">Time (IST)</th>
-                <th scope="col" className="px-3 py-2">Open</th>
-                <th scope="col" className="px-3 py-2">High</th>
-                <th scope="col" className="px-3 py-2">Low</th>
-                <th scope="col" className="px-3 py-2">Close</th>
-                <th scope="col" className="px-3 py-2">Volume</th>
-              </tr>
-            </thead>
+          <Table caption={<>Most recent {tableRows.length} candles (IST), newest first. Full series: {clean.length} candles.</>}>
+            
+            <TableHead>
+              <Tr>
+                <Th scope="col" className="">Time (IST)</Th>
+                <Th scope="col" className="">Open</Th>
+                <Th scope="col" className="">High</Th>
+                <Th scope="col" className="">Low</Th>
+                <Th scope="col" className="">Close</Th>
+                <Th scope="col" className="">Volume</Th>
+              </Tr>
+            </TableHead>
             <tbody className="divide-y divide-terminal-border">
               {tableRows.map((c) => (
-                <tr key={c.timeSec}>
-                  <th scope="row" className="px-3 py-1.5 font-medium text-terminal-secondary">
+                <Tr key={c.timeSec}>
+                  <Th scope="row" className="font-medium text-terminal-secondary">
                     {fmtIst(c.timeSec, true)}
-                  </th>
-                  <td className="px-3 py-1.5">{formatInr(c.open)}</td>
-                  <td className="px-3 py-1.5">{formatInr(c.high)}</td>
-                  <td className="px-3 py-1.5">{formatInr(c.low)}</td>
-                  <td className={`px-3 py-1.5 font-semibold ${c.close >= c.open ? "text-profit" : "text-loss"}`}>
+                  </Th>
+                  <Td className="">{formatInr(c.open)}</Td>
+                  <Td className="">{formatInr(c.high)}</Td>
+                  <Td className="">{formatInr(c.low)}</Td>
+                  <Td className={`py-1.5 font-semibold ${c.close >= c.open ? "text-profit" : "text-loss"}`}>
                     {formatInr(c.close)} {c.close >= c.open ? "▲" : "▼"}
-                  </td>
-                  <td className="px-3 py-1.5">{formatNumber(c.volume, 0)}</td>
-                </tr>
+                  </Td>
+                  <Td className="">{formatNumber(c.volume, 0)}</Td>
+                </Tr>
               ))}
             </tbody>
-          </table>
+          </Table>
         </div>
       )}
     </div>

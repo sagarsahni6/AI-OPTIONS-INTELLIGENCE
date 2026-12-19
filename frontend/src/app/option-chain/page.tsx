@@ -8,23 +8,19 @@ import { ConfirmAction } from "@/components/common/ConfirmAction";
 import { GammaBlastRadarPanel } from "@/components/common/GammaBlastBadge";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { EmptyState, NoticeBanner, PageHeader } from "@/components/common/TerminalUI";
-import {
-  Button,
-  PanelError,
-  PayoffRiskStrip,
-  SectionHeader,
-  SkeletonRows,
-  StaleChip,
-  StatCard,
-  StatusPill,
+import { Button, PanelError, PayoffRiskStrip, SectionHeader, SkeletonRows, StaleChip, StatCard, StatusPill, IconButton,
+  TickValue,
 } from "@/components/common/ui";
 import { useTerminal } from "@/components/common/TerminalProvider";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { ApiError, apiRequest, getStoredAccessToken } from "@/lib/api";
 import { formatInr, formatNumber } from "@/lib/format";
 import { usePolling } from "@/lib/polling";
+import { humaniseCode } from "@/lib/veto-copy";
 import type { DataProvenance } from "@/types/trading";
 import type { GammaBlastSignal, GexV2ProfileResponse, VrpSviDashboardResponse } from "@/types/v2";
+import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
+import { reconcileByKey } from "@/lib/reconcile";
 
 interface OptionLegCell {
   token: string;
@@ -91,12 +87,6 @@ interface SelectedLeg {
   leg: OptionLegCell;
 }
 
-function humaniseCode(code: string): string {
-  return code
-    .replaceAll("_", " ")
-    .toLowerCase()
-    .replace(/\b\w/g, (c) => c.toUpperCase());
-}
 
 function buildupLabel(tag?: string | null): { text: string; tone: "profit" | "loss" | "info" | "warn" } | null {
   switch (tag) {
@@ -129,13 +119,13 @@ function OiCell({ leg, maxOi, align }: { leg: OptionLegCell | null; maxOi: numbe
     <span className="relative block min-w-[110px]">
       <span
         aria-hidden="true"
-        className="absolute inset-y-0 rounded bg-sky-100 dark:bg-sky-900/40"
+        className="absolute inset-y-0 rounded bg-info/25"
         style={align === "right" ? { right: 0, width: `${pct}%` } : { left: 0, width: `${pct}%` }}
       />
       <span className="relative block px-1">
         {formatNumber(leg.open_interest, 0)}
         {leg.oi_change != null && leg.oi_change !== 0 && (
-          <span className={leg.oi_change > 0 ? "text-emerald-700" : "text-rose-700"}>
+          <span className={leg.oi_change > 0 ? "text-profit" : "text-loss"}>
             {" "}
             ({leg.oi_change > 0 ? "+" : "−"}
             {formatNumber(Math.abs(leg.oi_change), 0)})
@@ -150,6 +140,205 @@ function OiCell({ leg, maxOi, align }: { leg: OptionLegCell | null; maxOi: numbe
     </span>
   );
 }
+
+/**
+ * Preserve strike-row object identity across snapshots so memoized rows
+ * re-render only when their own data changed (D2). Falls back to the raw
+ * payload when the underlying/expiry changed.
+ */
+function mergeChain(prev: OptionChainData | null, next: OptionChainData): OptionChainData {
+  if (
+    !prev ||
+    prev.underlying_name !== next.underlying_name ||
+    prev.expiry_date !== next.expiry_date
+  ) {
+    return next;
+  }
+  return {
+    ...next,
+    strikes: reconcileByKey(prev.strikes, next.strikes, (r) => r.strike_price),
+  };
+}
+
+function LtpCell({
+  optionType,
+  row,
+  bg,
+  itm,
+  selectedToken,
+  selectedOptionType,
+  onSelect,
+}: {
+  optionType: "CE" | "PE";
+  row: OptionStrikeRow;
+  bg: string;
+  itm: boolean;
+  selectedToken: string | null;
+  selectedOptionType: "CE" | "PE" | null;
+  onSelect: (optionType: "CE" | "PE", row: OptionStrikeRow) => void;
+}) {
+  const leg = optionType === "CE" ? row.CE : row.PE;
+  if (!leg) return <Td className={`text-terminal-muted ${bg}`}>—</Td>;
+  const isSelected = selectedToken === leg.token && selectedOptionType === optionType;
+  return (
+    <Td className={`${bg}`}>
+      <Button variant="tab" size="sm" pressed={isSelected} className="w-full font-mono" onClick={(e) => { e.stopPropagation(); onSelect(optionType, row); }}>
+        <TickValue value={Number(leg.ltp)} className="block tabular-nums">{formatNumber(leg.ltp, 2)}</TickValue>
+        <span className="flex flex-wrap justify-end gap-1 pt-0.5">
+          {itm && <StatusPill tone="info">ITM</StatusPill>}
+          {leg.warnings.map((w) => (
+            <StatusPill key={w} tone="warn">
+              {humaniseCode(w)}
+            </StatusPill>
+          ))}
+        </span>
+        {/* Name-from-content: visible LTP/pills lead the accessible name
+            (WCAG 2.5.3), sr-only suffix states the action + instrument. */}
+        <span className="sr-only">
+          — select {leg.trading_symbol} {optionType} {row.strike_price} for order ticket
+        </span>
+      </Button>
+    </Td>
+  );
+}
+
+function GreeksCells({ leg, bg }: { leg: OptionLegCell | null; bg: string }) {
+  return (
+    <>
+      <Td className={`text-terminal-secondary ${bg}`}>{leg?.gamma ?? "—"}</Td>
+      <Td className={`text-terminal-secondary ${bg}`}>{leg?.vega ?? "—"}</Td>
+      <Td className={`text-terminal-secondary ${bg}`}>{leg?.theta ?? "—"}</Td>
+    </>
+  );
+}
+
+const STRIKE_TD_CLASS =
+  "sticky left-0 z-10 text-center font-bold border-x border-terminal-border bg-terminal-panel";
+
+/**
+ * One strike row, memoized (D2): with mergeChain preserving unchanged
+ * row identity and all other props primitive/stable, a WS tick
+ * re-renders only the strikes whose payload actually changed.
+ */
+const ChainStrikeRow = React.memo(function ChainStrikeRow({
+  row,
+  maxOi,
+  isCeItm,
+  isPeItm,
+  rowSelectSide,
+  isMaxPain,
+  showSpotDivider,
+  spotPrice,
+  selectedToken,
+  selectedOptionType,
+  onSelect,
+}: {
+  row: OptionStrikeRow;
+  maxOi: number;
+  /** Spot-derived flags are precomputed by the parent so a spot tick
+   *  re-renders only rows whose flags actually flip (D2). */
+  isCeItm: boolean;
+  isPeItm: boolean;
+  rowSelectSide: "CE" | "PE";
+  isMaxPain: boolean;
+  showSpotDivider: boolean;
+  spotPrice: string;
+  selectedToken: string | null;
+  selectedOptionType: "CE" | "PE" | null;
+  onSelect: (optionType: "CE" | "PE", row: OptionStrikeRow) => void;
+}) {
+  const ceBg = row.is_atm ? "bg-info/70" : isCeItm ? "bg-info/55" : "";
+  const peBg = row.is_atm ? "bg-info/70" : isPeItm ? "bg-warn/55" : "";
+  const ceLiq = row.CE ? liquidityLabel(row.CE.liquidity_score) : null;
+  const peLiq = row.PE ? liquidityLabel(row.PE.liquidity_score) : null;
+  return (
+    <React.Fragment>
+      {showSpotDivider && (
+        <Tr aria-label={`Spot price ${spotPrice} divider`}>
+          <Td colSpan={19} className="bg-loss-bg border-y-2 border-loss-solid text-left">
+            <span className="text-data font-bold text-loss">
+              — SPOT {formatNumber(spotPrice, 2)} — strikes above are higher than spot —
+            </span>
+          </Td>
+        </Tr>
+      )}
+      <Tr
+        className={row.is_atm ? "bg-info/80" : "hover:bg-terminal-surface/50 transition-colors"}
+        onClick={() => onSelect(rowSelectSide, row)}
+      >
+        <Td className={`text-terminal-secondary ${ceBg}`}>
+          <OiCell leg={row.CE} maxOi={maxOi} align="right" />
+        </Td>
+        <Td className={`text-terminal-secondary ${ceBg}`}>{row.CE?.iv ?? "—"}</Td>
+        <Td className={`text-terminal-secondary ${ceBg}`}>
+          {row.CE?.delta ?? "—"}
+          {row.CE?.prob_itm && (
+            <span className="ml-1 text-meta text-terminal-muted">
+              ({Math.round(Number(row.CE.prob_itm) * 100)}%)
+            </span>
+          )}
+        </Td>
+        <GreeksCells leg={row.CE} bg={ceBg} />
+        <Td className={`text-terminal-muted ${ceBg}`}>
+          {row.CE ? `${row.CE.bid_price ?? "—"}/${row.CE.ask_price ?? "—"}` : "—"}
+        </Td>
+        <Td className={`${ceBg}`}>
+          {ceLiq ? <StatusPill tone={ceLiq.tone}>{ceLiq.text}</StatusPill> : "—"}
+        </Td>
+        <LtpCell
+          optionType="CE"
+          row={row}
+          bg={ceBg}
+          itm={isCeItm}
+          selectedToken={selectedToken}
+          selectedOptionType={selectedOptionType}
+          onSelect={onSelect}
+        />
+        <Th scope="row" className={`${STRIKE_TD_CLASS} ${row.is_atm ? "bg-info/70 text-terminal-text" : "text-terminal-text"}`}>
+          {formatNumber(row.strike_price, 0)}
+          {row.is_atm && (
+            <span className="ml-1.5 inline-flex items-center px-1 py-0.5 leading-none rounded bg-info-solid text-white text-meta font-semibold">
+              ATM
+            </span>
+          )}
+          {isMaxPain && (
+            <span className="ml-1.5">
+              <StatusPill tone="info">Max pain</StatusPill>
+            </span>
+          )}
+        </Th>
+        <LtpCell
+          optionType="PE"
+          row={row}
+          bg={peBg}
+          itm={isPeItm}
+          selectedToken={selectedToken}
+          selectedOptionType={selectedOptionType}
+          onSelect={onSelect}
+        />
+        <Td className={`text-terminal-muted ${peBg}`}>
+          {row.PE ? `${row.PE.bid_price ?? "—"}/${row.PE.ask_price ?? "—"}` : "—"}
+        </Td>
+        <Td className={`${peBg}`}>
+          {peLiq ? <StatusPill tone={peLiq.tone}>{peLiq.text}</StatusPill> : "—"}
+        </Td>
+        <GreeksCells leg={row.PE} bg={peBg} />
+        <Td className={`text-terminal-secondary ${peBg}`}>
+          {row.PE?.delta ?? "—"}
+          {row.PE?.prob_itm && (
+            <span className="ml-1 text-meta text-terminal-muted">
+              ({Math.round(Number(row.PE.prob_itm) * 100)}%)
+            </span>
+          )}
+        </Td>
+        <Td className={`text-terminal-secondary ${peBg}`}>{row.PE?.iv ?? "—"}</Td>
+        <Td className={`text-terminal-secondary ${peBg}`}>
+          <OiCell leg={row.PE} maxOi={maxOi} align="left" />
+        </Td>
+      </Tr>
+    </React.Fragment>
+  );
+});
 
 const UNDERLYINGS = ["NIFTY", "BANKNIFTY", "FINNIFTY", "RELIANCE", "TCS"];
 
@@ -188,7 +377,7 @@ export default function OptionChainPage() {
       if (expiryRef.current && typeof p.expiry_date === "string" && p.expiry_date !== expiryRef.current) {
         return;
       }
-      setChain(p as unknown as OptionChainData);
+      setChain((prev) => mergeChain(prev, p as unknown as OptionChainData));
       setNotice(null);
       setLoading(false);
       return;
@@ -229,7 +418,7 @@ export default function OptionChainPage() {
     if (expiryRef.current) qs.set("expiry_date", expiryRef.current);
     try {
       const res = await apiRequest<OptionChainData>(`/market/options/chain?${qs.toString()}`);
-      setChain(res);
+      setChain((prev) => mergeChain(prev, res));
       setNotice(null);
       if (!expiryRef.current && res.expiry_date) setExpiry(res.expiry_date);
     } catch (e) {
@@ -393,58 +582,39 @@ export default function OptionChainPage() {
     }
   }
 
-  const selectLeg = (optionType: "CE" | "PE", row: OptionStrikeRow) => {
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const ticketHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const stagedLinkRef = useRef<HTMLAnchorElement | null>(null);
+  const selectedKey = selected ? `${selected.leg.token}:${selected.optionType}` : null;
+  // Move focus to the ticket when a leg is selected: the ticket renders
+  // above the chain table, so without this a keyboard user who activated
+  // an LTP deep in the table would have to Shift+Tab back through every
+  // row to reach it (D4 walkthrough).
+  useEffect(() => {
+    if (selectedKey) ticketHeadingRef.current?.focus();
+  }, [selectedKey]);
+  // After staging, focus the next action instead of dropping to <body>
+  // when the confirm dialog unmounts.
+  useEffect(() => {
+    if (staged) stagedLinkRef.current?.focus();
+  }, [staged]);
+  const selectLeg = useCallback((optionType: "CE" | "PE", row: OptionStrikeRow) => {
     const leg = optionType === "CE" ? row.CE : row.PE;
     if (!leg) return;
+    // Remember the activating control so closing the ticket can return
+    // focus to it instead of dropping keyboard users at the top (D4).
+    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      returnFocusRef.current = document.activeElement;
+    }
     setSelected({ optionType, strike: row.strike_price, leg });
     setStaged(null);
     setStageError(null);
-  };
+  }, []);
 
   const chainStale = notice !== null && chain !== null;
 
-  const thClass = "px-2 py-2.5 sticky top-0 bg-terminal-panel z-20";
+  const thClass = "sticky top-0 bg-terminal-panel z-20";
   const strikeThClass = `${thClass} left-0 z-30 text-center border-x border-terminal-border text-terminal-text font-bold`;
-  const strikeTdClass = "px-3 py-1.5 sticky left-0 z-10 text-center font-bold border-x border-terminal-border bg-terminal-panel";
-
-  const renderLtpCell = (optionType: "CE" | "PE", row: OptionStrikeRow, bg: string) => {
-    const leg = optionType === "CE" ? row.CE : row.PE;
-    if (!leg) return <td className={`px-2 py-1.5 text-terminal-muted ${bg}`}>—</td>;
-    const strikeNum = Number(row.strike_price);
-    const itm = spotValue > 0 && (optionType === "CE" ? strikeNum < spotValue : strikeNum > spotValue);
-    const isSelected =
-      selected?.leg.token === leg.token && selected?.optionType === optionType;
-    return (
-      <td className={`px-2 py-1 ${bg}`}>
-        <button
-          type="button"
-          onClick={(e) => { e.stopPropagation(); selectLeg(optionType, row); }}
-          aria-pressed={isSelected}
-          aria-label={`Select ${leg.trading_symbol} ${optionType} ${row.strike_price} for order ticket, LTP ${leg.ltp}`}
-          className={`min-h-[40px] w-full rounded px-1.5 py-1 text-right font-semibold text-terminal-text hover:bg-sky-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-600 ${isSelected ? "bg-sky-200 ring-1 ring-sky-600" : ""}`}
-        >
-          <span className="block tabular-nums">{formatNumber(leg.ltp, 2)}</span>
-          <span className="flex flex-wrap justify-end gap-1 pt-0.5">
-            {itm && <StatusPill tone="info">ITM</StatusPill>}
-            {leg.warnings.map((w) => (
-              <StatusPill key={w} tone="warn">
-                {humaniseCode(w)}
-              </StatusPill>
-            ))}
-          </span>
-        </button>
-      </td>
-    );
-  };
-
-  const renderGreeks = (leg: OptionLegCell | null, bg: string) => (
-    <>
-      <td className={`px-2 py-1.5 text-terminal-secondary ${bg}`}>{leg?.gamma ?? "—"}</td>
-      <td className={`px-2 py-1.5 text-terminal-secondary ${bg}`}>{leg?.vega ?? "—"}</td>
-      <td className={`px-2 py-1.5 text-terminal-secondary ${bg}`}>{leg?.theta ?? "—"}</td>
-    </>
-  );
-
   return (
     <AppShell>
       <div className="space-y-4">
@@ -507,7 +677,7 @@ export default function OptionChainPage() {
             </p>
             <Link
               href="/login?next=/option-chain"
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-sky-700 hover:bg-sky-800 px-4 py-2 text-xs font-semibold text-white transition-colors"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-info-solid hover:bg-info-solid-hover px-4 py-2 text-xs font-semibold text-white transition-colors"
             >
               <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
               Sign in to view option chain
@@ -519,7 +689,7 @@ export default function OptionChainPage() {
           <PanelError message={`Option chain unavailable: ${notice}`} onRetry={() => void loadChain()} />
         )}
         {chainStale && (
-          <div className="flex flex-wrap items-center gap-2 text-xs text-amber-800">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-warn">
             <span>Refresh failed ({notice}) — showing last chain snapshot. Verify before trading.</span>
             <Button variant="outline" onClick={() => void loadChain()}>
               Retry
@@ -581,7 +751,7 @@ export default function OptionChainPage() {
                     {chain.greeks_flow.put_delta_flow})
                   </span>
                 </div>
-                <span className="text-[11px] text-terminal-muted">
+                <span className="text-data text-terminal-muted">
                   Click any LTP in the chain to open its order ticket.
                 </span>
               </div>
@@ -596,38 +766,38 @@ export default function OptionChainPage() {
                   <PanelError message={`VRP dashboard unavailable: ${vrpError}`} onRetry={() => void loadAnalytics()} />
                 ) : vrpDash ? (
                   <div className={vrpError ? "opacity-60 space-y-2.5" : "space-y-2.5"}>
-                    {vrpError && <p className="text-amber-800">Refresh failed ({vrpError}) — showing last VRP data.</p>}
+                    {vrpError && <p className="text-warn">Refresh failed ({vrpError}) — showing last VRP data.</p>}
                     <div className="flex flex-wrap justify-end">
                       <StatusPill tone={vrpDash.short_vol_gating.short_vol_allowed ? "profit" : "warn"}>
                         Short-vol gate: {vrpDash.short_vol_gating.regime_band} ({vrpDash.short_vol_gating.size_multiplier}x)
                       </StatusPill>
                     </div>
-                    <div className="grid grid-cols-4 gap-2 font-mono text-[11px] tabular-nums">
+                    <div className="grid grid-cols-4 gap-2 font-mono text-data tabular-nums">
                       <div className="rounded border border-terminal-border bg-terminal-bg p-2">
-                        <div className="text-[10px] text-terminal-muted">ATM IV</div>
+                        <div className="text-meta text-terminal-muted">ATM IV</div>
                         <div className="font-semibold text-terminal-text">{vrpDash.atm_iv_pct ?? "—"}%</div>
                       </div>
                       <div className="rounded border border-terminal-border bg-terminal-bg p-2">
-                        <div className="text-[10px] text-terminal-muted">20D HV</div>
+                        <div className="text-meta text-terminal-muted">20D HV</div>
                         <div className="font-semibold text-terminal-text">{vrpDash.hv_20_pct ?? "—"}%</div>
                       </div>
                       <div className="rounded border border-terminal-border bg-terminal-bg p-2">
-                        <div className="text-[10px] text-terminal-muted">VRP PTS</div>
-                        <div className={`font-semibold ${(vrpDash.atm_vrp_pct ?? 0) >= 0 ? "text-emerald-700" : "text-rose-700"}`}>
+                        <div className="text-meta text-terminal-muted">VRP PTS</div>
+                        <div className={`font-semibold ${(vrpDash.atm_vrp_pct ?? 0) >= 0 ? "text-profit" : "text-loss"}`}>
                           {vrpDash.atm_vrp_pct !== null
                             ? `${vrpDash.atm_vrp_pct >= 0 ? "+" : ""}${vrpDash.atm_vrp_pct}`
                             : "—"}
                         </div>
                       </div>
                       <div className="rounded border border-terminal-border bg-terminal-bg p-2">
-                        <div className="text-[10px] text-terminal-muted">IVP / IVR</div>
+                        <div className="text-meta text-terminal-muted">IVP / IVR</div>
                         <div className="font-semibold text-terminal-text">
                           {vrpDash.iv_percentile ?? "—"} / {vrpDash.iv_rank ?? "—"}
                         </div>
                       </div>
                     </div>
                     {vrpDash.primary_strike_buckets.length > 0 && (
-                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 font-mono text-[11px]">
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 font-mono text-data">
                         {vrpDash.primary_strike_buckets.map((b) => (
                           <div key={b.bucket} className="rounded border border-terminal-border bg-terminal-surface px-2 py-1">
                             <div className="text-terminal-muted break-words">{b.bucket}</div>
@@ -640,7 +810,7 @@ export default function OptionChainPage() {
                       </div>
                     )}
                     {(vrpDash.primary_svi.wing_mispricings || []).length > 0 && (
-                      <div className="text-[11px] font-mono text-amber-900 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+                      <div className="text-data font-mono text-warn bg-warn-bg border border-warn-border rounded px-2.5 py-1.5">
                         SVI Wing Mispricings:{" "}
                         {(vrpDash.primary_svi.wing_mispricings || [])
                           .slice(0, 3)
@@ -660,31 +830,31 @@ export default function OptionChainPage() {
                   <PanelError message={`GEX v2 unavailable: ${gexError}`} onRetry={() => void loadAnalytics()} />
                 ) : gexV2 ? (
                   <div className={gexError ? "opacity-60 space-y-2.5" : "space-y-2.5"}>
-                    {gexError && <p className="text-amber-800">Refresh failed ({gexError}) — showing last GEX data.</p>}
+                    {gexError && <p className="text-warn">Refresh failed ({gexError}) — showing last GEX data.</p>}
                     <div className="flex flex-wrap justify-end">
                       <StatusPill tone={gexV2.may_gate_trades ? "profit" : "neutral"}>
                         {gexV2.may_gate_trades ? "Validated gate active" : "Telemetry only (pending 20+ outcomes)"}
                       </StatusPill>
                     </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px] tabular-nums">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-data tabular-nums">
                       <div className="rounded border border-terminal-border bg-terminal-bg p-2">
-                        <div className="text-[10px] text-terminal-muted">NET GEX</div>
+                        <div className="text-meta text-terminal-muted">NET GEX</div>
                         <div className="font-semibold text-terminal-text">{gexV2.total_net_gex_cr} Cr</div>
                       </div>
                       <div className="rounded border border-terminal-border bg-terminal-bg p-2">
-                        <div className="text-[10px] text-terminal-muted">GAMMA FLIP</div>
+                        <div className="text-meta text-terminal-muted">GAMMA FLIP</div>
                         <div className="font-semibold text-terminal-text">{gexV2.gamma_flip_level ?? "—"}</div>
                       </div>
                       <div className="rounded border border-terminal-border bg-terminal-bg p-2">
-                        <div className="text-[10px] text-terminal-muted">DEALER REGIME</div>
+                        <div className="text-meta text-terminal-muted">DEALER REGIME</div>
                         <div className="font-semibold text-terminal-text break-words">{gexV2.dealer_regime}</div>
                       </div>
                       <div className="rounded border border-terminal-border bg-terminal-bg p-2">
-                        <div className="text-[10px] text-terminal-muted">INTRADAY BIAS</div>
+                        <div className="text-meta text-terminal-muted">INTRADAY BIAS</div>
                         <div className="font-semibold text-terminal-text">{gexV2.intraday_bias_signal}</div>
                       </div>
                     </div>
-                    <div className="text-[11px] font-mono text-terminal-secondary bg-terminal-bg border border-terminal-border rounded px-2.5 py-1.5 flex flex-wrap justify-between gap-2">
+                    <div className="text-data font-mono text-terminal-secondary bg-terminal-bg border border-terminal-border rounded px-2.5 py-1.5 flex flex-wrap justify-between gap-2">
                       <span>
                         0DTE Inputs: Center {gexV2.zero_dte_strike_inputs.iron_fly_center_strike ?? "—"} · Call Wall{" "}
                         {gexV2.zero_dte_strike_inputs.recommended_short_call_strike ?? "—"} · Put Wall{" "}
@@ -708,20 +878,31 @@ export default function OptionChainPage() {
 
         {/* Order ticket */}
         {selected && chain && ticket && (
-          <section aria-label="Order ticket" className="terminal-card border-sky-300 p-4 space-y-3">
+          <section aria-label="Order ticket" className="terminal-card border-info-border p-4 space-y-3">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
-                <h2 className="text-sm font-semibold text-terminal-text">
+                <h2
+                  ref={ticketHeadingRef}
+                  tabIndex={-1}
+                  className="text-sm font-semibold text-terminal-text focus-visible:outline focus-visible:outline-2 focus-visible:outline-info-solid"
+                >
                   Order ticket — {selected.leg.trading_symbol}
                 </h2>
-                <p className="text-[11px] text-terminal-muted">
+                <p className="text-data text-terminal-muted">
                   {underlying} {selected.strike} {selected.optionType} · expiry {chain.expiry_date} ·
                   LTP {formatInr(selected.leg.ltp)} · Bid/Ask {formatInr(selected.leg.bid_price, 2, { fallback: "—" })}/
                   {formatInr(selected.leg.ask_price, 2, { fallback: "—" })} · IV {selected.leg.iv ?? "—"}% · Δ{" "}
                   {selected.leg.delta} · Γ {selected.leg.gamma} · Vega {selected.leg.vega} · θ {selected.leg.theta}
                 </p>
               </div>
-              <Button variant="ghost" aria-label="Close order ticket" onClick={() => setSelected(null)}>
+              <Button
+                variant="ghost"
+                aria-label="Close order ticket"
+                onClick={() => {
+                  setSelected(null);
+                  returnFocusRef.current?.focus();
+                }}
+              >
                 <X className="w-4 h-4" aria-hidden="true" />
                 Close
               </Button>
@@ -729,30 +910,23 @@ export default function OptionChainPage() {
 
             <div className="flex flex-wrap items-end gap-3 text-xs">
               <div>
-                <span className="block text-[11px] font-medium text-terminal-muted mb-1">Side</span>
+                <span className="block text-data font-medium text-terminal-muted mb-1">Side</span>
                 <div role="radiogroup" aria-label="Order side" className="flex gap-1">
                   {(["BUY", "SELL"] as const).map((s) => (
-                    <button
+                    <Button
                       key={s}
-                      type="button"
+                      variant={ticketSide === s ? (s === "BUY" ? "primary" : "danger") : "tab"}
                       role="radio"
                       aria-checked={ticketSide === s}
                       onClick={() => setTicketSide(s)}
-                      className={`min-h-[40px] px-4 py-2 rounded-md border text-xs font-semibold ${
-                        ticketSide === s
-                          ? s === "BUY"
-                            ? "bg-sky-700 border-sky-700 text-white"
-                            : "bg-rose-700 border-rose-700 text-white"
-                          : "bg-terminal-panel border-terminal-border-strong text-terminal-secondary"
-                      }`}
                     >
                       {s}
-                    </button>
+                    </Button>
                   ))}
                 </div>
               </div>
               <label className="space-y-1">
-                <span className="block text-[11px] font-medium text-terminal-muted">Lots</span>
+                <span className="block text-data font-medium text-terminal-muted">Lots</span>
                 <input
                   type="number"
                   min={1}
@@ -763,7 +937,7 @@ export default function OptionChainPage() {
                 />
               </label>
               <label className="space-y-1">
-                <span className="block text-[11px] font-medium text-terminal-muted">
+                <span className="block text-data font-medium text-terminal-muted">
                   Lot size (units/lot)
                 </span>
                 <input
@@ -774,7 +948,7 @@ export default function OptionChainPage() {
                   placeholder="Enter lot size"
                   className="terminal-input w-28 min-h-[40px]"
                 />
-                <span className="block text-[11px] text-terminal-muted">{lotSizeSource}</span>
+                <span className="block text-data text-terminal-muted">{lotSizeSource}</span>
               </label>
               <div className="font-mono tabular-nums text-terminal-secondary">
                 Qty: {ticket.qty !== null ? `${formatNumber(ticket.qty, 0)} units` : "enter lot size"} ·{" "}
@@ -791,7 +965,7 @@ export default function OptionChainPage() {
               spot={spotValue > 0 ? spotValue : undefined}
               shocks={ticket.shocks}
             />
-            <p className="text-[11px] text-terminal-muted">
+            <p className="text-data text-terminal-muted">
               Expiry payoff for this single leg at the current LTP premium.
               {ticketSide === "SELL"
                 ? " A short single leg has uncapped loss and broker SPAN margin — margin is shown as unavailable here and is enforced by the risk engine at staging."
@@ -807,8 +981,9 @@ export default function OptionChainPage() {
                   {staged.symbol} is waiting for review.
                 </span>
                 <Link
+                  ref={stagedLinkRef}
                   href={`/approvals?proposal_id=${encodeURIComponent(staged.id)}`}
-                  className="inline-flex min-h-[40px] items-center rounded-md bg-sky-700 hover:bg-sky-800 px-3 py-2 font-semibold text-white"
+                  className="inline-flex min-h-[40px] items-center rounded-md bg-info-solid hover:bg-info-solid-hover px-3 py-2 font-semibold text-white"
                 >
                   Review proposal in Approvals
                 </Link>
@@ -829,17 +1004,17 @@ export default function OptionChainPage() {
           </section>
         )}
 
-        <div className="flex flex-wrap items-center gap-4 text-[11px] text-terminal-muted">
+        <div className="flex flex-wrap items-center gap-4 text-data text-terminal-muted">
           <span className="inline-flex items-center gap-1.5">
-            <span className="w-3 h-3 rounded-sm bg-sky-100 border border-sky-200" aria-hidden="true" />
+            <span className="w-3 h-3 rounded-sm bg-info-bg border border-info-border" aria-hidden="true" />
             CE in-the-money shading (also labelled ITM)
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="w-3 h-3 rounded-sm bg-amber-100 border border-amber-200" aria-hidden="true" />
+            <span className="w-3 h-3 rounded-sm bg-warn-bg border border-warn-border" aria-hidden="true" />
             PE in-the-money shading (also labelled ITM)
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="w-3 h-3 rounded-sm bg-sky-200 border border-sky-300" aria-hidden="true" />
+            <span className="w-3 h-3 rounded-sm bg-info-border border border-info-border" aria-hidden="true" />
             ATM strike
           </span>
           <span>OI bars are scaled to the largest OI in view. LTP colours are neutral — click an LTP to open its ticket.</span>
@@ -847,42 +1022,37 @@ export default function OptionChainPage() {
 
         {chain && (
           <div className="terminal-card overflow-auto max-h-[68vh]">
-            <p className="px-3 pt-2 text-[11px] text-terminal-muted">
+            <p className="px-3 pt-2 text-data text-terminal-muted">
               Scroll horizontally for all Greeks → · Strike column and header stay visible while scrolling.
             </p>
-            <table className="w-full min-w-[1500px] text-[11px] font-mono tabular-nums text-right">
-              <caption className="sr-only">
-                {underlying} option chain for expiry {chain.expiry_date}: call and put open
-                interest with change, implied volatility, delta, gamma, vega, theta, bid/ask,
-                liquidity and last traded price by strike. Spot is {chain.spot_price}.
-              </caption>
-              <thead className="terminal-table-head whitespace-nowrap">
-                <tr>
-                  <th scope="col" className={thClass}>CE OI (ΔOI)</th>
-                  <th scope="col" className={thClass}>CE IV%</th>
-                  <th scope="col" className={thClass}>CE Δ / P(ITM)%</th>
-                  <th scope="col" className={thClass}>CE Γ</th>
-                  <th scope="col" className={thClass}>CE Vega</th>
-                  <th scope="col" className={thClass}>CE θ</th>
-                  <th scope="col" className={thClass}>CE Bid/Ask</th>
-                  <th scope="col" className={thClass}>CE Liquidity</th>
-                  <th scope="col" className={`${thClass} font-semibold text-terminal-text`}>CE LTP</th>
-                  <th scope="col" className={strikeThClass}>STRIKE</th>
-                  <th scope="col" className={`${thClass} font-semibold text-terminal-text`}>PE LTP</th>
-                  <th scope="col" className={thClass}>PE Bid/Ask</th>
-                  <th scope="col" className={thClass}>PE Liquidity</th>
-                  <th scope="col" className={thClass}>PE Γ</th>
-                  <th scope="col" className={thClass}>PE Vega</th>
-                  <th scope="col" className={thClass}>PE θ</th>
-                  <th scope="col" className={thClass}>PE Δ / P(ITM)%</th>
-                  <th scope="col" className={thClass}>PE IV%</th>
-                  <th scope="col" className={thClass}>PE OI (ΔOI)</th>
-                </tr>
-              </thead>
+            <Table caption={<>{underlying} option chain for expiry {chain.expiry_date}: call and put open interest with change, implied volatility, delta, gamma, vega, theta, bid/ask, liquidity and last traded price by strike. Spot is {chain.spot_price}.</>} className="min-w-[1500px] text-data text-right">
+              <TableHead>
+                <Tr>
+                  <Th scope="col" className={thClass}>CE OI (ΔOI)</Th>
+                  <Th scope="col" className={thClass}>CE IV%</Th>
+                  <Th scope="col" className={thClass}>CE Δ / P(ITM)%</Th>
+                  <Th scope="col" className={thClass}>CE Γ</Th>
+                  <Th scope="col" className={thClass}>CE Vega</Th>
+                  <Th scope="col" className={thClass}>CE θ</Th>
+                  <Th scope="col" className={thClass}>CE Bid/Ask</Th>
+                  <Th scope="col" className={thClass}>CE Liquidity</Th>
+                  <Th scope="col" className={`${thClass} font-semibold text-terminal-text`}>CE LTP</Th>
+                  <Th scope="col" className={strikeThClass}>STRIKE</Th>
+                  <Th scope="col" className={`${thClass} font-semibold text-terminal-text`}>PE LTP</Th>
+                  <Th scope="col" className={thClass}>PE Bid/Ask</Th>
+                  <Th scope="col" className={thClass}>PE Liquidity</Th>
+                  <Th scope="col" className={thClass}>PE Γ</Th>
+                  <Th scope="col" className={thClass}>PE Vega</Th>
+                  <Th scope="col" className={thClass}>PE θ</Th>
+                  <Th scope="col" className={thClass}>PE Δ / P(ITM)%</Th>
+                  <Th scope="col" className={thClass}>PE IV%</Th>
+                  <Th scope="col" className={thClass}>PE OI (ΔOI)</Th>
+                </Tr>
+              </TableHead>
               <tbody className="divide-y divide-terminal-border">
                 {visibleStrikes.length === 0 ? (
-                  <tr>
-                    <td colSpan={19} className="px-3 py-8">
+                  <Tr>
+                    <Td colSpan={19} className="">
                       <EmptyState
                         title="No option chain strikes loaded"
                         description="The chain payload contained no strikes for this underlying/expiry."
@@ -892,92 +1062,28 @@ export default function OptionChainPage() {
                           </Button>
                         }
                       />
-                    </td>
-                  </tr>
+                    </Td>
+                  </Tr>
                 ) : (
-                  visibleStrikes.map((row, rowIdx) => {
-                    const strikeNum = Number(row.strike_price);
-                    const isCeItm = spotValue > 0 && strikeNum < spotValue;
-                    const isPeItm = spotValue > 0 && strikeNum > spotValue;
-                    const ceBg = row.is_atm ? "bg-sky-100/70" : isCeItm ? "bg-sky-50/55" : "";
-                    const peBg = row.is_atm ? "bg-sky-100/70" : isPeItm ? "bg-amber-50/55" : "";
-                    const ceLiq = row.CE ? liquidityLabel(row.CE.liquidity_score) : null;
-                    const peLiq = row.PE ? liquidityLabel(row.PE.liquidity_score) : null;
-                    return (
-                      <React.Fragment key={row.strike_price}>
-                        {rowIdx === spotDividerIdx && (
-                          <tr aria-label={`Spot price ${chain.spot_price} divider`}>
-                            <td colSpan={19} className="px-3 py-1 bg-rose-50 border-y-2 border-rose-400 text-left">
-                              <span className="text-[11px] font-bold text-rose-800">
-                                — SPOT {formatNumber(chain.spot_price, 2)} — strikes above are higher than spot —
-                              </span>
-                            </td>
-                          </tr>
-                        )}
-                        <tr
-                          className={row.is_atm ? "bg-sky-50/80" : "hover:bg-terminal-surface/50 transition-colors"}
-                          onClick={() => selectLeg(strikeNum <= spotValue ? "CE" : "PE", row)}
-                        >
-                          <td className={`px-2 py-1.5 text-terminal-secondary ${ceBg}`}>
-                            <OiCell leg={row.CE} maxOi={maxOi} align="right" />
-                          </td>
-                          <td className={`px-2 py-1.5 text-terminal-secondary ${ceBg}`}>{row.CE?.iv ?? "—"}</td>
-                          <td className={`px-2 py-1.5 text-terminal-secondary ${ceBg}`}>
-                            {row.CE?.delta ?? "—"}
-                            {row.CE?.prob_itm && (
-                              <span className="ml-1 text-[10px] text-terminal-muted">
-                                ({Math.round(Number(row.CE.prob_itm) * 100)}%)
-                              </span>
-                            )}
-                          </td>
-                          {renderGreeks(row.CE, ceBg)}
-                          <td className={`px-2 py-1.5 text-terminal-muted ${ceBg}`}>
-                            {row.CE ? `${row.CE.bid_price ?? "—"}/${row.CE.ask_price ?? "—"}` : "—"}
-                          </td>
-                          <td className={`px-2 py-1.5 ${ceBg}`}>
-                            {ceLiq ? <StatusPill tone={ceLiq.tone}>{ceLiq.text}</StatusPill> : "—"}
-                          </td>
-                          {renderLtpCell("CE", row, ceBg)}
-                          <th scope="row" className={`${strikeTdClass} ${row.is_atm ? "bg-sky-100 text-sky-950" : "text-terminal-text"}`}>
-                            {formatNumber(row.strike_price, 0)}
-                            {row.is_atm && (
-                              <span className="ml-1.5 inline-flex items-center px-1 py-0.5 leading-none rounded bg-sky-700 text-white text-[9px] font-semibold">
-                                ATM
-                              </span>
-                            )}
-                            {chain.max_pain_strike === row.strike_price && (
-                              <span className="ml-1.5">
-                                <StatusPill tone="info">Max pain</StatusPill>
-                              </span>
-                            )}
-                          </th>
-                          {renderLtpCell("PE", row, peBg)}
-                          <td className={`px-2 py-1.5 text-terminal-muted ${peBg}`}>
-                            {row.PE ? `${row.PE.bid_price ?? "—"}/${row.PE.ask_price ?? "—"}` : "—"}
-                          </td>
-                          <td className={`px-2 py-1.5 ${peBg}`}>
-                            {peLiq ? <StatusPill tone={peLiq.tone}>{peLiq.text}</StatusPill> : "—"}
-                          </td>
-                          {renderGreeks(row.PE, peBg)}
-                          <td className={`px-2 py-1.5 text-terminal-secondary ${peBg}`}>
-                            {row.PE?.delta ?? "—"}
-                            {row.PE?.prob_itm && (
-                              <span className="ml-1 text-[10px] text-terminal-muted">
-                                ({Math.round(Number(row.PE.prob_itm) * 100)}%)
-                              </span>
-                            )}
-                          </td>
-                          <td className={`px-2 py-1.5 text-terminal-secondary ${peBg}`}>{row.PE?.iv ?? "—"}</td>
-                          <td className={`px-2 py-1.5 text-terminal-secondary ${peBg}`}>
-                            <OiCell leg={row.PE} maxOi={maxOi} align="left" />
-                          </td>
-                        </tr>
-                      </React.Fragment>
-                    );
-                  })
+                  visibleStrikes.map((row, rowIdx) => (
+                    <ChainStrikeRow
+                      key={row.strike_price}
+                      row={row}
+                      maxOi={maxOi}
+                      isCeItm={spotValue > 0 && Number(row.strike_price) < spotValue}
+                      isPeItm={spotValue > 0 && Number(row.strike_price) > spotValue}
+                      rowSelectSide={Number(row.strike_price) <= spotValue ? "CE" : "PE"}
+                      isMaxPain={chain.max_pain_strike === row.strike_price}
+                      showSpotDivider={rowIdx === spotDividerIdx}
+                      spotPrice={chain.spot_price}
+                      selectedToken={selected?.leg.token ?? null}
+                      selectedOptionType={selected?.optionType ?? null}
+                      onSelect={selectLeg}
+                    />
+                  ))
                 )}
               </tbody>
-            </table>
+            </Table>
           </div>
         )}
 

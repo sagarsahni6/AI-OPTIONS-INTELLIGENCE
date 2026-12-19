@@ -20,6 +20,16 @@ const executablePath = resolveChromiumPath();
 export default defineConfig({
   testDir: "./tests",
   timeout: 45_000,
+  // CI (D5): serve the production build for the backend-free smoke/axe
+  // specs. Locally, developers run `npm run dev` themselves as before.
+  webServer: process.env.CI
+    ? {
+        command: "npm run start",
+        port: 3000,
+        reuseExistingServer: false,
+        timeout: 120_000,
+      }
+    : undefined,
   fullyParallel: false,
   workers: 1,
   reporter: "list",

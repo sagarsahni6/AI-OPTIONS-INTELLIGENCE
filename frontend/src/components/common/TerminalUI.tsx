@@ -4,6 +4,7 @@ import React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { AlertCircle, CheckCircle2, Info, LogIn } from "lucide-react";
+import { Button } from "@/components/common/ui";
 
 export type NoticeTone = "info" | "warning" | "error" | "success";
 
@@ -85,10 +86,10 @@ export function NoticeBanner({
           <span className="font-medium">{message}</span>
           {details && (
             <details className="mt-1">
-              <summary className="cursor-pointer text-[11px] font-semibold underline underline-offset-2">
+              <summary className="cursor-pointer text-data font-semibold underline underline-offset-2">
                 Details
               </summary>
-              <p className="mt-1 text-[11px] font-mono break-words opacity-90">{details}</p>
+              <p className="mt-1 text-data font-mono break-words opacity-90">{details}</p>
             </details>
           )}
         </div>
@@ -98,23 +99,19 @@ export function NoticeBanner({
           ("href" in action ? (
             <Link
               href={action.href}
-              className="inline-flex items-center gap-1 rounded-md bg-sky-700 hover:bg-sky-800 px-2.5 min-h-[40px] text-[11px] font-semibold text-white transition-colors"
+              className="inline-flex items-center gap-1 rounded-md bg-info-solid hover:bg-info-solid-hover px-2.5 min-h-[40px] text-data font-semibold text-white transition-colors"
             >
               <span>{action.label}</span>
             </Link>
           ) : (
-            <button
-              type="button"
-              onClick={action.onClick}
-              className="inline-flex items-center gap-1 rounded-md bg-sky-700 hover:bg-sky-800 px-2.5 min-h-[40px] text-[11px] font-semibold text-white transition-colors"
-            >
+            <Button variant="primary" className="text-data" onClick={action.onClick}>
               <span>{action.label}</span>
-            </button>
+            </Button>
           ))}
         {showSignIn && (
           <Link
             href={signInHref}
-            className="inline-flex items-center gap-1 rounded-md bg-sky-700 hover:bg-sky-800 px-2.5 min-h-[40px] text-[11px] font-semibold text-white transition-colors"
+            className="inline-flex items-center gap-1 rounded-md bg-info-solid hover:bg-info-solid-hover px-2.5 min-h-[40px] text-data font-semibold text-white transition-colors"
           >
             <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Sign In</span>

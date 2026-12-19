@@ -4,10 +4,10 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { LogIn } from "lucide-react";
 import { AppShell } from "@/components/common/AppShell";
-import {
-  CandlestickChart,
-  type CandlePoint,
-  type OverlayLinePoint,
+import dynamic from "next/dynamic";
+import type {
+  CandlePoint,
+  OverlayLinePoint,
 } from "@/components/charts/CandlestickChart";
 import { ProvenanceBadge } from "@/components/common/ProvenanceBadge";
 import { EmptyState, PageHeader } from "@/components/common/TerminalUI";
@@ -24,6 +24,22 @@ import type {
   SectorRotationResponse,
   VolumeProfileData,
 } from "@/types/v2";
+
+// lightweight-charts requires window/DOM, so the chart ships in its own
+// chunk and loads after first paint (D1). The fallback reserves the same
+// 400px height as the chart container, so there is no layout shift; the
+// accessible candle table inside CandlestickChart loads with the chunk.
+const CandlestickChart = dynamic(
+  () => import("@/components/charts/CandlestickChart").then((m) => m.CandlestickChart),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="min-h-[400px]" aria-busy="true">
+        <SkeletonRows rows={6} />
+      </div>
+    ),
+  }
+);
 
 interface IndexQuote {
   trading_symbol: string;
@@ -340,19 +356,9 @@ export default function MarketPage() {
               className="flex flex-wrap items-center gap-1.5"
             >
               {SYMBOLS.map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  role="radio"
-                  aria-checked={symbol === s}
-                  onClick={() => setSymbol(s)}
-                  className={`min-h-[40px] px-3 py-2 rounded-md text-xs font-mono font-medium border transition-colors ${symbol === s
-                      ? "bg-sky-700 border-sky-700 text-white shadow-panel"
-                      : "bg-terminal-panel border-terminal-border-strong text-terminal-secondary hover:bg-terminal-surface hover:text-terminal-text"
-                    }`}
-                >
+                <Button variant="tab" className={`font-mono font-medium `} key={s} role="radio" aria-checked={symbol === s} onClick={() => setSymbol(s)}>
                   {s}
-                </button>
+                </Button>
               ))}
             </div>
           }
@@ -366,7 +372,7 @@ export default function MarketPage() {
             </p>
             <Link
               href="/login?next=/market"
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-sky-700 hover:bg-sky-800 px-4 py-2 text-xs font-semibold text-white transition-colors"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-info-solid hover:bg-info-solid-hover px-4 py-2 text-xs font-semibold text-white transition-colors"
             >
               <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
               Sign in to view market
@@ -383,7 +389,7 @@ export default function MarketPage() {
           ) : (
             <>
               {indicesError && (
-                <div className="flex flex-wrap items-center gap-2 text-xs text-amber-800">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-warn">
                   <span>Refresh failed ({indicesError}) — showing last indices from {formatIstTime(indicesAt)}.</span>
                   <Button variant="outline" onClick={() => void loadIndices()}>
                     Retry
@@ -395,16 +401,7 @@ export default function MarketPage() {
                   const isPositive = Number(idx.change) >= 0;
                   const isSelected = symbol === idx.underlying_name;
                   return (
-                    <button
-                      key={idx.underlying_name}
-                      type="button"
-                      onClick={() => setSymbol(idx.underlying_name)}
-                      aria-pressed={isSelected}
-                      className={`min-h-[40px] text-left rounded-lg border p-3.5 transition-all shadow-panel ${isSelected
-                          ? "border-sky-600 bg-sky-50/40 ring-1 ring-sky-600/20"
-                          : "border-terminal-border bg-terminal-panel hover:border-sky-300"
-                        }`}
-                    >
+                    <Button variant="tab" pressed={isSelected} className={`text-left transition-all `} key={idx.underlying_name} onClick={() => setSymbol(idx.underlying_name)}>
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-mono font-semibold text-terminal-text">
                           {idx.underlying_name}
@@ -418,12 +415,12 @@ export default function MarketPage() {
                         <span className="text-lg font-semibold text-terminal-text break-words">
                           {formatNumber(idx.ltp, 2)}
                         </span>
-                        <span className={`text-xs font-semibold ${isPositive ? "text-emerald-700" : "text-rose-700"}`}>
+                        <span className={`text-xs font-semibold ${isPositive ? "text-profit" : "text-loss"}`}>
                           {isPositive ? "▲ +" : "▼ "}
                           {formatNumber(idx.change, 2)} ({formatNumber(idx.change_pct, 2)}%)
                         </span>
                       </div>
-                    </button>
+                    </Button>
                   );
                 })}
               </div>
@@ -456,19 +453,9 @@ export default function MarketPage() {
               className="flex max-w-full items-center gap-1 overflow-x-auto bg-terminal-surface p-1 rounded-md border border-terminal-border"
             >
               {TIMEFRAMES.map((tf) => (
-                <button
-                  key={tf}
-                  type="button"
-                  role="radio"
-                  aria-checked={timeframe === tf}
-                  onClick={() => setTimeframe(tf)}
-                  className={`min-h-[40px] shrink-0 px-3 py-2 rounded text-xs font-mono font-medium transition-colors ${timeframe === tf
-                      ? "bg-sky-700 text-white shadow-panel"
-                      : "text-terminal-muted hover:text-terminal-text"
-                    }`}
-                >
+                <Button variant="tab" className={`shrink-0 font-mono font-medium `} key={tf} role="radio" aria-checked={timeframe === tf} onClick={() => setTimeframe(tf)}>
                   {tf}
-                </button>
+                </Button>
               ))}
             </div>
           </div>
@@ -478,7 +465,7 @@ export default function MarketPage() {
           ) : (
             <>
               {chartStale && (
-                <div className="flex flex-wrap items-center gap-2 text-xs text-amber-800">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-warn">
                   <span>
                     Refresh failed ({error}) — chart shows last data from {formatIstTime(chartAt)}.
                   </span>
@@ -488,7 +475,7 @@ export default function MarketPage() {
                 </div>
               )}
               {showingPrevious && (
-                <p className="text-xs text-sky-800" role="status">
+                <p className="text-xs text-info" role="status">
                   Showing previous {chartLoadedFor} data while {symbol} {timeframe} loads — chart
                   height is preserved.
                 </p>
@@ -507,7 +494,7 @@ export default function MarketPage() {
                 )}
                 {switching && candles.length > 0 && (
                   <div className="absolute inset-0 flex items-start justify-end p-2" aria-hidden="true">
-                    <span className="rounded bg-sky-700 px-2 py-1 text-[11px] font-semibold text-white">
+                    <span className="rounded bg-info-solid px-2 py-1 text-data font-semibold text-white">
                       Updating…
                     </span>
                   </div>
@@ -548,7 +535,7 @@ export default function MarketPage() {
                   </span>
                 </div>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-terminal-border/70 text-[11px]">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-terminal-border/70 text-data">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-terminal-muted">Supertrend:</span>
                   <StatusPill tone={biasTone(indicators.supertrend_direction)}>
@@ -579,7 +566,7 @@ export default function MarketPage() {
                   </span>
                 </div>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-terminal-border/70 text-[11px]">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-terminal-border/70 text-data">
                 <div>
                   <span className="text-terminal-muted">Volume Profile (VAL/POC/VAH): </span>
                   <span className="text-terminal-text font-semibold">
@@ -633,7 +620,7 @@ export default function MarketPage() {
               <PanelError message={`MTF confluence unavailable: ${mtfError}`} onRetry={() => void fetchMarketBundle(false)} />
             ) : mtf ? (
               <div className={mtfError ? "opacity-60 space-y-2.5" : "space-y-2.5"}>
-                {mtfError && <p className="text-amber-800">Refresh failed ({mtfError}) — showing last MTF data.</p>}
+                {mtfError && <p className="text-warn">Refresh failed ({mtfError}) — showing last MTF data.</p>}
                 <div className="flex justify-end">
                   <StatusPill tone={biasTone(mtf.bias)}>
                     {mtf.bias} · {mtf.alignment_score}/100
@@ -649,7 +636,7 @@ export default function MarketPage() {
                         <span>{tfKey}</span>
                         <StatusPill tone={biasTone(info.bias)}>{info.bias}</StatusPill>
                       </div>
-                      <div className="text-[11px] text-terminal-muted">
+                      <div className="text-data text-terminal-muted">
                         RSI {info.rsi_14 ?? "—"} · ST {info.supertrend ?? "—"}
                       </div>
                     </div>
@@ -672,7 +659,7 @@ export default function MarketPage() {
               <PanelError message={`Sector rotation unavailable: ${sectorError}`} onRetry={() => void loadSectors()} />
             ) : sectorData && sectorData.sectors.length > 0 ? (
               <div className={sectorError ? "opacity-60 space-y-2.5" : "space-y-2.5"}>
-                {sectorError && <p className="text-amber-800">Refresh failed ({sectorError}) — showing last sector data.</p>}
+                {sectorError && <p className="text-warn">Refresh failed ({sectorError}) — showing last sector data.</p>}
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                   {sectorData.sectors.map((sec) => (
                     <div
@@ -693,7 +680,7 @@ export default function MarketPage() {
                           {sec.quadrant}
                         </StatusPill>
                       </div>
-                      <div className="text-[11px] text-terminal-secondary tabular-nums">
+                      <div className="text-data text-terminal-secondary tabular-nums">
                         Chg {sec.change_pct}% · RS {sec.relative_strength_vs_nifty}
                       </div>
                     </div>

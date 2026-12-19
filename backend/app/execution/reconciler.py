@@ -25,7 +25,7 @@ from app.monitoring.metrics import execution_slippage_bps
 from app.notifications.service import NotificationService, NotificationType
 from app.risk.kill_switch import get_or_create_risk_profile, record_daily_realized_pnl
 from app.strategies.scaling_ladder import evaluate_and_apply_auto_demotion, trigger_safety_incident_live_lock
-from app.websocket.hub import publish_ws_event
+from app.websocket.hub import publish_order_update, publish_ws_event
 
 logger = get_logger(__name__)
 _notifier = NotificationService()
@@ -73,6 +73,7 @@ async def _place_broker_stop_loss(
     user_id: uuid.UUID,
     order: BrokerOrder,
     pos: Position,
+    pending_order_events: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """Place a resting broker-side stop order immediately after a live entry fill.
 
@@ -148,6 +149,10 @@ async def _place_broker_stop_loss(
     except (BrokerError, Exception) as exc:
         sl_order.status = "UNCERTAIN_RECONCILE"
         sl_order.rejection_reason = str(exc)
+        if pending_order_events is not None:
+            pending_order_events.append(
+                {"order_id": sl_order.id, "status": sl_order.status, "trading_symbol": sl_order.trading_symbol}
+            )
         logger.warning("sl_order_place_error", position_id=str(pos.id), error=str(exc))
         await _notifier.emit(
             db,
@@ -181,10 +186,18 @@ async def _place_broker_stop_loss(
                 payload={"trigger_price": str(trigger_px), "limit_price": str(limit_px)},
             )
         )
+        if pending_order_events is not None:
+            pending_order_events.append(
+                {"order_id": sl_order.id, "status": sl_order.status, "trading_symbol": sl_order.trading_symbol}
+            )
         return res.broker_order_id
 
     sl_order.status = "REJECTED"
     sl_order.rejection_reason = res.message
+    if pending_order_events is not None:
+        pending_order_events.append(
+            {"order_id": sl_order.id, "status": sl_order.status, "trading_symbol": sl_order.trading_symbol}
+        )
     await _notifier.emit(
         db,
         user_id=user_id,
@@ -351,6 +364,7 @@ async def reconcile_orders_and_trades(
     fills_recorded = 0
     closed_positions = 0
     demote_check_codes: set[str] = set()
+    pending_order_events: list[dict[str, Any]] = []
     proposal_cache: dict[uuid.UUID, TradeProposal | None] = {}
 
     async def _get_proposal(pid: uuid.UUID | None) -> TradeProposal | None:
@@ -401,6 +415,9 @@ async def reconcile_orders_and_trades(
         if matched.status != order.status:
             order.status = matched.status
             updated += 1
+            pending_order_events.append(
+                {"order_id": order.id, "status": order.status, "trading_symbol": order.trading_symbol}
+            )
             db.add(
                 BrokerOrderEvent(
                     broker_order_id_fk=order.id,
@@ -574,6 +591,7 @@ async def reconcile_orders_and_trades(
                     user_id=user_id,
                     order=order,
                     pos=new_pos,
+                    pending_order_events=pending_order_events,
                 )
             elif trd.side.upper() == pos.side.upper():
                 # Scale / additional fill on same side
@@ -600,6 +618,7 @@ async def reconcile_orders_and_trades(
                     user_id=user_id,
                     order=order,
                     pos=pos,
+                    pending_order_events=pending_order_events,
                 )
             else:
                 # Opposite side closing fill (partial or full close)
@@ -706,6 +725,13 @@ async def reconcile_orders_and_trades(
         await evaluate_and_apply_auto_demotion(db, strategy_code=d_code, user_id=user_id, commit=False)
 
     await db.commit()
+    for _ev in pending_order_events:
+        await publish_order_update(
+            user_id,
+            order_id=_ev["order_id"],
+            status=str(_ev["status"]),
+            trading_symbol=str(_ev["trading_symbol"]),
+        )
     if updated > 0 or fills_recorded > 0 or closed_positions > 0:
         await publish_ws_event(
             f"user:{user_id}:positions",

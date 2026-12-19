@@ -28,11 +28,14 @@ import {
   LogOut,
   Menu,
   Moon,
+  Rows2,
+  Rows3,
   Radio,
   Radar,
   Search,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Sun,
   Table2,
   TrendingUp,
@@ -57,7 +60,7 @@ import { usePolling, useNow } from "@/lib/polling";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { ModeBadge } from "@/components/common/ProvenanceBadge";
 import { ConfirmAction } from "@/components/common/ConfirmAction";
-import { Button, PanelError, StaleChip, StatusPill } from "@/components/common/ui";
+import { Button, PanelError, StaleChip, StatusPill, IconButton, Backdrop } from "@/components/common/ui";
 import { KillSwitchContext, useTerminal, type KillSwitchState } from "@/components/common/TerminalProvider";
 import type { MarketSessionStatus, SystemHealth, TradingMode, UserProfile } from "@/types/trading";
 
@@ -69,6 +72,7 @@ export type { KillSwitchState } from "@/components/common/TerminalProvider";
 
 interface RiskStatusResponse {
   kill_switch_active: boolean;
+  profile_tier?: string;
   open_positions: number;
   max_simultaneous_positions: number;
   daily_lockout_triggered: boolean;
@@ -152,6 +156,7 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { href: "/ai-scanner", label: "AI Market Scanner", icon: Radar },
       { href: "/strategy-lab", label: "Strategy Lab", icon: FlaskConical },
+      { href: "/shadow-evidence", label: "Shadow Evidence", icon: ShieldCheck },
       { href: "/agents", label: "AI Agent Command", icon: Bot },
     ],
   },
@@ -304,11 +309,11 @@ const MarketPill = memo(function MarketPill({
       href="/system"
       title={title}
       aria-label={label}
-      className={`inline-flex items-center gap-1.5 px-2 min-h-[32px] rounded border text-[11px] font-mono font-semibold whitespace-nowrap transition-opacity hover:opacity-90 min-w-0 ${toneClass}`}
+      className={`inline-flex items-center gap-1.5 px-2 min-h-[32px] rounded border text-data font-mono font-semibold whitespace-nowrap transition-opacity hover:opacity-90 min-w-0 ${toneClass}`}
     >
       <span
         className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-          mkt?.is_open ? "bg-emerald-500 animate-pulse motion-reduce:animate-none" : mkt?.state === "PRE_OPEN" ? "bg-amber-500" : "bg-rose-500"
+          mkt?.is_open ? "bg-profit-solid animate-pulse motion-reduce:animate-none" : mkt?.state === "PRE_OPEN" ? "bg-warn-solid" : "bg-loss-solid"
         }`}
         aria-hidden="true"
       />
@@ -343,6 +348,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const {
     theme,
     toggleTheme,
+    density,
+    toggleDensity,
     soundMuted,
     toggleSound,
     desktopAlertsStatus,
@@ -358,6 +365,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     drawdownHalted: boolean;
     openPositions: number | null;
     maxPositions: number | null;
+    profileTier: string | null;
     updatedAt: number | null;
     error: string | null;
   }>({
@@ -367,6 +375,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     drawdownHalted: false,
     openPositions: null,
     maxPositions: null,
+    profileTier: null,
     updatedAt: null,
     error: null,
   });
@@ -383,6 +392,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         openPositions: typeof res.open_positions === "number" ? res.open_positions : null,
         maxPositions:
           typeof res.max_simultaneous_positions === "number" ? res.max_simultaneous_positions : null,
+        profileTier: typeof res.profile_tier === "string" ? res.profile_tier : null,
         updatedAt: Date.now(),
         error: null,
       });
@@ -415,7 +425,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  usePolling(fetchHealth, 30_000);
+  // Health is reference data (D3 polling diet); the 10s kill-switch poll above stays.
+  usePolling(fetchHealth, 60_000);
 
   const fetchNotifications = useCallback(async () => {
     if (!getStoredAccessToken()) return;
@@ -679,7 +690,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const liveExecPill = (
     <span
-      className={`inline-flex items-center px-2 min-h-[32px] rounded border font-medium text-[11px] shrink-0 ${
+      className={`inline-flex items-center px-2 min-h-[32px] rounded border font-medium text-data shrink-0 ${
         !health
           ? "bg-warn-bg border-warn-border text-warn"
           : liveEnabled
@@ -698,25 +709,43 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     </span>
   );
 
+  // Active risk-tier badge (A6): visible on every page; honest "TIER …"
+  // until /risk/status answers — never assume STANDARD.
+  const tierPill = user ? (
+    <span
+      className="inline-flex items-center px-2 min-h-[32px] rounded border border-terminal-border bg-terminal-surface/60 text-terminal-secondary font-medium text-data shrink-0"
+      title={
+        killStatus.profileTier === "SMALL_ACCOUNT"
+          ? "Small-account risk tier: 2% per trade, 100-pt wing cap, tighter stops (change in Risk Center)"
+          : killStatus.profileTier === "STANDARD"
+            ? "Standard risk tier: 0.5% per trade (change in Risk Center)"
+            : "Risk tier could not be confirmed yet"
+      }
+    >
+      TIER:{" "}
+      {killStatus.profileTier === "SMALL_ACCOUNT"
+        ? "SMALL ACCOUNT"
+        : killStatus.profileTier === "STANDARD"
+          ? "STANDARD"
+          : "…"}
+    </span>
+  ) : null;
+
   const killButton = (
-    <button
-      type="button"
+    <Button
+      variant={killActive ? "live" : "danger-outline"}
+      className="shrink-0"
       onClick={() => setKillSheetOpen(true)}
       aria-haspopup="dialog"
-      className={`inline-flex items-center gap-1.5 px-3 min-h-[44px] rounded-md border font-semibold text-xs transition-colors shrink-0 ${
-        killActive
-          ? "bg-rose-700 border-rose-800 text-white hover:bg-rose-800"
-          : "bg-loss-bg border-loss-border text-loss hover:bg-rose-100 dark:hover:bg-rose-900/40"
-      }`}
       title="Emergency kill switch — halt new entries and review open risk"
     >
       <AlertOctagon className="w-4 h-4" aria-hidden="true" />
       {killActive && (
-        <span className="w-2 h-2 rounded-full bg-white animate-pulse motion-reduce:animate-none" aria-hidden="true" />
+        <span className="w-2 h-2 rounded-full bg-terminal-panel animate-pulse motion-reduce:animate-none" aria-hidden="true" />
       )}
       <span className="sm:hidden">{killActive ? "HALTED" : "KILL"}</span>
       <span className="hidden sm:inline">{killActive ? "KILL SWITCH ACTIVE" : "KILL SWITCH"}</span>
-    </button>
+    </Button>
   );
 
   return (
@@ -725,7 +754,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {/* Skip link (M35) */}
         <a
           href="#main-content"
-          className="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:z-[80] focus:px-3 focus:py-2 focus:rounded-md focus:bg-sky-700 focus:text-white focus:text-xs focus:font-semibold"
+          className="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:z-[80] focus:px-3 focus:py-2 focus:rounded-md focus:bg-info-solid focus:text-white focus:text-xs focus:font-semibold"
         >
           Skip to main content
         </a>
@@ -736,20 +765,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             {/* Row 1 */}
             <div className="min-h-12 flex items-center justify-between gap-2 py-1">
               <div className="flex items-center gap-2 min-w-0">
-                <button
-                  ref={hamburgerRef}
-                  type="button"
-                  onClick={() => setSidebarOpen((v) => !v)}
-                  className="lg:hidden inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-md border border-terminal-border-strong bg-terminal-panel text-terminal-secondary hover:bg-terminal-surface hover:text-terminal-text transition-colors"
-                  aria-label="Toggle navigation"
-                  aria-expanded={sidebarOpen}
-                >
+                <IconButton label="Toggle navigation" variant="outline" ref={hamburgerRef} onClick={() => setSidebarOpen((v) => !v)} aria-expanded={sidebarOpen}>
                   {sidebarOpen ? (
                     <X className="w-4 h-4" aria-hidden="true" />
                   ) : (
                     <Menu className="w-4 h-4" aria-hidden="true" />
                   )}
-                </button>
+                </IconButton>
                 <Link
                   href="/dashboard"
                   className="flex items-center gap-2 font-bold tracking-tight text-xs sm:text-sm text-terminal-text truncate min-h-[40px]"
@@ -757,10 +779,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <span
                     className={`w-2 h-2 rounded-full ring-2 shrink-0 ${
                       mkt?.is_open
-                        ? "bg-emerald-600 ring-emerald-100 dark:ring-emerald-500/25"
+                        ? "bg-profit-solid ring-profit-border ring-profit/25"
                         : mkt?.state === "PRE_OPEN"
-                          ? "bg-amber-500 ring-amber-100 dark:ring-amber-500/25"
-                          : "bg-rose-500 ring-rose-100 dark:ring-rose-500/25"
+                          ? "bg-warn-solid ring-warn-border ring-warn/25"
+                          : "bg-loss-solid ring-loss-border ring-loss/25"
                     }`}
                     aria-hidden="true"
                   />
@@ -779,70 +801,58 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
               <div className="flex items-center gap-1.5 sm:gap-2 text-xs font-mono shrink-0">
                 <IstClock className="hidden xl:inline text-terminal-muted" />
-                <button
-                  type="button"
-                  onClick={() => setPaletteOpen(true)}
-                  aria-label="Open command palette"
-                  title="Command palette (Ctrl/⌘ K)"
-                  className="inline-flex items-center gap-1.5 px-2 min-h-[40px] rounded-md border border-terminal-border bg-terminal-surface/60 hover:bg-terminal-surface text-terminal-secondary transition-colors"
-                >
+                <Button variant="outline" className="bg-terminal-surface/60" onClick={() => setPaletteOpen(true)} title="Command palette (Ctrl/⌘ K)">
                   <Search className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span className="hidden md:inline text-[10px]">Ctrl K</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={toggleTheme}
-                  aria-label="Toggle theme"
-                  aria-pressed={theme === "dark"}
-                  title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-                  className="hidden sm:inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-md border border-terminal-border bg-terminal-surface/60 hover:bg-terminal-surface text-terminal-secondary transition-colors"
-                >
+                  {/* Visible text first so the accessible name starts with
+                      it (WCAG 2.5.3); sr-only suffix names the action. */}
+                  <span className="hidden md:inline text-meta">Ctrl K</span>
+                  <span className="sr-only">Open command palette</span>
+                </Button>
+                <IconButton label="Toggle theme" variant="outline" onClick={toggleTheme} aria-pressed={theme === "dark"} title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}>
                   {theme === "dark" ? (
-                    <Sun className="w-4 h-4 text-amber-400" aria-hidden="true" />
+                    <Sun className="w-4 h-4 text-warn" aria-hidden="true" />
                   ) : (
                     <Moon className="w-4 h-4" aria-hidden="true" />
                   )}
-                </button>
-                <button
-                  type="button"
-                  onClick={toggleSound}
-                  aria-label={soundMuted ? "Unmute alert sound" : "Mute alert sound"}
-                  aria-pressed={soundMuted}
-                  title={soundMuted ? "Unmute live trade alert sounds" : "Mute live trade alert sounds"}
-                  className="hidden sm:inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-md border border-terminal-border bg-terminal-surface/60 hover:bg-terminal-surface text-terminal-secondary transition-colors"
+                </IconButton>
+                <IconButton
+                  label={density === "compact" ? "Table density: compact. Switch to comfortable" : "Table density: comfortable. Switch to compact"}
+                  variant="outline"
+                  className="hidden sm:inline-flex"
+                  onClick={toggleDensity}
+                  aria-pressed={density === "compact"}
                 >
+                  {density === "compact" ? (
+                    <Rows3 className="w-4 h-4 text-info" aria-hidden="true" />
+                  ) : (
+                    <Rows2 className="w-4 h-4" aria-hidden="true" />
+                  )}
+                </IconButton>
+                <IconButton label={soundMuted ? "Unmute alert sound" : "Mute alert sound"} variant="outline" onClick={toggleSound} aria-pressed={soundMuted}>
                   {soundMuted ? (
                     <VolumeX className="w-4 h-4 text-terminal-muted" aria-hidden="true" />
                   ) : (
-                    <Volume2 className="w-4 h-4 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+                    <Volume2 className="w-4 h-4 text-info" aria-hidden="true" />
                   )}
-                </button>
+                </IconButton>
                 <span className="hidden sm:inline-flex">{liveExecPill}</span>
+                <span className="hidden sm:inline-flex">{tierPill}</span>
                 {killButton}
                 {user ? (
                   <div className="flex items-center gap-1 pl-2 border-l border-terminal-border relative">
                     <div ref={notifMenuRef} className="relative">
-                      <button
-                        ref={bellRef}
-                        type="button"
-                        onClick={() => {
+                      <IconButton label={`Notifications${unreadCount > 0 ? `, ${unreadCount} unread` : ""}`} variant="outline" className="relative" ref={bellRef} onClick={() => {
                           const next = !notifOpen;
                           setNotifOpen(next);
                           if (next) void fetchNotifications();
-                        }}
-                        aria-label={`Notifications${unreadCount > 0 ? `, ${unreadCount} unread` : ""}`}
-                        aria-expanded={notifOpen}
-                        aria-haspopup="dialog"
-                        aria-controls="notifications-popover"
-                        className="relative inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-md border border-transparent hover:border-terminal-border hover:bg-terminal-surface text-terminal-secondary transition-colors"
-                      >
+                        }} aria-expanded={notifOpen} aria-haspopup="dialog" aria-controls="notifications-popover">
                         <Bell className="w-4 h-4" aria-hidden="true" />
                         {unreadCount > 0 && (
-                          <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                          <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-loss-solid text-white text-meta font-bold flex items-center justify-center tabular-nums">
                             {unreadCount}
                           </span>
                         )}
-                      </button>
+                      </IconButton>
                       {notifOpen && (
                         <div
                           id="notifications-popover"
@@ -855,43 +865,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                               Alerts &amp; Trade Suggestions
                             </span>
                             <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                disabled={scanningNotifs}
-                                onClick={scanTradeSuggestionsNow}
-                                className="text-[11px] font-mono font-semibold px-2 min-h-[40px] rounded border border-info-border bg-info-bg hover:opacity-90 text-info disabled:opacity-60"
-                              >
+                              <Button variant="outline" className="text-data font-mono" disabled={scanningNotifs} onClick={scanTradeSuggestionsNow}>
                                 {scanningNotifs ? "Scanning..." : "Scan Now"}
-                              </button>
+                              </Button>
                               {unreadCount > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={markAllNotificationsRead}
-                                  className="text-[11px] font-mono text-sky-700 dark:text-sky-400 hover:underline min-h-[40px] px-1"
-                                >
+                                <Button variant="ghost" className="text-data font-mono" onClick={markAllNotificationsRead}>
                                   Mark all read
-                                </button>
+                                </Button>
                               )}
-                              <button
-                                type="button"
-                                onClick={() => setNotifOpen(false)}
-                                className="text-[11px] text-terminal-muted hover:text-terminal-text min-h-[40px] px-1"
-                              >
+                              <Button variant="ghost" className="text-data" onClick={() => setNotifOpen(false)}>
                                 Close
-                              </button>
+                              </Button>
                             </div>
                           </div>
                           {notifError && <PanelError message={notifError} onRetry={() => void fetchNotifications()} />}
                           {desktopAlertsStatus !== "granted" && desktopAlertsStatus !== "unsupported" && (
-                            <div className="flex items-center justify-between gap-2 rounded-md border border-warn-border bg-warn-bg px-2.5 py-1.5 text-[11px]">
+                            <div className="flex items-center justify-between gap-2 rounded-md border border-warn-border bg-warn-bg px-2.5 py-1.5 text-data">
                               <span className="text-warn">Enable desktop push popups for setups</span>
-                              <button
-                                type="button"
-                                onClick={() => void enableDesktopAlerts()}
-                                className="px-2 min-h-[40px] rounded bg-amber-700 hover:bg-amber-800 text-white font-semibold shrink-0"
-                              >
+                              <Button variant="ghost" className="shrink-0" onClick={() => void enableDesktopAlerts()}>
                                 Allow
-                              </button>
+                              </Button>
                             </div>
                           )}
                           {notifications.length === 0 ? (
@@ -902,24 +895,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                             notifications.map((n) => (
                               <div
                                 key={n.id}
-                                className={`rounded-md border p-2.5 text-xs space-y-1 transition-colors hover:border-sky-400 ${
+                                className={`rounded-md border p-2.5 text-xs space-y-1 transition-colors hover:border-info-solid ${
                                   n.is_read
                                     ? "border-terminal-border bg-terminal-bg text-terminal-muted"
                                     : "border-info-border bg-info-bg text-terminal-text"
                                 }`}
                               >
                                 <div className="flex items-start justify-between gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => openNotification(n)}
-                                    className="flex-1 text-left space-y-1 min-h-[40px]"
-                                    aria-label={`Open: ${n.title}`}
-                                  >
+                                  <Button variant="card" className="flex-1 border-transparent shadow-none" onClick={() => openNotification(n)} aria-label={`Open: ${n.title}`}>
                                     <span className="block font-semibold leading-snug">{n.title}</span>
-                                    <span className="block text-[11px] leading-snug text-terminal-secondary">
+                                    <span className="block text-data leading-snug text-terminal-secondary">
                                       {n.message}
                                     </span>
-                                    <span className="block text-[10px] font-mono text-terminal-muted tabular-nums">
+                                    <span className="block text-meta font-mono text-terminal-muted tabular-nums">
                                       {n.event_type} ·{" "}
                                       {new Intl.DateTimeFormat("en-IN", {
                                         timeZone: "Asia/Kolkata",
@@ -929,15 +917,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                                       }).format(new Date(n.sent_at))}{" "}
                                       IST · Open →
                                     </span>
-                                  </button>
+                                  </Button>
                                   {!n.is_read && (
-                                    <button
-                                      type="button"
-                                      onClick={() => void markNotificationRead(n.id)}
-                                      className="text-[11px] font-mono text-sky-700 dark:text-sky-400 hover:underline shrink-0 min-h-[40px] px-1"
-                                    >
+                                    <Button variant="ghost" className="text-data font-mono shrink-0" onClick={() => void markNotificationRead(n.id)}>
                                       Mark read
-                                    </button>
+                                    </Button>
                                   )}
                                 </div>
                               </div>
@@ -949,24 +933,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded bg-terminal-surface text-terminal-secondary border border-terminal-border">
                       {user.username} ({user.role})
                     </span>
-                    <button
-                      type="button"
-                      onClick={handleLogout}
-                      className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-md border border-transparent hover:border-terminal-border hover:bg-terminal-surface text-terminal-muted hover:text-terminal-text transition-colors"
-                      title="Logout"
-                      aria-label="Logout"
-                    >
+                    <IconButton label="Logout" variant="outline" onClick={handleLogout}>
                       <LogOut className="w-4 h-4" aria-hidden="true" />
-                    </button>
+                    </IconButton>
                   </div>
                 ) : authVerifying ? (
-                  <span className="px-2.5 min-h-[40px] inline-flex items-center rounded-md border border-terminal-border bg-terminal-surface text-terminal-muted font-mono text-[11px]">
+                  <span className="px-2.5 min-h-[40px] inline-flex items-center rounded-md border border-terminal-border bg-terminal-surface text-terminal-muted font-mono text-data">
                     Session…
                   </span>
                 ) : (
                   <Link
                     href={signInHref}
-                    className="inline-flex items-center px-3 min-h-[40px] rounded-md bg-sky-700 hover:bg-sky-800 text-white font-sans font-semibold transition-colors"
+                    className="inline-flex items-center px-3 min-h-[40px] rounded-md bg-info-solid hover:bg-info-solid-hover text-white font-sans font-semibold transition-colors"
                   >
                     Sign In
                   </Link>
@@ -978,8 +956,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <div className="sm:hidden flex items-center gap-2 pb-2 overflow-x-auto">
               <MarketPill mkt={mkt} healthKnown={health !== null} />
               {liveExecPill}
+              {tierPill}
               <StaleChip updatedAt={healthUpdatedAt} staleAfterMs={90_000} warnAfterMs={45_000} />
-              <IstClock className="text-terminal-muted text-[11px] font-mono" />
+              <IstClock className="text-terminal-muted text-data font-mono" />
             </div>
           </header>
 
@@ -987,7 +966,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {liveEnabled && (
             <div
               role="alert"
-              className="min-h-7 flex items-center justify-center gap-2 bg-rose-600 text-white text-[11px] sm:text-xs font-bold tracking-wide px-3 py-1 text-center"
+              className="min-h-7 flex items-center justify-center gap-2 bg-loss-solid text-white text-data sm:text-xs font-bold tracking-wide px-3 py-1 text-center"
             >
               <AlertOctagon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span>LIVE — real orders can be placed</span>
@@ -998,7 +977,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {user && anyHalt && (
             <div
               role="alert"
-              className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 bg-rose-700 text-white text-[11px] sm:text-xs font-semibold px-3 py-1.5 text-center"
+              className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 bg-loss-solid text-white text-data sm:text-xs font-semibold px-3 py-1.5 text-center"
             >
               <span>
                 {killActive
@@ -1016,12 +995,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {user && killStatus.error && killStatus.active === null && (
             <div
               role="status"
-              className="flex items-center justify-center gap-2 bg-warn-bg text-warn text-[11px] sm:text-xs font-semibold px-3 py-1.5 text-center"
+              className="flex items-center justify-center gap-2 bg-warn-bg text-warn text-data sm:text-xs font-semibold px-3 py-1.5 text-center"
             >
               <span>Kill-switch status unknown — {killStatus.error}</span>
-              <button type="button" onClick={() => void refreshKillStatus()} className="underline underline-offset-2 font-bold min-h-[32px]">
+              <Button variant="ghost" className="underline underline-offset-2" onClick={() => void refreshKillStatus()}>
                 Retry
-              </button>
+              </Button>
             </div>
           )}
 
@@ -1029,12 +1008,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {healthError && (
             <div
               role="status"
-              className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 bg-warn-bg text-warn text-[11px] sm:text-xs font-semibold px-3 py-1.5 text-center"
+              className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 bg-warn-bg text-warn text-data sm:text-xs font-semibold px-3 py-1.5 text-center"
             >
               <span>System health unavailable — mode and market status may be stale. {healthError}</span>
-              <button type="button" onClick={() => void fetchHealth()} className="underline underline-offset-2 font-bold min-h-[32px]">
+              <Button variant="ghost" className="underline underline-offset-2" onClick={() => void fetchHealth()}>
                 Retry
-              </button>
+              </Button>
             </div>
           )}
 
@@ -1042,23 +1021,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {sessionState === "expiring" && user && (
             <div
               role="status"
-              className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 bg-warn-bg text-warn text-[11px] sm:text-xs font-semibold px-3 py-1.5 text-center"
+              className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 bg-warn-bg text-warn text-data sm:text-xs font-semibold px-3 py-1.5 text-center"
             >
               <span>Your session expires in under 5 minutes.</span>
-              <button
-                type="button"
-                onClick={() => void handleStaySignedIn()}
-                disabled={sessionBusy}
-                className="underline underline-offset-2 font-bold min-h-[32px] disabled:opacity-60"
-              >
+              <Button variant="ghost" className="underline underline-offset-2" onClick={() => void handleStaySignedIn()} disabled={sessionBusy}>
                 {sessionBusy ? "Refreshing…" : "Stay signed in"}
-              </button>
+              </Button>
             </div>
           )}
           {sessionState === "expired" && (
             <div
               role="alert"
-              className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 bg-loss-bg text-loss text-[11px] sm:text-xs font-semibold px-3 py-1.5 text-center"
+              className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 bg-loss-bg text-loss text-data sm:text-xs font-semibold px-3 py-1.5 text-center"
             >
               <span>Your session has expired. Sign in again — you will return to this page.</span>
               <Link href={signInHref} className="underline underline-offset-2 font-bold">
@@ -1070,12 +1044,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
         <div className="flex flex-1 min-h-0 relative">
           {sidebarOpen && (
-            <button
-              type="button"
-              aria-label="Close navigation"
-              className="fixed inset-0 z-30 bg-slate-900/40 backdrop-blur-[1px] lg:hidden cursor-default"
-              onClick={() => setSidebarOpen(false)}
-            />
+            <Backdrop className="fixed z-30 lg:hidden" label="Close navigation" onClick={() => setSidebarOpen(false)} />
           )}
 
           {/* Sidebar / mobile drawer (focus-trapped, M35) */}
@@ -1090,19 +1059,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           >
             <div className="lg:hidden flex items-center justify-between px-3 py-2 border-b border-terminal-border">
               <span className="text-xs font-bold tracking-tight">AI OPTIONS INTELLIGENCE</span>
-              <button
-                type="button"
-                onClick={() => setSidebarOpen(false)}
-                aria-label="Close navigation"
-                className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-md border border-terminal-border text-terminal-secondary"
-              >
+              <IconButton label="Close navigation" variant="outline" onClick={() => setSidebarOpen(false)}>
                 <X className="w-4 h-4" aria-hidden="true" />
-              </button>
+              </IconButton>
             </div>
             <nav className="p-2.5 space-y-4" aria-label="Primary">
               {NAV_GROUPS.map((group) => (
                 <div key={group.title}>
-                  <div className="px-2.5 pb-1 text-[11px] font-mono font-semibold uppercase tracking-wider text-terminal-muted">
+                  <div className="px-2.5 pb-1 text-data font-mono font-semibold uppercase tracking-wider text-terminal-muted">
                     {group.title}
                   </div>
                   <div className="space-y-0.5">
@@ -1116,14 +1080,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                           href={item.href}
                           onClick={() => setSidebarOpen(false)}
                           aria-current={isActive ? "page" : undefined}
-                          aria-label={
-                            showApprovalsBadge
-                              ? `${item.label}, ${approvalsPending} pending`
-                              : undefined
-                          }
                           className={`flex items-center gap-2.5 px-2.5 min-h-[40px] rounded-md text-xs transition-colors motion-reduce:transition-none ${
                             isActive
-                              ? "bg-info-bg text-info font-semibold border border-info-border border-l-2 border-l-sky-600 shadow-panel"
+                              ? "bg-info-bg text-info font-semibold border border-info-border border-l-2 border-l-info-solid shadow-panel"
                               : "text-terminal-secondary font-medium border border-transparent hover:text-terminal-text hover:bg-terminal-surface"
                           }`}
                         >
@@ -1133,9 +1092,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                           />
                           <span className="truncate">{item.label}</span>
                           {showApprovalsBadge && (
-                            <span className="ml-auto min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
-                              {approvalsPending}
-                            </span>
+                            <>
+                              <span className="ml-auto min-w-[18px] h-[18px] px-1 rounded-full bg-loss-solid text-white text-meta font-bold flex items-center justify-center tabular-nums">
+                                {approvalsPending}
+                              </span>
+                              {/* Name-from-content: "Trade Approvals 4 pending"
+                                  keeps visible text leading the name (WCAG 2.5.3). */}
+                              <span className="sr-only">pending</span>
+                            </>
                           )}
                         </Link>
                       );
@@ -1239,13 +1203,7 @@ function EmergencySheet({
 
   return (
     <div className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center p-3 sm:p-4" role="presentation">
-      <button
-        type="button"
-        tabIndex={-1}
-        aria-hidden="true"
-        className="absolute inset-0 bg-slate-950/50 backdrop-blur-[1px] cursor-default"
-        onClick={close}
-      />
+      <Backdrop className="absolute" tabIndex={-1} aria-hidden="true" onClick={close} />
       <div
         ref={panelRef}
         role="dialog"
@@ -1258,14 +1216,9 @@ function EmergencySheet({
             <AlertOctagon className="w-4 h-4 text-loss" aria-hidden="true" />
             Emergency — Kill Switch
           </h2>
-          <button
-            type="button"
-            onClick={close}
-            aria-label="Close emergency panel"
-            className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-md border border-terminal-border text-terminal-secondary"
-          >
+          <IconButton label="Close emergency panel" variant="outline" onClick={close}>
             <X className="w-4 h-4" aria-hidden="true" />
-          </button>
+          </IconButton>
         </div>
 
         <div className="px-4 py-3 space-y-3 text-xs text-terminal-secondary">
@@ -1358,7 +1311,7 @@ function EmergencySheet({
                     Halt new entries (activate kill switch)
                   </Button>
                   {!reasonOk && (
-                    <p className="text-[11px] text-terminal-muted">
+                    <p className="text-data text-terminal-muted">
                       Enter a short reason (3+ characters) to enable the halt button.
                     </p>
                   )}
@@ -1491,13 +1444,7 @@ function CommandPalette({
 
   return (
     <div className="fixed inset-0 z-[65] flex items-start justify-center p-3 pt-[12vh]" role="presentation">
-      <button
-        type="button"
-        tabIndex={-1}
-        aria-hidden="true"
-        className="absolute inset-0 bg-slate-950/50 backdrop-blur-[1px] cursor-default"
-        onClick={close}
-      />
+      <Backdrop className="absolute" tabIndex={-1} aria-hidden="true" onClick={close} />
       <div
         ref={panelRef}
         role="dialog"
@@ -1545,23 +1492,18 @@ function CommandPalette({
                 aria-selected={i === activeIndex}
                 className={`rounded-md ${i === activeIndex ? "bg-info-bg" : ""}`}
               >
-                <button
-                  type="button"
-                  onClick={() => {
+                <Button variant="ghost" className="w-full" onClick={() => {
                     onClose();
                     r.action();
-                  }}
-                  onMouseEnter={() => setActiveIndex(i)}
-                  className="flex w-full items-center justify-between gap-2 px-2.5 min-h-[40px] text-left text-xs text-terminal-text"
-                >
+                  }} onMouseEnter={() => setActiveIndex(i)}>
                   <span className="font-medium">{r.label}</span>
-                  <span className="font-mono text-[10px] text-terminal-muted">{r.hint}</span>
-                </button>
+                  <span className="ml-auto font-mono text-meta text-terminal-muted">{r.hint}</span>
+                </Button>
               </li>
             ))
           )}
         </ul>
-        <div className="border-t border-terminal-border px-3 py-2 text-[10px] font-mono text-terminal-muted">
+        <div className="border-t border-terminal-border px-3 py-2 text-meta font-mono text-terminal-muted">
           ↑↓ navigate · Enter open · Esc close · Ctrl/⌘ K toggles this palette
         </div>
       </div>

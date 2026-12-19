@@ -347,12 +347,24 @@ async def _serialize_analysis_scan_item(
     if "instrument" not in structured:
         structured["instrument"] = row.instrument
 
+    # Bloc-aware effective votes were computed at analysis time and persisted
+    # in gate_diagnostics; the recomputed consensus above cannot recover the
+    # panel-bloc keys, so prefer the stored value when present.
+    stored_gate = structured.get("gate_diagnostics") or {}
+    effective_votes = stored_gate.get("effective_independent_votes")
+    if effective_votes is None and consensus_summary is not None:
+        effective_votes = consensus_summary.get("effective_independent_votes")
+    if consensus_summary is not None and effective_votes is not None:
+        consensus_summary = {**consensus_summary, "effective_independent_votes": effective_votes}
+
     return {
         "run_id": str(row.run_id),
         "trigger_reason": run.trigger_reason if run is not None else "SAVED_ANALYSIS",
         "validation_verdict": val_verdict,
         "nim_configured": nim_configured,
         "consensus": consensus_summary,
+        "agent_votes": MultiAgentOrchestrator.build_agent_votes(agent_envelopes),
+        "effective_independent_votes": effective_votes,
         "opportunity": {
             **opportunity_meta,
             "ml_win_prob_pct": (structured.get("ml_prediction") or {}).get("win_prob_pct")
