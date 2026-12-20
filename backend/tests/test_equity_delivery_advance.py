@@ -66,7 +66,7 @@ from app.equity_delivery.universe_tiers import (
     parse_surveillance_csv,
     parse_surveillance_payload,
 )
-from app.models.equity_delivery import DeliveryPosition
+from app.models.equity_delivery import DeliveryPosition, DeliverySignal, DeliveryTradePlan
 
 # ---------------------------------------------------------------------------
 # Exit ladder
@@ -584,6 +584,48 @@ def test_cnc_charges_hand_checked() -> None:
 
 
 @pytest.mark.asyncio
+async def _pin_plan_at_trigger(
+    db_session: AsyncSession,
+    signal_id: str,
+    *,
+    trigger_offset_r: Decimal = Decimal("0"),
+) -> Decimal:
+    """Pin a signal's linked plan relative to the mock fill price.
+
+    The mock candle series is anchored to the current UTC date while the
+    mock spot is static, so an unpinned plan's trigger/stop geometry
+    drifts across UTC midnight and the approve flow becomes
+    date-dependent. Pinning the trigger to the fill price (offset 0)
+    simulates "price reached the trigger" — the normal entry path these
+    flow tests exercise. A positive offset parks the fill inside the
+    too-close-to-stop veto band.
+    """
+    sig = await db_session.get(DeliverySignal, uuid.UUID(str(signal_id)))
+    assert sig is not None and sig.plan_id is not None
+    plan = await db_session.get(DeliveryTradePlan, sig.plan_id)
+    assert plan is not None
+    quote = await MockBrokerAdapter().get_quote(
+        sig.exchange or "NSE", sig.symbol_token or "", sig.trading_symbol or f"{sig.symbol}-EQ"
+    )
+    fill = quote.ltp
+    assert fill > 0
+    r_unit = plan.r_unit if plan.r_unit > 0 else (plan.trigger_price - plan.stop_loss)
+    assert r_unit > 0
+    trigger = (fill + trigger_offset_r * r_unit).quantize(Decimal("0.01"))
+    plan.trigger_price = trigger
+    plan.entry_zone_low = trigger
+    plan.entry_zone_high = (trigger * Decimal("1.01")).quantize(Decimal("0.01"))
+    plan.no_chase_price = (trigger * Decimal("1.02")).quantize(Decimal("0.01"))
+    plan.stop_loss = (trigger - r_unit).quantize(Decimal("0.01"))
+    plan.target_1 = (trigger + r_unit).quantize(Decimal("0.01"))
+    plan.target_2 = (trigger + 2 * r_unit).quantize(Decimal("0.01"))
+    sig.stop_loss = plan.stop_loss
+    sig.target_1 = plan.target_1
+    sig.target_2 = plan.target_2
+    await db_session.commit()
+    return fill
+
+
 async def test_scan_creates_plans_and_paper_proof_flow(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
@@ -640,6 +682,7 @@ async def test_scan_creates_plans_and_paper_proof_flow(
     # Approve a paper position, drive it through the ladder to a full exit,
     # and verify journal R accounting.
     sig = signals[0]
+    await _pin_plan_at_trigger(db_session, sig["id"])
     approve_res = await client.post(
         f"/api/v1/equity-delivery/signals/{sig['id']}/approve",
         headers=headers,
@@ -698,3 +741,48 @@ async def test_scan_creates_plans_and_paper_proof_flow(
     )
     assert wf_res.status_code == 200
     assert "caveats" in wf_res.json()
+
+
+@pytest.mark.asyncio
+async def test_approve_vetoed_when_price_too_close_to_plan_stop(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The PLAN_TOO_CLOSE_TO_STOP veto: a fill parked within 0.5R of the
+    plan stop (below the trigger) must be rejected, not approved."""
+    await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "veto@aioptions.in",
+            "username": "veto_trader",
+            "full_name": "Veto Trader",
+            "password": "StrongPassword#2026",
+        },
+    )
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "veto_trader", "password": "StrongPassword#2026"},
+    )
+    assert login.status_code == 200
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    scan_res = await client.post(
+        "/api/v1/equity-delivery/scan",
+        headers=headers,
+        json={"horizon": "SWING", "min_score": 50.0, "limit": 5, "use_nim_ai": False},
+    )
+    assert scan_res.status_code == 200
+    signals = scan_res.json()["signals"]
+    assert len(signals) > 0
+
+    # Trigger 0.75R above the fill -> fill sits 0.25R above the stop,
+    # inside the too-close band.
+    await _pin_plan_at_trigger(
+        db_session, signals[0]["id"], trigger_offset_r=Decimal("0.75")
+    )
+    approve_res = await client.post(
+        f"/api/v1/equity-delivery/signals/{signals[0]['id']}/approve",
+        headers=headers,
+        json={"mode": "PAPER"},
+    )
+    assert approve_res.status_code == 422
+    assert approve_res.json()["error"]["code"] == "PLAN_TOO_CLOSE_TO_STOP"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -34,9 +35,51 @@ from app.equity_delivery.sentiment_feeds import NewsAndSocialBundle, NewsAndSoci
 from app.equity_delivery.service import EquityDeliveryService
 from app.equity_delivery.universe import EquityCandidate
 from app.market_data.ingestion.streamer import AngelOneLiveStreamer
-from app.models.equity_delivery import DeliveryPosition, DeliverySignal
+from app.models.equity_delivery import DeliveryPosition, DeliverySignal, DeliveryTradePlan
 from app.models.market import Instrument
 from app.models.user import User
+
+
+async def _pin_plan_at_trigger(
+    db_session: AsyncSession,
+    signal_id: str,
+    *,
+    trigger_offset_r: Decimal = Decimal("0"),
+) -> Decimal:
+    """Pin a signal's linked plan relative to the mock fill price.
+
+    The mock candle series is anchored to the current UTC date while the
+    mock spot is static, so an unpinned plan's trigger/stop geometry
+    drifts across UTC midnight and the approve flow becomes
+    date-dependent. Pinning the trigger to the fill price (offset 0)
+    simulates "price reached the trigger" — the normal entry path these
+    flow tests exercise. A positive offset parks the fill inside the
+    too-close-to-stop veto band.
+    """
+    sig = await db_session.get(DeliverySignal, uuid.UUID(str(signal_id)))
+    assert sig is not None and sig.plan_id is not None
+    plan = await db_session.get(DeliveryTradePlan, sig.plan_id)
+    assert plan is not None
+    quote = await MockBrokerAdapter().get_quote(
+        sig.exchange or "NSE", sig.symbol_token or "", sig.trading_symbol or f"{sig.symbol}-EQ"
+    )
+    fill = quote.ltp
+    assert fill > 0
+    r_unit = plan.r_unit if plan.r_unit > 0 else (plan.trigger_price - plan.stop_loss)
+    assert r_unit > 0
+    trigger = (fill + trigger_offset_r * r_unit).quantize(Decimal("0.01"))
+    plan.trigger_price = trigger
+    plan.entry_zone_low = trigger
+    plan.entry_zone_high = (trigger * Decimal("1.01")).quantize(Decimal("0.01"))
+    plan.no_chase_price = (trigger * Decimal("1.02")).quantize(Decimal("0.01"))
+    plan.stop_loss = (trigger - r_unit).quantize(Decimal("0.01"))
+    plan.target_1 = (trigger + r_unit).quantize(Decimal("0.01"))
+    plan.target_2 = (trigger + 2 * r_unit).quantize(Decimal("0.01"))
+    sig.stop_loss = plan.stop_loss
+    sig.target_1 = plan.target_1
+    sig.target_2 = plan.target_2
+    await db_session.commit()
+    return fill
 
 
 def test_ensemble_swing_vs_positional_weights() -> None:
@@ -155,6 +198,7 @@ async def test_equity_delivery_full_api_and_trailing_monitor(
     assert len(signals) > 0
 
     sig_id = signals[0]["id"]
+    await _pin_plan_at_trigger(db_session, sig_id)
     approve_res = await client.post(
         f"/api/v1/equity-delivery/signals/{sig_id}/approve",
         headers=headers,
