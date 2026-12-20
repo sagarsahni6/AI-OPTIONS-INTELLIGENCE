@@ -157,6 +157,14 @@ export interface DeliverySignal {
   status: "PENDING" | "APPROVED" | "REJECTED" | "EXPIRED";
   rationale: string;
   created_at?: string | null;
+  /* Advance-upgrade fields (render when present, tolerate absence). */
+  universe_tier?: string | null;
+  rs_rank_pct?: number | null;
+  regime_state?: string | null;
+  accumulation_flag?: boolean | null;
+  plan_id?: string | null;
+  actionable?: boolean | null;
+  veto_reasons?: string[] | null;
 }
 
 export interface DeliveryPosition {
@@ -183,6 +191,17 @@ export interface DeliveryPosition {
   broker_order_id: string | null;
   exit_reason: string | null;
   status: "OPEN" | "CLOSED";
+  /* Advance-upgrade fields (render when present, tolerate absence). */
+  open_r?: number | null;
+  ladder?: {
+    t1_booked: boolean;
+    t2_booked: boolean;
+    breakeven_locked: boolean;
+    sessions_held: number;
+    time_stop_sessions_left: number;
+  } | null;
+  mae_pct?: number | null;
+  mfe_pct?: number | null;
 }
 
 export interface DeliverySettings {
@@ -190,6 +209,13 @@ export interface DeliverySettings {
   max_sector_pct: number;
   max_deployed_pct: number;
   auto_trade_paper: boolean;
+  /* Advance-upgrade settings (optional until the backend ships them). */
+  risk_per_trade_pct?: number;
+  paper_proof_mode?: boolean;
+  max_positions?: number;
+  heat_cap_pct?: number;
+  max_sector_risk_pct?: number;
+  cash_reserve_pct?: number;
 }
 
 export interface DeliveryAnalytics {

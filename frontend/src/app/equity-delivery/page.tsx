@@ -59,6 +59,18 @@ import { ApiError, apiRequest, getStoredAccessToken, setStoredTokens, subscribeA
 import { describeActionFailure, isOutcomeUnknownError } from "@/lib/outcomes";
 import { formatInr } from "@/lib/format";
 import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
+import {
+  AdvanceSettingsForm,
+  JournalSection,
+  PaperProofSection,
+  PlansSection,
+  PortfolioRiskSection,
+  PositionAdvanceCell,
+  SignalAdvanceBadges,
+  WalkForwardPanel,
+} from "@/components/equity-delivery/AdvanceSections";
+import { apiRequestParsed, DeliveryPaperProofSchema } from "@/lib/schemas";
+import { paperProofHeadline, type PaperProof } from "@/lib/delivery-advance";
 import { IconButton } from "@/components/common/ui";
 
 // The chart drawer (and lightweight-charts inside it) loads on first
@@ -80,6 +92,14 @@ const SignalChartDrawer = dynamic(
 type VerdictFilter = "ALL" | "STRONG_BUY" | "ACCUMULATE" | "WATCH";
 type SignalStatusFilter = "PENDING" | "APPROVED" | "ALL";
 type SortField = "ai_score" | "agreement" | "buzz" | "rr_t2" | "daily_chg" | "delivery_pct";
+type AdvanceTab = "plans" | "scanner" | "portfolio" | "journal" | "proof";
+const ADVANCE_TABS: Array<{ id: AdvanceTab; label: string }> = [
+  { id: "plans", label: "Trade Plans" },
+  { id: "scanner", label: "Scanner" },
+  { id: "portfolio", label: "Portfolio" },
+  { id: "journal", label: "Journal" },
+  { id: "proof", label: "Paper Proof" },
+];
 
 function formatSignalTimeIst(iso?: string | null): string | null {
   if (!iso) return null;
@@ -156,6 +176,8 @@ interface CapExposure {
 
 export default function EquityDeliveryPage() {
   const { setActiveProvenance } = useTerminal();
+  const [advanceTab, setAdvanceTab] = useState<AdvanceTab>("plans");
+  const [paperProof, setPaperProof] = useState<PaperProof | null>(null);
   const [horizon, setHorizon] = useState<Horizon>("SWING");
   const [mode, setMode] = useState<ExecutionMode>("PAPER");
   const [sectorFilter, setSectorFilter] = useState<string>("");
@@ -256,6 +278,23 @@ export default function EquityDeliveryPage() {
     const t = window.setTimeout(() => setMfaActive(false), remain);
     return () => window.clearTimeout(t);
   }, [mfaExpiresAtMs]);
+
+  // Live-lock state from the backend paper-proof gate (honest lock UI):
+  // unknown (fetch failed) never blocks, locked always blocks LIVE switch.
+  useEffect(() => {
+    if (!getStoredAccessToken()) return;
+    let cancelled = false;
+    apiRequestParsed<PaperProof>("/equity-delivery/paper-proof", DeliveryPaperProofSchema)
+      .then((proof) => {
+        if (!cancelled) setPaperProof(proof);
+      })
+      .catch(() => {
+        if (!cancelled) setPaperProof(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const loadData = useCallback(
     async (showSpinner = true) => {
@@ -1114,7 +1153,13 @@ export default function EquityDeliveryPage() {
                     pressed={mode === m}
                     key={m}
                     onClick={() => {
-                      if (m === "LIVE" && mode !== "LIVE") {
+                      if (m === "LIVE" && mode !== "LIVE" && paperProof?.live_locked) {
+                        setAdvanceTab("proof");
+                        setNotice({
+                          message: `${paperProofHeadline(paperProof)} Live CNC stays locked until every paper-proof criterion is met — see the Paper Proof tab.`,
+                          tone: "warning",
+                        });
+                      } else if (m === "LIVE" && mode !== "LIVE") {
                         setLiveMfaError(null);
                         setLiveModeConfirm(true);
                       } else if (m === "PAPER" && mode !== "PAPER") {
@@ -1148,6 +1193,13 @@ export default function EquityDeliveryPage() {
             LIVE CNC MODE — approvals place real-money delivery orders with your broker.
             {mfaActive ? " MFA step-up is active." : " MFA step-up has expired — live approvals will be rejected until you re-verify."}
           </div>
+        )}
+        {paperProof?.live_locked && mode !== "LIVE" && (
+          <NoticeBanner
+            tone="warning"
+            message={`${paperProofHeadline(paperProof)} Paper results are simulated evidence only — they are not live results.`}
+            action={{ label: "View Paper Proof", onClick: () => setAdvanceTab("proof") }}
+          />
         )}
         {killSwitch.active && (
           <NoticeBanner
@@ -1285,6 +1337,31 @@ export default function EquityDeliveryPage() {
           </div>
         </div>
 
+        {/* Advance tabs: Trade Plans | Scanner | Portfolio | Journal | Paper Proof */}
+        <div
+          className="flex flex-wrap gap-1 rounded-lg border border-terminal-border bg-terminal-surface p-1"
+          role="tablist"
+          aria-label="Equity delivery sections"
+        >
+          {ADVANCE_TABS.map((t) => (
+            <Button
+              key={t.id}
+              variant="tab"
+              pressed={advanceTab === t.id}
+              aria-selected={advanceTab === t.id}
+              role="tab"
+              onClick={() => setAdvanceTab(t.id)}
+            >
+              {t.label}
+              {t.id === "proof" && paperProof?.live_locked ? " (live locked)" : ""}
+            </Button>
+          ))}
+        </div>
+
+        {advanceTab === "plans" && <PlansSection />}
+
+        {advanceTab === "scanner" && (
+          <>
         {/* Scanner & 7-Agent Single-Stock Analyzer + Autocomplete Controls */}
         <div className="terminal-card p-3.5 space-y-3">
           <div className="flex flex-wrap items-center gap-3">
@@ -1649,6 +1726,7 @@ export default function EquityDeliveryPage() {
                                   )}
                               </div>
                             </IconButton>
+                            <SignalAdvanceBadges signal={sig} />
                           </Td>
                           <Td className="">
                             <span
@@ -2038,7 +2116,12 @@ export default function EquityDeliveryPage() {
             </div>
           )}
         </section>
+          </>
+        )}
 
+        {advanceTab === "portfolio" && (
+          <>
+            <PortfolioRiskSection />
         {/* Open & Closed Delivery Positions */}
         <section className="terminal-card overflow-hidden">
           <div className="flex items-center justify-between border-b border-terminal-border px-4 py-3">
@@ -2128,6 +2211,7 @@ export default function EquityDeliveryPage() {
                             <div className="text-meta font-mono text-warn">
                               Trail SL {formatInr(pos.trailing_sl)} {pos.t1_hit ? "· T1 ✓" : ""}
                             </div>
+                            <PositionAdvanceCell position={pos} />
                           </Td>
                           <Td className="font-mono">
                             <SignedPnl value={pos.unrealized_pnl} />
@@ -2361,6 +2445,23 @@ export default function EquityDeliveryPage() {
             </div>
           )}
         </section>
+            <AdvanceSettingsForm
+              settings={settings}
+              settingsLoaded={settingsLoaded}
+              saving={savingSettings}
+              onSave={handleSaveSettings}
+            />
+          </>
+        )}
+
+        {advanceTab === "journal" && <JournalSection />}
+
+        {advanceTab === "proof" && (
+          <>
+            <PaperProofSection />
+            <WalkForwardPanel horizon={horizon} capitalInr={capitalInr} />
+          </>
+        )}
 
         {/* LIVE mode switch: confirm + fresh MFA step-up (C5) */}
         <ConfirmAction

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -293,6 +294,57 @@ def get_delivery_agents_status() -> list[dict[str, Any]]:
     return items
 
 
+_NUMBER_TOKEN_RE = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
+
+
+def _snapshot_numbers(payload: dict[str, Any]) -> list[float]:
+    """All numeric leaves of the snapshot payload (the grounding universe)."""
+    out: list[float] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, bool):
+            return
+        if isinstance(node, (int, float)):
+            out.append(float(node))
+        elif isinstance(node, dict):
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, (list, tuple)):
+            for v in node:
+                _walk(v)
+
+    _walk(payload)
+    return out
+
+
+def _number_is_grounded(value: float, allowed: list[float]) -> bool:
+    # Small counts ("6 agents", "3 sessions") and years are structural.
+    if value == int(value) and 0 <= value <= 12:
+        return True
+    if 1990 <= value <= 2100 and value == int(value):
+        return True
+    for ref in allowed:
+        if ref == 0:
+            if abs(value) <= 0.6:
+                return True
+            continue
+        if abs(value - ref) <= max(0.6, abs(ref) * 0.02):
+            return True
+    return False
+
+
+def _text_is_grounded(text: str, allowed: list[float]) -> bool:
+    """True when every number cited in ``text`` exists in the snapshot."""
+    for token in _NUMBER_TOKEN_RE.findall(text or ""):
+        try:
+            value = float(token.replace(",", ""))
+        except ValueError:
+            continue
+        if not _number_is_grounded(value, allowed):
+            return False
+    return True
+
+
 def _parse_confidence_pct(raw_val: Any, default: int = 65) -> int:
     """Parse 0-100 confidence, scaling fractional 0.0-1.0 LLM probabilities cleanly."""
     if raw_val is None or isinstance(raw_val, bool):
@@ -462,13 +514,26 @@ class DeliveryAgentOrchestrator:
 
         evidence: list[str] = list(inputs.supporting_evidence)
         flags: list[str] = list(inputs.risk_flags)
+        # Numeric grounding: agent prose may only cite numbers that exist in
+        # the snapshot payload. Ungrounded observations are dropped from
+        # evidence (and counted) instead of reaching the user as facts.
+        allowed_numbers = _snapshot_numbers(payload)
+        dropped_ungrounded = 0
         for rep in all_reports:
             for obs in rep.observations[:2]:
+                if not _text_is_grounded(obs, allowed_numbers):
+                    dropped_ungrounded += 1
+                    continue
                 if obs not in evidence:
                     evidence.append(obs)
             for warn in rep.warnings[:2]:
                 if warn not in flags:
                     flags.append(warn)
+        if dropped_ungrounded:
+            flags.append(
+                f"UNGROUNDED_CLAIMS_DROPPED: {dropped_ungrounded} agent observation(s) "
+                "cited numbers absent from the market snapshot"
+            )
         for c in contradictions:
             if c not in flags:
                 flags.append(c)
@@ -840,8 +905,15 @@ class DeliveryAgentOrchestrator:
             )
             if m_id:
                 try:
+                    # Judge blinding: the judge synthesizes specialist reports
+                    # and raw market facts WITHOUT the ensemble quant score or
+                    # factor scores, so it cannot anchor on the number it is
+                    # meant to independently check.
+                    blinded_payload = {
+                        k: v for k, v in payload.items() if k not in {"quant_score", "factors"}
+                    }
                     judge_payload = {
-                        **payload,
+                        **blinded_payload,
                         "agreement_pct": agreement_pct,
                         "contradictions": contradictions,
                         "specialist_reports": [r.to_dict() for r in specialist_reports],
@@ -907,16 +979,17 @@ class DeliveryAgentOrchestrator:
         elif bearish_votes >= 2 or len(contradictions) >= 2:
             adj = -6.0
 
-        projected = max(0.0, min(100.0, score.ai_score + adj))
+        # Blinded deterministic judge: verdict derives from specialist votes
+        # and agreement only — never from the ensemble ai_score.
         if hard_neg:
             verdict = "AVOID"
         elif pump_trap:
-            verdict = "WATCH" if projected >= 55.0 else "AVOID"
-        elif projected >= 78.0 and bullish_votes >= 4 and inputs.circuit_penalty == 0 and not contradictions:
+            verdict = "WATCH" if bullish_votes >= 3 else "AVOID"
+        elif bullish_votes >= 5 and agreement_pct >= 80.0 and inputs.circuit_penalty == 0 and not contradictions:
             verdict = "STRONG_BUY"
-        elif projected >= 62.0 and bearish_votes <= 1:
+        elif bullish_votes >= 4 and bearish_votes <= 1 and agreement_pct >= 60.0:
             verdict = "ACCUMULATE"
-        elif projected >= 48.0:
+        elif bullish_votes >= 2:
             verdict = "WATCH"
         else:
             verdict = "AVOID"

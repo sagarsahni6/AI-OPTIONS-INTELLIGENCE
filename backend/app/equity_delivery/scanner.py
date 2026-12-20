@@ -16,7 +16,8 @@ from app.core.cache import shared_cache
 from app.core.config import get_settings
 from app.core.exceptions import BrokerError
 from app.core.logging import get_logger
-from app.core.time_utils import utc_now
+from app.core.time_utils import IST, utc_now
+from app.equity_delivery.accumulation import AccumulationSignal, score_accumulation
 from app.equity_delivery.agents import CommitteeEvaluation, DeliveryAgentOrchestrator
 from app.equity_delivery.ensemble import (
     DeliveryHorizon,
@@ -27,9 +28,18 @@ from app.equity_delivery.ensemble import (
 )
 from app.equity_delivery.market_enrichment import LiveFundamentalFetcher, NSEDeliveryFetcher
 from app.equity_delivery.mtf import analyze_weekly_daily_mtf
+from app.equity_delivery.regime import RegimeDecision, compute_regime
+from app.equity_delivery.relative_strength import RSMetrics, compute_rs_metrics, rank_percentiles
 from app.equity_delivery.risk_manager import DeliveryRiskManager, DeliveryRiskPlan
 from app.equity_delivery.sentiment_feeds import NewsAndSocialBundle, NewsAndSocialCollector
 from app.equity_delivery.universe import EquityCandidate, get_delivery_universe
+from app.equity_delivery.universe_tiers import (
+    CorporateActionFetcher,
+    SurveillanceFetcher,
+    UniverseVerdict,
+    evaluate_universe_candidate,
+    ex_date_blackout,
+)
 from app.indicators.engine import (
     calculate_indicators,
     compute_ema_series,
@@ -52,6 +62,21 @@ class DeliveryScanResult:
     exchange: str = "NSE"
     symbol_token: str = ""
     data_provenance: str = "PAPER"
+    # Advanced upgrade context (Layers 1-3 inputs for trade-plan building).
+    universe_verdict: UniverseVerdict | None = None
+    rs_metrics: RSMetrics | None = None
+    rs_rank_pct: float | None = None
+    regime: RegimeDecision | None = None
+    accumulation: AccumulationSignal | None = None
+    event_blackout_reason: str = ""
+    price: float = 0.0
+    atr14: float = 0.0
+    ema20: float = 0.0
+    ema50: float = 0.0
+    closes_tail: tuple[float, ...] = ()
+    highs_tail: tuple[float, ...] = ()
+    lows_tail: tuple[float, ...] = ()
+    factor_scores: dict[str, float] | None = None
 
 
 class EquityDeliveryScanner:
@@ -66,6 +91,8 @@ class EquityDeliveryScanner:
         sentiment_collector: NewsAndSocialCollector | None = None,
         delivery_fetcher: NSEDeliveryFetcher | None = None,
         fundamental_fetcher: LiveFundamentalFetcher | None = None,
+        surveillance_fetcher: SurveillanceFetcher | None = None,
+        corp_action_fetcher: CorporateActionFetcher | None = None,
     ) -> None:
         self.ensemble = ensemble or MultiFactorDeliveryEnsemble()
         self.risk_manager = risk_manager or DeliveryRiskManager()
@@ -74,6 +101,8 @@ class EquityDeliveryScanner:
         self.sentiment_collector = sentiment_collector or NewsAndSocialCollector()
         self.delivery_fetcher = delivery_fetcher or NSEDeliveryFetcher()
         self.fundamental_fetcher = fundamental_fetcher or LiveFundamentalFetcher()
+        self.surveillance_fetcher = surveillance_fetcher or SurveillanceFetcher()
+        self.corp_action_fetcher = corp_action_fetcher or CorporateActionFetcher()
 
     def scan(
         self,
@@ -101,6 +130,7 @@ class EquityDeliveryScanner:
         limit: int = 15,
         max_candidates: int = 40,
         use_nim_ai: bool = True,
+        factor_weights: dict[str, float] | None = None,
     ) -> list[DeliveryScanResult]:
         """Run full data-driven AI Equity Delivery scan using live/mock broker, indicators, regimes, intel & NIM."""
         market_svc = MarketDataService(broker)
@@ -112,12 +142,14 @@ class EquityDeliveryScanner:
             breakout_radar=(horizon == DeliveryHorizon.BREAKOUT_RADAR),
         )[:max_candidates]
 
-        # 1. Macro Market Regime (NIFTY 1D) & Institutional FII/DII + Event Risk Context
+        # 1. Macro Market Regime (NIFTY 50/200 DMA + breadth) & Institutional context
         nifty_regime_label = "NEUTRAL"
         nifty_regime_score = 62.0
         nifty_ret_20d = 0.0
+        nifty_closes: list[float] = []
+        regime_decision = compute_regime([])
         with contextlib.suppress(Exception):
-            _, nifty_bars = await market_svc.get_candles(db, "NIFTY", timeframe="1D", limit=90)
+            _, nifty_bars = await market_svc.get_candles(db, "NIFTY", timeframe="1D", limit=260)
             if len(nifty_bars) >= 20:
                 closed_only = get_settings().enforce_closed_bars_for_signals
                 nifty_closed, _ = split_closed_and_forming_bars(nifty_bars, timeframe="1D")
@@ -135,6 +167,28 @@ class EquityDeliveryScanner:
                 c1 = float(eff_nifty[-1].close_price)
                 if c0 > 0:
                     nifty_ret_20d = (c1 - c0) / c0
+                nifty_closes = [float(b.close_price) for b in eff_nifty]
+
+        breadth_score: float | None = None
+        with contextlib.suppress(Exception):
+            from app.intel.market_pulse import get_market_pulse
+
+            pulse = await get_market_pulse(db, broker)
+            raw_breadth = pulse.get("breadth_score") if isinstance(pulse, dict) else None
+            breadth_score = float(raw_breadth) if raw_breadth is not None else None
+        regime_decision = compute_regime(nifty_closes, breadth_score=breadth_score)
+
+        surveillance_symbols, surveillance_status = await self.surveillance_fetcher.get_surveillance_symbols()
+
+        # Sector index closes (once per distinct sector index) for RS ranking.
+        sector_closes_map: dict[str, list[float]] = {}
+        for sector_index in sorted({c.sector_index for c in universe}):
+            if sector_index in {"NIFTY", ""}:
+                continue
+            with contextlib.suppress(Exception):
+                _, sec_bars = await market_svc.get_candles(db, sector_index, timeframe="1D", limit=160)
+                if len(sec_bars) >= 60:
+                    sector_closes_map[sector_index] = [float(b.close_price) for b in sec_bars]
 
         intel_ctx: dict[str, Any] = {}
         delivery_map: dict[str, dict[str, Any]] = {}
@@ -169,6 +223,7 @@ class EquityDeliveryScanner:
         # (AsyncSession is not concurrency-safe across gathered tasks and Angel One historical is <=1 req/s).
         is_angel = getattr(broker, "adapter_name", "mock") == "angel_one"
         preliminary: list[tuple[EquityCandidate, FactorInputs, float, float, str, str, str]] = []
+        scan_ctx: dict[str, dict[str, Any]] = {}
         consecutive_rl_failures = 0
 
         for cand in universe:
@@ -191,6 +246,25 @@ class EquityDeliveryScanner:
                 continue
             if len(candles) < 25:
                 continue
+            closes_list = [float(b.close_price) for b in candles]
+            vols_list = [float(b.volume) for b in candles]
+            verdict = evaluate_universe_candidate(
+                cand,
+                closes=closes_list,
+                volumes=vols_list,
+                surveillance_symbols=surveillance_symbols,
+                surveillance_status=surveillance_status,
+            )
+            rs_metrics = compute_rs_metrics(
+                cand.symbol,
+                closes_list,
+                nifty_closes,
+                sector_closes_map.get(cand.sector_index),
+            )
+            accumulation: AccumulationSignal | None = None
+            with contextlib.suppress(Exception):
+                history = await self.delivery_fetcher.get_delivery_history(cand.symbol, sessions=25)
+                accumulation = score_accumulation(history, closes=closes_list, volumes=vols_list)
             inputs, price, atr14, prov = self._compute_candidate_inputs(
                 cand,
                 candles,
@@ -202,12 +276,39 @@ class EquityDeliveryScanner:
                 fii_bias=fii_bias,
                 event_risk_active=event_risk_active,
                 delivery_info=delivery_map.get(cand.symbol),
+                verdict=verdict,
+                rs_metrics=rs_metrics,
+                accumulation=accumulation,
+                regime=regime_decision,
             )
             if inputs is None:
                 continue
             preliminary.append(
                 (cand, inputs, price, atr14, inst.trading_symbol, inst.token, prov)
             )
+            scan_ctx[cand.symbol] = {
+                "verdict": verdict,
+                "rs": rs_metrics,
+                "accumulation": accumulation,
+                "candles": candles,
+            }
+
+        # Cross-sectional RS ranking across everything scanned.
+        rs_ranks = rank_percentiles(
+            [ctx["rs"] for ctx in scan_ctx.values() if ctx.get("rs") is not None]
+        )
+        preliminary = [
+            (
+                cand,
+                replace(inputs, rs_rank_pct=rs_ranks.get(cand.symbol)),
+                price,
+                atr14,
+                t_sym,
+                tok,
+                prov,
+            )
+            for cand, inputs, price, atr14, t_sym, tok, prov in preliminary
+        ]
 
         # Score quantitatively first so NIM only reviews top candidates
         scored_pre: list[tuple[DeliverySignalScore, EquityCandidate, FactorInputs, float, float, str, str, str]] = []
@@ -217,6 +318,7 @@ class EquityDeliveryScanner:
                 sector=cand.sector,
                 horizon=horizon,
                 inputs=inputs,
+                weights_override=factor_weights,
             )
             scored_pre.append((sig, cand, inputs, price, atr14, t_sym, tok, prov))
 
@@ -269,6 +371,7 @@ class EquityDeliveryScanner:
                     sector=cand.sector,
                     horizon=horizon,
                     inputs=blended_inputs,
+                    weights_override=factor_weights,
                 )
                 plan = self.risk_manager.build_risk_plan(
                     entry_price=price,
@@ -297,6 +400,23 @@ class EquityDeliveryScanner:
         )
         committee_map: dict[str, CommitteeEvaluation] = dict(comm_pairs)
 
+        # Per-symbol event blackout (results within 3 sessions) + CA ex-dates
+        # for the top slice; failures are honest-empty (no blackout claimed).
+        blackout_map: dict[str, str] = {}
+        for _sig, cand, _inputs, _price, _atr, _t, _tok, _p in top_slice:
+            reason = await self._symbol_event_blackout(db, cand.symbol)
+            if not reason:
+                with contextlib.suppress(Exception):
+                    actions, ca_status = await self.corp_action_fetcher.get_actions(cand.symbol)
+                    if ca_status == "AVAILABLE":
+                        blocked, ca_reason = ex_date_blackout(
+                            actions, today=utc_now().astimezone(IST).date()
+                        )
+                        if blocked:
+                            reason = ca_reason
+            if reason:
+                blackout_map[cand.symbol] = reason
+
         final_results: list[DeliveryScanResult] = []
         for sig, cand, inputs, price, atr14, t_sym, tok, prov in scored_pre:
             comm = committee_map.get(cand.symbol)
@@ -309,6 +429,7 @@ class EquityDeliveryScanner:
                     sector=cand.sector,
                     horizon=horizon,
                     inputs=refined_inputs,
+                    weights_override=factor_weights,
                 )
 
             if sig.ai_score < min_score:
@@ -320,6 +441,11 @@ class EquityDeliveryScanner:
                 horizon=horizon,
                 nifty_regime_label=inputs.regime_label,
             )
+            ctx = scan_ctx.get(cand.symbol, {})
+            ctx_candles: list[BrokerCandle] = ctx.get("candles") or []
+            ctx_closes = [float(b.close_price) for b in ctx_candles]
+            ema20_v = float(compute_ema_series(ctx_closes, 20)[-1]) if len(ctx_closes) >= 20 else price
+            ema50_v = float(compute_ema_series(ctx_closes, 50)[-1]) if len(ctx_closes) >= 50 else ema20_v
             final_results.append(
                 DeliveryScanResult(
                     score=sig,
@@ -328,6 +454,30 @@ class EquityDeliveryScanner:
                     exchange=cand.exchange,
                     symbol_token=tok,
                     data_provenance=prov,
+                    universe_verdict=ctx.get("verdict"),
+                    rs_metrics=ctx.get("rs"),
+                    rs_rank_pct=rs_ranks.get(cand.symbol),
+                    regime=regime_decision,
+                    accumulation=ctx.get("accumulation"),
+                    event_blackout_reason=blackout_map.get(cand.symbol, ""),
+                    price=price,
+                    atr14=atr14,
+                    ema20=round(ema20_v, 2),
+                    ema50=round(ema50_v, 2),
+                    closes_tail=tuple(float(b.close_price) for b in ctx_candles[-40:]),
+                    highs_tail=tuple(float(b.high_price) for b in ctx_candles[-40:]),
+                    lows_tail=tuple(float(b.low_price) for b in ctx_candles[-40:]),
+                    factor_scores={
+                        "technical": float(sig.factors.technical),
+                        "volume_delivery": float(sig.factors.volume_delivery),
+                        "sector_regime": float(sig.factors.sector_regime),
+                        "fundamental": float(sig.factors.fundamental),
+                        **(
+                            {"news_sentiment": float(sig.factors.news_sentiment)}
+                            if sig.factors.news_sentiment is not None
+                            else {}
+                        ),
+                    },
                 )
             )
 
@@ -432,6 +582,40 @@ class EquityDeliveryScanner:
         )
 
     @staticmethod
+    async def _symbol_event_blackout(db: AsyncSession, symbol: str) -> str:
+        """Results/event blackout: block new entries within 3 sessions before
+        a symbol-specific event (earnings etc.) from the unified calendar."""
+        from datetime import timedelta
+
+        from sqlalchemy import select
+
+        from app.models.market_intel import MarketEventEntry
+
+        today = utc_now().astimezone(IST).date()
+        window_end = today + timedelta(days=5)
+        try:
+            rows = (
+                await db.scalars(
+                    select(MarketEventEntry).where(
+                        MarketEventEntry.is_active.is_(True),
+                        MarketEventEntry.event_date >= today,
+                        MarketEventEntry.event_date <= window_end,
+                    )
+                )
+            ).all()
+        except Exception:
+            return ""
+        sym = symbol.strip().upper()
+        for row in rows:
+            affected = [str(s).upper() for s in (row.affected_symbols or [])]
+            if sym in affected and row.block_new_trades:
+                return (
+                    f"EVENT_BLACKOUT: {row.title} on {row.event_date.isoformat()} "
+                    "(no new entries within 3 sessions)"
+                )
+        return ""
+
+    @staticmethod
     def _blend_sentiment_inputs(
         inputs: FactorInputs,
         sb: NewsAndSocialBundle | None,
@@ -442,28 +626,7 @@ class EquityDeliveryScanner:
             blended_sent = _clamp(sb.combined_sentiment_score)
         else:
             blended_sent = _clamp((inputs.news_sentiment_score * 0.35) + (sb.combined_sentiment_score * 0.65))
-        return FactorInputs(
-            technical_score=inputs.technical_score,
-            volume_delivery_score=inputs.volume_delivery_score,
-            sector_regime_score=inputs.sector_regime_score,
-            fundamental_score=inputs.fundamental_score,
-            news_sentiment_score=round(blended_sent, 2),
-            regime_label=inputs.regime_label,
-            supporting_evidence=inputs.supporting_evidence,
-            risk_flags=inputs.risk_flags,
-            catalyst_summary=inputs.catalyst_summary,
-            circuit_penalty=inputs.circuit_penalty,
-            daily_change_pct=inputs.daily_change_pct,
-            bb_width_pct=inputs.bb_width_pct,
-            volume_surge_ratio=inputs.volume_surge_ratio,
-            mtf=inputs.mtf,
-            delivery_pct=inputs.delivery_pct,
-            delivery_source=inputs.delivery_source,
-            ml_win_prob_pct=inputs.ml_win_prob_pct,
-            ml_quality_delta=inputs.ml_quality_delta,
-            ml_model_active=inputs.ml_model_active,
-            ml_top_drivers=inputs.ml_top_drivers,
-        )
+        return replace(inputs, news_sentiment_score=round(blended_sent, 2))
 
     @classmethod
     def _apply_committee_and_sentiment(
@@ -492,36 +655,20 @@ class EquityDeliveryScanner:
             if sb is not None
             else {}
         )
-        return FactorInputs(
-            technical_score=base.technical_score,
-            volume_delivery_score=base.volume_delivery_score,
-            sector_regime_score=base.sector_regime_score,
-            fundamental_score=base.fundamental_score,
-            news_sentiment_score=base.news_sentiment_score,
-            regime_label=base.regime_label,
+        return replace(
+            base,
             supporting_evidence=tuple(comm.supporting_evidence),
             risk_flags=tuple(comm.risk_flags),
             nim_adjustment=comm.adjustment,
             nim_verdict=comm.verdict,
             nim_model_used=comm.nim_model_used,
             catalyst_summary=comm.catalyst_summary or base.catalyst_summary,
-            circuit_penalty=base.circuit_penalty,
-            daily_change_pct=base.daily_change_pct,
-            bb_width_pct=base.bb_width_pct,
-            volume_surge_ratio=base.volume_surge_ratio,
             agent_committee=tuple(r.to_dict() for r in comm.reports),
             invalidation_rule=comm.invalidation_rule,
             agreement_pct=comm.agreement_pct,
             contradictions=tuple(comm.contradictions),
             live_news=tuple(sb.headlines[:5]) if sb is not None else (),
             social_metrics=social_metrics,
-            mtf=base.mtf,
-            delivery_pct=base.delivery_pct,
-            delivery_source=base.delivery_source,
-            ml_win_prob_pct=base.ml_win_prob_pct,
-            ml_quality_delta=base.ml_quality_delta,
-            ml_model_active=base.ml_model_active,
-            ml_top_drivers=base.ml_top_drivers,
         )
 
     def _compute_candidate_inputs(
@@ -537,6 +684,10 @@ class EquityDeliveryScanner:
         fii_bias: str,
         event_risk_active: bool,
         delivery_info: dict[str, Any] | None = None,
+        verdict: UniverseVerdict | None = None,
+        rs_metrics: RSMetrics | None = None,
+        accumulation: AccumulationSignal | None = None,
+        regime: RegimeDecision | None = None,
     ) -> tuple[FactorInputs | None, float, float, str]:
         raw_bars = sorted(candles, key=lambda c: c.candle_ts_utc)
         closed_only = get_settings().enforce_closed_bars_for_signals
@@ -688,6 +839,16 @@ class EquityDeliveryScanner:
             flags.append("High-impact macro event risk active today")
         if nifty_regime_label == "BEARISH_TREND":
             flags.append("Broad market NIFTY in bearish trend — keep tight ATR SL")
+        if accumulation is not None and accumulation.flag:
+            evidence.append(
+                f"Delivery accumulation pattern (score {accumulation.score:.0f}/100): "
+                + "; ".join(accumulation.reasons[:2])
+            )
+        if verdict is not None:
+            for veto in verdict.veto_reasons:
+                flags.append(veto)
+        if regime is not None and regime.state == "RISK_OFF":
+            flags.append("Regime gate: RISK_OFF — new delivery longs blocked")
 
         ml_win_prob: float | None = None
         ml_delta = 0.0
@@ -749,6 +910,12 @@ class EquityDeliveryScanner:
                 ml_quality_delta=ml_delta,
                 ml_model_active=ml_active,
                 ml_top_drivers=ml_drivers,
+                rs_rank_pct=None,
+                rs_vs_nifty=rs_metrics.rs_vs_nifty if rs_metrics is not None else None,
+                accumulation_score=accumulation.score if accumulation is not None else None,
+                accumulation_flag=bool(accumulation.flag) if accumulation is not None else False,
+                universe_tier=verdict.tier if verdict is not None else "WATCH_ONLY",
+                regime_state=regime.state if regime is not None else "UNAVAILABLE",
             ),
             round(price, 2),
             round(atr14, 2),

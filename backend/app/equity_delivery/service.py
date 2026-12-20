@@ -36,20 +36,46 @@ from app.core.locks import acquire_position_lock
 from app.core.logging import get_logger
 from app.core.market_session import get_nse_market_status
 from app.core.time_utils import IST, to_ist, to_utc, utc_now
+from app.equity_delivery.backtest_v2 import WalkForwardDeliveryBacktester
 from app.equity_delivery.backtester import DeliveryBacktester
 from app.equity_delivery.ensemble import DeliveryHorizon
+from app.equity_delivery.exit_ladder import LadderBar, LadderState, advance_ladder, validate_add_on
+from app.equity_delivery.factor_ledger import (
+    FactorOutcome,
+    bucket_for_score,
+    compute_factor_precision,
+    precision_weighted_weights,
+)
+from app.equity_delivery.paper_proof import JournalTrade, evaluate_paper_proof, journal_summary
+from app.equity_delivery.portfolio_risk import OpenRiskPosition, evaluate_portfolio_risk
+from app.equity_delivery.regime import compute_regime
 from app.equity_delivery.risk_manager import (
     DeliveryRiskManager,
     calculate_cnc_charges,
     check_sector_exposure,
 )
 from app.equity_delivery.scanner import EquityDeliveryScanner
+from app.equity_delivery.trade_plan import (
+    PLAN_ENTERED,
+    PLAN_EXPIRED,
+    PLAN_INVALIDATED,
+    PLAN_TRIGGERED,
+    PLAN_WAITING,
+    build_trade_plan,
+    evaluate_plan_trigger,
+)
 from app.equity_delivery.universe import EquityCandidate, get_delivery_universe
+from app.equity_delivery.universe_tiers import TIER_WATCH_ONLY
 from app.indicators.engine import calculate_indicators
 from app.intel.service import is_event_risk_active
 from app.market_data.ingestion.service import MarketDataService
 from app.market_data.quality.scoring import compute_symbol_data_quality
-from app.models.equity_delivery import DeliveryPosition, DeliverySignal
+from app.models.equity_delivery import (
+    DeliveryFactorOutcome,
+    DeliveryPosition,
+    DeliverySignal,
+    DeliveryTradePlan,
+)
 from app.models.market import Instrument
 from app.models.trading import BrokerOrder
 from app.notifications.service import NotificationService, NotificationType
@@ -108,6 +134,13 @@ def serialize_signal(sig: DeliverySignal) -> dict[str, Any]:
         "reward_risk_t2": float(sig.reward_risk_t2),
         "status": sig.status,
         "rationale": sig.rationale,
+        "universe_tier": sig.universe_tier,
+        "rs_rank_pct": float(sig.rs_rank_pct) if sig.rs_rank_pct is not None else None,
+        "regime_state": sig.regime_state,
+        "accumulation_flag": sig.accumulation_flag,
+        "actionable": sig.actionable,
+        "veto_reasons": sig.veto_reasons or [],
+        "plan_id": str(sig.plan_id) if sig.plan_id else None,
         "est_charges_buy": calculate_cnc_charges(sig.suggested_qty, float(sig.entry_price), "BUY"),
         "created_at": sig.created_at.isoformat() if sig.created_at else None,
     }
@@ -145,6 +178,66 @@ def serialize_position(pos: DeliveryPosition) -> dict[str, Any]:
         "status": pos.status,
         "created_at": pos.created_at.isoformat() if pos.created_at else None,
         "closed_at": pos.closed_at.isoformat() if pos.closed_at else None,
+        "plan_id": str(pos.plan_id) if pos.plan_id else None,
+        "setup_type": pos.setup_type,
+        "open_r": (
+            round(float((pos.current_price - pos.avg_price) / pos.r_unit), 3)
+            if pos.r_unit and pos.r_unit > 0 and pos.status == "OPEN"
+            else None
+        ),
+        "realized_r": float(pos.realized_r) if pos.realized_r is not None else None,
+        "mae_pct": float(pos.mae_pct),
+        "mfe_pct": float(pos.mfe_pct),
+        "ladder": {
+            "t1_booked": pos.t1_hit,
+            "t2_booked": pos.t2_booked,
+            "breakeven_locked": bool(pos.t1_hit and pos.trailing_sl >= pos.avg_price),
+            "sessions_held": pos.sessions_held,
+            "time_stop_sessions_left": max(
+                0, (20 if pos.horizon == "POSITIONAL" else 10) - pos.sessions_held
+            ),
+        },
+    }
+
+
+def serialize_plan(plan: DeliveryTradePlan, *, live_ltp: float | None = None) -> dict[str, Any]:
+    trigger = float(plan.trigger_price)
+    distance_pct = None
+    if live_ltp is not None and trigger > 0:
+        distance_pct = round(((trigger - live_ltp) / trigger) * 100.0, 2)
+    return {
+        "id": str(plan.id),
+        "signal_id": str(plan.signal_id) if plan.signal_id else None,
+        "symbol": plan.symbol,
+        "sector": plan.sector,
+        "horizon": plan.horizon,
+        "setup_type": plan.setup_type,
+        "universe_tier": plan.universe_tier,
+        "status": plan.status,
+        "trigger_price": trigger,
+        "entry_zone_low": float(plan.entry_zone_low),
+        "entry_zone_high": float(plan.entry_zone_high),
+        "no_chase_price": float(plan.no_chase_price),
+        "stop_loss": float(plan.stop_loss),
+        "target_1": float(plan.target_1),
+        "target_2": float(plan.target_2),
+        "suggested_qty": plan.suggested_qty,
+        "risk_inr": float(plan.risk_inr),
+        "reward_risk_t1": 1.0,
+        "reward_risk_t2": 2.0,
+        "atr_14": float(plan.atr_14),
+        "rs_rank_pct": float(plan.rs_rank_pct) if plan.rs_rank_pct is not None else None,
+        "regime_state": plan.regime_state,
+        "accumulation_flag": plan.accumulation_flag,
+        "actionable": plan.actionable,
+        "veto_reasons": plan.veto_reasons or [],
+        "valid_until": plan.valid_until.isoformat() if plan.valid_until else None,
+        "sessions_waiting": plan.sessions_waiting,
+        "position_id": str(plan.position_id) if plan.position_id else None,
+        "status_reason": plan.status_reason,
+        "created_at": plan.created_at.isoformat() if plan.created_at else None,
+        "live_ltp": live_ltp,
+        "distance_to_trigger_pct": distance_pct,
     }
 
 
@@ -180,8 +273,10 @@ class EquityDeliveryService:
     ) -> list[dict[str, Any]]:
         async with _get_scan_lock(user_id, horizon):
             try:
+                prefs = await self.get_delivery_settings(user_id)
                 risk_mgr = DeliveryRiskManager(total_delivery_capital=capital_inr)
                 scanner = EquityDeliveryScanner(risk_manager=risk_mgr)
+                factor_weights = await self._precision_factor_weights(db, user_id, horizon)
 
                 results = await scanner.scan_live(
                     db,
@@ -192,9 +287,11 @@ class EquityDeliveryService:
                     min_score=min_score,
                     limit=limit,
                     use_nim_ai=use_nim_ai,
+                    factor_weights=factor_weights,
                 )
 
-                # Expire older PENDING signals for this user & horizon so the queue stays fresh
+                # Expire older PENDING signals and WAITING plans for this
+                # user & horizon so the queue stays fresh.
                 old_pending = (
                     await db.scalars(
                         select(DeliverySignal).where(
@@ -206,9 +303,88 @@ class EquityDeliveryService:
                 ).all()
                 for old in old_pending:
                     old.status = "EXPIRED"
+                old_plans = (
+                    await db.scalars(
+                        select(DeliveryTradePlan).where(
+                            DeliveryTradePlan.user_id == user_id,
+                            DeliveryTradePlan.horizon == horizon.value,
+                            DeliveryTradePlan.status == PLAN_WAITING,
+                        )
+                    )
+                ).all()
+                for old_plan in old_plans:
+                    old_plan.status = PLAN_EXPIRED
+                    old_plan.status_reason = "Superseded by a newer scan"
+
+                # Portfolio state for plan sizing (heat/cash/drawdown).
+                pf_decision = await self._portfolio_decision(db, user_id=user_id, prefs=prefs)
+                available_cash = float(prefs["capital_inr"]) * (pf_decision.cash_reserve_pct / 100.0)
+                today_ist = utc_now().astimezone(IST).date()
 
                 created_rows: list[DeliverySignal] = []
+                created_plans: list[DeliveryTradePlan] = []
                 for res in results:
+                    verdict = res.universe_verdict
+                    regime = res.regime or compute_regime([])
+                    plan_draft = build_trade_plan(
+                        symbol=res.score.symbol,
+                        sector=res.score.sector,
+                        horizon=horizon.value,
+                        price=res.price or float(res.risk_plan.entry_price),
+                        closes=list(res.closes_tail),
+                        highs=list(res.highs_tail),
+                        lows=list(res.lows_tail),
+                        ema20=res.ema20 or float(res.risk_plan.entry_price),
+                        ema50=res.ema50 or float(res.risk_plan.entry_price),
+                        atr14=res.atr14 or float(res.risk_plan.atr_14),
+                        universe_tier=verdict.tier if verdict else TIER_WATCH_ONLY,
+                        universe_vetoes=verdict.veto_reasons if verdict else ("UNIVERSE_UNAVAILABLE",),
+                        regime_state=regime.state,
+                        regime_allows_longs=regime.allows_new_longs,
+                        regime_size_multiplier=regime.size_multiplier,
+                        rs_rank_pct=res.rs_rank_pct,
+                        accumulation_flag=bool(res.accumulation.flag) if res.accumulation else False,
+                        event_blackout_reason=res.event_blackout_reason,
+                        ai_score=res.score.ai_score,
+                        min_actionable_score=min_score,
+                        capital_inr=float(prefs["capital_inr"]),
+                        risk_pct=float(prefs["risk_per_trade_pct"]) / 100.0,
+                        portfolio_size_multiplier=pf_decision.size_multiplier if pf_decision.allowed else 0.0,
+                        available_cash_inr=available_cash,
+                        today=today_ist,
+                    )
+                    plan_row = DeliveryTradePlan(
+                        user_id=user_id,
+                        symbol=plan_draft.symbol,
+                        sector=plan_draft.sector,
+                        horizon=plan_draft.horizon,
+                        setup_type=plan_draft.setup_type,
+                        universe_tier=plan_draft.universe_tier,
+                        status=PLAN_WAITING,
+                        trigger_price=_dec(plan_draft.trigger_price),
+                        entry_zone_low=_dec(plan_draft.entry_zone_low),
+                        entry_zone_high=_dec(plan_draft.entry_zone_high),
+                        no_chase_price=_dec(plan_draft.no_chase_price),
+                        stop_loss=_dec(plan_draft.stop_loss),
+                        target_1=_dec(plan_draft.target_1),
+                        target_2=_dec(plan_draft.target_2),
+                        suggested_qty=plan_draft.suggested_qty,
+                        risk_inr=_dec(plan_draft.risk_inr),
+                        r_unit=_dec(plan_draft.r_unit),
+                        atr_14=_dec(plan_draft.atr_14),
+                        rs_rank_pct=_dec(plan_draft.rs_rank_pct, "0.000001")
+                        if plan_draft.rs_rank_pct is not None
+                        else None,
+                        regime_state=plan_draft.regime_state,
+                        accumulation_flag=plan_draft.accumulation_flag,
+                        actionable=plan_draft.actionable,
+                        veto_reasons=list(plan_draft.veto_reasons),
+                        valid_until=plan_draft.valid_until,
+                        sessions_waiting=0,
+                    )
+                    db.add(plan_row)
+                    created_plans.append(plan_row)
+
                     row = DeliverySignal(
                         user_id=user_id,
                         symbol=res.score.symbol,
@@ -222,21 +398,33 @@ class EquityDeliveryService:
                         data_provenance=res.data_provenance,
                         factor_breakdown=res.score.factors.to_dict(),
                         ai_thesis=res.score.ai_thesis,
-                        entry_price=_dec(res.risk_plan.entry_price),
-                        stop_loss=_dec(res.risk_plan.stop_loss),
-                        target_1=_dec(res.risk_plan.target_1),
-                        target_2=_dec(res.risk_plan.target_2),
-                        atr_14=_dec(res.risk_plan.atr_14),
-                        suggested_qty=res.risk_plan.suggested_qty,
-                        max_risk_inr=_dec(res.risk_plan.max_risk_amount),
-                        reward_risk_t1=_dec(res.risk_plan.reward_risk_t1, "0.01"),
-                        reward_risk_t2=_dec(res.risk_plan.reward_risk_t2, "0.01"),
+                        entry_price=_dec(plan_draft.trigger_price),
+                        stop_loss=_dec(plan_draft.stop_loss),
+                        target_1=_dec(plan_draft.target_1),
+                        target_2=_dec(plan_draft.target_2),
+                        atr_14=_dec(plan_draft.atr_14),
+                        suggested_qty=plan_draft.suggested_qty,
+                        max_risk_inr=_dec(plan_draft.risk_inr),
+                        reward_risk_t1=_dec(plan_draft.reward_risk_t1, "0.01"),
+                        reward_risk_t2=_dec(plan_draft.reward_risk_t2, "0.01"),
                         status="PENDING",
                         rationale=res.score.rationale,
+                        universe_tier=plan_draft.universe_tier,
+                        rs_rank_pct=_dec(plan_draft.rs_rank_pct, "0.000001")
+                        if plan_draft.rs_rank_pct is not None
+                        else None,
+                        regime_state=plan_draft.regime_state,
+                        accumulation_flag=plan_draft.accumulation_flag,
+                        actionable=plan_draft.actionable,
+                        veto_reasons=list(plan_draft.veto_reasons),
                     )
                     db.add(row)
                     created_rows.append(row)
 
+                await db.flush()
+                for row, plan_row in zip(created_rows, created_plans, strict=False):
+                    row.plan_id = plan_row.id
+                    plan_row.signal_id = row.id
                 await db.flush()
 
                 for row in created_rows[:3]:
@@ -260,33 +448,12 @@ class EquityDeliveryService:
                 # Immediately subscribe scanned symbols for live ticks
                 await self._resolve_live_quotes_for_symbols(db, [r.symbol for r in created_rows])
 
-                # Optional strictly PAPER-only Auto-Pilot for high-agreement STRONG_BUY setups
-                prefs = await self.get_delivery_settings(user_id)
-                if prefs.get("auto_trade_paper"):
-                    auto_count = 0
-                    for row in created_rows:
-                        if auto_count >= 2:
-                            break
-                        thesis = row.ai_thesis or {}
-                        social_m = thesis.get("social_metrics") or {}
-                        verdict = str(thesis.get("ai_verdict") or "").upper()
-                        agreement = float(thesis.get("agreement_pct") or 0.0)
-                        if (
-                            verdict == "STRONG_BUY"
-                            and agreement >= 80.0
-                            and not social_m.get("hard_negative_catalyst")
-                            and not social_m.get("pump_trap_risk")
-                        ):
-                            with contextlib.suppress(AuthorizationError, ValidationError, ConflictError):
-                                await self.approve_signal(
-                                    db,
-                                    user_id=user_id,
-                                    signal_id=row.id,
-                                    mode="PAPER",
-                                    bypass_sector_cap=False,
-                                )
-                                await db.refresh(row)
-                                auto_count += 1
+                # Paper-proof auto-entry: actionable plans enter PAPER when
+                # their trigger fires (evaluated now and on every monitor
+                # cycle). Live entry remains manual + fully gated.
+                if prefs.get("paper_proof_mode") or prefs.get("auto_trade_paper"):
+                    with contextlib.suppress(Exception):
+                        await self.monitor_plans(db, user_id=user_id)
 
                 return [serialize_signal(r) for r in created_rows]
             finally:
@@ -737,6 +904,69 @@ class EquityDeliveryService:
                 f"limit {exposure['max_deployed_pct']}%."
             )
 
+        # Layer 4 portfolio guardrails: heat, risk-weighted sector cap,
+        # position count, cash reserve, drawdown ladder.
+        pf_decision = await self._portfolio_decision(
+            db,
+            user_id=user_id,
+            prefs=prefs,
+            proposed_sector=sig.sector,
+            proposed_risk_inr=float(fill_price - sig.stop_loss) * qty
+            if fill_price > sig.stop_loss
+            else 0.0,
+            proposed_value_inr=float(fill_price) * qty,
+        )
+        if not pf_decision.allowed:
+            raise ValidationError(
+                "Portfolio risk gate blocked entry: " + "; ".join(pf_decision.reasons)
+            )
+
+        # Plan discipline: a linked plan's no-chase cap binds manual approvals.
+        linked_plan: DeliveryTradePlan | None = None
+        eff_stop = sig.stop_loss
+        eff_target_1 = sig.target_1
+        eff_target_2 = sig.target_2
+        eff_setup_type = ""
+        if sig.plan_id:
+            linked_plan = await db.get(DeliveryTradePlan, sig.plan_id)
+            if linked_plan is not None:
+                if fill_price > linked_plan.no_chase_price:
+                    raise SafetyViolationError(
+                        f"Price ₹{fill_price} beyond plan no-chase cap ₹{linked_plan.no_chase_price}; "
+                        "wait for a fresh plan instead of chasing",
+                        code="PLAN_NO_CHASE",
+                    )
+                plan_r = (
+                    linked_plan.r_unit
+                    if linked_plan.r_unit > 0
+                    else (linked_plan.trigger_price - linked_plan.stop_loss)
+                )
+                if fill_price <= linked_plan.stop_loss:
+                    if norm_mode == "LIVE":
+                        raise SafetyViolationError(
+                            f"Price ₹{fill_price} at/below plan stop ₹{linked_plan.stop_loss}; "
+                            "plan structure is broken",
+                            code="PLAN_STRUCTURE_BROKEN",
+                        )
+                    # Paper anticipation entry: R-defined stop from the fill;
+                    # labelled so journal evidence stays separable.
+                    eff_stop = (fill_price - plan_r).quantize(Decimal("0.01"))
+                    eff_setup_type = f"{linked_plan.setup_type}_ANTICIPATION"
+                elif fill_price < linked_plan.trigger_price:
+                    if (fill_price - linked_plan.stop_loss) < plan_r * Decimal("0.5"):
+                        raise SafetyViolationError(
+                            "Price too close to plan stop for a coherent R multiple; wait for the trigger",
+                            code="PLAN_TOO_CLOSE_TO_STOP",
+                        )
+                    eff_stop = linked_plan.stop_loss
+                    eff_setup_type = f"{linked_plan.setup_type}_ANTICIPATION"
+                else:
+                    eff_stop = linked_plan.stop_loss
+                    eff_setup_type = linked_plan.setup_type
+                eff_r = fill_price - eff_stop
+                eff_target_1 = (fill_price + eff_r).quantize(Decimal("0.01"))
+                eff_target_2 = (fill_price + 2 * eff_r).quantize(Decimal("0.01"))
+
         idemp_key = f"del-buy-{sig.id}"
         order_tag = f"DEL_{sig.id.hex[:6]}_{sig.symbol}"[:20]
 
@@ -791,16 +1021,21 @@ class EquityDeliveryService:
                 current_price=fill_price,
                 highest_price=fill_price,
                 atr_14=sig.atr_14,
-                initial_stop_loss=sig.stop_loss,
-                stop_loss=sig.stop_loss,
-                trailing_sl=sig.stop_loss,
-                target_1=sig.target_1,
-                target_2=sig.target_2,
+                initial_stop_loss=eff_stop,
+                stop_loss=eff_stop,
+                trailing_sl=eff_stop,
+                target_1=eff_target_1,
+                target_2=eff_target_2,
                 t1_hit=False,
                 unrealized_pnl=Decimal("0.00"),
                 realized_pnl=Decimal("0.00"),
                 broker_order_id=idemp_key,
                 status="PENDING_FILL",
+                plan_id=linked_plan.id if linked_plan else None,
+                setup_type=eff_setup_type,
+                r_unit=(fill_price - eff_stop) if fill_price > eff_stop else Decimal("0.00"),
+                plan_entry_price=sig.entry_price,
+                total_charges_inr=_dec(calculate_cnc_charges(qty, float(fill_price), "BUY")["total_charges"]),
             )
             db.add(broker_order)
             db.add(pos)
@@ -877,20 +1112,29 @@ class EquityDeliveryService:
                 current_price=fill_price,
                 highest_price=fill_price,
                 atr_14=sig.atr_14,
-                initial_stop_loss=sig.stop_loss,
-                stop_loss=sig.stop_loss,
-                trailing_sl=sig.stop_loss,
-                target_1=sig.target_1,
-                target_2=sig.target_2,
+                initial_stop_loss=eff_stop,
+                stop_loss=eff_stop,
+                trailing_sl=eff_stop,
+                target_1=eff_target_1,
+                target_2=eff_target_2,
                 t1_hit=False,
                 unrealized_pnl=Decimal("0.00"),
                 realized_pnl=Decimal("0.00"),
                 broker_order_id=broker_order_id,
                 status="OPEN",
+                plan_id=linked_plan.id if linked_plan else None,
+                setup_type=eff_setup_type,
+                r_unit=(fill_price - eff_stop) if fill_price > eff_stop else Decimal("0.00"),
+                plan_entry_price=sig.entry_price,
+                total_charges_inr=_dec(calculate_cnc_charges(qty, float(fill_price), "BUY")["total_charges"]),
             )
             db.add(pos)
             await db.flush()
 
+        if linked_plan is not None:
+            linked_plan.status = PLAN_ENTERED
+            linked_plan.position_id = pos.id
+            linked_plan.status_reason = f"Entered ({norm_mode})"
         await record_audit_log(
             db,
             actor_user_id=user_id,
@@ -1001,6 +1245,8 @@ class EquityDeliveryService:
                 pos.status = "EXIT_PENDING"
             else:
                 exit_order_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=exit_price)
+                sell_charges = calculate_cnc_charges(pos.qty, float(exit_price), "SELL")["total_charges"]
+                pos.total_charges_inr = (pos.total_charges_inr + _dec(sell_charges)).quantize(Decimal("0.01"))
                 pnl_chunk = ((exit_price - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
                 pos.current_price = exit_price
                 pos.realized_pnl = (pos.realized_pnl + pnl_chunk).quantize(Decimal("0.01"))
@@ -1009,6 +1255,7 @@ class EquityDeliveryService:
                 pos.exit_reason = reason
                 pos.status = "CLOSED"
                 pos.closed_at = utc_now()
+                await self._finalize_closed_position(db, pos)
 
             await record_audit_log(
                 db,
@@ -1042,7 +1289,10 @@ class EquityDeliveryService:
             )
         ).all()
         if not positions:
-            return {"checked": 0, "updated": 0, "closed": [], "mtm_updates": []}
+            plan_summary: dict[str, Any] = {}
+            with contextlib.suppress(Exception):
+                plan_summary = await self.monitor_plans(db, user_id=user_id)
+            return {"checked": 0, "updated": 0, "closed": [], "mtm_updates": [], "plans": plan_summary}
 
         updated = 0
         closed: list[dict[str, Any]] = []
@@ -1084,7 +1334,17 @@ class EquityDeliveryService:
             continue
 
         await db.commit()
-        return {"checked": len(positions), "updated": updated, "closed": closed, "mtm_updates": mtm_updates}
+        # Plan triggers are evaluated on the same monitor cycle.
+        plan_summary: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            plan_summary = await self.monitor_plans(db, user_id=user_id)
+        return {
+            "checked": len(positions),
+            "updated": updated,
+            "closed": closed,
+            "mtm_updates": mtm_updates,
+            "plans": plan_summary,
+        }
 
     async def _monitor_one_delivery_position(
         self,
@@ -1141,155 +1401,71 @@ class EquityDeliveryService:
         if ltp > pos.highest_price:
             pos.highest_price = ltp
 
-        # 1. Check stop-loss / trailing SL breach
-        if ltp <= pos.trailing_sl:
-            reason = "TRAILING_SL_TRIGGERED" if pos.trailing_sl > pos.initial_stop_loss else "STOP_LOSS_TRIGGERED"
-            async with acquire_position_lock(user_id, pos.id) as acquired:
-                if not acquired:
-                    return 0
-                if pos.mode == "LIVE":
-                    cas = await db.execute(
-                        update(DeliveryPosition)
-                        .where(DeliveryPosition.id == pos.id, DeliveryPosition.status == "OPEN")
-                        .values(status="EXIT_PENDING", exit_reason=reason)
-                    )
-                    if (cas.rowcount or 0) == 0:
-                        return 0
-                    exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
-                    pos.exit_order_id = exit_id
-                    pos.exit_reason = reason
-                    pos.status = "EXIT_PENDING"
-                else:
-                    exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
-                    pnl_chunk = ((ltp - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
-                    pos.realized_pnl = (pos.realized_pnl + pnl_chunk).quantize(Decimal("0.01"))
-                    pos.unrealized_pnl = Decimal("0.00")
-                    pos.exit_order_id = exit_id
-                    pos.exit_reason = reason
-                    pos.status = "CLOSED"
-                    pos.closed_at = utc_now()
-                    closed.append(serialize_position(pos))
-                await self.notifier.emit(
-                    db,
-                    user_id=user_id,
-                    event_type=NotificationType.STOP_LOSS_TRIGGERED,
-                    severity="WARNING",
-                    title=f"Delivery SL Hit: {pos.symbol}",
-                    message=f"{pos.symbol} exit submitted @ ₹{ltp} ({reason}).",
-                    dedup_key=f"delivery-sl-{pos.id}",
-                )
-            await db.commit()
-            return 1
+        # --- R-multiple exit ladder (shared with the walk-forward backtester) ---
+        today_str = utc_now().astimezone(IST).date().isoformat()
+        new_session = pos.last_session_date != today_str
+        if new_session:
+            pos.sessions_held = int(pos.sessions_held or 0) + 1
+            pos.last_session_date = today_str
 
-        # 2. Check Target 2 full profit exit
-        if ltp >= pos.target_2:
-            async with acquire_position_lock(user_id, pos.id) as acquired:
-                if not acquired:
-                    return 0
-                if pos.mode == "LIVE":
-                    cas = await db.execute(
-                        update(DeliveryPosition)
-                        .where(DeliveryPosition.id == pos.id, DeliveryPosition.status == "OPEN")
-                        .values(status="EXIT_PENDING", exit_reason="TARGET_2_REACHED")
-                    )
-                    if (cas.rowcount or 0) == 0:
-                        return 0
-                    exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
-                    pos.exit_order_id = exit_id
-                    pos.exit_reason = "TARGET_2_REACHED"
-                    pos.status = "EXIT_PENDING"
-                else:
-                    exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=ltp)
-                    pnl_chunk = ((ltp - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
-                    pos.realized_pnl = (pos.realized_pnl + pnl_chunk).quantize(Decimal("0.01"))
-                    pos.unrealized_pnl = Decimal("0.00")
-                    pos.exit_order_id = exit_id
-                    pos.exit_reason = "TARGET_2_REACHED"
-                    pos.status = "CLOSED"
-                    pos.closed_at = utc_now()
-                    closed.append(serialize_position(pos))
-                await self.notifier.emit(
-                    db,
-                    user_id=user_id,
-                    event_type=NotificationType.TARGET_REACHED,
-                    severity="INFO",
-                    title=f"Delivery Target 2 Hit: {pos.symbol}",
-                    message=f"{pos.symbol} target 2 exit submitted @ ₹{ltp}.",
-                    dedup_key=f"delivery-t2-{pos.id}",
-                )
-            await db.commit()
-            return 1
-
-        # 3. Check Target 1 staged 50% booking + breakeven SL lock.
-        # H-21: position lock + CAS claim on t1_hit committed BEFORE the
-        # broker call, with a deterministic idempotency key, so concurrent
-        # monitor runs can never submit duplicate T1 sells.
-        if not pos.t1_hit and ltp >= pos.target_1:
-            async with acquire_position_lock(user_id, pos.id) as acquired:
-                if acquired:
-                    cas = await db.execute(
-                        update(DeliveryPosition)
-                        .where(
-                            DeliveryPosition.id == pos.id,
-                            DeliveryPosition.status == "OPEN",
-                            DeliveryPosition.t1_hit.is_(False),
-                        )
-                        .values(t1_hit=True)
-                    )
-                    if (cas.rowcount or 0) == 1:
-                        await db.commit()
-                        pos.t1_hit = True
-                        if pos.qty >= 2:
-                            half_qty = pos.qty // 2
-                            try:
-                                exit_id = await self._submit_exit_order(
-                                    db,
-                                    pos,
-                                    qty=half_qty,
-                                    price=ltp,
-                                    idempotency_key=f"del-sell-t1-{pos.id}",
-                                )
-                            except ValidationError:
-                                # Definite broker rejection: re-arm T1 now.
-                                await db.execute(
-                                    update(DeliveryPosition)
-                                    .where(DeliveryPosition.id == pos.id)
-                                    .values(t1_hit=False)
-                                )
-                                await db.commit()
-                                pos.t1_hit = False
-                                raise
-                            # BrokerError (uncertain) keeps t1_hit claimed;
-                            # the reconciler re-arms on a terminal rejection.
-                            if pos.mode == "LIVE":
-                                pos.exit_order_id = exit_id
-                            else:
-                                partial_pnl = ((ltp - pos.avg_price) * Decimal(half_qty)).quantize(Decimal("0.01"))
-                                pos.realized_pnl = (pos.realized_pnl + partial_pnl).quantize(Decimal("0.01"))
-                                pos.qty = pos.qty - half_qty
-                        await self.notifier.emit(
-                            db,
-                            user_id=user_id,
-                            event_type=NotificationType.TARGET_REACHED,
-                            severity="INFO",
-                            title=f"Delivery T1 Booked: {pos.symbol}",
-                            message=(
-                                f"{pos.symbol} hit T1 ₹{pos.target_1}. "
-                                f"Trailing SL moved to breakeven ₹{pos.avg_price}"
-                            ),
-                            dedup_key=f"delivery-t1-{pos.id}",
-                        )
-
-        # 4. Ratchet Trailing SL
-        new_sl, _ = DeliveryRiskManager.update_trailing_stop(
-            entry_price=float(pos.avg_price),
-            current_price=float(ltp),
-            current_trailing_sl=float(pos.trailing_sl),
-            target_1=float(pos.target_1),
-            atr14=float(pos.atr_14),
-            horizon=DeliveryHorizon(pos.horizon),
+        entry_px = float(pos.avg_price)
+        r_unit = (
+            float(pos.r_unit)
+            if pos.r_unit and pos.r_unit > 0
+            else max(0.05, entry_px - float(pos.initial_stop_loss))
         )
-        pos.trailing_sl = _dec(new_sl)
+        # Gap-through-stop is judged on the session open only on the first
+        # evaluation of a session; later evaluations use the live price as
+        # the bar open so a recovered price is not exited at a stale open.
+        day_open = float(q.open_price) if (new_session and q is not None and q.open_price) else float(ltp)
+        day_high = float(q.high_price) if (q is not None and q.high_price) else float(ltp)
+        day_low = float(q.low_price) if (q is not None and q.low_price) else float(ltp)
+        day_high = max(day_high, float(ltp))
+        day_low = min(day_low, float(ltp))
+        if entry_px > 0:
+            pos.mae_pct = _dec(min(float(pos.mae_pct), ((day_low - entry_px) / entry_px) * 100.0), "0.000001")
+            pos.mfe_pct = _dec(max(float(pos.mfe_pct), ((day_high - entry_px) / entry_px) * 100.0), "0.000001")
+
+        ladder = LadderState(
+            entry_price=entry_px,
+            initial_stop=float(pos.initial_stop_loss),
+            qty_initial=int(pos.initial_qty),
+            atr=float(pos.atr_14),
+            stop=float(pos.trailing_sl),
+            qty_open=int(pos.qty),
+            t1_booked=bool(pos.t1_hit),
+            t2_booked=bool(pos.t2_booked),
+            sessions_held=int(pos.sessions_held or 0),
+            highest_price=float(pos.highest_price),
+            lowest_price=entry_px * (1.0 + float(pos.mae_pct) / 100.0) if entry_px > 0 else entry_px,
+            time_stop_sessions=20 if pos.horizon == "POSITIONAL" else 10,
+            max_sessions=55 if pos.horizon == "POSITIONAL" else 15,
+        )
+        # Keep ladder R consistent with the stored plan geometry.
+        ladder.initial_stop = round(entry_px - r_unit, 2)
+        actions = advance_ladder(
+            ladder,
+            LadderBar(open=day_open, high=day_high, low=day_low, close=float(ltp)),
+            count_session=False,  # sessions counted above via IST date change
+        )
+
+        for act in actions:
+            if act.kind == "STOP_MOVED" and act.new_stop is not None:
+                pos.trailing_sl = _dec(act.new_stop)
+                pos.stop_loss = _dec(act.new_stop)
+            elif act.kind == "PARTIAL_EXIT":
+                booked = await self._execute_ladder_partial(
+                    db, pos, qty=act.qty, price=_dec(act.price), reason=act.reason, user_id=user_id
+                )
+                if not booked:
+                    return 0
+            elif act.kind == "FULL_EXIT":
+                await self._execute_ladder_full_exit(
+                    db, pos, price=_dec(act.price), reason=act.reason, user_id=user_id, closed=closed
+                )
+                return 1
+
+        pos.trailing_sl = _dec(ladder.stop)
         pos.unrealized_pnl = ((ltp - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
         mtm_updates.append(
             {
@@ -1301,11 +1477,185 @@ class EquityDeliveryService:
                 "unrealized_pnl": float(pos.unrealized_pnl),
                 "realized_pnl": float(pos.realized_pnl),
                 "t1_hit": pos.t1_hit,
+                "t2_booked": pos.t2_booked,
                 "qty": pos.qty,
+                "sessions_held": pos.sessions_held,
             }
         )
         await db.commit()
         return 1
+
+    async def _execute_ladder_partial(
+        self,
+        db: AsyncSession,
+        pos: DeliveryPosition,
+        *,
+        qty: int,
+        price: Decimal,
+        reason: str,
+        user_id: uuid.UUID,
+    ) -> bool:
+        """Execute a ladder partial (T1/T2) with H-21 CAS + idempotency discipline."""
+        is_t1 = reason == "T1_BOOKED"
+        claim_col = DeliveryPosition.t1_hit if is_t1 else DeliveryPosition.t2_booked
+        async with acquire_position_lock(user_id, pos.id) as acquired:
+            if not acquired:
+                return False
+            cas = await db.execute(
+                update(DeliveryPosition)
+                .where(
+                    DeliveryPosition.id == pos.id,
+                    DeliveryPosition.status == "OPEN",
+                    claim_col.is_(False),
+                )
+                .values(**{"t1_hit": True} if is_t1 else {"t2_booked": True})
+            )
+            if (cas.rowcount or 0) != 1:
+                return True  # already claimed by a concurrent cycle
+            await db.commit()
+            if is_t1:
+                pos.t1_hit = True
+            else:
+                pos.t2_booked = True
+            try:
+                exit_id = await self._submit_exit_order(
+                    db,
+                    pos,
+                    qty=qty,
+                    price=price,
+                    idempotency_key=f"del-sell-{'t1' if is_t1 else 't2'}-{pos.id}",
+                )
+            except ValidationError:
+                # Definite broker rejection: re-arm the rung.
+                await db.execute(
+                    update(DeliveryPosition)
+                    .where(DeliveryPosition.id == pos.id)
+                    .values(**{"t1_hit": False} if is_t1 else {"t2_booked": False})
+                )
+                await db.commit()
+                if is_t1:
+                    pos.t1_hit = False
+                else:
+                    pos.t2_booked = False
+                raise
+            sell_charges = calculate_cnc_charges(qty, float(price), "SELL")["total_charges"]
+            pos.total_charges_inr = (pos.total_charges_inr + _dec(sell_charges)).quantize(Decimal("0.01"))
+            if pos.mode == "LIVE":
+                pos.exit_order_id = exit_id
+            else:
+                partial_pnl = ((price - pos.avg_price) * Decimal(qty)).quantize(Decimal("0.01"))
+                pos.realized_pnl = (pos.realized_pnl + partial_pnl).quantize(Decimal("0.01"))
+                pos.qty = pos.qty - qty
+            if is_t1 and pos.trailing_sl < pos.avg_price:
+                pos.trailing_sl = pos.avg_price
+                pos.stop_loss = pos.avg_price
+            await self.notifier.emit(
+                db,
+                user_id=user_id,
+                event_type=NotificationType.TARGET_REACHED,
+                severity="INFO",
+                title=f"Delivery {'T1' if is_t1 else 'T2'} Booked: {pos.symbol}",
+                message=(
+                    f"{pos.symbol} booked {qty} @ ₹{price} ({reason}). "
+                    f"Remaining {pos.qty}; stop ₹{pos.trailing_sl}."
+                ),
+                dedup_key=f"delivery-{'t1' if is_t1 else 't2'}-{pos.id}",
+            )
+            await db.commit()
+            return True
+
+    async def _execute_ladder_full_exit(
+        self,
+        db: AsyncSession,
+        pos: DeliveryPosition,
+        *,
+        price: Decimal,
+        reason: str,
+        user_id: uuid.UUID,
+        closed: list[dict[str, Any]],
+    ) -> None:
+        """Execute a ladder full exit (stop/gap/trail/time/max-hold)."""
+        exit_reason = {
+            "STOP_LOSS": "STOP_LOSS_TRIGGERED",
+            "GAP_STOP": "STOP_LOSS_TRIGGERED",
+            "TRAILING_SL": "TRAILING_SL_TRIGGERED",
+            "BREAKEVEN_STOP": "TRAILING_SL_TRIGGERED",
+            "TIME_STOP": "TIME_STOP",
+            "MAX_HOLD": "MAX_HOLD_EXIT",
+        }.get(reason, reason)
+        async with acquire_position_lock(user_id, pos.id) as acquired:
+            if not acquired:
+                return
+            if pos.mode == "LIVE":
+                cas = await db.execute(
+                    update(DeliveryPosition)
+                    .where(DeliveryPosition.id == pos.id, DeliveryPosition.status == "OPEN")
+                    .values(status="EXIT_PENDING", exit_reason=exit_reason)
+                )
+                if (cas.rowcount or 0) == 0:
+                    return
+                exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=price)
+                pos.exit_order_id = exit_id
+                pos.exit_reason = exit_reason
+                pos.status = "EXIT_PENDING"
+            else:
+                exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=price)
+                sell_charges = calculate_cnc_charges(pos.qty, float(price), "SELL")["total_charges"]
+                pos.total_charges_inr = (pos.total_charges_inr + _dec(sell_charges)).quantize(Decimal("0.01"))
+                pnl_chunk = ((price - pos.avg_price) * Decimal(pos.qty)).quantize(Decimal("0.01"))
+                pos.realized_pnl = (pos.realized_pnl + pnl_chunk).quantize(Decimal("0.01"))
+                pos.unrealized_pnl = Decimal("0.00")
+                pos.exit_order_id = exit_id
+                pos.exit_reason = exit_reason
+                pos.status = "CLOSED"
+                pos.closed_at = utc_now()
+                await self._finalize_closed_position(db, pos)
+                closed.append(serialize_position(pos))
+            await self.notifier.emit(
+                db,
+                user_id=user_id,
+                event_type=NotificationType.STOP_LOSS_TRIGGERED
+                if "STOP" in exit_reason
+                else NotificationType.POSITION_EXITED,
+                severity="WARNING" if "STOP" in exit_reason else "INFO",
+                title=f"Delivery Exit: {pos.symbol}",
+                message=f"{pos.symbol} exit @ ₹{price} ({exit_reason}).",
+                dedup_key=f"delivery-exit-{pos.id}-{exit_reason}",
+            )
+            await db.commit()
+
+    async def _finalize_closed_position(self, db: AsyncSession, pos: DeliveryPosition) -> None:
+        """Journal finalization: net R multiple + factor-ledger outcomes."""
+        r_unit = float(pos.r_unit) if pos.r_unit and pos.r_unit > 0 else max(
+            0.05, float(pos.avg_price) - float(pos.initial_stop_loss)
+        )
+        risk_inr = r_unit * max(1, int(pos.initial_qty))
+        net_pnl = float(pos.realized_pnl) - float(pos.total_charges_inr)
+        pos.realized_r = _dec(round(net_pnl / risk_inr, 4) if risk_inr > 0 else 0.0, "0.000001")
+        if pos.signal_id:
+            sig = await db.get(DeliverySignal, pos.signal_id)
+            if sig is not None:
+                breakdown = sig.factor_breakdown or {}
+                for factor in ("technical", "volume_delivery", "sector_regime", "fundamental", "news_sentiment"):
+                    raw = breakdown.get(factor)
+                    if raw is None:
+                        continue
+                    score = float(raw)
+                    db.add(
+                        DeliveryFactorOutcome(
+                            user_id=pos.user_id,
+                            position_id=pos.id,
+                            symbol=pos.symbol,
+                            factor_name=factor,
+                            factor_score=_dec(score, "0.000001"),
+                            bucket=bucket_for_score(score),
+                            r_multiple=pos.realized_r,
+                            won=bool(pos.realized_r and pos.realized_r > 0),
+                            regime_state=sig.regime_state or "",
+                            closed_at=pos.closed_at or utc_now(),
+                        )
+                    )
+
 
     async def _submit_exit_order(
         self,
@@ -1416,18 +1766,34 @@ class EquityDeliveryService:
     @staticmethod
     async def get_delivery_settings(user_id: uuid.UUID) -> dict[str, Any]:
         defaults = {
-            "capital_inr": 500_000.0,
+            "capital_inr": 100_000.0,
+            "capital_is_example": True,
             "max_sector_pct": 35.0,
             "max_deployed_pct": 85.0,
             "auto_trade_paper": False,
+            "risk_per_trade_pct": 1.0,
+            "paper_proof_mode": True,
+            "max_positions": 6,
+            "heat_cap_pct": 4.0,
+            "max_sector_risk_pct": 25.0,
+            "cash_reserve_pct": 20.0,
         }
         cached = await shared_cache.get_json(f"delivery:prefs:{user_id}")
         if isinstance(cached, dict):
             return {
                 "capital_inr": float(cached.get("capital_inr", defaults["capital_inr"])),
+                "capital_is_example": bool(cached.get("capital_is_example", False)),
                 "max_sector_pct": float(cached.get("max_sector_pct", defaults["max_sector_pct"])),
                 "max_deployed_pct": float(cached.get("max_deployed_pct", defaults["max_deployed_pct"])),
                 "auto_trade_paper": bool(cached.get("auto_trade_paper", defaults["auto_trade_paper"])),
+                "risk_per_trade_pct": float(cached.get("risk_per_trade_pct", defaults["risk_per_trade_pct"])),
+                "paper_proof_mode": bool(cached.get("paper_proof_mode", defaults["paper_proof_mode"])),
+                "max_positions": int(cached.get("max_positions", defaults["max_positions"])),
+                "heat_cap_pct": float(cached.get("heat_cap_pct", defaults["heat_cap_pct"])),
+                "max_sector_risk_pct": float(
+                    cached.get("max_sector_risk_pct", defaults["max_sector_risk_pct"])
+                ),
+                "cash_reserve_pct": float(cached.get("cash_reserve_pct", defaults["cash_reserve_pct"])),
             }
         return defaults
 
@@ -1439,12 +1805,25 @@ class EquityDeliveryService:
         max_sector_pct: float,
         max_deployed_pct: float,
         auto_trade_paper: bool,
+        risk_per_trade_pct: float = 1.0,
+        paper_proof_mode: bool = True,
+        max_positions: int = 6,
+        heat_cap_pct: float = 4.0,
+        max_sector_risk_pct: float = 25.0,
+        cash_reserve_pct: float = 20.0,
     ) -> dict[str, Any]:
         clean = {
             "capital_inr": round(max(10_000.0, float(capital_inr)), 2),
+            "capital_is_example": False,
             "max_sector_pct": round(max(10.0, min(100.0, float(max_sector_pct))), 1),
             "max_deployed_pct": round(max(20.0, min(100.0, float(max_deployed_pct))), 1),
             "auto_trade_paper": bool(auto_trade_paper),
+            "risk_per_trade_pct": round(max(0.1, min(3.0, float(risk_per_trade_pct))), 2),
+            "paper_proof_mode": bool(paper_proof_mode),
+            "max_positions": int(max(1, min(20, int(max_positions)))),
+            "heat_cap_pct": round(max(0.5, min(15.0, float(heat_cap_pct))), 2),
+            "max_sector_risk_pct": round(max(5.0, min(60.0, float(max_sector_risk_pct))), 1),
+            "cash_reserve_pct": round(max(0.0, min(60.0, float(cash_reserve_pct))), 1),
         }
         await shared_cache.set_json(f"delivery:prefs:{user_id}", clean, ttl_seconds=2_592_000)
         return clean
@@ -1469,6 +1848,588 @@ class EquityDeliveryService:
             }
             for r in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Advanced upgrade: factor ledger, portfolio risk, plans, journal
+    # ------------------------------------------------------------------
+
+    async def _precision_factor_weights(
+        self, db: AsyncSession, user_id: uuid.UUID, horizon: DeliveryHorizon
+    ) -> dict[str, float] | None:
+        """Precision-weighted ensemble weights from the factor ledger.
+
+        Returns None (base weights) until the ledger has enough evidence.
+        """
+        from app.equity_delivery.ensemble import HORIZON_WEIGHTS
+
+        rows = (
+            await db.scalars(
+                select(DeliveryFactorOutcome).where(DeliveryFactorOutcome.user_id == user_id)
+            )
+        ).all()
+        if not rows:
+            return None
+        outcomes = [
+            FactorOutcome(r.factor_name, float(r.factor_score), float(r.r_multiple), bool(r.won))
+            for r in rows
+        ]
+        precisions = compute_factor_precision(outcomes)
+        if not any(p.evidence_status == "PROVEN" for p in precisions.values()):
+            return None
+        return precision_weighted_weights(dict(HORIZON_WEIGHTS[horizon]), precisions)
+
+    async def _open_risk_positions(
+        self, db: AsyncSession, *, user_id: uuid.UUID
+    ) -> list[OpenRiskPosition]:
+        rows = (
+            await db.scalars(
+                select(DeliveryPosition).where(
+                    DeliveryPosition.user_id == user_id,
+                    DeliveryPosition.status == "OPEN",
+                )
+            )
+        ).all()
+        return [
+            OpenRiskPosition(
+                symbol=p.symbol,
+                sector=p.sector or "General",
+                qty=int(p.qty),
+                entry_price=float(p.avg_price),
+                current_price=float(p.current_price),
+                stop_loss=float(p.trailing_sl),
+            )
+            for p in rows
+        ]
+
+    async def _equity_points(
+        self, db: AsyncSession, *, user_id: uuid.UUID, capital_inr: float
+    ) -> list[float]:
+        closed = (
+            await db.scalars(
+                select(DeliveryPosition)
+                .where(
+                    DeliveryPosition.user_id == user_id,
+                    DeliveryPosition.status == "CLOSED",
+                )
+                .order_by(DeliveryPosition.closed_at)
+            )
+        ).all()
+        points = [capital_inr]
+        running = capital_inr
+        for p in closed:
+            running += float(p.realized_pnl) - float(p.total_charges_inr)
+            points.append(running)
+        open_rows = (
+            await db.scalars(
+                select(DeliveryPosition).where(
+                    DeliveryPosition.user_id == user_id,
+                    DeliveryPosition.status == "OPEN",
+                )
+            )
+        ).all()
+        unrealized = sum(float(p.unrealized_pnl) for p in open_rows)
+        points.append(running + unrealized)
+        return points
+
+    async def _portfolio_decision(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        prefs: dict[str, Any],
+        proposed_sector: str | None = None,
+        proposed_risk_inr: float = 0.0,
+        proposed_value_inr: float = 0.0,
+    ):
+        capital = float(prefs["capital_inr"])
+        return evaluate_portfolio_risk(
+            capital_inr=capital,
+            open_positions=await self._open_risk_positions(db, user_id=user_id),
+            equity_points=await self._equity_points(db, user_id=user_id, capital_inr=capital),
+            proposed_sector=proposed_sector,
+            proposed_risk_inr=proposed_risk_inr,
+            proposed_value_inr=proposed_value_inr,
+            heat_cap_pct=float(prefs["heat_cap_pct"]),
+            sector_risk_cap_pct=float(prefs["max_sector_risk_pct"]),
+            max_positions=int(prefs["max_positions"]),
+            cash_reserve_min_pct=float(prefs["cash_reserve_pct"]),
+        )
+
+    async def monitor_plans(self, db: AsyncSession, *, user_id: uuid.UUID) -> dict[str, Any]:
+        """Evaluate WAITING plans: trigger -> paper entry (proof mode),
+        expire after 3 sessions, invalidate on structure break."""
+        prefs = await self.get_delivery_settings(user_id)
+        plans = (
+            await db.scalars(
+                select(DeliveryTradePlan).where(
+                    DeliveryTradePlan.user_id == user_id,
+                    DeliveryTradePlan.status == PLAN_WAITING,
+                )
+            )
+        ).all()
+        if not plans:
+            return {"checked": 0, "triggered": 0, "entered": 0, "expired": 0, "invalidated": 0}
+        profile = await get_or_create_risk_profile(db, user_id)
+        quotes = await self._resolve_live_quotes_for_symbols(db, [p.symbol for p in plans])
+        today_str = utc_now().astimezone(IST).date().isoformat()
+        counts = {"checked": len(plans), "triggered": 0, "entered": 0, "expired": 0, "invalidated": 0}
+        for plan in plans:
+            q = quotes.get(plan.symbol.upper())
+            if q is None or q.ltp <= Decimal("0"):
+                continue
+            if plan.last_session_date != today_str:
+                plan.sessions_waiting = int(plan.sessions_waiting or 0) + 1
+                plan.last_session_date = today_str
+            bar_high = float(q.high_price) if q.high_price else float(q.ltp)
+            bar_low = float(q.low_price) if q.low_price else float(q.ltp)
+            new_status, reason = evaluate_plan_trigger(
+                status=plan.status,
+                sessions_waiting=int(plan.sessions_waiting or 0),
+                trigger_price=float(plan.trigger_price),
+                no_chase_price=float(plan.no_chase_price),
+                stop_loss=float(plan.stop_loss),
+                bar_high=bar_high,
+                bar_low=bar_low,
+                bar_close=float(q.ltp),
+            )
+            if new_status == PLAN_TRIGGERED:
+                counts["triggered"] += 1
+                entered = False
+                if plan.actionable and (prefs.get("paper_proof_mode") or prefs.get("auto_trade_paper")):
+                    if profile.kill_switch_active:
+                        plan.status_reason = "Trigger fired but kill switch is active"
+                    else:
+                        entered = await self._enter_paper_from_plan(
+                            db, plan, fill_price=q.ltp, prefs=prefs
+                        )
+                if entered:
+                    counts["entered"] += 1
+                else:
+                    plan.status = PLAN_TRIGGERED
+                    plan.status_reason = reason or "Trigger fired"
+                    await self.notifier.emit(
+                        db,
+                        user_id=user_id,
+                        event_type=NotificationType.NEW_OPPORTUNITY,
+                        severity="INFO",
+                        title=f"Delivery Plan Triggered: {plan.symbol}",
+                        message=(
+                            f"{plan.symbol} trigger ₹{plan.trigger_price} fired @ ₹{q.ltp}. "
+                            f"Stop ₹{plan.stop_loss} · T1 ₹{plan.target_1} / T2 ₹{plan.target_2}."
+                        ),
+                        dedup_key=f"delivery-plan-trigger-{plan.id}",
+                    )
+            elif new_status == PLAN_EXPIRED:
+                plan.status = PLAN_EXPIRED
+                plan.status_reason = reason
+                counts["expired"] += 1
+            elif new_status == PLAN_INVALIDATED:
+                plan.status = PLAN_INVALIDATED
+                plan.status_reason = reason
+                counts["invalidated"] += 1
+            await db.commit()
+        return counts
+
+    async def _enter_paper_from_plan(
+        self,
+        db: AsyncSession,
+        plan: DeliveryTradePlan,
+        *,
+        fill_price: Decimal,
+        prefs: dict[str, Any],
+    ) -> bool:
+        """Create a PAPER position from a triggered actionable plan."""
+        if plan.signal_id is None:
+            return False
+        sig = await db.get(DeliverySignal, plan.signal_id)
+        if sig is None or sig.status != "PENDING":
+            return False
+        decision = await self._portfolio_decision(
+            db,
+            user_id=plan.user_id,
+            prefs=prefs,
+            proposed_sector=plan.sector,
+            proposed_risk_inr=float(plan.risk_inr),
+            proposed_value_inr=float(fill_price) * int(plan.suggested_qty),
+        )
+        if not decision.allowed or int(plan.suggested_qty) < 1:
+            plan.status_reason = "Trigger fired but portfolio gate blocked paper entry: " + "; ".join(
+                decision.reasons
+            )
+            return False
+        qty = int(plan.suggested_qty)
+        pos = DeliveryPosition(
+            user_id=plan.user_id,
+            signal_id=sig.id,
+            symbol=plan.symbol,
+            trading_symbol=sig.trading_symbol or f"{plan.symbol}-EQ",
+            exchange=sig.exchange or "NSE",
+            symbol_token=sig.symbol_token,
+            sector=plan.sector,
+            horizon=plan.horizon,
+            mode="PAPER",
+            product_type="DELIVERY",
+            initial_qty=qty,
+            qty=qty,
+            avg_price=fill_price,
+            current_price=fill_price,
+            highest_price=fill_price,
+            atr_14=plan.atr_14,
+            initial_stop_loss=plan.stop_loss,
+            stop_loss=plan.stop_loss,
+            trailing_sl=plan.stop_loss,
+            target_1=plan.target_1,
+            target_2=plan.target_2,
+            t1_hit=False,
+            unrealized_pnl=Decimal("0.00"),
+            realized_pnl=Decimal("0.00"),
+            broker_order_id=f"PAPER-CNC-{uuid.uuid4().hex[:8].upper()}",
+            status="OPEN",
+            plan_id=plan.id,
+            setup_type=plan.setup_type,
+            r_unit=(fill_price - plan.stop_loss) if fill_price > plan.stop_loss else plan.r_unit,
+            plan_entry_price=plan.trigger_price,
+            total_charges_inr=_dec(calculate_cnc_charges(qty, float(fill_price), "BUY")["total_charges"]),
+        )
+        sig.status = "APPROVED"
+        plan.status = PLAN_ENTERED
+        plan.status_reason = "Paper entry on trigger (proof mode)"
+        db.add(pos)
+        await db.flush()
+        plan.position_id = pos.id
+        await self.notifier.emit(
+            db,
+            user_id=plan.user_id,
+            event_type=NotificationType.ORDER_ACCEPTED,
+            severity="INFO",
+            title=f"Delivery Paper Entry: {plan.symbol}",
+            message=(
+                f"PAPER BUY {qty} {plan.symbol} @ ₹{fill_price} · SL ₹{plan.stop_loss} · "
+                f"T1 ₹{plan.target_1} / T2 ₹{plan.target_2} (plan trigger)"
+            ),
+            dedup_key=f"delivery-plan-entry-{plan.id}",
+        )
+        await db.commit()
+        return True
+
+    async def list_plans(
+        self, db: AsyncSession, *, user_id: uuid.UUID, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        stmt = select(DeliveryTradePlan).where(DeliveryTradePlan.user_id == user_id)
+        norm = (status or "ALL").strip().upper()
+        if norm != "ALL":
+            stmt = stmt.where(DeliveryTradePlan.status == norm)
+        stmt = stmt.order_by(desc(DeliveryTradePlan.created_at)).limit(100)
+        rows = (await db.scalars(stmt)).all()
+        quotes = await self._resolve_live_quotes_for_symbols(
+            db, [r.symbol for r in rows if r.status == PLAN_WAITING]
+        )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            q = quotes.get(r.symbol.upper())
+            out.append(serialize_plan(r, live_ltp=float(q.ltp) if q and q.ltp > 0 else None))
+        return out
+
+    async def get_portfolio_risk(self, db: AsyncSession, *, user_id: uuid.UUID) -> dict[str, Any]:
+        prefs = await self.get_delivery_settings(user_id)
+        decision = await self._portfolio_decision(db, user_id=user_id, prefs=prefs)
+        regime_payload: dict[str, Any] = {"state": "UNAVAILABLE", "size_multiplier": 0.5, "reasons": []}
+        with contextlib.suppress(Exception):
+            _, nifty_bars = await self.market_svc.get_candles(db, "NIFTY", timeframe="1D", limit=260)
+            regime_payload = compute_regime(
+                [float(b.close_price) for b in nifty_bars]
+            ).to_dict()
+        payload = decision.to_dict()
+        payload.update(
+            {
+                "capital_inr": float(prefs["capital_inr"]),
+                "capital_is_example": bool(prefs["capital_is_example"]),
+                "cash_reserve_min_pct": float(prefs["cash_reserve_pct"]),
+                "regime": regime_payload,
+            }
+        )
+        return payload
+
+    async def _journal_trades(self, db: AsyncSession, *, user_id: uuid.UUID) -> list[JournalTrade]:
+        rows = (
+            await db.scalars(
+                select(DeliveryPosition)
+                .where(
+                    DeliveryPosition.user_id == user_id,
+                    DeliveryPosition.mode == "PAPER",
+                    DeliveryPosition.status == "CLOSED",
+                )
+                .order_by(DeliveryPosition.closed_at)
+            )
+        ).all()
+        trades: list[JournalTrade] = []
+        for p in rows:
+            trades.append(
+                JournalTrade(
+                    symbol=p.symbol,
+                    entry_date=p.created_at.date() if p.created_at else utc_now().date(),
+                    exit_date=p.closed_at.date() if p.closed_at else None,
+                    r_multiple=float(p.realized_r) if p.realized_r is not None else None,
+                    pnl_inr=float(p.realized_pnl) - float(p.total_charges_inr),
+                    setup_type=p.setup_type or "LEGACY",
+                )
+            )
+        return trades
+
+    async def get_journal(self, db: AsyncSession, *, user_id: uuid.UUID) -> dict[str, Any]:
+        rows = (
+            await db.scalars(
+                select(DeliveryPosition)
+                .where(
+                    DeliveryPosition.user_id == user_id,
+                    DeliveryPosition.mode == "PAPER",
+                    DeliveryPosition.status == "CLOSED",
+                )
+                .order_by(desc(DeliveryPosition.closed_at))
+                .limit(200)
+            )
+        ).all()
+        trades_out: list[dict[str, Any]] = []
+        for p in rows:
+            entry = float(p.avg_price)
+            exit_px = float(p.current_price)
+            slippage = None
+            if p.plan_entry_price and float(p.plan_entry_price) > 0:
+                slippage = round(
+                    ((entry - float(p.plan_entry_price)) / float(p.plan_entry_price)) * 100.0, 3
+                )
+            trades_out.append(
+                {
+                    "id": str(p.id),
+                    "symbol": p.symbol,
+                    "sector": p.sector,
+                    "entry_date": p.created_at.date().isoformat() if p.created_at else None,
+                    "exit_date": p.closed_at.date().isoformat() if p.closed_at else None,
+                    "entry_price": entry,
+                    "exit_price": exit_px,
+                    "qty": int(p.initial_qty),
+                    "r_multiple": float(p.realized_r) if p.realized_r is not None else None,
+                    "return_pct": round(((exit_px - entry) / entry) * 100.0, 2) if entry > 0 else None,
+                    "pnl_inr": round(float(p.realized_pnl) - float(p.total_charges_inr), 2),
+                    "mae_pct": float(p.mae_pct),
+                    "mfe_pct": float(p.mfe_pct),
+                    "hold_sessions": int(p.sessions_held or 0),
+                    "exit_reason": p.exit_reason,
+                    "setup_type": p.setup_type or "LEGACY",
+                    "plan_vs_actual_slippage_pct": slippage,
+                }
+            )
+        return {
+            "trades": trades_out,
+            "summary": journal_summary(await self._journal_trades(db, user_id=user_id)),
+        }
+
+    async def get_paper_proof(self, db: AsyncSession, *, user_id: uuid.UUID) -> dict[str, Any]:
+        prefs = await self.get_delivery_settings(user_id)
+        proof = evaluate_paper_proof(
+            await self._journal_trades(db, user_id=user_id),
+            capital_inr=float(prefs["capital_inr"]),
+        )
+        settings = get_settings()
+        lock_reasons: list[str] = []
+        if not proof["all_met"]:
+            lock_reasons.append("Paper-proof criteria not yet met")
+        if not settings.equity_delivery_live_enabled:
+            lock_reasons.append("EQUITY_DELIVERY_LIVE_ENABLED is off")
+        if settings.trading_mode != TradingMode.LIVE_APPROVAL_REQUIRED:
+            lock_reasons.append("Trading mode is not LIVE_APPROVAL_REQUIRED")
+        if not settings.live_execution_enabled:
+            lock_reasons.append("Live execution is disabled in Settings")
+        proof["live_locked"] = bool(lock_reasons)
+        proof["live_lock_reasons"] = lock_reasons
+        return proof
+
+    async def run_walkforward_backtest(
+        self,
+        db: AsyncSession,
+        *,
+        symbols: list[str] | None = None,
+        horizon: DeliveryHorizon = DeliveryHorizon.SWING,
+        lookback_days: int = 365,
+        capital_inr: float = 100_000.0,
+    ) -> dict[str, Any]:
+        await self.market_svc.ensure_instruments_synced(db)
+        pool = get_delivery_universe(
+            custom_watchlist=symbols or None,
+            breakout_radar=(horizon == DeliveryHorizon.BREAKOUT_RADAR),
+        )
+        if symbols:
+            wanted = {s.strip().upper().removesuffix("-EQ") for s in symbols}
+            pool = [c for c in pool if c.symbol in wanted][:20]
+        else:
+            pool = pool[:20]
+        candles_by_symbol: dict[str, list] = {}
+        for cand in pool:
+            with contextlib.suppress(Exception):
+                _, candles = await self.market_svc.get_candles(
+                    db, cand.symbol, timeframe="1D", limit=max(300, lookback_days + 160)
+                )
+                if candles:
+                    candles_by_symbol[cand.symbol] = candles
+        _, nifty_candles = await self.market_svc.get_candles(
+            db, "NIFTY", timeframe="1D", limit=max(300, lookback_days + 160)
+        )
+        sector_candles: dict[str, list] = {}
+        for sector_index in sorted({c.sector_index for c in pool}):
+            if sector_index in {"NIFTY", ""}:
+                continue
+            with contextlib.suppress(Exception):
+                _, sec = await self.market_svc.get_candles(
+                    db, sector_index, timeframe="1D", limit=max(300, lookback_days + 160)
+                )
+                if sec:
+                    sector_candles[sector_index] = sec
+        bt = WalkForwardDeliveryBacktester()
+        return bt.run(
+            candidates=[c for c in pool if c.symbol in candles_by_symbol],
+            candles_by_symbol=candles_by_symbol,
+            nifty_candles=nifty_candles,
+            sector_candles=sector_candles,
+            horizon=horizon,
+            capital_inr=capital_inr,
+        )
+
+    async def get_universe_board(self, db: AsyncSession, *, user_id: uuid.UUID) -> dict[str, Any]:
+        """Latest scan's universe verdicts (from persisted signals/plans)."""
+        signals = (
+            await db.scalars(
+                select(DeliverySignal)
+                .where(DeliverySignal.user_id == user_id)
+                .order_by(desc(DeliverySignal.created_at))
+                .limit(100)
+            )
+        ).all()
+        tiers = {"CORE": 0, "MOMENTUM": 0, "WATCH_ONLY": 0}
+        candidates: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for sig in signals:
+            if sig.symbol in seen:
+                continue
+            seen.add(sig.symbol)
+            tier = sig.universe_tier or "WATCH_ONLY"
+            if tier in tiers:
+                tiers[tier] += 1
+            candidates.append(
+                {
+                    "symbol": sig.symbol,
+                    "sector": sig.sector,
+                    "tier": tier,
+                    "median_turnover_cr": None,
+                    "delivery_volume_ok": None,
+                    "surveillance": None,
+                    "veto_reasons": sig.veto_reasons or [],
+                }
+            )
+        return {
+            "tiers": tiers,
+            "surveillance_source_status": "SEE_SCAN",
+            "candidates": candidates,
+        }
+
+    async def add_on_position(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        position_id: uuid.UUID,
+        add_qty: int,
+    ) -> dict[str, Any]:
+        """Pyramid add-on: only on >= +1R progress with a raised stop."""
+        pos = await db.scalar(
+            select(DeliveryPosition).where(
+                DeliveryPosition.id == position_id,
+                DeliveryPosition.user_id == user_id,
+            )
+        )
+        if pos is None:
+            raise NotFoundError("DeliveryPosition", str(position_id))
+        if pos.status != "OPEN":
+            raise ConflictError("Cannot add to a closed Delivery position")
+        if pos.mode != "PAPER":
+            raise AuthorizationError("Pyramid add-ons are paper-only until live proof completes")
+        quote = await self.broker.get_quote(
+            pos.exchange, pos.symbol_token, pos.trading_symbol or f"{pos.symbol}-EQ"
+        )
+        if quote.ltp <= Decimal("0"):
+            raise SafetyViolationError("No fresh quote for add-on pricing")
+        r_unit = float(pos.r_unit) if pos.r_unit and pos.r_unit > 0 else max(
+            0.05, float(pos.avg_price) - float(pos.initial_stop_loss)
+        )
+        ladder = LadderState(
+            entry_price=float(pos.avg_price),
+            initial_stop=round(float(pos.avg_price) - r_unit, 2),
+            qty_initial=int(pos.initial_qty),
+            atr=float(pos.atr_14),
+            stop=float(pos.trailing_sl),
+            qty_open=int(pos.qty),
+            t1_booked=bool(pos.t1_hit),
+            t2_booked=bool(pos.t2_booked),
+        )
+        ok, reasons = validate_add_on(ladder, add_price=float(quote.ltp), add_qty=int(add_qty))
+        if not ok:
+            raise SafetyViolationError(
+                "Pyramid add-on rejected: " + "; ".join(reasons),
+                code="PYRAMID_REJECTED",
+                details={"reasons": reasons},
+            )
+        prefs = await self.get_delivery_settings(user_id)
+        decision = await self._portfolio_decision(
+            db,
+            user_id=user_id,
+            prefs=prefs,
+            proposed_sector=pos.sector,
+            proposed_risk_inr=float(quote.ltp - pos.trailing_sl) * int(add_qty)
+            if quote.ltp > pos.trailing_sl
+            else 0.0,
+            proposed_value_inr=float(quote.ltp) * int(add_qty),
+        )
+        if not decision.allowed:
+            raise ValidationError("Portfolio risk gate blocked add-on: " + "; ".join(decision.reasons))
+        add_pos = DeliveryPosition(
+            user_id=user_id,
+            signal_id=pos.signal_id,
+            symbol=pos.symbol,
+            trading_symbol=pos.trading_symbol,
+            exchange=pos.exchange,
+            symbol_token=pos.symbol_token,
+            sector=pos.sector,
+            horizon=pos.horizon,
+            mode="PAPER",
+            product_type="DELIVERY",
+            initial_qty=int(add_qty),
+            qty=int(add_qty),
+            avg_price=quote.ltp,
+            current_price=quote.ltp,
+            highest_price=quote.ltp,
+            atr_14=pos.atr_14,
+            initial_stop_loss=pos.trailing_sl,
+            stop_loss=pos.trailing_sl,
+            trailing_sl=pos.trailing_sl,
+            target_1=pos.target_1,
+            target_2=pos.target_2,
+            t1_hit=False,
+            unrealized_pnl=Decimal("0.00"),
+            realized_pnl=Decimal("0.00"),
+            broker_order_id=f"PAPER-CNC-{uuid.uuid4().hex[:8].upper()}",
+            status="OPEN",
+            plan_id=pos.plan_id,
+            setup_type=pos.setup_type,
+            r_unit=(quote.ltp - pos.trailing_sl) if quote.ltp > pos.trailing_sl else Decimal("0.00"),
+            plan_entry_price=pos.plan_entry_price,
+            add_on_of_id=pos.id,
+            total_charges_inr=_dec(
+                calculate_cnc_charges(int(add_qty), float(quote.ltp), "BUY")["total_charges"]
+            ),
+        )
+        db.add(add_pos)
+        await db.commit()
+        await db.refresh(add_pos)
+        return serialize_position(add_pos)
 
     async def run_backtest(
         self,

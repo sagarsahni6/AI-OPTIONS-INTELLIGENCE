@@ -47,10 +47,16 @@ class AnalyzeSymbolRequest(BaseModel):
 
 
 class DeliverySettingsRequest(BaseModel):
-    capital_inr: float = Field(default=500_000.0, ge=10_000.0, le=100_000_000.0)
+    capital_inr: float = Field(default=100_000.0, ge=10_000.0, le=100_000_000.0)
     max_sector_pct: float = Field(default=35.0, ge=10.0, le=100.0)
     max_deployed_pct: float = Field(default=85.0, ge=20.0, le=100.0)
     auto_trade_paper: bool = False
+    risk_per_trade_pct: float = Field(default=1.0, ge=0.1, le=3.0)
+    paper_proof_mode: bool = True
+    max_positions: int = Field(default=6, ge=1, le=20)
+    heat_cap_pct: float = Field(default=4.0, ge=0.5, le=15.0)
+    max_sector_risk_pct: float = Field(default=25.0, ge=5.0, le=60.0)
+    cash_reserve_pct: float = Field(default=20.0, ge=0.0, le=60.0)
 
 
 class UpdatePositionRiskRequest(BaseModel):
@@ -67,6 +73,17 @@ class BacktestRequest(BaseModel):
 
 class RecheckHoldingRequest(BaseModel):
     use_nim_ai: bool = True
+
+
+class WalkForwardBacktestRequest(BaseModel):
+    symbols: list[str] = Field(default_factory=list)
+    horizon: DeliveryHorizon = DeliveryHorizon.SWING
+    lookback_days: int = Field(default=365, ge=90, le=1500)
+    capital_inr: float = Field(default=100_000.0, ge=10_000.0, le=100_000_000.0)
+
+
+class AddOnRequest(BaseModel):
+    add_qty: int = Field(ge=1, le=100_000)
 
 
 def _svc() -> EquityDeliveryService:
@@ -316,6 +333,12 @@ async def update_delivery_settings(
         max_sector_pct=payload.max_sector_pct,
         max_deployed_pct=payload.max_deployed_pct,
         auto_trade_paper=payload.auto_trade_paper,
+        risk_per_trade_pct=payload.risk_per_trade_pct,
+        paper_proof_mode=payload.paper_proof_mode,
+        max_positions=payload.max_positions,
+        heat_cap_pct=payload.heat_cap_pct,
+        max_sector_risk_pct=payload.max_sector_risk_pct,
+        cash_reserve_pct=payload.cash_reserve_pct,
     )
 
 
@@ -356,3 +379,81 @@ async def run_delivery_backtest(
         lookback_days=req.lookback_days,
         capital_inr=req.capital_inr,
     )
+
+
+@router.get("/plans")
+async def list_delivery_plans(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    status: str | None = Query(default=None),
+) -> dict:
+    """List trigger-based trade plans (WAITING/TRIGGERED/ENTERED/EXPIRED/INVALIDATED)."""
+    items = await _svc().list_plans(db, user_id=current_user.id, status=status)
+    return {"plans": items, "count": len(items)}
+
+
+@router.get("/portfolio-risk")
+async def get_delivery_portfolio_risk(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict:
+    """Portfolio heat, sector risk, drawdown ladder and regime state."""
+    return await _svc().get_portfolio_risk(db, user_id=current_user.id)
+
+
+@router.get("/journal")
+async def get_delivery_journal(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict:
+    """Closed paper trades with R multiples, MAE/MFE and expectancy summary."""
+    return await _svc().get_journal(db, user_id=current_user.id)
+
+
+@router.get("/paper-proof")
+async def get_delivery_paper_proof(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict:
+    """Paper-proof criteria state; live CNC remains locked until all pass."""
+    return await _svc().get_paper_proof(db, user_id=current_user.id)
+
+
+@router.get("/universe")
+async def get_delivery_universe_board(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict:
+    """Universe tiers and veto reasons from the latest scan."""
+    return await _svc().get_universe_board(db, user_id=current_user.id)
+
+
+@router.post("/backtest-walkforward")
+async def run_delivery_walkforward_backtest(
+    payload: WalkForwardBacktestRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict:
+    """Walk-forward multi-symbol backtest with ladder parity and full costs."""
+    _ = current_user
+    return await _svc().run_walkforward_backtest(
+        db,
+        symbols=payload.symbols or None,
+        horizon=payload.horizon,
+        lookback_days=payload.lookback_days,
+        capital_inr=payload.capital_inr,
+    )
+
+
+@router.post("/positions/{position_id}/add-on")
+async def add_on_delivery_position(
+    position_id: uuid.UUID,
+    payload: AddOnRequest,
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict:
+    """Pyramid add-on (paper only; requires +1R progress and a raised stop)."""
+    pos = await _svc().add_on_position(
+        db, user_id=current_user.id, position_id=position_id, add_qty=payload.add_qty
+    )
+    return {"status": "ADDED", "position": pos}
