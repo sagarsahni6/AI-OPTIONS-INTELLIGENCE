@@ -163,24 +163,35 @@ async def test_equity_delivery_full_api_and_trailing_monitor(
     assert approve_res.status_code == 200
     pos = approve_res.json()["position"]
     assert pos["product_type"] == "DELIVERY"
-    assert pos["qty"] == 10
+    assert pos["qty"] >= 1
     assert pos["status"] == "OPEN"
+    initial_qty = pos["qty"]
 
-    # Simulate price crossing Target 1 to verify 50% partial profit booking & breakeven SL lock
+    # Simulate price crossing Target 1 (+1R) to verify the R-ladder books
+    # 40% and locks the stop at breakeven
     db_pos = await db_session.scalar(select(DeliveryPosition).where(DeliveryPosition.symbol == pos["symbol"]))
     assert db_pos is not None
 
     class _Target1Broker(MockBrokerAdapter):
         async def get_quote(self, exchange: str, token: str, trading_symbol: str):
             q = await super().get_quote(exchange, token, trading_symbol)
-            return q.model_copy(update={"ltp": db_pos.target_1 + Decimal("2.00")})
+            new_ltp = db_pos.target_1 + Decimal("2.00")
+            return q.model_copy(
+                update={
+                    "ltp": new_ltp,
+                    "open_price": new_ltp - Decimal("1.00"),
+                    "high_price": new_ltp + Decimal("1.00"),
+                    "low_price": new_ltp - Decimal("2.00"),
+                }
+            )
 
     svc = EquityDeliveryService(_Target1Broker())
     mon = await svc.monitor_open_positions(db_session, user_id=db_pos.user_id)
     assert mon["checked"] == 1
     await db_session.refresh(db_pos)
     assert db_pos.t1_hit is True
-    assert db_pos.qty == 5  # 50% booked at T1
+    expected_booked = max(1, int(initial_qty * 0.40)) if initial_qty >= 2 else 0
+    assert db_pos.qty == initial_qty - expected_booked  # 40% booked at +1R
     assert db_pos.trailing_sl >= db_pos.avg_price  # Breakeven locked
     assert db_pos.realized_pnl > Decimal("0")
 

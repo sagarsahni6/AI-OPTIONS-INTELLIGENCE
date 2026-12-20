@@ -127,6 +127,77 @@ class NSEDeliveryFetcher:
     def __init__(self, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self._transport = transport
 
+    def _headers(self) -> dict[str, str]:
+        return {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/csv,application/xhtml+xml,*/*;q=0.9",
+            "Referer": "https://www.nseindia.com/all-reports",
+        }
+
+    async def _fetch_day_map(self, client: httpx.AsyncClient, dt) -> dict[str, dict[str, Any]]:
+        cache_key = f"delivery:nse_bhav:{dt.strftime('%Y%m%d')}"
+        if self._transport is None:
+            cached = await shared_cache.get_json(cache_key)
+            if isinstance(cached, dict) and isinstance(cached.get("symbols"), dict):
+                return cast("dict[str, dict[str, Any]]", cached["symbols"])
+        ddmmyyyy = dt.strftime("%d%m%Y")
+        url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{ddmmyyyy}.csv"
+        parsed: dict[str, dict[str, Any]] = {}
+        try:
+            res = await client.get(url)
+            if res.status_code == 200 and "SYMBOL" in res.text[:200].upper():
+                parsed = parse_nse_bhavcopy_csv(res.text, trade_date=dt.strftime("%Y-%m-%d"))
+        except Exception as exc:
+            logger.debug("nse_bhavcopy_day_failed", date=ddmmyyyy, error=str(exc))
+        if self._transport is None:
+            if parsed:
+                await shared_cache.set_json(cache_key, {"symbols": parsed}, ttl_seconds=_NSE_DELIVERY_TTL_S)
+            else:
+                await shared_cache.set_json(cache_key, {"symbols": {}}, ttl_seconds=_NSE_FAIL_TTL_S)
+        return parsed
+
+    async def get_delivery_history(
+        self, symbol: str, *, sessions: int = 25
+    ) -> list[dict[str, Any]]:
+        """Chronological per-symbol delivery series from daily bhavcopy files.
+
+        Honest-empty on failure: returns whatever real points were fetched
+        (possibly none); callers treat short series as UNAVAILABLE.
+        """
+        sym = symbol.strip().upper().removesuffix("-EQ")
+        now_ist = utc_now().astimezone(IST)
+        points: list[dict[str, Any]] = []
+        try:
+            async with httpx.AsyncClient(
+                timeout=_HTTP_TIMEOUT_S,
+                headers=self._headers(),
+                transport=self._transport,
+                follow_redirects=True,
+            ) as client:
+                offset = 0
+                miss_streak = 0
+                while len(points) < sessions and offset < sessions + 14:
+                    dt = now_ist - timedelta(days=offset)
+                    offset += 1
+                    if dt.weekday() >= 5:
+                        continue
+                    day_map = await self._fetch_day_map(client, dt)
+                    entry = day_map.get(sym)
+                    if entry is not None:
+                        points.append({**entry, "trade_date": dt.strftime("%Y-%m-%d")})
+                        miss_streak = 0
+                    else:
+                        miss_streak += 1
+                        if miss_streak >= 5 and not points:
+                            break  # source unavailable; honest-empty
+        except Exception as exc:
+            logger.debug("nse_delivery_history_failed", symbol=sym, error=str(exc))
+        points.sort(key=lambda p: p["trade_date"])
+        return points
+
     async def get_delivery_map(self, *, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
         now_ist = utc_now().astimezone(IST)
         cache_key = f"delivery:nse_bhav:{now_ist.strftime('%Y%m%d')}"

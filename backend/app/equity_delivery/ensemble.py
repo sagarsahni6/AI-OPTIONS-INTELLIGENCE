@@ -48,6 +48,13 @@ class FactorInputs:
     ml_quality_delta: float = 0.0
     ml_model_active: bool = False
     ml_top_drivers: tuple[dict[str, Any], ...] = ()
+    # Advanced upgrade context (display + ledger; gates live in trade plans).
+    rs_rank_pct: float | None = None
+    rs_vs_nifty: float | None = None
+    accumulation_score: float | None = None
+    accumulation_flag: bool = False
+    universe_tier: str = "WATCH_ONLY"
+    regime_state: str = "UNAVAILABLE"
 
 
 @dataclass(frozen=True)
@@ -123,8 +130,10 @@ class MultiFactorDeliveryEnsemble:
         sector: str,
         horizon: DeliveryHorizon,
         inputs: FactorInputs,
+        *,
+        weights_override: dict[str, float] | None = None,
     ) -> DeliverySignalScore:
-        weights = HORIZON_WEIGHTS[horizon]
+        weights = weights_override or HORIZON_WEIGHTS[horizon]
         t = _clamp(inputs.technical_score)
         v = _clamp(inputs.volume_delivery_score)
         s = _clamp(inputs.sector_regime_score)
@@ -207,6 +216,13 @@ class MultiFactorDeliveryEnsemble:
             "ml_model_active": bool(inputs.ml_model_active),
             "ml_top_drivers": list(inputs.ml_top_drivers),
             "agent_committee": list(inputs.agent_committee),
+            "rs_rank_pct": inputs.rs_rank_pct,
+            "rs_vs_nifty": inputs.rs_vs_nifty,
+            "accumulation_score": inputs.accumulation_score,
+            "accumulation_flag": inputs.accumulation_flag,
+            "universe_tier": inputs.universe_tier,
+            "regime_state": inputs.regime_state,
+            "factor_weights_source": "precision_ledger" if weights_override else "base",
         }
 
         return DeliverySignalScore(

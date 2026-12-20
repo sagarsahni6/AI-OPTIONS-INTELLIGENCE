@@ -314,6 +314,197 @@ export const ShadowSummaryRawSchema = z
   })
   .passthrough();
 
+/* ---------------------------------------------- equity delivery advance */
+
+/**
+ * CNC advanced-upgrade payloads (plans / portfolio risk / journal /
+ * paper proof / walk-forward / universe). The contract emits plain
+ * numbers; numericValue also tolerates Decimal-as-string drift without
+ * letting objects/booleans through. Unknown fields pass through.
+ */
+const advanceNum = numericValue;
+const advanceNumNullable = numericValue.nullable();
+
+export const DeliveryPlanSchema = z
+  .object({
+    id: z.string(),
+    signal_id: z.string().nullable(),
+    symbol: z.string(),
+    sector: z.string(),
+    horizon: z.string(),
+    universe_tier: z.enum(["CORE", "MOMENTUM", "WATCH_ONLY"]),
+    status: z.enum(["WAITING", "TRIGGERED", "ENTERED", "EXPIRED", "INVALIDATED"]),
+    trigger_price: advanceNum,
+    entry_zone_low: advanceNum,
+    entry_zone_high: advanceNum,
+    no_chase_price: advanceNum,
+    stop_loss: advanceNum,
+    target_1: advanceNum,
+    target_2: advanceNum,
+    suggested_qty: advanceNum,
+    risk_inr: advanceNum,
+    reward_risk_t1: advanceNum,
+    reward_risk_t2: advanceNum,
+    atr_14: advanceNum,
+    rs_rank_pct: advanceNumNullable,
+    regime_state: z.string(),
+    accumulation_flag: z.boolean(),
+    actionable: z.boolean(),
+    veto_reasons: z.array(z.string()),
+    valid_until: z.string(),
+    sessions_waiting: advanceNum,
+    created_at: z.string(),
+    live_ltp: advanceNumNullable,
+    distance_to_trigger_pct: advanceNumNullable,
+  })
+  .passthrough();
+
+export const DeliveryPlansResponseSchema = z
+  .object({ plans: z.array(DeliveryPlanSchema), count: advanceNum })
+  .passthrough();
+
+export const DeliveryPortfolioRiskSchema = z
+  .object({
+    capital_inr: advanceNum,
+    capital_is_example: z.boolean(),
+    heat_pct: advanceNum,
+    heat_cap_pct: advanceNum,
+    deployed_pct: advanceNum,
+    cash_reserve_pct: advanceNum,
+    cash_reserve_min_pct: advanceNum,
+    open_positions: advanceNum,
+    max_positions: advanceNum,
+    drawdown_pct: advanceNum,
+    ladder_state: z.enum(["NORMAL", "HALF_SIZE", "PAUSED"]),
+    size_multiplier: advanceNum,
+    sector_risk: z.array(
+      z.object({ sector: z.string(), risk_pct: advanceNum, cap_pct: advanceNum }).passthrough()
+    ),
+    correlation_warnings: z.array(z.string()),
+    regime: z
+      .object({ state: z.string(), size_multiplier: advanceNum, reasons: z.array(z.string()) })
+      .passthrough(),
+  })
+  .passthrough();
+
+export const DeliveryJournalTradeSchema = z
+  .object({
+    id: z.string(),
+    symbol: z.string(),
+    sector: z.string(),
+    entry_date: z.string(),
+    exit_date: z.string().nullable(),
+    entry_price: advanceNum,
+    exit_price: advanceNumNullable,
+    qty: advanceNum,
+    r_multiple: advanceNumNullable,
+    return_pct: advanceNumNullable,
+    pnl_inr: advanceNum,
+    mae_pct: advanceNumNullable,
+    mfe_pct: advanceNumNullable,
+    hold_sessions: advanceNum,
+    exit_reason: z.string().nullable(),
+    setup_type: z.string(),
+    plan_vs_actual_slippage_pct: advanceNumNullable,
+  })
+  .passthrough();
+
+export const DeliveryJournalResponseSchema = z
+  .object({
+    trades: z.array(DeliveryJournalTradeSchema),
+    summary: z
+      .object({
+        total_trades: advanceNum,
+        expectancy_r: advanceNum,
+        win_rate_pct: advanceNum,
+        profit_factor: advanceNum,
+        avg_r_win: advanceNum,
+        avg_r_loss: advanceNum,
+        max_drawdown_pct: advanceNum,
+        by_setup: z.array(
+          z
+            .object({ setup_type: z.string(), trades: advanceNum, expectancy_r: advanceNum })
+            .passthrough()
+        ),
+      })
+      .passthrough(),
+  })
+  .passthrough();
+
+export const DeliveryPaperProofSchema = z
+  .object({
+    criteria: z.array(
+      z
+        .object({
+          key: z.string(),
+          label: z.string(),
+          met: z.boolean(),
+          current: z.string(),
+          required: z.string(),
+        })
+        .passthrough()
+    ),
+    all_met: z.boolean(),
+    live_locked: z.boolean(),
+    live_lock_reasons: z.array(z.string()),
+    paper_trades: advanceNum,
+    weeks_span: advanceNum,
+    expectancy_r: advanceNum,
+    max_drawdown_pct: advanceNum,
+  })
+  .passthrough();
+
+export const DeliveryWalkForwardSchema = z
+  .object({
+    total_trades: advanceNum,
+    expectancy_r: advanceNum,
+    win_rate_pct: advanceNum,
+    profit_factor: advanceNum,
+    max_drawdown_pct: advanceNum,
+    proven: z.boolean(),
+    caveats: z.array(z.string()),
+    by_factor_bucket: z.array(
+      z.object({ bucket: z.string(), trades: advanceNum, expectancy_r: advanceNum }).passthrough()
+    ),
+    by_regime: z.array(
+      z.object({ regime: z.string(), trades: advanceNum, expectancy_r: advanceNum }).passthrough()
+    ),
+    trades: z.array(
+      z
+        .object({
+          symbol: z.string(),
+          entry_date: z.string(),
+          exit_date: z.string(),
+          r_multiple: advanceNum,
+          exit_reason: z.string(),
+        })
+        .passthrough()
+    ),
+  })
+  .passthrough();
+
+export const DeliveryUniverseSchema = z
+  .object({
+    tiers: z
+      .object({ CORE: advanceNum, MOMENTUM: advanceNum, WATCH_ONLY: advanceNum })
+      .passthrough(),
+    surveillance_source_status: z.string(),
+    candidates: z.array(
+      z
+        .object({
+          symbol: z.string(),
+          sector: z.string(),
+          tier: z.string(),
+          median_turnover_cr: advanceNumNullable,
+          delivery_volume_ok: z.boolean().nullable(),
+          surveillance: z.boolean().nullable(),
+          veto_reasons: z.array(z.string()),
+        })
+        .passthrough()
+    ),
+  })
+  .passthrough();
+
 /* ------------------------------------------------------------- plumbing */
 
 /**
