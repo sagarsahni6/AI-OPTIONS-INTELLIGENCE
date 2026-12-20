@@ -24,6 +24,7 @@ from app.models.market import Instrument, InstrumentExpiry
 from app.models.user import User
 from app.notifications.service import NotificationEvent, NotificationService, NotificationType
 from app.paper_trading.auto_trader import DEFAULT_AUTO_WATCHLIST, get_auto_trade_config, maybe_auto_trade_for_user
+from app.regimes.lab import record_regime_lab_snapshot, record_regime_lab_snapshot_from_context
 from app.risk.kill_switch import get_or_create_risk_profile
 from app.strategies.engine import StrategyEngine
 from app.strategies.gamma_blast import rank_symbols_by_expiry_dte
@@ -436,6 +437,29 @@ async def _execute_scan_with_session(
             cands = list(strat_out.get("candidates") or [])
             candidates_by_sym[sym.upper()] = cands
             strategy_out_by_sym[sym.upper()] = strat_out
+            # Regime Lab telemetry (read-only analytics): record a throttled
+            # regime snapshot for evidence joins. Runs in a savepoint and
+            # never alters candidates/decisions; any failure is logged and
+            # skipped so analytics can never break or slow-fail the scan.
+            # Flush-only: the per-symbol commit below persists it.
+            try:
+                async with db.begin_nested():
+                    lab_ctx = preloaded_contexts.get(sym.upper())
+                    if lab_ctx is not None:
+                        await record_regime_lab_snapshot_from_context(
+                            db, context=lab_ctx, pulse=shared_pulse, intel=shared_intel, source="SCAN"
+                        )
+                    else:
+                        await record_regime_lab_snapshot(
+                            db,
+                            underlying=sym,
+                            pulse=shared_pulse,
+                            intel=shared_intel,
+                            source="SCAN",
+                            timeframe=timeframe,
+                        )
+            except Exception as exc:
+                logger.debug("regime_lab_snapshot_skipped", symbol=sym, error=str(exc))
             evs_strat = await notify_from_strategy_candidates(
                 db,
                 underlying=sym,

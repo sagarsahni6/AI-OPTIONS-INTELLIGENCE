@@ -150,15 +150,17 @@ def upgrade() -> None:
                 sa.Column("veto_reasons", JSONBType, nullable=False, server_default="[]"),
             )
         if "plan_id" not in sig_cols:
-            op.add_column(
-                "delivery_signals",
-                sa.Column(
-                    "plan_id",
-                    sa.Uuid(),
-                    sa.ForeignKey("delivery_trade_plans.id", ondelete="SET NULL"),
-                    nullable=True,
-                ),
-            )
+            # Batch mode: SQLite cannot ADD COLUMN with a FK constraint
+            # after a batch-mode downgrade recreated the table.
+            with op.batch_alter_table("delivery_signals") as batch_op:
+                batch_op.add_column(
+                    sa.Column(
+                        "plan_id",
+                        sa.Uuid(),
+                        sa.ForeignKey("delivery_trade_plans.id", ondelete="SET NULL"),
+                        nullable=True,
+                    ),
+                )
 
     pos_cols = _columns(bind, "delivery_positions")
     if pos_cols:
@@ -194,7 +196,14 @@ def upgrade() -> None:
         ]
         for name, col in additions:
             if name not in pos_cols:
-                op.add_column("delivery_positions", col)
+                if col.foreign_keys:
+                    # Batch mode: SQLite cannot ADD COLUMN with a FK
+                    # constraint after a batch-mode downgrade recreated
+                    # the table (downgrade -> upgrade round-trip).
+                    with op.batch_alter_table("delivery_positions") as batch_op:
+                        batch_op.add_column(col)
+                else:
+                    op.add_column("delivery_positions", col)
 
 
 def downgrade() -> None:

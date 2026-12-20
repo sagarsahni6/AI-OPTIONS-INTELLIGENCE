@@ -642,6 +642,8 @@ class PaperTradingEngine:
                 decision_snapshot={
                     "basket_id": str(pos.basket_id) if pos.basket_id else None,
                     "side": pos.side,
+                    # Exact position link for the Trade Review Coach.
+                    "paper_position_id": str(pos.id),
                 },
                 notes=exit_reason,
             )

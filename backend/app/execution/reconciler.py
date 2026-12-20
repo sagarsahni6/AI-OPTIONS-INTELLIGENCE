@@ -1294,7 +1294,9 @@ async def _reconcile_orders_and_trades_locked(
                         entry_ts=pos.opened_at,
                         exit_ts=pos.closed_at,
                         proposal_id=pos.proposal_id,
-                        decision_snapshot=snap_meta,
+                        # Copy (never mutate the proposal snapshot); stamp the
+                        # exact position link for the Trade Review Coach.
+                        decision_snapshot={**snap_meta, "position_id": str(pos.id)},
                         notes=f"Reconciled close via broker trade {trd.broker_trade_id}",
                     )
                     await _notifier.emit(

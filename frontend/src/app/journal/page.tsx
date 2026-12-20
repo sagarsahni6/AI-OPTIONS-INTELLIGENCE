@@ -7,6 +7,7 @@ import { AppShell } from "@/components/common/AppShell";
 import { EmptyState, NoticeBanner, PageHeader, pnlTone } from "@/components/common/TerminalUI";
 import { Button, PanelError, SectionHeader, SkeletonRows, StatusPill } from "@/components/common/ui";
 import { ShadowJournalSection } from "@/components/shadow/ShadowJournalSection";
+import { TradeReviewPanel, WeeklyCoachSection } from "@/components/journal/TradeReviewPanel";
 import { apiRequest, getApiBase, getStoredAccessToken, refreshAccessToken } from "@/lib/api";
 import { formatInr, formatIstTime, formatNumber } from "@/lib/format";
 import type { FnoTaxExportResponse, JournalAnalyticsResponse } from "@/types/v2";
@@ -71,6 +72,7 @@ export default function JournalPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [authenticated, setAuthenticated] = useState<boolean | null>(null);
   const [activeTab, setActiveTab] = useState<"journal" | "shadow">("journal");
+  const [selectedReviewId, setSelectedReviewId] = useState<string | null>(null);
 
   const loadRows = useCallback(async () => {
     if (!getStoredAccessToken()) {
@@ -492,6 +494,8 @@ export default function JournalPage() {
           </section>
         )}
 
+        {authenticated && <WeeklyCoachSection />}
+
         <section aria-label="Journal entries" className="space-y-2">
           <SectionHeader
             title="Journal entries"
@@ -549,15 +553,17 @@ export default function JournalPage() {
                       <Th scope="col" className="">Charges</Th>
                       <Th scope="col" className="">Exit (IST)</Th>
                       <Th scope="col" className="">Notes</Th>
+                      <Th scope="col" className="">Coach</Th>
                     </Tr>
                   </TableHead>
                   <tbody className="divide-y divide-terminal-border">
                     {filtered.map((r) => {
                       const isLive = r.execution_mode === "LIVE";
                       const exitMs = r.exit_ts ? Date.parse(r.exit_ts) : NaN;
+                      const reviewOpen = selectedReviewId === r.id;
                       return (
+                        <React.Fragment key={r.id}>
                         <Tr
-                          key={r.id}
                           className={`hover:bg-terminal-surface/60 transition-colors ${
                             isLive ? "border-l-4 border-l-loss-solid bg-loss/40" : ""
                           }`}
@@ -577,12 +583,33 @@ export default function JournalPage() {
                           <Td label="Net P&L" className={`font-semibold ${pnlTone(r.net_pnl_inr)}`}>
                             {signedPnlLabel(r.net_pnl_inr)}
                           </Td>
-                          <Td label="Exit (IST)" className="text-terminal-secondary">{formatInr(r.charges_inr)}</Td>
+                          <Td label="Charges" className="text-terminal-secondary">{formatInr(r.charges_inr)}</Td>
                           <Td label="Exit (IST)" className="text-terminal-secondary">
                             {Number.isFinite(exitMs) ? formatIstTime(exitMs) : "—"}
                           </Td>
                           <Td label="Notes" className="text-terminal-muted font-sans">{r.notes || "—"}</Td>
+                          <Td label="Coach" className="">
+                            <Button
+                              variant={reviewOpen ? "primary" : "outline"}
+                              aria-expanded={reviewOpen}
+                              aria-controls={`coach-review-${r.id}`}
+                              aria-label={`${reviewOpen ? "Hide" : "Show"} coach review for ${r.trading_symbol}`}
+                              onClick={() => setSelectedReviewId(reviewOpen ? null : r.id)}
+                            >
+                              {reviewOpen ? "Hide review" : "Review"}
+                            </Button>
+                          </Td>
                         </Tr>
+                        {reviewOpen && (
+                          <Tr className="bg-terminal-bg/60">
+                            <Td label="Trade review" colSpan={9} className="">
+                              <div id={`coach-review-${r.id}`}>
+                                <TradeReviewPanel journalId={r.id} />
+                              </div>
+                            </Td>
+                          </Tr>
+                        )}
+                        </React.Fragment>
                       );
                     })}
                   </tbody>

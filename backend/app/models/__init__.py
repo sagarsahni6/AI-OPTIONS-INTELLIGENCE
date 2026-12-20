@@ -1,5 +1,6 @@
 """SQLAlchemy ORM models registry."""
 
+from app.models.advanced_tools import RegimeLabSnapshot, TradeReview
 from app.models.ai import (
     AIAgent,
     AIAgentOutput,
@@ -140,6 +141,7 @@ __all__ = [
     "OptionChainSnapshot",
     "OptionContractHistory",
     "RecordingGap",
+    "RegimeLabSnapshot",
     "PaperAccount",
     "PaperExecution",
     "PaperOrder",
@@ -161,6 +163,7 @@ __all__ = [
     "TradeApproval",
     "TradeJournal",
     "TradeProposal",
+    "TradeReview",
     "TradeSignal",
     "User",
     "UserSession",

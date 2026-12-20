@@ -8,6 +8,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
 from app.database.session import get_db_session
+from app.journal.coach import (
+    build_weekly_coach_report,
+    generate_trade_review,
+    get_journal_detail,
+    get_review_for_journal,
+)
 from app.models.trading import TradeJournal
 from app.models.user import User
 
@@ -43,3 +49,49 @@ async def list_journal_entries(
         }
         for r in rows
     ]
+
+
+# Coach routes are registered before /{journal_id} so "coach" is never
+# captured as a journal id.
+
+
+@router.get("/coach/weekly")
+async def weekly_coach_report(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    days: int = Query(default=28, ge=1, le=365),
+) -> dict[str, Any]:
+    """Trailing-window coach aggregates (costliest habits, setups, trend)."""
+    return await build_weekly_coach_report(db, user_id=current_user.id, days=days)
+
+
+@router.get("/{journal_id}")
+async def journal_entry_detail(
+    journal_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Journal entry plus assembled plan-vs-actual facts (no generation)."""
+    return await get_journal_detail(db, user_id=current_user.id, journal_id=journal_id)
+
+
+@router.get("/{journal_id}/review")
+async def get_trade_review(
+    journal_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Cached coach review for this entry, or {"review": null}."""
+    review = await get_review_for_journal(db, user_id=current_user.id, journal_id=journal_id)
+    return {"review": review}
+
+
+@router.post("/{journal_id}/review")
+async def create_trade_review(
+    journal_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    regenerate: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Generate the coach review (deterministic rules + grounded narrative)."""
+    return await generate_trade_review(db, user_id=current_user.id, journal_id=journal_id, regenerate=regenerate)
