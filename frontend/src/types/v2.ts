@@ -425,15 +425,32 @@ export interface VrpSviDashboardResponse {
   }>;
 }
 
+export interface GexV2StrikeProfileRow {
+  strike_price: string;
+  ce_oi: number;
+  pe_oi: number;
+  call_gex_cr: number;
+  put_gex_cr: number;
+  net_gex_cr: number;
+  ce_lot_size?: number;
+  pe_lot_size?: number;
+}
+
 export interface GexV2ProfileResponse {
   version: string;
   underlying_name?: string;
   expiry_date?: string;
   spot_price?: string;
   total_net_gex_cr: number;
+  gross_gex_cr?: number;
+  gex_at_spot_cr?: number | null;
   gamma_flip_level: string | null;
+  flip_method?: string;
   dealer_regime: string;
   intraday_bias_signal: string;
+  excluded_legs?: number;
+  strike_profile?: GexV2StrikeProfileRow[];
+  cumulative_gamma_profile?: Array<{ spot: string; gex_cr: number }>;
   may_gate_trades: boolean;
   validation_status: string;
   zero_dte_strike_inputs: {
@@ -448,6 +465,102 @@ export interface GexV2ProfileResponse {
     min_samples_required: number;
     gex_aligned_expectancy_inr?: number | null;
   };
+}
+
+/* ------------------------------------------------------------------ */
+/* GEX Visualizer (Tool 1) — GET /tools/gex/profile | /simulate        */
+/* ------------------------------------------------------------------ */
+
+export interface GexOiWall {
+  strike_price: string;
+  ce_oi?: number;
+  pe_oi?: number;
+}
+
+export interface GexGexWall {
+  strike_price: string;
+  call_gex_cr?: number;
+  put_gex_cr?: number;
+}
+
+export interface GexMaxPainBlock {
+  strike: string | null;
+  scope: string | null;
+  units: "INR" | "INDEX";
+  curve: Array<{
+    settle: string;
+    payout_index: number;
+    payout_inr: number | null;
+  }>;
+}
+
+export interface GexVisualizerProfileResponse {
+  underlying_name: string | null;
+  expiry_date: string | null;
+  available_expiries: string[];
+  spot_price: string | null;
+  atm_strike: string | null;
+  snapshot_ts_utc: string | null;
+  provenance: string | null;
+  total_net_gex_cr: number | null;
+  gross_gex_cr: number | null;
+  gex_at_spot_cr: number | null;
+  gamma_flip_level: string | null;
+  flip_method: string | null;
+  dealer_regime: string | null;
+  intraday_bias_signal: string | null;
+  excluded_legs: number | null;
+  strike_profile: GexV2StrikeProfileRow[];
+  cumulative_gamma_profile: Array<{ spot: string; gex_cr: number }>;
+  zero_dte_strike_inputs: GexV2ProfileResponse["zero_dte_strike_inputs"] | null;
+  call_wall_oi: GexOiWall | null;
+  put_wall_oi: GexOiWall | null;
+  call_wall_gex: GexGexWall | null;
+  put_wall_gex: GexGexWall | null;
+  max_pain: GexMaxPainBlock;
+  gex_units: string;
+  may_gate_trades: boolean;
+}
+
+export interface GexSimulationStrikeRow {
+  strike_price: string;
+  band: string;
+  dealer_delta_now: number;
+  dealer_delta_shifted: number;
+  hedge_flow_units: number;
+  gex_now_cr: number;
+  gex_shifted_cr: number;
+}
+
+export interface GexSimulationResponse {
+  status: "OK" | "UNAVAILABLE";
+  reason: string | null;
+  underlying_name: string | null;
+  expiry_date: string | null;
+  spot_price: string | null;
+  snapshot_ts_utc: string | null;
+  provenance: string | null;
+  spot_shift_pct: number;
+  spot_shifted?: number;
+  t_years?: number;
+  legs_used?: number;
+  legs_excluded?: number;
+  dealer_delta_now?: number;
+  dealer_delta_shifted?: number;
+  hedge_flow_units?: number;
+  hedge_flow_inr?: number;
+  hedge_direction?: "BUY" | "SELL" | "NEUTRAL";
+  gex_now_cr?: number;
+  gex_shifted_cr?: number;
+  per_strike?: GexSimulationStrikeRow[];
+  bands?: Array<{
+    band: string;
+    hedge_flow_units: number;
+    gex_shifted_cr: number;
+    strikes: number;
+  }>;
+  assumptions: string[];
+  may_gate_trades: boolean;
 }
 
 export interface RiskCockpitResponse {
@@ -645,4 +758,285 @@ export interface StockFnoScanResponse {
       price: string;
     }>;
   }>;
+}
+
+/* ---------------------------------------------------------- Regime Lab */
+
+/** Lab buckets scored by Regime Lab v1 (rule-based, uncalibrated). */
+export type RegimeLabBucket = "TREND_UP" | "TREND_DOWN" | "RANGE" | "HIGH_VOL" | "EVENT";
+
+export interface RegimeLabDriver {
+  input: string;
+  value: number | string | boolean | null;
+  effect: string;
+  note: string;
+}
+
+export interface RegimeLabInputs {
+  base_regime: string;
+  bias: string;
+  trend_strength: number | null;
+  volatility_regime: string | null;
+  adx_14: number | null;
+  plus_di: number | null;
+  minus_di: number | null;
+  choppiness: number | null;
+  atr_14: number | null;
+  atr_pctile: number | null;
+  atr_pctile_status: string;
+  iv_percentile: number | null;
+  iv_history_status: string | null;
+  vrp_pct: number | null;
+  breadth_score: number | null;
+  breadth_provenance: string | null;
+  breadth_status: string | null;
+  vix_level: number | null;
+  vix_change_pct: number | null;
+  vix_regime: string | null;
+  gex_net_cr: number | null;
+  gex_dealer_regime: string | null;
+  spot_vs_flip: string | null;
+  days_until_event: number | null;
+  event_risk_active: boolean;
+  event_titles: string[];
+}
+
+export interface RegimeLabCurrentResponse {
+  underlying: string;
+  timeframe: string;
+  status: string;
+  lab_regime: string;
+  platform_regime: string;
+  base_regime: string;
+  bias: string;
+  directional_lean: string | null;
+  /** Bucket -> 0..1 score; all null when status is INSUFFICIENT_DATA. */
+  probabilities: Record<string, number | null>;
+  scores: Record<string, number>;
+  drivers: RegimeLabDriver[];
+  unavailable_inputs: string[];
+  inputs: RegimeLabInputs;
+  model_version: string;
+  calibrated: boolean;
+  snapshot_ts: string | null;
+  snapshot_id: string | null;
+}
+
+export interface RegimeLabSnapshotRow {
+  id: string;
+  snapshot_ts: string;
+  timeframe: string;
+  lab_regime: string;
+  platform_regime: string;
+  bias: string;
+  probabilities: Record<string, number | null>;
+  source: string;
+  model_version: string;
+}
+
+export interface RegimeLabHistoryResponse {
+  underlying: string;
+  days: number;
+  count: number;
+  snapshots: RegimeLabSnapshotRow[];
+  note: string | null;
+}
+
+export interface RegimeSuitabilityCell {
+  n: number;
+  n_with_r: number;
+  n_with_pnl: number;
+  n_synthetic: number;
+  expectancy_r: number | null;
+  expectancy_inr: number | null;
+  /** 0..1 fraction of trades with net PnL > 0. */
+  win_rate: number | null;
+  profit_factor_r: number | null;
+  data_status: string;
+}
+
+export interface RegimeSuitabilityStrategy {
+  strategy_code: string;
+  cells: Record<string, RegimeSuitabilityCell>;
+  backtest_cells: Record<string, RegimeSuitabilityCell>;
+}
+
+export interface RegimeSuitabilityResponse {
+  buckets: string[];
+  strategies: RegimeSuitabilityStrategy[];
+  min_cell_n: number;
+  mapping_note: string;
+  excluded_unknown_regime: number;
+  excluded_unknown_regime_backtest: number;
+  backtest_unknown_strategy_trades: number;
+  shadow_settled_total: number;
+  backtest_trades_total: number;
+  backtest_synthetic_trades: number;
+  model_version: string;
+}
+
+/* ------------------------------------------------------------------ */
+/* AI Trade Review Coach (Tool 2) — wire contracts for /journal coach  */
+/* ------------------------------------------------------------------ */
+
+export type CoachRuleStatus = "PASS" | "FAIL" | "UNKNOWN";
+
+export interface CoachRuleResult {
+  rule: string;
+  status: CoachRuleStatus;
+  detail: string;
+  evidence: Record<string, unknown>;
+}
+
+export interface CoachLegDetail {
+  trading_symbol: string;
+  side: string;
+  quantity: number;
+  entry_price: string | null;
+  exit_price: string | null;
+  initial_stop: string | null;
+  target_price: string | null;
+  realized_pnl_inr: string | null;
+  exit_reason: string | null;
+}
+
+export interface CoachFacts {
+  execution_mode: string | null;
+  strategy_code: string | null;
+  underlying_name: string | null;
+  trading_symbol: string | null;
+  market_regime: string | null;
+  outcome_status: string | null;
+  is_basket: boolean;
+  leg_count: number | null;
+  side: string | null;
+  entry_price: string | null;
+  exit_price: string | null;
+  quantity: number | null;
+  planned_entry: string | null;
+  planned_entry_source: string | null;
+  planned_stop: string | null;
+  planned_target: string | null;
+  planned_risk_inr: string | null;
+  planned_risk_source: string | null;
+  planned_rr: string | null;
+  actual_risk_inr: string | null;
+  max_holding_minutes: number | null;
+  hold_minutes: string | null;
+  entry_deviation_pct: string | null;
+  exit_reason: string | null;
+  mfe_r: string | null;
+  mfe_unavailable_reason: string | null;
+  mae_r: string | null;
+  mae_unavailable_reason: string | null;
+  slippage_vs_mid_inr: string | null;
+  slippage_approx: boolean;
+  charges_inr: string | null;
+  slippage_inr: string | null;
+  cost_total_inr: string | null;
+  net_pnl_inr: string | null;
+  gross_pnl_inr: string | null;
+  r_multiple: string | null;
+  eligible_regimes: string[] | null;
+  match_quality: string | null;
+  entry_ts: string | null;
+  exit_ts: string | null;
+  legs: CoachLegDetail[];
+}
+
+export interface CoachLogicalTrade {
+  leg_count: number;
+  strategy_code: string | null;
+  market_regime: string | null;
+  underlying_name: string | null;
+  execution_mode: string | null;
+  outcome_status: string | null;
+  net_pnl_inr: string | null;
+  gross_pnl_inr: string | null;
+  charges_inr: string | null;
+  slippage_inr: string | null;
+  entry_ts: string | null;
+  exit_ts: string | null;
+  is_win: boolean;
+  legs: Array<{
+    journal_id: string;
+    trading_symbol: string;
+    net_pnl_inr: string | null;
+    charges_inr: string | null;
+    outcome_status: string | null;
+  }>;
+}
+
+export interface TradeReviewResponse {
+  id: string;
+  journal_id: string;
+  user_id: string;
+  /** COMPLETED (grounded NIM narrative) | DEGRADED (deterministic only). */
+  status: string;
+  tags: string[];
+  tags_known: boolean;
+  narrative: string | null;
+  observations: string[];
+  next_action: string | null;
+  grounding_status: string;
+  model_id: string | null;
+  prompt_version: string;
+  generated_at: string | null;
+  cached: boolean;
+  metrics: {
+    facts: CoachFacts;
+    rules: CoachRuleResult[];
+    logical_trade: CoachLogicalTrade;
+    data_gaps: string[];
+    match_quality: string | null;
+    grounding: Record<string, unknown>;
+  };
+}
+
+export interface CoachHabit {
+  tag: string;
+  trades: number;
+  total_r: string | null;
+  r_known_trades: number;
+  total_pnl_inr: string | null;
+  avoidable_cost_inr: string | null;
+}
+
+export interface CoachSetupStats {
+  strategy_code: string;
+  n: number;
+  wins: number;
+  /** 0–1 fraction. */
+  win_rate: number | null;
+  expectancy_inr: string | null;
+  net_pnl_inr: string | null;
+  avg_r: string | null;
+  r_known_trades: number;
+}
+
+export interface CoachTrendBucket {
+  week_start: string;
+  trades: number;
+  pass_count: number;
+  fail_count: number;
+  unknown_count: number;
+  /** PASS / (PASS + FAIL), 0–1; null when nothing could be judged. */
+  pass_rate: number | null;
+}
+
+export interface WeeklyCoachReport {
+  days: number;
+  generated_at: string;
+  headline: {
+    trades_reviewed: number;
+    overall_pass_rate: number | null;
+    pass_count: number;
+    fail_count: number;
+    net_pnl_inr: string | null;
+    total_r: string | null;
+    r_known_trades: number;
+  };
+  costliest_habits: CoachHabit[];
+  per_setup: CoachSetupStats[];
+  adherence_trend: CoachTrendBucket[];
 }
