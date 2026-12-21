@@ -34,7 +34,8 @@ async def test_strategy_catalog_generation_and_signals_lifecycle(client: AsyncCl
     body = gen_res.json()
     assert len(body["candidates"]) >= 1
     first_cand = body["candidates"][0]
-    assert first_cand["strategy_version"] == "1.0.0"
+    spec_by_code = {s["strategy_code"]: s for s in strategies}
+    assert first_cand["strategy_version"] == spec_by_code[first_cand["strategy_code"]]["active_version"]
 
     signals_res = await client.get("/api/v1/signals", headers=headers)
     assert signals_res.status_code == 200

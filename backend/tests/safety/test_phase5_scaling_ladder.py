@@ -227,8 +227,12 @@ async def test_live_micro_1_lot_cap_and_30_trade_expectancy_divergence_gate(
     broker.get_margin = _confirmed_margin  # type: ignore[method-assign]
     svc = ProposalApprovalService(broker)
     await svc.market_svc.sync_instruments(db_session)
+    # Use the farthest available weekly expiry (>=8 DTE) so pre-expiry theta spikes don't trip R18 on Mondays.
     inst = await db_session.scalar(
-        select(Instrument).where(Instrument.underlying_name == "NIFTY", Instrument.option_type == "CE").limit(1)
+        select(Instrument)
+        .where(Instrument.underlying_name == "NIFTY", Instrument.option_type == "CE")
+        .order_by(Instrument.expiry_date.desc())
+        .limit(1)
     )
     assert inst is not None
 
