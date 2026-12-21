@@ -67,7 +67,9 @@ jobs:
         run: |
           ~/.venv-oci-sdk/bin/python -u scripts/oci_fast_catcher.py \
             --duration-seconds 780 \
-            --boot-gb 50
+            --boot-gb 50 \
+            --min-interval 59 \
+            --max-interval 67
 
       - name: Disable workflow once provisioned
         if: steps.oci.outputs.provisioned == 'true'
