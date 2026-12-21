@@ -1,8 +1,6 @@
 name: OCI Mumbai Always Free Retry
 
 on:
-  schedule:
-    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -16,31 +14,31 @@ permissions:
 jobs:
   provision-a1-flex:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 17
     steps:
-      - name: Checkout retry script
+      - name: Checkout fast catcher script
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           sparse-checkout: |
-            scripts/oci_deploy.py
+            scripts/oci_fast_catcher.py
 
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
 
-      - name: Cache OCI CLI virtualenv
+      - name: Cache OCI Python SDK virtualenv
         id: cache-oci
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: ~/.venv-oci
-          key: ${{ runner.os }}-oci-cli-3.98.0
+          path: ~/.venv-oci-sdk
+          key: ${{ runner.os }}-oci-sdk-2.194.0
 
-      - name: Install OCI CLI
+      - name: Install OCI Python SDK
         if: steps.cache-oci.outputs.cache-hit != 'true'
         run: |
-          python -m venv ~/.venv-oci
-          ~/.venv-oci/bin/pip install --no-cache-dir "oci-cli==3.98.0"
+          python -m venv ~/.venv-oci-sdk
+          ~/.venv-oci-sdk/bin/pip install --no-cache-dir "oci==2.194.0"
 
       - name: Configure OCI credentials and SSH public key
         env:
@@ -61,20 +59,17 @@ jobs:
             "$OCI_USER_OCID" "$OCI_FINGERPRINT" "$OCI_TENANCY_OCID" "${OCI_REGION:-ap-mumbai-1}" "$HOME" > ~/.oci/config
           chmod 600 ~/.oci/config
 
-      - name: Attempt OCI Mumbai VM.Standard.A1.Flex provisioning
+      - name: Run fast OCI Mumbai SDK catcher
         id: oci
         env:
-          PATH: /home/runner/.venv-oci/bin:${{ env.PATH }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          python -u scripts/oci_deploy.py \
-            --provision-only \
-            --fallback-6gb \
-            --retry-minutes 10 \
-            --soft-capacity-exit
+          ~/.venv-oci-sdk/bin/python -u scripts/oci_fast_catcher.py \
+            --duration-seconds 780 \
+            --boot-gb 50
 
-      - name: Disable schedule once provisioned
+      - name: Disable workflow once provisioned
         if: steps.oci.outputs.provisioned == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
