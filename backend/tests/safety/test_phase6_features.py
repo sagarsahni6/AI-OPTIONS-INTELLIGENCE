@@ -914,14 +914,15 @@ async def test_risk_cockpit_and_mobile_mfa_approval_and_telegram_no_one_tap(
     broker = MockBrokerAdapter()
     mkt = MarketDataService(broker)
     await mkt.sync_instruments(db_session)
-    ce_sym = (
-        await db_session.scalar(
-            select(Instrument.trading_symbol).where(
-                Instrument.underlying_name == "NIFTY",
-                Instrument.is_active.is_(True),
-                Instrument.option_type == "CE",
-            )
+    ce_sym = await db_session.scalar(
+        select(Instrument.trading_symbol)
+        .where(
+            Instrument.underlying_name == "NIFTY",
+            Instrument.is_active.is_(True),
+            Instrument.option_type == "CE",
         )
+        .order_by(Instrument.expiry_date.desc())
+        .limit(1)
     )
     assert ce_sym is not None
     _p6_profile = await get_or_create_risk_profile(db_session, user.id)

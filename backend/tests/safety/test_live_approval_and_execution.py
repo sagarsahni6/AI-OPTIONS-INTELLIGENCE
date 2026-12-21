@@ -90,7 +90,11 @@ async def test_proposal_approval_expiry_tamper_and_compliance_block(client: Asyn
         _acc.cash_balance_inr = Decimal("2000000.00")
     await db_session.commit()
 
-    chain = await client.get("/api/v1/market/options/chain?underlying=NIFTY", headers=headers)
+    chain_meta = await client.get("/api/v1/market/options/chain?underlying=NIFTY", headers=headers)
+    far_expiry = chain_meta.json()["available_expiries"][-1]
+    chain = await client.get(
+        f"/api/v1/market/options/chain?underlying=NIFTY&expiry_date={far_expiry}", headers=headers
+    )
     atm = next(s for s in chain.json()["strikes"] if s["is_atm"])
     ce = atm["CE"]
     ltp = float(ce["ltp"])
@@ -193,7 +197,10 @@ async def test_expired_and_tampered_proposal_and_duplicate_idempotency(db_sessio
     await db_session.commit()
 
     await svc.market_svc.sync_instruments(db_session)
-    chain = await svc.market_svc.get_option_chain_raw(db_session, "NIFTY")
+    chain_meta = await svc.market_svc.get_option_chain_raw(db_session, "NIFTY")
+    chain = await svc.market_svc.get_option_chain_raw(
+        db_session, "NIFTY", expiry_date=chain_meta["available_expiries"][-1]
+    )
     atm = min(chain["strikes"], key=lambda s: abs(Decimal(str(s["strike_price"])) - Decimal(str(chain["atm_strike"]))))
     ce = atm["CE"]
     ltp = Decimal(str(ce["ltp"]))
@@ -435,7 +442,10 @@ async def test_live_mode_proposal_uses_confirmed_margin_and_compliance_gate(db_s
     broker.get_margin = _confirmed_margin  # type: ignore[method-assign]
     svc = ProposalApprovalService(broker)
     await svc.market_svc.sync_instruments(db_session)
-    chain = await svc.market_svc.get_option_chain_raw(db_session, "NIFTY")
+    chain_meta = await svc.market_svc.get_option_chain_raw(db_session, "NIFTY")
+    chain = await svc.market_svc.get_option_chain_raw(
+        db_session, "NIFTY", expiry_date=chain_meta["available_expiries"][-1]
+    )
     atm = min(chain["strikes"], key=lambda s: abs(Decimal(str(s["strike_price"])) - Decimal(str(chain["atm_strike"]))))
     ce = atm["CE"]
     ltp = Decimal(str(ce["ltp"]))

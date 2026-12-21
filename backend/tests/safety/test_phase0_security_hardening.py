@@ -279,8 +279,12 @@ async def test_c2_atomic_approval_claim_replay_and_compliance_release(db_session
     user = await _create_live_ready_user(db_session, username="c2_user", email="c2@aioptions.in")
     svc = ProposalApprovalService(broker)
     await svc.market_svc.sync_instruments(db_session)
+    # Use the farthest available weekly expiry (>=8 DTE) so pre-expiry theta spikes don't trip R18 on Mondays.
     inst = await db_session.scalar(
-        select(Instrument).where(Instrument.underlying_name == "NIFTY", Instrument.option_type == "CE").limit(1)
+        select(Instrument)
+        .where(Instrument.underlying_name == "NIFTY", Instrument.option_type == "CE")
+        .order_by(Instrument.expiry_date.desc())
+        .limit(1)
     )
     assert inst is not None
 
@@ -388,8 +392,12 @@ async def test_c3_crash_after_broker_accept_recovered_by_tag_startup_reconciliat
     user = await _create_live_ready_user(db_session, username="c3_user", email="c3@aioptions.in")
     svc = ProposalApprovalService(broker)
     await svc.market_svc.sync_instruments(db_session)
+    # Use the farthest available weekly expiry (>=8 DTE) so pre-expiry theta spikes don't trip R18 on Mondays.
     inst = await db_session.scalar(
-        select(Instrument).where(Instrument.underlying_name == "NIFTY", Instrument.option_type == "CE").limit(1)
+        select(Instrument)
+        .where(Instrument.underlying_name == "NIFTY", Instrument.option_type == "CE")
+        .order_by(Instrument.expiry_date.desc())
+        .limit(1)
     )
     assert inst is not None
 
