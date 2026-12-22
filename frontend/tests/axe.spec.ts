@@ -15,6 +15,7 @@ import { expect, test } from "@playwright/test";
 const PAGES = [
   { name: "login", path: "/login" },
   { name: "dashboard (signed out)", path: "/dashboard" },
+  { name: "strategy generator (signed out)", path: "/strategy-generator" },
 ] as const;
 
 for (const { name, path } of PAGES) {

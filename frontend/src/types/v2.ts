@@ -1040,3 +1040,261 @@ export interface WeeklyCoachReport {
   per_setup: CoachSetupStats[];
   adherence_trend: CoachTrendBucket[];
 }
+
+/* ------------------------------------------------------------------ */
+/* POP Strategy Generator — wire contracts for /generator             */
+/* (frozen design contract 2026-12-22: money fields are strings,      */
+/* percentages are numbers; pcts may also arrive as numeric strings)  */
+/* ------------------------------------------------------------------ */
+
+export interface GeneratorPreset {
+  code: string;
+  label: string;
+  description?: string | null;
+  constraints: {
+    pop_target_pct?: number | string | null;
+    profit_target_pct?: number | string | null;
+    max_loss_pct?: number | string | null;
+    capital_inr?: number | string | null;
+    [key: string]: unknown;
+  };
+}
+
+export interface GeneratorLeg {
+  trading_symbol: string;
+  option_type: string;
+  side: string;
+  strike: number | string;
+  ratio: number;
+  lots?: number | null;
+  lot_size: number;
+  entry_price: number | string;
+  iv_pct?: number | string | null;
+  liquidity_score?: number | string | null;
+}
+
+export interface ParetoPoint {
+  candidate_id: string;
+  pop_rank_pct: number | string;
+  ev_ratio: number | string;
+  actionable: boolean;
+}
+
+export interface GeneratorGreeksSide {
+  delta?: number | string | null;
+  gamma?: number | string | null;
+  theta_per_day?: number | string | null;
+  theta_per_day_inr?: number | string | null;
+  vega_per_1pct?: number | string | null;
+  vega_per_1pct_inr?: number | string | null;
+  [key: string]: unknown;
+}
+
+export interface GeneratorScenarioRow {
+  spot_shock_pct: number | string;
+  iv_shock_pts: number | string;
+  pnl_inr?: number | string | null;
+  expiry_pnl_inr?: number | string | null;
+}
+
+export interface GeneratorAdjustment {
+  action?: string | null;
+  trigger_spot?: number | string | null;
+  triggers?: Array<{
+    spot?: number | string | null;
+    spot_shock_pct?: number | string | null;
+    reason?: string | null;
+    pop_pct?: number | string | null;
+    net_delta?: number | string | null;
+  }> | null;
+  legs?: Array<Record<string, unknown>> | null;
+  est_cost_inr?: number | string | null;
+  new_max_loss_inr?: number | string | null;
+  new_pop_pct?: number | string | null;
+  note?: string | null;
+  [key: string]: unknown;
+}
+
+export interface GeneratorExplanation {
+  summary?: string | null;
+  observations?: string[] | null;
+  risks?: string[] | null;
+  status?: string | null;
+  grounding_status?: string | null;
+  [key: string]: unknown;
+}
+
+export interface GeneratorCandidatePayload {
+  candidate_id: string;
+  rank: number | null;
+  label: string;
+  family: string;
+  catalog_code: string;
+  direction: string;
+  actionable: boolean;
+  veto_reasons: string[];
+  legs: GeneratorLeg[];
+  payoff: {
+    net_debit_credit_inr?: string | null;
+    max_loss_per_lot_inr?: string | null;
+    max_profit_per_lot_inr?: string | null;
+    breakevens?: Array<number | string> | null;
+    reward_to_risk?: number | string | null;
+  };
+  pop: {
+    pop_rn_pct?: number | string | null;
+    pop_physical_pct?: number | string | null;
+    pop_rank_pct?: number | string | null;
+    pop_calibrated_pct?: number | string | null;
+    density_method?: string | null;
+    mc_pop_pct?: number | string | null;
+    mc_agreement_pp?: number | string | null;
+    pop_iv_plus2_pct?: number | string | null;
+    pop_iv_minus2_pct?: number | string | null;
+    stability_pp?: number | string | null;
+    managed_pop_pct?: number | string | null;
+    warnings?: string[] | null;
+  };
+  ev: {
+    ev_per_lot_inr?: string | null;
+    ev_ratio?: number | string | null;
+    ev_ratio_required?: number | string | null;
+    cost_ratio?: number | string | null;
+    charges_per_lot_inr?: string | null;
+    slippage_per_lot_inr?: string | null;
+    expiry_ev_inr?: string | null;
+    tp_hit_pct?: number | string | null;
+    sl_hit_pct?: number | string | null;
+    gate_passed?: boolean | null;
+  };
+  sizing: {
+    lots?: number | null;
+    capital_feasible?: boolean | null;
+    max_loss_total_inr?: string | null;
+    max_profit_total_inr?: string | null;
+    profit_pct_of_capital?: number | string | null;
+    loss_pct_of_capital?: number | string | null;
+    margin_estimate_per_lot_inr?: string | null;
+    margin_is_estimated?: boolean | null;
+  };
+  constraint_results?: Record<
+    string,
+    { required?: unknown; actual?: unknown; passed?: boolean | null }
+  > | null;
+  score?: number | string | null;
+  score_breakdown?: Record<string, unknown> | null;
+  greeks?: {
+    now?: GeneratorGreeksSide | null;
+    target?: GeneratorGreeksSide | null;
+    target_date?: string | null;
+    iv_source?: string | null;
+  } | null;
+  scenarios?: GeneratorScenarioRow[] | null;
+  adjustment?: GeneratorAdjustment | null;
+  portfolio_impact?: {
+    heat_before_pct?: number | string | null;
+    heat_after_pct?: number | string | null;
+    same_direction_open?: boolean | null;
+    score_penalty?: number | string | null;
+    note?: string | null;
+    [key: string]: unknown;
+  } | null;
+  explanation?: GeneratorExplanation | null;
+  action_status?: string | null;
+  chain_snapshot_ts_utc?: string | null;
+}
+
+export interface CalibrationBucket {
+  bucket: string;
+  n: number;
+  wins?: number | null;
+  realized_rate_pct?: number | string | null;
+  mean_predicted_pct?: number | string | null;
+  brier?: number | string | null;
+}
+
+export interface CalibrationStatus {
+  status: string;
+  badge?: string | null;
+  method?: string | null;
+  n_settled: number;
+  brier_raw?: number | string | null;
+  brier_calibrated?: number | string | null;
+  buckets?: CalibrationBucket[] | null;
+  trained_at?: string | null;
+  trained?: boolean | null;
+  message?: string | null;
+}
+
+export interface GeneratorRunResponse {
+  run_id: string;
+  status: string;
+  underlying: string;
+  expiry_date?: string | null;
+  source?: string | null;
+  chain?: {
+    snapshot_ts_utc?: string | null;
+    provenance?: string | null;
+    spot_price?: number | string | null;
+    atm_iv_pct?: number | string | null;
+    density_method?: string | null;
+    svi_fit_ok?: boolean | null;
+  } | null;
+  constraints?: Record<string, unknown> | null;
+  feasibility?: {
+    feasible?: boolean | null;
+    binding_constraint?: string | null;
+    explanation?: string | null;
+    nearest_candidate_id?: string | null;
+  } | null;
+  calibration?: CalibrationStatus | null;
+  regime?: {
+    lab_regime?: string | null;
+    probabilities?: Record<string, number | string | null> | null;
+    calibrated?: boolean | null;
+    realized_vol_pct?: number | string | null;
+  } | null;
+  portfolio?: {
+    open_positions?: number | null;
+    heat_before_pct?: number | string | null;
+  } | null;
+  candidates: GeneratorCandidatePayload[];
+  pareto?: ParetoPoint[] | null;
+  evaluated_count?: number | null;
+  actionable_count?: number | null;
+  generated_at?: string | null;
+}
+
+export interface GeneratorBacktestFold {
+  fold?: string | number | null;
+  expiry_date?: string | null;
+  n?: number | null;
+  win_rate_pct?: number | string | null;
+  mean_r?: number | string | null;
+  predicted_pop_pct?: number | string | null;
+  realized_win_rate_pct?: number | string | null;
+  [key: string]: unknown;
+}
+
+export interface GeneratorBacktestResponse {
+  run_id?: string | null;
+  status: string;
+  underlying?: string | null;
+  start_date?: string | null;
+  end_date?: string | null;
+  evaluated_count?: number | null;
+  settled_count?: number | null;
+  folds?: GeneratorBacktestFold[] | null;
+  buckets?: CalibrationBucket[] | null;
+  ev_predicted_inr?: string | null;
+  ev_realised_inr?: string | null;
+  ev_realized_inr?: string | null;
+  caveats?: string[] | null;
+  message?: string | null;
+  backtest_report?: {
+    folds?: GeneratorBacktestFold[] | null;
+    buckets?: CalibrationBucket[] | null;
+    caveats?: string[] | null;
+    [key: string]: unknown;
+  } | null;
+}

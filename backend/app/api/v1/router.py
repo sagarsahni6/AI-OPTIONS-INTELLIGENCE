@@ -11,6 +11,7 @@ from app.api.v1 import (
     compliance,
     dashboard,
     equity_delivery,
+    generator,
     gex_tools,
     intel,
     journal,
@@ -50,3 +51,4 @@ api_v1_router.include_router(system.router)
 api_v1_router.include_router(equity_delivery.router)
 api_v1_router.include_router(gex_tools.router)
 api_v1_router.include_router(regime_lab.router)
+api_v1_router.include_router(generator.router)

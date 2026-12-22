@@ -31,6 +31,7 @@ from app.models.equity_delivery import (
     DeliverySignal,
     DeliveryTradePlan,
 )
+from app.models.generator import GeneratorCandidate, GeneratorRun, PopCalibrationState
 from app.models.market import (
     CorporateAction,
     Instrument,
@@ -123,6 +124,8 @@ __all__ = [
     "Execution",
     "ExecutionIdempotencyClaim",
     "FiiDiiSnapshot",
+    "GeneratorCandidate",
+    "GeneratorRun",
     "GreeksSnapshot",
     "HistoricalDatasetRecord",
     "IndicatorSnapshot",
@@ -147,6 +150,7 @@ __all__ = [
     "PaperOrder",
     "PaperPosition",
     "PaperPositionEvent",
+    "PopCalibrationState",
     "Position",
     "PositionEvent",
     "RegimeSnapshot",

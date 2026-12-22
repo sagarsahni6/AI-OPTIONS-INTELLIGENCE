@@ -236,7 +236,7 @@ export interface ApiRequestOptions extends RequestInit {
 }
 
 const LONG_OPERATION_PATH_RE =
-  /\/(scan|analyze|recheck|performance-review|auto-trade\/run|ai\/ml\/train|backtests(?:\/compare|\/datasets\/fetch-candles)?)(?:[/?]|$)/i;
+  /\/(scan|analyze|recheck|performance-review|auto-trade\/run|ai\/ml\/train|generator|backtests(?:\/compare|\/datasets\/fetch-candles)?)(?:[/?]|$)/i;
 
 /**
  * Live money-path operations run far longer than a read: the backend
