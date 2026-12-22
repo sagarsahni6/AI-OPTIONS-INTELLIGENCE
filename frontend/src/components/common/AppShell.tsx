@@ -38,6 +38,7 @@ import {
   ShieldCheck,
   Sun,
   Table2,
+  Target,
   TrendingUp,
   Volume2,
   Waves,
@@ -160,6 +161,7 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { href: "/ai-scanner", label: "AI Market Scanner", icon: Radar },
       { href: "/strategy-lab", label: "Strategy Lab", icon: FlaskConical },
+      { href: "/strategy-generator", label: "POP Strategy Generator", icon: Target },
       { href: "/shadow-evidence", label: "Shadow Evidence", icon: ShieldCheck },
       { href: "/regime-lab", label: "Regime Lab", icon: Gauge },
       { href: "/agents", label: "AI Agent Command", icon: Bot },

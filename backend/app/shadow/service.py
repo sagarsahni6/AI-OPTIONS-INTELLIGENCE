@@ -126,7 +126,7 @@ def extract_features(record: dict[str, Any]) -> dict[str, Any]:
     # penalty), not a duplicate of quality_score.
     rank = _dec_or_none(record.get("rank_score"))
     weighted = rank if rank is not None else quality
-    return {
+    features: dict[str, Any] = {
         "weighted_score": float(weighted) if weighted is not None else None,
         "agreement": agreement,
         "quality_score": float(quality) if quality is not None else None,
@@ -146,6 +146,13 @@ def extract_features(record: dict[str, Any]) -> dict[str, Any]:
         "intel_max_pain_dist_pct": intel_tags.get("max_pain_dist_pct"),
         "intel_event_risk_active": intel_tags.get("event_risk_active"),
     }
+    # Additive: generator-supplied extra features (POP components, density
+    # method, run linkage) merge into the snapshot so settled POP outcomes
+    # can train calibration.
+    extra_features = record.get("extra_features")
+    if isinstance(extra_features, dict):
+        features.update(extra_features)
+    return features
 
 
 def _leg_signature_parts(legs: list[Any]) -> list[str]:

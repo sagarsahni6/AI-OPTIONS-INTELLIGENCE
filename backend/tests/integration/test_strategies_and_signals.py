@@ -22,7 +22,7 @@ async def test_strategy_catalog_generation_and_signals_lifecycle(client: AsyncCl
     list_res = await client.get("/api/v1/strategies", headers=headers)
     assert list_res.status_code == 200
     strategies = list_res.json()
-    assert len(strategies) == 28
+    assert len(strategies) == 32
     assert any(s.get("strategy_code") == "EXPIRY_GAMMA_BLAST" for s in strategies)
 
     gen_res = await client.post(
