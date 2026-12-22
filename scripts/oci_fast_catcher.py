@@ -303,11 +303,20 @@ def main() -> int:
                 )
             elif exc.status == 429 or code == "TooManyRequests":
                 rl_count += 1
-                sleep_s = min(180.0, rl_backoff) + random.uniform(3.0, 10.0)
+                headers = getattr(exc, "headers", None) or {}
+                retry_after_raw = next(
+                    (str(v).strip() for k, v in headers.items() if str(k).lower() == "retry-after"),
+                    "",
+                )
+                ra_note = f" retry_after={retry_after_raw}" if retry_after_raw else ""
+                if retry_after_raw.isdigit() and 10 <= int(retry_after_raw) <= 180:
+                    sleep_s = float(int(retry_after_raw)) + random.uniform(1.0, 4.0)
+                else:
+                    sleep_s = min(180.0, rl_backoff) + random.uniform(3.0, 10.0)
                 rl_backoff = min(180.0, rl_backoff * 1.4)
                 print(
                     f"[PROBE #{probes}] 429 ({req_ocpus:g}/{req_mem:g}GB fd={fd_label}) "
-                    f"{elapsed:.2f}s | backoff={sleep_s:.1f}s",
+                    f"{elapsed:.2f}s{ra_note} | backoff={sleep_s:.1f}s",
                     flush=True,
                 )
             elif code == "LimitExceeded":

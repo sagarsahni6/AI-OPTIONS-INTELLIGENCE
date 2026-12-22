@@ -66,10 +66,10 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           ~/.venv-oci-sdk/bin/python -u scripts/oci_fast_catcher.py \
-            --duration-seconds 780 \
+            --duration-seconds 810 \
             --boot-gb 50 \
-            --min-interval 59 \
-            --max-interval 67
+            --min-interval 32 \
+            --max-interval 46
 
       - name: Disable workflow once provisioned
         if: steps.oci.outputs.provisioned == 'true'
