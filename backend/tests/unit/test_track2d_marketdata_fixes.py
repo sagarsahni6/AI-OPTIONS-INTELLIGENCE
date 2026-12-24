@@ -117,6 +117,7 @@ async def _seed_chain_master(
     db: Any, broker: _StubBroker, *, strikes: list[int], spot_ts: datetime | None = None
 ) -> None:
     spot_ts = spot_ts or datetime.now(UTC)
+    active_expiry = datetime.now(IST).date() + timedelta(days=7)
     """Seed INDEX + OPTIDX instruments/expiry and matching stub quotes."""
     await _seed_sync_marker(db)
     db.add(
@@ -127,7 +128,7 @@ async def _seed_chain_master(
     )
     db.add(
         InstrumentExpiry(
-            underlying_name="NIFTY", instrument_type="OPTIDX", expiry_date=EXP1,
+            underlying_name="NIFTY", instrument_type="OPTIDX", expiry_date=active_expiry,
             is_weekly=True, is_monthly=False, is_active=True,
         )
     )
@@ -140,7 +141,7 @@ async def _seed_chain_master(
                 Instrument(
                     exchange="NFO", token=scrip_id, trading_symbol=f"NIFTY{strike}{opt}",
                     underlying_name="NIFTY", instrument_type="OPTIDX", option_type=opt,
-                    expiry_date=EXP1, strike_price=Decimal(strike), lot_size=65,
+                    expiry_date=active_expiry, strike_price=Decimal(strike), lot_size=65,
                 )
             )
             broker.quotes[("NFO", scrip_id)] = _quote(scrip_id, f"NIFTY{strike}{opt}")

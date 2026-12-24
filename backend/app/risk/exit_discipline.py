@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -127,6 +127,7 @@ def evaluate_premium_exit_discipline(
                         expiry_date=exp_dt,
                         option_type=opt_type,
                         market_price=px_dec,
+                        as_of_utc=to_ist(now_ist).astimezone(UTC),
                     )
                     if abs(greeks.delta) > Decimal("0.30"):
                         return "SHORT_LEG_DELTA_BREACH_EXIT"
