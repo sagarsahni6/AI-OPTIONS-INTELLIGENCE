@@ -43,8 +43,13 @@ jobs:
           uv run ruff check . ../workers
           uv run ruff check --config pyproject.toml ../scripts/chaos_day_test.py
 
+      # Temporary exception for CVE-2026-92786 (lightgbm <= 4.7.0, upstream issue #7357):
+      # no patched PyPI release exists yet (4.7.0 is latest). Exposure requires parsing an
+      # untrusted text model with pred_contrib=True; app/ml/models.py only loads local
+      # artifacts verified by SHA-256 + HMAC with no model-upload endpoint. Remove once
+      # LightGBM releases a patched version.
       - name: Vulnerability audit (pip-audit)
-        run: uv run pip-audit --desc
+        run: uv run pip-audit --desc --ignore-vuln CVE-2026-92786
 
       - name: Verify Alembic migrations
         env:
