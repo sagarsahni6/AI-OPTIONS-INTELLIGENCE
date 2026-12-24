@@ -511,13 +511,15 @@ async def test_phase4_exit_discipline_credit_monthly_0dte_and_profit_lock(db_ses
         )
         == "SHORT_STRIKE_TOUCH_EXIT"
     )
-    # Near ATM short 25100 PE with spot 25140 -> delta > 0.30 before touch
+    # Near ATM short 25100 PE with spot 25140 -> delta > 0.30 before touch.
+    # Anchor expiry to the fixed now_ist (2026-12-18) so DTE stays 5 days across dates.
+    fixed_now_ist = datetime(2026, 12, 18, 11, 0, tzinfo=IST)
     delta_legs = [
         {
             "side": "SELL",
             "option_type": "PE",
             "strike_price": Decimal("25100"),
-            "expiry_date": today_d + timedelta(days=5),
+            "expiry_date": fixed_now_ist.date() + timedelta(days=5),
             "quantity": 65,
             "entry_price": Decimal("120.00"),
             "current_price": Decimal("135.00"),
@@ -526,7 +528,7 @@ async def test_phase4_exit_discipline_credit_monthly_0dte_and_profit_lock(db_ses
             "side": "BUY",
             "option_type": "PE",
             "strike_price": Decimal("24900"),
-            "expiry_date": today_d + timedelta(days=5),
+            "expiry_date": fixed_now_ist.date() + timedelta(days=5),
             "quantity": 65,
             "entry_price": Decimal("50.00"),
             "current_price": Decimal("55.00"),
@@ -538,7 +540,7 @@ async def test_phase4_exit_discipline_credit_monthly_0dte_and_profit_lock(db_ses
             legs_meta=delta_legs,
             spot_price=Decimal("25135"),
             net_pnl_inr=Decimal("-500.00"),
-            now_ist=datetime(2026, 12, 18, 11, 0, tzinfo=IST),
+            now_ist=fixed_now_ist,
         )
         == "SHORT_LEG_DELTA_BREACH_EXIT"
     )
@@ -613,7 +615,8 @@ async def test_phase4_agent_scorecards_advisory_demotion_and_reports_tax_export(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
     headers, user = await _auth_headers(client, db_session, "p4_rep@aioptions.in", "p4_rep")
-    now = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
+    # Anchor seeded trades to current UTC so /api/v1/reports/weekly?days=7 always captures all 16.
+    now = datetime.now(UTC)
 
     # Seed 16 agent calls for microstructure_trap. Under A1, adaptive demotion
     # requires >=100 settled observations, so 16 unsettled calls must NOT demote.
