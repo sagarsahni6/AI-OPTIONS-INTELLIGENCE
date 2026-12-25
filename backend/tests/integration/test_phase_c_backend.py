@@ -521,16 +521,24 @@ async def test_feasibility_shape_and_budget_math(client, db_session) -> None:
     items = {i["strategy_code"]: i for i in body["items"]}
     assert len(items) >= 20
 
+    # Sleeve caps: premium/short-vol budgets cap at 0.50% of capital
+    # (₹1,000 at ₹2L), not the headline 2% / ₹4,000 risk budget.
+    assert body["budget_basis"] == "sleeve_capped_excl_ivp_halving"
     condor = items["IRON_CONDOR"]
     assert condor["estimate_basis"] == "observed_engine_max_loss"
     assert condor["min_lot_max_loss_inr"] == "800.00"
-    assert condor["feasible_lots"] == 5
+    assert condor["sleeve_budget_inr"] == "1000.00"
+    assert condor["sleeve_risk_pct"] == "0.50"
+    assert condor["feasible_lots"] == 1
     assert condor["feasible"] is True
 
     spread = items["BULL_PUT_SPREAD"]
     assert spread["estimate_basis"] == "width_upper_bound_estimate"
     assert spread["min_lot_max_loss_inr"] == "2500.00"  # 2x50pt x 25 lot
-    assert spread["feasible_lots"] == 1
+    assert spread["sleeve_budget_inr"] == "1000.00"
+    assert spread["feasible_lots"] == 0
+    assert spread["feasible"] is False
+    assert "sleeve budget" in spread["reason"]
 
     futures = items["FUTURES_MOMENTUM"]
     assert futures["min_lot_max_loss_inr"] is None

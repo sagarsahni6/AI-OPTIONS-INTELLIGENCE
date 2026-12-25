@@ -15,7 +15,7 @@ from app.backtesting.charges import (
     calculate_option_exercise_stt,
     calculate_option_trade_charges,
 )
-from app.core.config import get_settings
+from app.core.config import TradingMode, get_settings
 from app.core.market_session import get_holiday_map
 from app.core.time_utils import IST, to_ist, utc_now
 from app.models.backtest import BacktestMetric, BacktestParameter, BacktestRun
@@ -722,6 +722,34 @@ def classify_strategy_sleeve(
     return "CORE_PREMIUM"
 
 
+def sleeve_capped_risk_pct(
+    *,
+    eff_risk_pct: Decimal,
+    is_short_vol: bool,
+    dte_days: int | None = None,
+    asset_class: str | None = "OPTIONS",
+    iv_allowed: bool = True,
+    iv_size_multiplier: Decimal | None = None,
+) -> Decimal:
+    """Per-trade risk % after sleeve caps — the single sizing-budget formula.
+
+    Premium/short-vol structures cap at ``premium_risk_per_trade_pct``, debit
+    at ``debit_risk_per_trade_pct``, 0DTE options additionally at
+    ``zero_dte_risk_budget_pct``, and an IV-regime size multiplier below 1.0
+    scales the result (floored at 0.05%). Wing fitting, lot sizing and the
+    Tier Feasibility preview must all use this so a structure fitted to the
+    budget is also sized against the same budget.
+    """
+    settings = get_settings()
+    sleeve_cap_pct = settings.premium_risk_per_trade_pct if is_short_vol else settings.debit_risk_per_trade_pct
+    capped = min(eff_risk_pct, sleeve_cap_pct)
+    if dte_days == 0 and (asset_class or "OPTIONS").upper() == "OPTIONS":
+        capped = min(capped, settings.zero_dte_risk_budget_pct)
+    if iv_allowed and iv_size_multiplier is not None and Decimal("0.00") < iv_size_multiplier < Decimal("1.00"):
+        capped = max(Decimal("0.05"), (capped * iv_size_multiplier).quantize(Decimal("0.01")))
+    return capped
+
+
 def group_logical_journal_trades(rows: list[TradeJournal]) -> list[dict[str, Any]]:
     """Collapse multi-leg basket journal rows into single logical trades."""
     grouped: dict[str, list[TradeJournal]] = {}
@@ -958,6 +986,41 @@ async def compute_strategy_expectancy_stats(
         backtest_oos_trades=bt_oos_trades,
         backtest_qualification=bt_qualification,
     )
+
+
+# Paper-only EV calibration (Option A, approved 2026-12-25): in PAPER mode
+# with live execution disabled, the expectancy hurdle is EV > 0 after costs
+# (ratio 0; the scorer's NEGATIVE_EXPECTED_VALUE veto and the auto-trader's
+# require_ev_positive check enforce strict positivity). Rationale: at fair
+# BSM premiums managed EV is negative after costs for every representative
+# structure, and even with 15% rich/cheap mispricing most structures clear
+# EV > 0 but not 5%/15% of max loss, so the live hurdle starves paper of
+# the very evidence needed to judge the edge. Live keeps 15% (20% small).
+PAPER_EV_HURDLE_RATIO = Decimal("0")
+PAPER_EV_CALIBRATION_MODE = "PAPER_EV_POSITIVE"
+
+
+def resolve_ev_hurdle_ratio(
+    *,
+    execution_mode: str | None = None,
+    small_account: bool = False,
+    settings: Any | None = None,
+) -> tuple[Decimal, str]:
+    """Mode-scoped EV hurdle. Paper calibration requires BOTH an explicit
+    PAPER execution request from the caller AND runtime PAPER mode with
+    live execution disabled; every other combination (live, approval,
+    backtest, unknown/None) keeps the live 15%/20% hurdle, so the paper
+    calibration cannot leak into a live path by omission."""
+    s = settings if settings is not None else get_settings()
+    if (
+        str(execution_mode or "").strip().upper() == "PAPER"
+        and s.trading_mode == TradingMode.PAPER
+        and not s.live_execution_enabled
+    ):
+        return PAPER_EV_HURDLE_RATIO, PAPER_EV_CALIBRATION_MODE
+    if small_account:
+        return s.small_account_expectancy_ratio, "LIVE_SMALL_ACCOUNT"
+    return s.min_expectancy_to_max_loss_ratio, "LIVE"
 
 
 def evaluate_net_expectancy_hurdle(

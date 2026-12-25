@@ -29,6 +29,7 @@ from app.notifications.service import NotificationEvent, NotificationService, No
 from app.paper_trading.auto_trader import DEFAULT_AUTO_WATCHLIST, get_auto_trade_config, maybe_auto_trade_for_user
 from app.regimes.lab import record_regime_lab_snapshot_from_context
 from app.risk.kill_switch import get_or_create_risk_profile
+from app.risk.profit_gates import apply_due_risk_limit_updates
 from app.strategies.engine import StrategyEngine
 from app.strategies.gamma_blast import rank_symbols_by_expiry_dte
 from app.strategies.registry import sync_strategy_catalog
@@ -387,6 +388,14 @@ async def _execute_scan_with_session(
     if not effective_targets:
         effective_targets = list(DEFAULT_SCAN_WATCHLIST)
     ai_min_conf = max(60.0, float(user_cfg.get("min_confidence") or 60.0))
+    # Paper-only EV calibration is requested explicitly and only while the
+    # runtime is PAPER with live execution disabled; the engine re-checks.
+    _scan_settings = get_settings()
+    scan_execution_mode = (
+        "PAPER"
+        if _scan_settings.trading_mode == TradingMode.PAPER and not _scan_settings.live_execution_enabled
+        else None
+    )
 
     active_underlyings = set(
         (
@@ -428,7 +437,21 @@ async def _execute_scan_with_session(
     scan_clock = asyncio.get_running_loop().time
     scan_started = scan_clock()
 
-    profile = await get_or_create_risk_profile(db, user_ids[0]) if user_ids else None
+    # Activate due queued next-session risk-limit updates (e.g. a capital
+    # raise) in the scan path itself. Previously only the auto-trader,
+    # approval/paper engines and Risk API applied them, so with auto-trade
+    # off and the Risk page unopened a due update never took effect and
+    # every scan kept sizing against the stale capital.
+    profile = None
+    _applied_due_updates = False
+    for _uid in user_ids:
+        _profile = await get_or_create_risk_profile(db, _uid)
+        if await apply_due_risk_limit_updates(db, _profile, today_ist=today_ist):
+            _applied_due_updates = True
+        if profile is None:
+            profile = _profile
+    if _applied_due_updates:
+        await db.commit()
     # Capture now: per-symbol tasks run in fresh sessions after commits that
     # expire ORM instances; touching profile.user_id there lazy-loads.
     profile_user_id = profile.user_id if profile is not None else None
@@ -520,6 +543,7 @@ async def _execute_scan_with_session(
                         preloaded_pulse=shared_pulse,
                         preloaded_intel=shared_intel,
                         preloaded_scoreboard=shared_scoreboard,
+                        execution_mode=scan_execution_mode,
                     )
                     strat_out = await (asyncio.wait_for(strat_coro, timeout=60.0) if is_live_angel else strat_coro)
                     cands = list(strat_out.get("candidates") or [])
@@ -575,6 +599,7 @@ async def _execute_scan_with_session(
                 preloaded_pulse=shared_pulse,
                 preloaded_intel=shared_intel,
                 preloaded_scoreboard=shared_scoreboard,
+                execution_mode=scan_execution_mode,
             )
             strat_out = await (asyncio.wait_for(strat_coro_fb, timeout=60.0) if is_live_angel else strat_coro_fb)
             cands = list(strat_out.get("candidates") or [])

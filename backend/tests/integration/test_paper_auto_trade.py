@@ -44,7 +44,9 @@ async def test_paper_auto_trade_strict_threshold_validation_and_risk_gate(
     st_res = await client.get("/api/v1/paper/auto-trade/status", headers=headers)
     assert st_res.status_code == 200
     assert st_res.json()["config"]["enabled"] is False
-    assert st_res.json()["config"]["min_confidence"] == 80.0
+    # Paper calibration defaults: quality floor 65, AI advisory.
+    assert st_res.json()["config"]["min_confidence"] == 65.0
+    assert st_res.json()["config"]["require_ai_alignment"] is False
 
     put_res = await client.put(
         "/api/v1/paper/auto-trade/config",
@@ -52,6 +54,9 @@ async def test_paper_auto_trade_strict_threshold_validation_and_risk_gate(
         json={
             "enabled": True,
             "min_confidence": 80.0,
+            # Explicit strict AI alignment (paper default is advisory);
+            # this test covers the fail-closed path when opted in.
+            "require_ai_alignment": True,
             "allow_ai_signals": True,
             "allow_strategy_signals": True,
             "holding_mode": "INTRADAY",

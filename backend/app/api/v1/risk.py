@@ -40,8 +40,10 @@ from app.risk.profit_gates import (
     compute_drawdown_ladder_state,
     detect_loosened_risk_limits,
     evaluate_portfolio_stress_panel,
+    is_short_vol_strategy,
     is_small_account_profile,
     next_nse_trading_date,
+    sleeve_capped_risk_pct,
 )
 from app.risk.state import compute_live_risk_state
 from app.strategies.scaling_ladder import list_strategy_scaling_ladders
@@ -745,7 +747,11 @@ async def get_risk_feasibility(
        for long-premium structures;
     3. null with reason "estimate unavailable" when neither source exists.
     Estimates are labelled via ``estimate_basis``; feasibility fails closed
-    (0 lots) whenever no estimate exists.
+    (0 lots) whenever no estimate exists. Lots are computed against the
+    sleeve-capped budget actually used for sizing (premium/short-vol and
+    0DTE caps below the headline risk budget), excluding IV-percentile
+    halving, which this endpoint has no live IVP for — labelled via
+    ``budget_basis``.
     """
     import statistics
 
@@ -862,6 +868,22 @@ async def get_risk_feasibility(
             min_lot_loss = (premium_estimate * multiplier).quantize(Decimal("0.01"))
             basis = "bsm_atm_premium_estimate"
 
+        # Sleeve-capped budget: the same cap lot sizing applies, not the
+        # headline risk budget (which overstated feasible premium/0DTE
+        # strategies). IVP halving is excluded — no live IVP here.
+        is_sv = is_short_vol_strategy(
+            strategy_code=code, category=spec.category, is_defined_risk=spec.is_defined_risk
+        )
+        is_0dte_code = code in {"EXPIRY_ZERO_DTE_DECAY", "EXPIRY_GAMMA_BLAST"}
+        sleeve_pct = sleeve_capped_risk_pct(
+            eff_risk_pct=eff_risk_pct,
+            is_short_vol=is_sv,
+            dte_days=0 if is_0dte_code else None,
+            asset_class=spec.asset_class,
+        )
+        sleeve_budget = (capital * sleeve_pct / Decimal("100")).quantize(Decimal("0.01"))
+        sleeve_label = "0DTE" if is_0dte_code else ("premium/short-vol" if is_sv else "debit")
+
         tier_blocked = bool(
             small_account and capital <= Decimal("25000") and code not in SMALL_ACCOUNT_25K_ALLOWED_CODES
         )
@@ -877,18 +899,18 @@ async def get_risk_feasibility(
             feasible = False
             reason = "estimate unavailable — no observed engine max loss and no chain-based planning estimate"
         else:
-            lots = int(risk_budget // min_lot_loss)
+            lots = int(sleeve_budget // min_lot_loss)
             feasible_lots = lots
             feasible = lots >= 1
             if feasible:
                 reason = (
-                    f"{lots} lot(s) fit the {_fmt_inr(risk_budget)} risk budget "
-                    f"(est. 1-lot max loss {_fmt_inr(min_lot_loss)})"
+                    f"{lots} lot(s) fit the {_fmt_inr(sleeve_budget)} {sleeve_label} sleeve budget "
+                    f"({sleeve_pct}% of capital; est. 1-lot max loss {_fmt_inr(min_lot_loss)})"
                 )
             else:
                 reason = (
-                    f"1-lot max loss {_fmt_inr(min_lot_loss)} exceeds "
-                    f"{eff_risk_pct}% budget {_fmt_inr(risk_budget)}"
+                    f"1-lot max loss {_fmt_inr(min_lot_loss)} exceeds the "
+                    f"{sleeve_pct}% {sleeve_label} sleeve budget {_fmt_inr(sleeve_budget)}"
                 )
         items.append(
             {
@@ -899,6 +921,9 @@ async def get_risk_feasibility(
                 "feasible": feasible,
                 "reason": reason,
                 "estimate_basis": basis,
+                "sleeve_budget_inr": str(sleeve_budget),
+                "sleeve_risk_pct": str(sleeve_pct),
+                "sleeve_label": sleeve_label,
             }
         )
 
@@ -910,6 +935,7 @@ async def get_risk_feasibility(
         "risk_per_trade_pct": str(profile.risk_per_trade_pct),
         "reference_underlying": "NIFTY",
         "reference_lot_size": lot_size,
+        "budget_basis": "sleeve_capped_excl_ivp_halving",
         "items": items,
     }
 

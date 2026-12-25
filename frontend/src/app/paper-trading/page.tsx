@@ -269,7 +269,7 @@ export default function PaperTradingPage() {
   const [positions, setPositions] = useState<PaperPositionRow[]>([]);
   const [autoStatus, setAutoStatus] = useState<AutoTradeStatus | null>(null);
   const [autoEnabled, setAutoEnabled] = useState(false);
-  const [autoMinConf, setAutoMinConf] = useState("80");
+  const [autoMinConf, setAutoMinConf] = useState("65"); // paper default, overwritten by saved config
   const [autoAi, setAutoAi] = useState(true);
   const [autoStrat, setAutoStrat] = useState(true);
   const [autoHolding, setAutoHolding] = useState<"INTRADAY" | "SWING">("INTRADAY");
@@ -282,7 +282,7 @@ export default function PaperTradingPage() {
   const [autoTrailPct, setAutoTrailPct] = useState("15");
   const [autoCooldownMin, setAutoCooldownMin] = useState("15");
   const [autoDdPausePct, setAutoDdPausePct] = useState("60");
-  const [autoRequireAiAlign, setAutoRequireAiAlign] = useState(true);
+  const [autoRequireAiAlign, setAutoRequireAiAlign] = useState(false); // paper: AI advisory by default
   const [autoPaperResearch, setAutoPaperResearch] = useState(false);
   const [autoTimeStop, setAutoTimeStop] = useState(true);
   const [autoAiReversal, setAutoAiReversal] = useState(true);
@@ -1142,7 +1142,7 @@ export default function PaperTradingPage() {
         {(killSwitch.active || autoStatus?.diagnostics?.kill_switch_active) && (
           <NoticeBanner
             tone="error"
-            message="Kill switch is ACTIVE — auto-trade entries are halted by the risk engine. Manual paper tickets still simulate, but no scan will place trades."
+            message="Kill switch is ACTIVE — the risk engine blocks all new entries, including manual paper tickets. No scan or manual ticket will place trades until it is deactivated."
             action={{ label: "Open Risk Center", href: "/risk" }}
           />
         )}

@@ -62,7 +62,7 @@ class RollWingRequest(BaseModel):
 
 class AutoTradeConfigRequest(BaseModel):
     enabled: bool
-    min_confidence: float = Field(default=80.0, ge=50.0, le=99.0)
+    min_confidence: float = Field(default=65.0, ge=50.0, le=99.0)  # paper default; see DEFAULT_AUTO_TRADE_CONFIG
     allow_ai_signals: bool = True
     allow_strategy_signals: bool = True
     holding_mode: str = Field(default="INTRADAY", pattern=r"^(INTRADAY|SWING)$")
