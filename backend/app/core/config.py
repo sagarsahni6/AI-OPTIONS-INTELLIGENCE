@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     inprocess_monitors_enabled: bool = True
     inprocess_scanner_enabled: bool = True
     inprocess_ws_streamer_enabled: bool = True
+    inprocess_predictor_enabled: bool = True
 
     # Security
     jwt_secret_key: str = ""

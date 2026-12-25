@@ -604,7 +604,7 @@ def test_migration_round_trip(tmp_path) -> None:  # noqa: ANN001
     db_path = tmp_path / "popgen_migration.db"
     cfg = Config("alembic.ini")
     cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path.as_posix()}")
-    assert ScriptDirectory.from_config(cfg).get_heads() == ["20261224_0025"]
+    assert ScriptDirectory.from_config(cfg).get_heads() == ["20261224_0026"]
 
     command.upgrade(cfg, "head")
     engine = create_engine(f"sqlite:///{db_path.as_posix()}")

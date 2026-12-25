@@ -540,6 +540,46 @@ async def _inprocess_notification_alerts_loop() -> None:
         await asyncio.sleep(2.0)
 
 
+async def _inprocess_predictor_loop() -> None:
+    """Tomorrow Market Predictor: evening (~16:00 IST) + morning (~08:45 IST).
+
+    Market-calendar aware via ``app.predictor.calendar`` (holidays and
+    weekends target the next trading day). The evening run also settles
+    scoring for closed sessions. Forecasts are informational only —
+    display + Telegram, never wired into the scanner or risk engine.
+    Idempotent per (target_date, kind), so repeat ticks are cheap no-ops
+    and a late-starting process still produces the evening forecast.
+    """
+    from app.core.time_utils import IST
+    from app.predictor.calendar import scheduler_kind_due
+    from app.predictor.service import PredictorError, run_forecast
+
+    await asyncio.sleep(25)
+    session_factory = get_session_factory()
+    while True:
+        try:
+            kind = scheduler_kind_due(utc_now().astimezone(IST))
+            if kind is not None and await try_acquire_lease(
+                "loop:predictor", _PROCESS_OWNER, ttl_seconds=55
+            ):
+                async with session_factory() as db:
+                    try:
+                        row = await run_forecast(db, kind=kind)
+                        logger.info(
+                            "inprocess_predictor_tick",
+                            kind=kind,
+                            target_date=row.target_date.isoformat(),
+                        )
+                    except PredictorError as exc:
+                        # e.g. no recorded reference close yet — retry next tick.
+                        logger.warning("inprocess_predictor_not_ready", kind=kind, error=str(exc))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("inprocess_predictor_error", error=str(exc))
+        await asyncio.sleep(60)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     settings = get_settings()
@@ -687,6 +727,8 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         bg_tasks.append(asyncio.create_task(_inprocess_history_recorder_loop()))
         bg_tasks.append(asyncio.create_task(_inprocess_fii_dii_sync_loop()))
         bg_tasks.append(asyncio.create_task(_inprocess_notification_alerts_loop()))
+        if settings.inprocess_predictor_enabled:
+            bg_tasks.append(asyncio.create_task(_inprocess_predictor_loop()))
         # Register the Telegram webhook (with secret token) when configured so
         # inline buttons work without manual Bot API calls.
         with contextlib.suppress(Exception):

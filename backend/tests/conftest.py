@@ -93,3 +93,4 @@ def _reset_global_state():
     reset_broker_adapter()
     clear_runtime_overrides()
     get_settings.cache_clear()
+
