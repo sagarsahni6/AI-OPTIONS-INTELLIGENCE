@@ -373,14 +373,15 @@ class NewsAndSocialCollector:
 
     async def _fetch_google_news(self, client: httpx.AsyncClient, symbol: str) -> list[dict[str, str]]:
         backoff_key = f"rss:gnews_429:{symbol.upper()}"
-        if await shared_cache.get_json(backoff_key) is not None:
+        if self._transport is None and await shared_cache.get_json(backoff_key) is not None:
             return []
         q = quote_plus(f"{symbol} NSE share price stock")
         url = f"https://news.google.com/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en"
         try:
             res = await client.get(url)
             if res.status_code == 429:
-                await shared_cache.set_json(backoff_key, {"backed_off": True}, ttl_seconds=900)
+                if self._transport is None:
+                    await shared_cache.set_json(backoff_key, {"backed_off": True}, ttl_seconds=900)
                 return []
             if res.status_code != 200:
                 return []
@@ -390,7 +391,7 @@ class NewsAndSocialCollector:
 
     async def _fetch_et_rss(self, client: httpx.AsyncClient, symbol: str) -> list[dict[str, str]]:
         cache_key = "rss:et_markets"
-        items = await shared_cache.get_json(cache_key)
+        items = await shared_cache.get_json(cache_key) if self._transport is None else None
         if not isinstance(items, list):
             url = "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"
             try:
@@ -398,7 +399,8 @@ class NewsAndSocialCollector:
                 if res.status_code != 200:
                     return []
                 items = parse_rss_items(res.text, default_source="Economic Times", limit=25)
-                await shared_cache.set_json(cache_key, items, ttl_seconds=300)
+                if self._transport is None:
+                    await shared_cache.set_json(cache_key, items, ttl_seconds=300)
             except Exception:
                 return []
         sym_l = symbol.lower()

@@ -94,15 +94,3 @@ def _reset_global_state():
     clear_runtime_overrides()
     get_settings.cache_clear()
 
-
-_CI_FAILURES: list[str] = []
-
-
-def pytest_runtest_logreport(report) -> None:  # noqa: ANN001 - temporary CI diagnostic
-    if report.failed:
-        _CI_FAILURES.append(report.nodeid)
-
-
-def pytest_terminal_summary(terminalreporter) -> None:  # noqa: ANN001 - temporary CI diagnostic
-    for nodeid in _CI_FAILURES:
-        terminalreporter.write_line(f"::error title=PYTEST_FAILURE::{nodeid}")
