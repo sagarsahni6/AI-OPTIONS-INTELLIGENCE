@@ -53,6 +53,7 @@ from app.models.paper import (
     PaperPosition,
     PaperPositionEvent,
 )
+from app.models.predictor import PredictorForecast, PredictorScore
 from app.models.risk import (
     DailyRiskSnapshot,
     KillSwitchEvent,
@@ -151,6 +152,8 @@ __all__ = [
     "PaperPosition",
     "PaperPositionEvent",
     "PopCalibrationState",
+    "PredictorForecast",
+    "PredictorScore",
     "Position",
     "PositionEvent",
     "RegimeSnapshot",

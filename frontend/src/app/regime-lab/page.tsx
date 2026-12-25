@@ -30,6 +30,7 @@ import {
   type SuitabilityMatrix,
   type SuitabilityStrategy,
 } from "@/components/tools/regimeData";
+import { PredictorRegimeSection } from "@/components/predictor/PredictorRegimeSection";
 import { getStoredAccessToken } from "@/lib/api";
 import { formatIstDateTime, formatIstTime, formatNumber } from "@/lib/format";
 import { usePolling } from "@/lib/polling";
@@ -774,6 +775,10 @@ export default function RegimeLabPage() {
                 </div>
               ) : null}
             </section>
+
+            {/* Tomorrow Market Predictor (2026-12-24): section on the
+                existing Regime Lab page — no new page. */}
+            <PredictorRegimeSection authenticated={authenticated} />
           </>
         )}
       </div>

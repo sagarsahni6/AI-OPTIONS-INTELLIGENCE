@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     inprocess_monitors_enabled: bool = True
     inprocess_scanner_enabled: bool = True
     inprocess_ws_streamer_enabled: bool = True
+    inprocess_predictor_enabled: bool = True
 
     # Security
     jwt_secret_key: str = ""
@@ -73,6 +74,8 @@ class Settings(BaseSettings):
     refresh_token_expire_days: int = 7
     encryption_master_key: str = ""
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    mfa_issuer: str = "AI Options Intelligence"
+    mfa_step_up_ttl_seconds: int = Field(default=300, ge=60, le=900)
     rate_limit_per_minute: int = 1200
     auth_rate_limit_per_minute: int = 20
     # API docs (/docs, /redoc, /openapi.json): None = auto (enabled in
@@ -84,7 +87,7 @@ class Settings(BaseSettings):
     metrics_access_token: str = ""
     # Local-dev escape hatch ONLY: allow per-process ephemeral JWT/encryption
     # keys when real keys are missing. Default False = fail closed, because
-    # ephemeral keys make stored broker secrets undecryptable on restart.
+    # ephemeral keys make stored MFA/broker secrets undecryptable on restart.
     allow_ephemeral_dev_secrets: bool = False
 
     # Database & Redis
@@ -298,8 +301,8 @@ class Settings(BaseSettings):
                 raise ValueError("Wildcard CORS origins are forbidden in staging/production")
         elif self.environment == "test" or self.allow_ephemeral_dev_secrets:
             # Ephemeral per-process keys are acceptable ONLY in tests or when a
-            # developer explicitly opts in: they make vault-encrypted broker
-            # secrets undecryptable after any restart or across workers.
+            # developer explicitly opts in: they make vault-encrypted MFA and
+            # broker secrets undecryptable after any restart or across workers.
             if self.jwt_secret_key in placeholders or len(self.jwt_secret_key) < 32:
                 object.__setattr__(self, "jwt_secret_key", secrets.token_urlsafe(48))
             if self.encryption_master_key in placeholders or len(self.encryption_master_key) < 32:
@@ -314,7 +317,7 @@ class Settings(BaseSettings):
                 raise ValueError(
                     f"{' and '.join(missing)} must be set to a strong random value (>= 32 chars) "
                     "before startup; refusing to generate ephemeral keys that would orphan stored "
-                    "broker secrets. Generate one with: "
+                    "MFA/broker secrets. Generate one with: "
                     "python -c \"import secrets; print(secrets.token_urlsafe(48))\" "
                     "and put it in .env (or set ALLOW_EPHEMERAL_DEV_SECRETS=true for throwaway local runs)."
                 )
