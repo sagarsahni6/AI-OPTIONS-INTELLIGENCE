@@ -317,7 +317,7 @@ export default function ApprovalsPage() {
                     <div>
                       <div className="text-sm font-mono font-semibold text-terminal-text flex items-center gap-2">
                         <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${p.side === "BUY"
+                          className={`px-1.5 py-0.5 rounded text-meta font-bold border ${p.side === "BUY"
                             ? "bg-profit-bg border-profit-border text-profit"
                             : "bg-loss-bg border-loss-border text-loss"
                             }`}
@@ -334,7 +334,7 @@ export default function ApprovalsPage() {
                           {p.execution_mode}
                         </span>
                         {p.analysis_snapshot?.holding_mode && (
-                          <span className="px-1.5 py-0.2 rounded border border-info-border bg-info-bg text-info text-[10px] font-semibold">
+                          <span className="px-1.5 py-0.2 rounded border border-info-border bg-info-bg text-info text-meta font-semibold">
                             {p.analysis_snapshot.holding_mode}
                             {p.analysis_snapshot.product_type
                               ? ` · ${p.analysis_snapshot.product_type}`
@@ -343,7 +343,7 @@ export default function ApprovalsPage() {
                         )}
                         {p.status === "PROPOSED" && (
                           <span
-                            className={`px-1.5 py-0.2 rounded border text-[10px] font-semibold ${Math.max(
+                            className={`px-1.5 py-0.2 rounded border text-meta font-semibold ${Math.max(
                               0,
                               Math.floor((new Date(p.expires_at).getTime() - nowMs) / 1000)
                             ) <= 15
@@ -418,7 +418,7 @@ export default function ApprovalsPage() {
                           {p.mobile_review.payoff_preview.slice(0, 6).map((pt) => (
                             <div
                               key={pt.spot}
-                              className="rounded border border-terminal-border bg-terminal-surface px-1.5 py-0.5 text-[10px]"
+                              className="rounded border border-terminal-border bg-terminal-surface px-1.5 py-0.5 text-meta"
                             >
                               <div className="text-terminal-muted">{pt.spot}</div>
                               <div className={pt.pnl_inr >= 0 ? "text-profit font-semibold" : "text-loss font-semibold"}>
