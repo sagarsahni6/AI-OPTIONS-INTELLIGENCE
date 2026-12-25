@@ -59,6 +59,8 @@ from app.risk.profit_gates import (
     is_short_vol_strategy,
     is_small_account_profile,
     normalize_backtest_expectancy,
+    resolve_ev_hurdle_ratio,
+    sleeve_capped_risk_pct,
 )
 from app.risk.sizing import calculate_multi_leg_size
 from app.strategies.base import GeneratedStrategyCandidate, StrategyLegBlueprint, StrategySpec
@@ -969,7 +971,11 @@ class StrategyEngine:
         preloaded_intel: dict[str, Any] | None = None,
         preloaded_scoreboard: dict[str, Any] | None = None,
         user_id: uuid.UUID | None = None,
+        execution_mode: str | None = None,
     ) -> dict[str, Any]:
+        # execution_mode="PAPER" (scanner paper path only) enables the
+        # paper-only EV>0 calibration; default None keeps live 15%/20%.
+        # resolve_ev_hurdle_ratio re-checks runtime mode + live flag.
         versions_by_code = versions_by_code or await sync_strategy_catalog(db)
         u_name = underlying.strip().upper()
         t_gen0 = asyncio.get_running_loop().time()
@@ -1516,6 +1522,34 @@ class StrategyEngine:
                 strat_strikes = swing_strikes if use_swing_chain else strikes
                 strat_exp = swing_expiry_dt if use_swing_chain else expiry_dt
                 strat_meta = swing_chain if use_swing_chain else chain
+                # Fit credit wings against the SAME sleeve-capped, IV-adjusted
+                # budget used for lot sizing below. Fitting to the full
+                # risk_budget_inr picked wings whose max loss exceeded the
+                # premium/0DTE sleeve budget, so sizing returned 0 lots even
+                # though a narrower defined-risk wing fits.
+                _fit_settings = get_settings()
+                _fit_is_sv = is_short_vol_strategy(
+                    strategy_code=spec.strategy_code,
+                    category=spec.category,
+                    is_defined_risk=spec.is_defined_risk,
+                )
+                _fit_iv_gate = evaluate_iv_regime_gate(
+                    is_short_vol=_fit_is_sv,
+                    iv_percentile=quant_ctx.iv_percentile,
+                    iv_history_status=quant_ctx.iv_history_status,
+                    require_valid_ivp_for_short_vol=False,
+                    full_min=_fit_settings.ivp_short_vol_full_min,
+                    half_min=_fit_settings.ivp_short_vol_half_min,
+                )
+                _fit_risk_pct = sleeve_capped_risk_pct(
+                    eff_risk_pct=eff_risk_pct,
+                    is_short_vol=_fit_is_sv,
+                    dte_days=max(0, (strat_exp - today_ist).days),
+                    asset_class=spec.asset_class,
+                    iv_allowed=bool(_fit_iv_gate["allowed"]),
+                    iv_size_multiplier=_fit_iv_gate["size_multiplier"],
+                )
+                _fit_budget_inr = (eff_capital * _fit_risk_pct / Decimal("100")).quantize(Decimal("0.01"))
                 direction, legs = self._assemble_legs(
                     spec,
                     strat_strikes,
@@ -1523,7 +1557,7 @@ class StrategyEngine:
                     regime.regime,
                     regime.bias,
                     chain_meta=strat_meta,
-                    risk_budget_inr=risk_budget_inr,
+                    risk_budget_inr=_fit_budget_inr,
                     max_wing_pts=max_wing_pts,
                 )
                 if not legs:
@@ -2158,10 +2192,10 @@ class StrategyEngine:
             quant_ctx.managed_risk_per_lot_inr = managed_risk_lot
             quant_ctx.stop_risk_per_lot_inr = stop_risk_lot
             quant_ctx.premium_at_risk_per_lot_inr = premium_at_risk_lot
-            quant_ctx.min_expectancy_ratio = (
-                settings_obj.small_account_expectancy_ratio
-                if (small_account and small_capital)
-                else settings_obj.min_expectancy_to_max_loss_ratio
+            quant_ctx.min_expectancy_ratio, ev_calibration_mode = resolve_ev_hurdle_ratio(
+                execution_mode=execution_mode,
+                small_account=bool(small_account and small_capital),
+                settings=settings_obj,
             )
             quant_ctx.trend_edge_k = trend_edge_k if surface_stats is not None else None
             quant_ctx.trend_conditional_drift_annual = trend_conditional_drift if surface_stats is not None else None
@@ -2437,12 +2471,14 @@ class StrategyEngine:
             )
             # Sizing before scoring (M10): CANDIDATE status must reflect
             # capital feasibility, so the scorer receives lots/exposure.
-            sleeve_cap_pct = settings_obj.premium_risk_per_trade_pct if is_sv else settings_obj.debit_risk_per_trade_pct
-            p4_risk_pct = min(eff_risk_pct, sleeve_cap_pct)
-            if strat_dte == 0 and spec.asset_class == "OPTIONS":
-                p4_risk_pct = min(p4_risk_pct, settings_obj.zero_dte_risk_budget_pct)
-            if iv_gate["allowed"] and Decimal("0.00") < iv_gate["size_multiplier"] < Decimal("1.00"):
-                p4_risk_pct = max(Decimal("0.05"), (p4_risk_pct * iv_gate["size_multiplier"]).quantize(Decimal("0.01")))
+            p4_risk_pct = sleeve_capped_risk_pct(
+                eff_risk_pct=eff_risk_pct,
+                is_short_vol=is_sv,
+                dte_days=strat_dte,
+                asset_class=spec.asset_class,
+                iv_allowed=bool(iv_gate["allowed"]),
+                iv_size_multiplier=iv_gate["size_multiplier"],
+            )
             sizing_eval = calculate_multi_leg_size(
                 capital_inr=eff_capital,
                 risk_pct=p4_risk_pct,
@@ -2527,6 +2563,8 @@ class StrategyEngine:
                     "regime_expectancy_source": regime_stats.source,
                     "regime_cell_sample_count": regime_stats.cell_sample_count,
                     "expectancy_to_max_loss_ratio": str(ev_ratio_dec) if ev_ratio_dec is not None else None,
+                    "ev_hurdle_ratio": str(quant_ctx.min_expectancy_ratio),
+                    "ev_calibration_mode": ev_calibration_mode,
                     "effective_risk_pct": str(p4_risk_pct),
                     **(
                         {
@@ -2581,6 +2619,8 @@ class StrategyEngine:
                     "suggested_lots": sizing_eval.lots,
                     "sizing_reason": sizing_reason,
                     "risk_budget_inr": str(sizing_eval.max_permitted_loss_inr),
+                    "ev_hurdle_ratio": str(quant_ctx.min_expectancy_ratio),
+                    "ev_calibration_mode": ev_calibration_mode,
                     "max_exposure_inr": str(max_exposure_inr),
                     **(
                         {
@@ -2662,6 +2702,9 @@ class StrategyEngine:
                 if candidate_obj.return_on_margin_pct is not None
                 else None,
                 "expected_value_inr": str(ev_inr) if ev_inr is not None else None,
+                "ev_hurdle_ratio": str(quant_ctx.min_expectancy_ratio),
+                "ev_calibration_mode": ev_calibration_mode,
+                "execution_mode": "PAPER" if ev_calibration_mode == "PAPER_EV_POSITIVE" else "LIVE",
                 "paper_research_ev_inr": (
                     str(research_stats.managed_ev_inr) if research_stats is not None else None
                 ),

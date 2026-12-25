@@ -157,6 +157,7 @@ def extract_features(record: dict[str, Any]) -> dict[str, Any]:
     # penalty), not a duplicate of quality_score.
     rank = _dec_or_none(record.get("rank_score"))
     weighted = rank if rank is not None else quality
+    _sb = record.get("score_breakdown") if isinstance(record.get("score_breakdown"), dict) else {}
     features: dict[str, Any] = {
         "weighted_score": float(weighted) if weighted is not None else None,
         "agreement": agreement,
@@ -176,6 +177,12 @@ def extract_features(record: dict[str, Any]) -> dict[str, Any]:
         "intel_futures_basis_pts": intel_tags.get("futures_basis_pts"),
         "intel_max_pain_dist_pct": intel_tags.get("max_pain_dist_pct"),
         "intel_event_risk_active": intel_tags.get("event_risk_active"),
+        # Calibration in force when the candidate was generated (paper
+        # EV>0 vs live 15%/20%), so settled shadow evidence can be split
+        # by the gate that admitted it. JSON features: no migration.
+        "ev_hurdle_ratio": record.get("ev_hurdle_ratio", _sb.get("ev_hurdle_ratio")),
+        "ev_calibration_mode": record.get("ev_calibration_mode", _sb.get("ev_calibration_mode")),
+        "execution_mode": record.get("execution_mode"),
     }
     # Additive: generator-supplied extra features (POP components, density
     # method, run linkage) merge into the snapshot so settled POP outcomes

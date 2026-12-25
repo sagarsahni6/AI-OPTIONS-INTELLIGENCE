@@ -56,6 +56,7 @@ from app.risk.profit_gates import (
     evaluate_portfolio_stress_panel,
     evaluate_short_vol_event_blackout,
     is_short_vol_strategy,
+    resolve_ev_hurdle_ratio,
 )
 from app.risk.sizing import calculate_kelly_and_vix_adjusted_lots
 from app.risk.state import compute_live_risk_state
@@ -112,14 +113,20 @@ DEFAULT_AUTO_WATCHLIST = [
     "ICICIBANK",
 ]
 
+# This config is paper-only by construction (key paper_auto_trade_config;
+# _maybe_auto_trade_for_user_locked refuses non-PAPER / live-enabled mode),
+# so its defaults ARE the paper calibration: quality floor 65 (typical
+# quality scores run 62-75, so the old >80 default rejected nearly every
+# candidate) and AI alignment advisory-not-blocking. Explicitly saved user
+# values still win via _normalize_config; live gates are untouched.
 DEFAULT_AUTO_TRADE_CONFIG: dict[str, Any] = {
     "enabled": False,
-    "min_confidence": 80.0,
+    "min_confidence": 65.0,
     "allow_ai_signals": True,
     "allow_strategy_signals": True,
     "holding_mode": "INTRADAY",
     "max_trades_per_scan": 2,
-    "require_ai_alignment": True,
+    "require_ai_alignment": False,
     "min_reward_to_risk": 1.2,
     "min_credit_reward_to_risk": 0.30,
     "require_ev_positive": True,
@@ -194,7 +201,7 @@ def _normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
             data[bool_key] = bool(raw[bool_key])
 
     if "min_confidence" in raw:
-        data["min_confidence"] = _clamp_float(raw["min_confidence"], 80.0, 50.0, 99.0)
+        data["min_confidence"] = _clamp_float(raw["min_confidence"], 65.0, 50.0, 99.0)
     if raw.get("holding_mode") in {"INTRADAY", "SWING"}:
         data["holding_mode"] = str(raw["holding_mode"])
     if "max_trades_per_scan" in raw:
@@ -1304,6 +1311,24 @@ def _select_best_candidate_for_symbol(
     min_liq = float(config.get("min_liquidity_score") or 25.0)
     require_ai = bool(config.get("require_ai_alignment", True))
 
+    # Paper calibration: AI alignment is advisory-not-blocking unless the
+    # user explicitly saved require_ai_alignment=True. When a trade is
+    # selected despite missing/negative AI, the reason is returned as an
+    # AI_ADVISORY action so diagnostics/shadow review can split outcomes.
+    ai_advisory_reason: str | None = None
+    if not require_ai:
+        if ai_ctx is None:
+            ai_advisory_reason = "AI analysis unavailable (advisory only in paper)"
+        elif ai_ctx.get("data_quality") != "VALID" or ai_ctx.get("is_degraded"):
+            ai_advisory_reason = "AI validation degraded/stale (advisory only in paper)"
+        elif str(ai_ctx.get("decision") or "WAIT").upper() != "CANDIDATE" or ai_ctx.get(
+            "validation_verdict"
+        ) in {"REJECT", "INSUFFICIENT_DATA"}:
+            ai_advisory_reason = (
+                f"AI decision={str(ai_ctx.get('decision') or 'WAIT').upper()} "
+                f"verdict={ai_ctx.get('validation_verdict')} (advisory only in paper)"
+            )
+
     skip_events: list[dict[str, Any]] = []
     near_miss_score: float | None = None
     top_code = str(sym_cands[0].get("strategy_code") if sym_cands else "AI_GATE")
@@ -1710,7 +1735,22 @@ def _select_best_candidate_for_symbol(
 
         scored_viable.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
         _mid_ok, top_comp, top_raw, top_conf, top_cand = scored_viable[0]
-        return top_cand, top_comp, top_raw, top_conf, [], near_miss_score
+        advisory_events: list[dict[str, Any]] = []
+        top_code = canonical_strategy_code(str(top_cand.get("strategy_code") or ""))
+        if not require_ai and top_code in ai_vetoed:
+            ai_advisory_reason = f"{top_code} vetoed by AI review (advisory only in paper)"
+        if ai_advisory_reason:
+            advisory_events.append(
+                _build_action_entry(
+                    instrument=sym,
+                    strategy_code=str(top_cand.get("strategy_code") or top_code),
+                    source=source_name,
+                    score_pct=top_raw,
+                    status="AI_ADVISORY",
+                    reason=ai_advisory_reason,
+                )
+            )
+        return top_cand, top_comp, top_raw, top_conf, advisory_events, near_miss_score
 
     for skip in (bias_skipped, ai_veto_skipped, ev_skipped, budget_skipped, rr_skipped, liq_skipped):
         if skip is not None:
@@ -1968,6 +2008,49 @@ async def maybe_auto_trade_for_user(
         )
 
 
+async def _record_shadow_candidates_best_effort(
+    db: AsyncSession,
+    *,
+    uid: uuid.UUID,
+    candidates_by_symbol: dict[str, list[dict[str, Any]]] | None,
+    ai_results: list[dict[str, Any]] | None = None,
+    ai_map: dict[str, dict[str, Any]] | None = None,
+    profile: Any | None = None,
+) -> None:
+    """Record scanner candidates to the shadow ledger (best-effort analytics).
+
+    Runs even when auto-trade is disabled: shadow evidence is what clears
+    the scalp/0DTE shadow gate, so gating recording on auto-trade being
+    enabled starved the ledger exactly while the gate was unproven.
+    ``record_generated_candidates`` dedupes on candidate_ref and on the
+    same-day setup signature, so repeated 3-minute scans update the OPEN
+    row instead of inserting duplicates.
+    """
+    try:
+        strat_map = {k.upper(): list(v) for k, v in (candidates_by_symbol or {}).items()}
+        all_records = [rec for recs in strat_map.values() for rec in recs]
+        if not all_records:
+            return
+        eff_profile = profile if profile is not None else await get_or_create_risk_profile(db, uid)
+        eff_ai_map = (
+            ai_map if ai_map is not None else await _load_recent_ai_map(db, ai_results=ai_results, now=utc_now())
+        )
+        regime_by_symbol = {
+            sym: str((eff_ai_map.get(sym) or {}).get("market_regime") or "UNKNOWN") for sym in strat_map
+        }
+        await shadow_record_candidates(
+            db,
+            all_records,
+            source="PAPER",
+            user_id=uid,
+            capital_inr=eff_profile.capital_inr,
+            risk_pct=min(eff_profile.risk_per_trade_pct, eff_profile.max_risk_per_trade_pct),
+            regime_by_symbol=regime_by_symbol,
+        )
+    except Exception:
+        logger.warning("shadow_record_candidates_failed", exc_info=True)
+
+
 async def _maybe_auto_trade_for_user_locked(
     db: AsyncSession,
     *,
@@ -1979,7 +2062,32 @@ async def _maybe_auto_trade_for_user_locked(
 ) -> dict[str, Any]:
     config = await get_auto_trade_config(db, uid)
     if not config.get("enabled"):
-        return {"enabled": False, "executed": [], "skipped": []}
+        # Shadow evidence must accumulate while auto-trade is off (it is
+        # what clears the scalp/0DTE shadow gate), and the disabled state
+        # must be visible in diagnostics instead of indistinguishable from
+        # a dead scanner. Persist like every other early-return summary.
+        # Settlement marks only while the market session is active (same
+        # guard as the enabled path) so stale off-hours quotes cannot
+        # settle counterfactuals; recording itself is always safe.
+        if get_settings().environment == "test" or get_nse_market_status().scanner_active:
+            await _shadow_settlement_tick(db, broker=broker, now=utc_now())
+        await _record_shadow_candidates_best_effort(
+            db,
+            uid=uid,
+            candidates_by_symbol=candidates_by_symbol,
+            ai_results=ai_results,
+        )
+        action = _build_action_entry(
+            instrument="SYSTEM",
+            strategy_code="AUTO_PAPER",
+            source=trigger_source,
+            score_pct=0.0,
+            status="SKIPPED_DISABLED",
+            reason="Auto-trade disabled",
+        )
+        await _persist_auto_trade_state(db, uid, [action], summary="Auto-trade disabled")
+        await db.commit()
+        return {"enabled": False, "executed": [], "skipped": [action], "summary": "Auto-trade disabled"}
 
     settings = get_settings()
     min_conf = float(config["min_confidence"])
@@ -2290,6 +2398,8 @@ async def _maybe_auto_trade_for_user_locked(
                     skipped.append(skipped_act)
                     new_actions.append(skipped_act)
                 continue
+            if cand_skips:
+                new_actions.extend(cand_skips)
             queue.append((2, comp_score + 2.0, raw_score, True, "AI_ANALYSIS", sym, chosen))
 
     if config["allow_strategy_signals"]:
@@ -2313,6 +2423,8 @@ async def _maybe_auto_trade_for_user_locked(
                     skipped.extend(cand_skips)
                     new_actions.extend(cand_skips)
                 continue
+            if cand_skips:
+                new_actions.extend(cand_skips)
             src_label = "AI+STRATEGY" if has_conf else "STRATEGY_ENGINE"
             queue.append((1, comp_score, raw_score, has_conf, src_label, sym, chosen))
 
@@ -2496,10 +2608,20 @@ async def _maybe_auto_trade_for_user_locked(
                 m_stats.sample_count >= 10 or m_stats.backtest_expectancy_inr is not None
             )
             eff_ev = m_stats.net_expectancy_inr if has_hist_ev else Decimal(str(cand["expected_value_inr"]))
+            # Paper-only calibration: EV > 0 after costs. This loop is
+            # unreachable outside PAPER with live execution disabled (mode
+            # guard above), and resolve_ev_hurdle_ratio re-checks both, so
+            # the live 15% hurdle can never be lowered here by omission.
+            paper_ev_ratio, paper_ev_mode = resolve_ev_hurdle_ratio(
+                execution_mode="PAPER", settings=settings
+            )
             ev_ok, ev_hurdle, _, ev_detail = evaluate_net_expectancy_hurdle(
                 expected_value_inr=eff_ev,
                 max_loss_inr=per_lot_loss_dec,
+                min_ratio=paper_ev_ratio,
             )
+            if paper_ev_mode == "PAPER_EV_POSITIVE" and eff_ev <= Decimal("0"):
+                ev_ok = False
             if not ev_ok:
                 act = _build_action_entry(
                     instrument=sym,
@@ -2507,7 +2629,7 @@ async def _maybe_auto_trade_for_user_locked(
                     source=source_name,
                     score_pct=score_pct,
                     status="SKIPPED_LOW_EXPECTANCY",
-                    reason=f"Blocked below 15% max-loss EV hurdle ({ev_detail})",
+                    reason=f"Blocked below paper EV>0 hurdle ({ev_detail})",
                 )
                 skipped.append(act)
                 new_actions.append(act)

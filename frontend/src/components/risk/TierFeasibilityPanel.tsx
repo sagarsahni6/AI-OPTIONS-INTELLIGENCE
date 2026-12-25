@@ -28,6 +28,9 @@ export interface FeasibilityItem {
   feasible?: boolean | null;
   reason?: string | null;
   estimate_basis?: string | null;
+  sleeve_budget_inr?: string | number | null;
+  sleeve_risk_pct?: string | number | null;
+  sleeve_label?: string | null;
 }
 
 export interface FeasibilityResponse {
@@ -38,6 +41,7 @@ export interface FeasibilityResponse {
   risk_per_trade_pct?: string | number | null;
   reference_underlying?: string | null;
   reference_lot_size?: number | string | null;
+  budget_basis?: string | null;
   items?: FeasibilityItem[] | null;
 }
 
@@ -152,6 +156,13 @@ export function TierFeasibilityPanel({
       <p className="text-xs text-terminal-secondary">
         <span className="font-semibold text-terminal-text">{headerLine}</span> — strategies that
         size to 0 lots are explained here, before candidate generation produces empty results.
+        {feasibility?.budget_basis === "sleeve_capped_excl_ivp_halving" && (
+          <>
+            {" "}
+            Lots use each strategy&apos;s sleeve-capped budget (premium/short-vol and 0DTE caps
+            below the headline budget), excluding IV-percentile halving.
+          </>
+        )}
         {feasibility?.reference_underlying && (
           <>
             {" "}

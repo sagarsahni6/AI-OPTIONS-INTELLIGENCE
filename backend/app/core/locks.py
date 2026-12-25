@@ -34,6 +34,21 @@ else
 end
 """
 
+# Acquire-or-refresh: the current owner re-acquiring extends its own lease
+# instead of failing against itself (loop leases with TTL > sleep interval
+# otherwise self-block and halve cadence). A different owner still fails.
+_ACQUIRE_LUA = """
+local cur = redis.call("get", KEYS[1])
+if cur == ARGV[1] then
+    return redis.call("expire", KEYS[1], tonumber(ARGV[2]))
+end
+if cur then
+    return 0
+end
+redis.call("set", KEYS[1], ARGV[1], "EX", tonumber(ARGV[2]))
+return 1
+"""
+
 _LOCAL_THREAD_LOCK = threading.Lock()
 _LOCAL_LEASES: dict[str, tuple[str, float]] = {}
 _SQLITE_WRITE_LOCKS: dict[int, asyncio.Lock] = {}
@@ -250,6 +265,9 @@ def _redis_expected() -> bool:
 async def try_acquire_lease(key: str, owner: str, ttl_seconds: int = 30, *, fail_closed: bool = False) -> bool:
     """Acquire an exclusive short-lived lease in Redis (with process-local fallback).
 
+    Re-acquiring with the same owner refreshes the lease (matching the
+    process-local fallback); a different owner is refused while held.
+
     M-21: with ``fail_closed=True`` (LIVE position locks), a configured but
     unreachable Redis refuses the lease instead of silently degrading to a
     process-local lock that other processes cannot see.
@@ -257,7 +275,7 @@ async def try_acquire_lease(key: str, owner: str, ttl_seconds: int = 30, *, fail
     redis = await get_redis()
     if redis is not None:
         try:
-            ok = await redis.set(key, owner, nx=True, ex=max(1, ttl_seconds))
+            ok = await redis.eval(_ACQUIRE_LUA, 1, key, owner, str(max(1, ttl_seconds)))
             return bool(ok)
         except Exception:
             invalidate_redis()
