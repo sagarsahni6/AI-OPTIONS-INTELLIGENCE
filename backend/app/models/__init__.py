@@ -25,6 +25,12 @@ from app.models.backtest import (
     BacktestTrade,
     HistoricalDatasetRecord,
 )
+from app.models.chart import (
+    ChartDrawing,
+    ChartPrefs,
+    NextCandleCalibrationState,
+    NextCandlePrediction,
+)
 from app.models.equity_delivery import (
     DeliveryFactorOutcome,
     DeliveryPosition,
@@ -97,6 +103,10 @@ from app.models.user import (
 )
 
 __all__ = [
+    "NextCandlePrediction",
+    "NextCandleCalibrationState",
+    "ChartPrefs",
+    "ChartDrawing",
     "AIAgent",
     "AIAgentOutput",
     "AIAnalysis",

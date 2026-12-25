@@ -412,7 +412,7 @@ export function CandlestickChart({
       <div className="relative w-full">
         <div
           ref={containerRef}
-          role="img"
+          role="figure"
           aria-label={summary}
           className="w-full"
           style={{ minHeight: height }}
