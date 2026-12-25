@@ -1,4 +1,4 @@
-"""Tomorrow Market Predictor integration: as-of, immutability, API, migration.
+"""Tomorrow Market Predictor integration: as-of, immutability, API, migration (0026).
 
 Scenario clock: Thu 24 Dec 2026 evening -> target Mon 28 Dec 2026
 (Fri 25 Dec is the Christmas NSE holiday). Future-dated rows for the
