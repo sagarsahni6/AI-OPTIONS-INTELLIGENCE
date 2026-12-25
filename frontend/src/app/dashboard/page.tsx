@@ -23,6 +23,7 @@ import {
   type ShadowSummary,
   type StrategyShadowStatus,
 } from "@/components/shadow/shadowData";
+import { TomorrowMarketCard } from "@/components/predictor/TomorrowMarketCard";
 import { apiRequest, getStoredAccessToken } from "@/lib/api";
 import { DashboardOverviewSchema, RiskLimitsSchema, apiRequestParsed } from "@/lib/schemas";
 import { formatBrokerName, formatInr, formatIstTime, formatNumber } from "@/lib/format";
@@ -698,6 +699,10 @@ export default function DashboardPage() {
             </>
           )}
         </section>
+
+        {/* Tomorrow Market Predictor (2026-12-24): card on the existing
+            dashboard, full detail in Regime Lab — no new page. */}
+        <TomorrowMarketCard authenticated={authenticated} />
 
         {/* Account cards */}
         <section aria-label="Account summary" className="space-y-2">

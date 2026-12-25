@@ -19,6 +19,7 @@ from app.api.v1 import (
     notifications,
     paper,
     portfolio,
+    predictor,
     regime_lab,
     reports,
     risk,
@@ -52,3 +53,4 @@ api_v1_router.include_router(equity_delivery.router)
 api_v1_router.include_router(gex_tools.router)
 api_v1_router.include_router(regime_lab.router)
 api_v1_router.include_router(generator.router)
+api_v1_router.include_router(predictor.router)

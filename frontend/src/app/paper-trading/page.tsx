@@ -2020,7 +2020,7 @@ export default function PaperTradingPage() {
                       <span>Require AI Alignment / Veto</span>
                     </label>
                     <label
-                      className="inline-flex items-center gap-1.5 cursor-pointer text-amber-700 dark:text-amber-400"
+                      className="inline-flex items-center gap-1.5 cursor-pointer text-warn dark:text-warn"
                       title="PAPER-only opt-in: evaluates directional WAIT setups blocked only by risk-neutral EV vetoes using trend_conditional_drift EV > 0. Capped at 1 lot, excluded from live shadow proof, and hard-blocked in LIVE mode."
                     >
                       <input

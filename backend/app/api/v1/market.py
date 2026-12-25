@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
@@ -313,7 +314,10 @@ async def get_option_chain(
     analytics = AnalyticsService(get_broker_adapter())
     chain = await analytics.get_enriched_option_chain(db, underlying, expiry_date=expiry_date)
     try:
-        regime, ind = await analytics.get_market_regime(db, underlying, timeframe="5m")
+        regime, ind = await asyncio.wait_for(
+            analytics.get_market_regime(db, underlying, timeframe="5m"),
+            timeout=4.0,
+        )
         chain = {
             **chain,
             "gamma_blast": evaluate_gamma_blast(
