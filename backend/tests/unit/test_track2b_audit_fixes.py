@@ -828,7 +828,7 @@ async def test_m10_stuck_open_row_age_expires(db_session) -> None:
         veto_reasons=[],
         entry_rule_failures=[],
         suggested_lots=1,
-        legs=[_leg(expiry="", symbol="NIFTY25000CE")],  # no expiry anywhere (symbol carries none either): previously OPEN forever
+        legs=[_leg(expiry="", symbol="NIFTY25000CE")],  # no expiry anywhere: previously OPEN forever
         entry_ts=old,
         status="OPEN",
         settlement_marks={},
