@@ -60,10 +60,10 @@ interface ProposalRow {
 }
 
 const STATUS_BADGE: Record<string, string> = {
-  PROPOSED: "bg-sky-50 border-sky-200 text-sky-800",
-  APPROVED: "bg-emerald-50 border-emerald-200 text-emerald-800",
-  REJECTED: "bg-rose-50 border-rose-200 text-rose-800",
-  EXPIRED: "bg-slate-100 border-slate-300 text-slate-700",
+  PROPOSED: "bg-info-bg border-info-border text-info",
+  APPROVED: "bg-profit-bg border-profit-border text-profit",
+  REJECTED: "bg-loss-bg border-loss-border text-loss",
+  EXPIRED: "bg-terminal-surface border-terminal-border text-terminal-text",
 };
 
 interface RiskStatusSummary {
@@ -232,7 +232,7 @@ export default function ApprovalsPage() {
             <button
               type="button"
               onClick={createSampleProposal}
-              className="px-3 py-1.5 rounded-md bg-sky-700 hover:bg-sky-800 text-xs font-semibold text-white shadow-panel transition-colors"
+              className="px-3 py-1.5 rounded-md bg-info-solid hover:bg-info-solid-hover text-xs font-semibold text-white shadow-panel transition-colors"
             >
               Generate Risk-Checked Proposal
             </button>
@@ -240,11 +240,11 @@ export default function ApprovalsPage() {
         />
 
         {riskStatus?.kill_switch_active && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-loss-border bg-loss-bg px-3.5 py-2.5 text-xs text-loss">
             <span>
               <strong>Kill Switch is ACTIVE:</strong> New trade proposals and order submissions are blocked until deactivated.
             </span>
-            <Link href="/risk" className="font-semibold underline hover:text-rose-950">
+            <Link href="/risk" className="font-semibold underline hover:text-loss">
               Open Risk Center →
             </Link>
           </div>
@@ -288,7 +288,7 @@ export default function ApprovalsPage() {
             />
             <button
               type="submit"
-              className="px-3 py-1.5 rounded-md bg-slate-800 hover:bg-slate-900 text-white font-semibold whitespace-nowrap"
+              className="px-3 py-1.5 rounded-md bg-terminal-text hover:bg-terminal-text text-white font-semibold whitespace-nowrap"
             >
               Verify MFA (5m)
             </button>
@@ -310,7 +310,7 @@ export default function ApprovalsPage() {
               return (
                 <div
                   key={p.id}
-                  className={`terminal-card p-4 space-y-3 ${focusProposalId === p.id ? "ring-2 ring-sky-600" : ""
+                  className={`terminal-card p-4 space-y-3 ${focusProposalId === p.id ? "ring-2 ring-info" : ""
                     }`}
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -318,8 +318,8 @@ export default function ApprovalsPage() {
                       <div className="text-sm font-mono font-semibold text-terminal-text flex items-center gap-2">
                         <span
                           className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${p.side === "BUY"
-                            ? "bg-emerald-50 border-emerald-200 text-emerald-800"
-                            : "bg-rose-50 border-rose-200 text-rose-800"
+                            ? "bg-profit-bg border-profit-border text-profit"
+                            : "bg-loss-bg border-loss-border text-loss"
                             }`}
                         >
                           {p.side}
@@ -334,7 +334,7 @@ export default function ApprovalsPage() {
                           {p.execution_mode}
                         </span>
                         {p.analysis_snapshot?.holding_mode && (
-                          <span className="px-1.5 py-0.2 rounded border border-sky-200 bg-sky-50 text-sky-800 text-[10px] font-semibold">
+                          <span className="px-1.5 py-0.2 rounded border border-info-border bg-info-bg text-info text-[10px] font-semibold">
                             {p.analysis_snapshot.holding_mode}
                             {p.analysis_snapshot.product_type
                               ? ` · ${p.analysis_snapshot.product_type}`
@@ -347,8 +347,8 @@ export default function ApprovalsPage() {
                               0,
                               Math.floor((new Date(p.expires_at).getTime() - nowMs) / 1000)
                             ) <= 15
-                              ? "border-rose-200 bg-rose-50 text-rose-700"
-                              : "border-amber-200 bg-amber-50 text-amber-800"
+                              ? "border-loss-border bg-loss-bg text-loss"
+                              : "border-warn-border bg-warn-bg text-warn"
                               }`}
                           >
                             TTL{" "}
@@ -379,18 +379,18 @@ export default function ApprovalsPage() {
                     </div>
                     <div>
                       <span className="text-terminal-muted">SL: </span>
-                      <span className="font-semibold text-rose-700">₹{p.stop_loss_price}</span>
+                      <span className="font-semibold text-loss">₹{p.stop_loss_price}</span>
                     </div>
                     <div>
                       <span className="text-terminal-muted">Target: </span>
-                      <span className="font-semibold text-emerald-700">₹{p.target_price}</span>
+                      <span className="font-semibold text-profit">₹{p.target_price}</span>
                     </div>
                     <div>R:R: {p.reward_to_risk}</div>
                     <div>Max Loss: ₹{p.max_loss_inr}</div>
                     <div>
                       Margin: ₹{p.estimated_margin_inr}{" "}
                       {p.margin_is_estimated && (
-                        <span className="text-amber-800 font-semibold">(EST)</span>
+                        <span className="text-warn font-semibold">(EST)</span>
                       )}
                     </div>
                     <div>Charges: ₹{p.estimated_charges_inr}</div>
@@ -402,7 +402,7 @@ export default function ApprovalsPage() {
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-terminal-muted">MOBILE PAYOFF &amp; EXPECTANCY PREVIEW</span>
                         <span
-                          className={`font-semibold ${Number(p.mobile_review.net_expectancy_inr) >= 0 ? "text-emerald-700" : "text-rose-700"
+                          className={`font-semibold ${Number(p.mobile_review.net_expectancy_inr) >= 0 ? "text-profit" : "text-loss"
                             }`}
                         >
                           Net Exp ₹{p.mobile_review.net_expectancy_inr} (Exp/MaxLoss {p.mobile_review.expectancy_to_max_loss_ratio}x)
@@ -421,7 +421,7 @@ export default function ApprovalsPage() {
                               className="rounded border border-terminal-border bg-terminal-surface px-1.5 py-0.5 text-[10px]"
                             >
                               <div className="text-terminal-muted">{pt.spot}</div>
-                              <div className={pt.pnl_inr >= 0 ? "text-emerald-700 font-semibold" : "text-rose-700 font-semibold"}>
+                              <div className={pt.pnl_inr >= 0 ? "text-profit font-semibold" : "text-loss font-semibold"}>
                                 ₹{pt.pnl_inr}
                               </div>
                             </div>
@@ -445,7 +445,7 @@ export default function ApprovalsPage() {
                             <span>
                               <strong
                                 className={
-                                  leg.side === "BUY" ? "text-emerald-700" : "text-rose-700"
+                                  leg.side === "BUY" ? "text-profit" : "text-loss"
                                 }
                               >
                                 {leg.side}
@@ -467,7 +467,7 @@ export default function ApprovalsPage() {
                   )}
 
                   {contra.length > 0 && (
-                    <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-md p-2">
+                    <div className="text-[11px] text-warn bg-warn-bg border border-warn-border rounded-md p-2">
                       <span className="font-semibold">Contradictory Evidence: </span>
                       {contra.join(" | ")}
                     </div>
@@ -482,7 +482,7 @@ export default function ApprovalsPage() {
                       <button
                         type="button"
                         onClick={() => handleDecision(p.id, "approve")}
-                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 text-xs font-semibold text-white shadow-panel transition-colors"
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-profit-solid hover:bg-profit-solid-hover text-xs font-semibold text-white shadow-panel transition-colors"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
                         <span>Approve Proposal</span>
@@ -490,14 +490,14 @@ export default function ApprovalsPage() {
                       <button
                         type="button"
                         onClick={() => approveAndExecuteLive(p.id)}
-                        className="px-3 py-1.5 rounded-md bg-sky-700 hover:bg-sky-800 text-xs font-semibold text-white shadow-panel transition-colors"
+                        className="px-3 py-1.5 rounded-md bg-info-solid hover:bg-info-solid-hover text-xs font-semibold text-white shadow-panel transition-colors"
                       >
                         Approve &amp; Execute Live
                       </button>
                       <button
                         type="button"
                         onClick={() => handleDecision(p.id, "reject")}
-                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-rose-700 hover:bg-rose-800 text-xs font-semibold text-white shadow-panel transition-colors"
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-loss-solid hover:bg-loss-solid-hover text-xs font-semibold text-white shadow-panel transition-colors"
                       >
                         <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
                         <span>Reject</span>

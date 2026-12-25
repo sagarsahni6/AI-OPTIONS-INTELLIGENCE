@@ -21,7 +21,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.service import AnalyticsService
+from app.brokers.angel_one.mock_adapter import MockBrokerAdapter
+from app.brokers.base import BrokerQuote
 from app.brokers.factory import get_broker_adapter
+from app.core.config import DataProvenance
 from app.core.time_utils import IST, utc_now
 from app.generator.service import explain_candidate
 from app.market_data.ingestion.service import MarketDataService
@@ -217,7 +220,53 @@ def _install_chain(monkeypatch: pytest.MonkeyPatch, chain: dict) -> None:
     async def fake_chain(self, db, underlying, expiry_date=None, **kwargs):  # noqa: ANN001, ANN202
         return chain
 
+    leg_quotes: dict[str, dict] = {}
+    for row in chain.get("strikes") or []:
+        for opt in ("CE", "PE"):
+            leg = row.get(opt)
+            if isinstance(leg, dict):
+                if leg.get("trading_symbol"):
+                    leg_quotes[str(leg["trading_symbol"])] = leg
+                if leg.get("token"):
+                    leg_quotes[str(leg["token"])] = leg
+
+    orig_get_quote = MockBrokerAdapter.get_quote
+    orig_spot = MockBrokerAdapter._spot_for_underlying
+
+    async def fake_get_quote(self, exchange: str, token: str, trading_symbol: str) -> BrokerQuote:  # noqa: ANN001
+        leg = leg_quotes.get(trading_symbol) or leg_quotes.get(token)
+        if leg is not None:
+            ltp = Decimal(str(leg["ltp"]))
+            bid = Decimal(str(leg["bid_price"]))
+            ask = Decimal(str(leg["ask_price"]))
+            return BrokerQuote(
+                exchange=exchange,
+                token=token,
+                trading_symbol=trading_symbol,
+                ltp=ltp,
+                open_price=ltp,
+                high_price=ask,
+                low_price=bid,
+                prev_close=ltp,
+                bid_price=bid,
+                ask_price=ask,
+                bid_qty=450,
+                ask_qty=525,
+                volume=int(leg.get("volume") or 0),
+                open_interest=int(leg.get("open_interest") or 0),
+                quote_ts_utc=utc_now(),
+                provenance=DataProvenance.PAPER,
+            )
+        return await orig_get_quote(self, exchange, token, trading_symbol)
+
+    def fake_spot(self, name: str) -> Decimal:  # noqa: ANN001
+        if name.upper() == str(chain.get("underlying_name") or "").upper() and chain.get("spot_price"):
+            return Decimal(str(chain["spot_price"]))
+        return orig_spot(self, name)
+
     monkeypatch.setattr(AnalyticsService, "get_enriched_option_chain", fake_chain)
+    monkeypatch.setattr(MockBrokerAdapter, "get_quote", fake_get_quote)
+    monkeypatch.setattr(MockBrokerAdapter, "_spot_for_underlying", fake_spot)
     monkeypatch.setattr("app.generator.service.is_nse_market_hours", lambda *a, **k: True)
 
 
@@ -555,7 +604,7 @@ def test_migration_round_trip(tmp_path) -> None:  # noqa: ANN001
     db_path = tmp_path / "popgen_migration.db"
     cfg = Config("alembic.ini")
     cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path.as_posix()}")
-    assert ScriptDirectory.from_config(cfg).get_heads() == ["20261224_0025"]
+    assert ScriptDirectory.from_config(cfg).get_heads() == ["20261224_0026"]
 
     command.upgrade(cfg, "head")
     engine = create_engine(f"sqlite:///{db_path.as_posix()}")
@@ -570,3 +619,76 @@ def test_migration_round_trip(tmp_path) -> None:  # noqa: ANN001
     tables = set(inspect(engine).get_table_names())
     assert {"generator_runs", "generator_candidates", "pop_calibration_states"} <= tables
     engine.dispose()
+
+
+async def test_preflight_runs_unsave_compare_margin_and_duplicate_safe_shadow_watch(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = await _bootstrap(client)
+    await _seed_market(db_session)
+    _install_chain(monkeypatch, _build_chain())
+
+    pf = await client.get("/api/v1/generator/preflight?underlying=NIFTY", headers=headers)
+    assert pf.status_code == 200, pf.text
+    pf_body = pf.json()
+    assert pf_body["underlying"] == "NIFTY"
+    assert "market" in pf_body and "live_chain" in pf_body and "recorded_chain" in pf_body
+    assert "paper" in pf_body["portfolio"] and "live" in pf_body["portfolio"]
+    assert "calibration_progress" in pf_body
+
+    unauth = await client.get("/api/v1/generator/preflight?underlying=NIFTY")
+    assert unauth.status_code == 401
+
+    gen = await _generate(client, headers)
+    assert len(gen["candidates"]) >= 2
+    c1, c2 = gen["candidates"][0], gen["candidates"][1]
+    c1_id, c2_id = c1["candidate_id"], c2["candidate_id"]
+
+    # History lists the run
+    runs_res = await client.get("/api/v1/generator/runs?limit=10", headers=headers)
+    assert runs_res.status_code == 200, runs_res.text
+    assert any(r["run_id"] == gen["run_id"] for r in runs_res.json())
+
+    # Save & DELETE unsave toggle
+    save_res = await client.post(f"/api/v1/generator/candidates/{c1_id}/save", headers=headers)
+    assert save_res.status_code == 200 and save_res.json()["saved"] is True
+    unsave_res = await client.delete(f"/api/v1/generator/candidates/{c1_id}/save", headers=headers)
+    assert unsave_res.status_code == 200 and unsave_res.json()["saved"] is False
+
+    # Compare returns both candidates
+    cmp_res = await client.get(f"/api/v1/generator/candidates/compare?ids={c1_id},{c2_id}", headers=headers)
+    assert cmp_res.status_code == 200, cmp_res.text
+    assert len(cmp_res.json()["candidates"]) == 2
+
+    # On-demand margin endpoint returns updated candidate
+    margin_res = await client.post(f"/api/v1/generator/candidates/{c1_id}/margin", headers=headers)
+    assert margin_res.status_code == 200, margin_res.text
+    assert margin_res.json()["candidate_id"] == c1_id
+
+    # Duplicate-safe shadow watch
+    sw1 = await client.post(
+        f"/api/v1/generator/candidates/{c1_id}/shadow-watch", headers=headers, json={"confirmed": True}
+    )
+    assert sw1.status_code == 200, sw1.text
+    sw2 = await client.post(
+        f"/api/v1/generator/candidates/{c1_id}/shadow-watch", headers=headers, json={"confirmed": True}
+    )
+    assert sw2.status_code == 200 and sw2.json().get("duplicate") is True
+    assert sw2.json()["shadow_candidate_id"] == sw1.json()["shadow_candidate_id"]
+
+    # Every POP_GENERATOR shadow row carries expiry_date on legs for settlement
+    from app.models.shadow import ShadowCandidate
+
+    shadow_rows = (
+        await db_session.scalars(select(ShadowCandidate).where(ShadowCandidate.source == "POP_GENERATOR"))
+    ).all()
+    assert shadow_rows
+    for sr in shadow_rows[:5]:
+        assert sr.legs and all(leg.get("expiry_date") for leg in sr.legs)
+
+
+def test_shadow_legacy_symbol_expiry_inference() -> None:
+    from app.shadow.service import _infer_leg_expiries
+
+    assert _infer_leg_expiries([{"trading_symbol": "NIFTY22DEC2625050CE"}]) == ["2026-12-22"]
+    assert _infer_leg_expiries([{"expiry_date": "2026-12-29", "trading_symbol": "X"}]) == ["2026-12-29"]
