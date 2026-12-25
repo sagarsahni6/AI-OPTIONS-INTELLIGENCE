@@ -939,6 +939,98 @@ class MarketDataService:
             )
         return inst, result_candles
 
+    async def get_candles_before(
+        self,
+        db: AsyncSession,
+        symbol: str,
+        *,
+        timeframe: str,
+        limit: int,
+        before: datetime,
+    ) -> tuple[Instrument, list[BrokerCandle], bool]:
+        """Scroll-back page: bars strictly before ``before`` (newest last).
+
+        DB-recorded bars first; when the DB page is short, one broker
+        historical window ending at the cursor tops it up (subject to the
+        broker's own rate limiter) and new bars are persisted so the next
+        scroll-back is a pure DB read.  Returns ``has_more`` from a
+        limit+1 probe of the merged source.
+        """
+        if timeframe not in SUPPORTED_TIMEFRAMES:
+            timeframe = "5m"
+        inst = await self.get_instrument(db, symbol)
+        before_utc = to_utc(before)
+        rows = (
+            await db.scalars(
+                select(MarketCandle)
+                .where(
+                    MarketCandle.instrument_id == inst.id,
+                    MarketCandle.timeframe == timeframe,
+                    MarketCandle.candle_ts < before_utc,
+                )
+                .order_by(MarketCandle.candle_ts.desc())
+                .limit(limit + 1)
+            )
+        ).all()
+        by_ts: dict[datetime, BrokerCandle] = {
+            to_utc(r.candle_ts): BrokerCandle(
+                candle_ts_utc=to_utc(r.candle_ts),
+                open_price=r.open_price,
+                high_price=r.high_price,
+                low_price=r.low_price,
+                close_price=r.close_price,
+                volume=int(r.volume or 0),
+                open_interest=int(r.open_interest) if r.open_interest is not None else None,
+                provenance=DataProvenance(r.provenance)
+                if r.provenance in DataProvenance.__members__
+                else DataProvenance.DELAYED,
+            )
+            for r in rows
+        }
+        if len(by_ts) <= limit:
+            step_min = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "60m": 60, "1D": 1440}[timeframe]
+            # Intraday sessions are ~375m of a 1440m day: widen the window
+            # so weekends/overnight gaps still yield a full page.
+            window = timedelta(days=limit * 2) if timeframe == "1D" else timedelta(minutes=step_min * limit * 6)
+            try:
+                broker_bars = await self.broker.get_historical_candles(
+                    inst.exchange, inst.token, timeframe, before_utc - window, before_utc
+                )
+            except Exception as exc:
+                get_logger(__name__).warning(
+                    "candles_before_broker_failed", symbol=symbol, timeframe=timeframe, error=str(exc)
+                )
+                broker_bars = []
+            added = False
+            for bar in broker_bars:
+                ts = to_utc(bar.candle_ts_utc)
+                if ts >= before_utc or ts in by_ts:
+                    continue
+                by_ts[ts] = bar
+                db.add(
+                    MarketCandle(
+                        candle_ts=ts,
+                        instrument_id=inst.id,
+                        timeframe=timeframe,
+                        open_price=bar.open_price,
+                        high_price=bar.high_price,
+                        low_price=bar.low_price,
+                        close_price=bar.close_price,
+                        volume=int(bar.volume or 0),
+                        open_interest=bar.open_interest,
+                        provenance=bar.provenance.value,
+                    )
+                )
+                added = True
+            if added:
+                try:
+                    await db.commit()
+                except Exception:
+                    await db.rollback()
+        ordered = [by_ts[ts] for ts in sorted(by_ts)]
+        has_more = len(ordered) > limit
+        return inst, ordered[-limit:], has_more
+
     async def get_nearest_future_instrument(self, db: AsyncSession, underlying_name: str) -> Instrument | None:
         today_ist = utc_now().astimezone(IST).date()
         fut = await db.scalar(
@@ -1068,6 +1160,8 @@ class MarketDataService:
             out[sym] = {
                 "ltp": quote.ltp,
                 "prev_close": quote.prev_close,
+                "volume": quote.volume,
+                "open_interest": quote.open_interest,
                 "provenance": quality.provenance.value,
                 "quote_ts_utc": quote.quote_ts_utc,
             }

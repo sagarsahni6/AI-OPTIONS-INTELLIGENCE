@@ -303,3 +303,132 @@ async def backfill_contract_history_gaps(
         "rows_inserted": inserted,
         "errors": errors,
     }
+
+
+# Angel getCandleData history windows are finite per interval; extension
+# walks backwards in bounded chunks and stops honestly when a chunk
+# returns nothing (window exhausted) instead of bursting the limiter.
+_EXTENSION_CHUNK_DAYS = {"5m": 10, "15m": 30}
+_EXTENSION_MAX_DAYS = {"5m": 180, "15m": 365}
+
+
+async def extend_intraday_history_depth(
+    db: AsyncSession,
+    broker: BrokerAdapter,
+    *,
+    underlyings: tuple[str, ...] = ("NIFTY", "BANKNIFTY"),
+    timeframes: tuple[str, ...] = ("5m", "15m"),
+    pace_delay_seconds: float = 1.4,
+    max_chunks_per_pair: int = 3,
+) -> dict[str, Any]:
+    """Paced nightly extension of 5m/15m index history beyond 30 days.
+
+    Each run extends each (underlying, timeframe) pair backwards from its
+    oldest recorded bar by up to ``max_chunks_per_pair`` broker windows,
+    sleeping between requests so the Angel history limiter (0.75 req/s)
+    is never burst.  Achieved depth is logged/returned per pair; an empty
+    broker window ends that pair with ``window_exhausted`` — depth is
+    whatever Angel actually allows, reported as measured.
+    """
+    from sqlalchemy import func as sa_func
+
+    mkt = MarketDataService(broker)
+    await mkt.ensure_instruments_synced(db)
+    results: list[dict[str, Any]] = []
+    total_inserted = 0
+    for sym in underlyings:
+        inst = await resolve_spot_instrument(db, sym)
+        if inst is None:
+            results.append({"symbol": sym, "status": "INSTRUMENT_NOT_FOUND"})
+            continue
+        for tf in timeframes:
+            chunk_days = _EXTENSION_CHUNK_DAYS.get(tf, 10)
+            max_days = _EXTENSION_MAX_DAYS.get(tf, 180)
+            oldest = await db.scalar(
+                select(sa_func.min(MarketCandle.candle_ts)).where(
+                    MarketCandle.instrument_id == inst.id, MarketCandle.timeframe == tf
+                )
+            )
+            cursor_end = to_utc(oldest) if oldest is not None else utc_now()
+            floor = utc_now() - timedelta(days=max_days)
+            inserted = 0
+            chunks = 0
+            exhausted = False
+            errors: list[str] = []
+            while chunks < max_chunks_per_pair and cursor_end > floor:
+                chunk_start = max(floor, cursor_end - timedelta(days=chunk_days))
+                if pace_delay_seconds > 0:
+                    await asyncio.sleep(pace_delay_seconds)
+                try:
+                    bars = await broker.get_historical_candles(
+                        inst.exchange, inst.token, tf, chunk_start, cursor_end
+                    )
+                except Exception as exc:
+                    errors.append(str(exc))
+                    logger.warning(
+                        "history_extension_failed", symbol=sym, timeframe=tf, error=str(exc)
+                    )
+                    break
+                chunks += 1
+                fresh = [b for b in bars if to_utc(b.candle_ts_utc) < cursor_end]
+                if not fresh:
+                    exhausted = True
+                    break
+                existing_ts = {
+                    to_utc(t)
+                    for t in (
+                        await db.scalars(
+                            select(MarketCandle.candle_ts).where(
+                                MarketCandle.instrument_id == inst.id,
+                                MarketCandle.timeframe == tf,
+                                MarketCandle.candle_ts >= chunk_start,
+                                MarketCandle.candle_ts < cursor_end,
+                            )
+                        )
+                    ).all()
+                }
+                for bar in fresh:
+                    ts = to_utc(bar.candle_ts_utc)
+                    if ts in existing_ts:
+                        continue
+                    db.add(
+                        MarketCandle(
+                            candle_ts=ts,
+                            instrument_id=inst.id,
+                            timeframe=tf,
+                            open_price=bar.open_price,
+                            high_price=bar.high_price,
+                            low_price=bar.low_price,
+                            close_price=bar.close_price,
+                            volume=int(bar.volume or 0),
+                            open_interest=bar.open_interest,
+                            provenance=bar.provenance.value,
+                        )
+                    )
+                    existing_ts.add(ts)
+                    inserted += 1
+                await db.commit()
+                cursor_end = min(to_utc(b.candle_ts_utc) for b in fresh)
+            total_inserted += inserted
+            depth_days = round((utc_now() - cursor_end).total_seconds() / 86400.0, 1)
+            entry = {
+                "symbol": sym,
+                "timeframe": tf,
+                "inserted_candles": inserted,
+                "chunks_fetched": chunks,
+                "oldest_bar": cursor_end.isoformat(),
+                "achieved_depth_days": depth_days,
+                "window_exhausted": exhausted,
+                "errors": errors,
+            }
+            results.append(entry)
+            logger.info("history_extension_pair_done", **entry)
+    await record_audit_log(
+        db,
+        action="INTRADAY_HISTORY_EXTENSION",
+        resource_type="market_candles",
+        actor_user_id=None,
+        details={"total_inserted": total_inserted, "pairs": results},
+    )
+    await db.commit()
+    return {"status": "completed", "total_inserted": total_inserted, "pairs": results}

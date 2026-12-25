@@ -485,6 +485,42 @@ async def _inprocess_fii_dii_sync_loop() -> None:
         await asyncio.sleep(3600)
 
 
+async def _inprocess_next_candle_loop() -> None:
+    """Next-candle prediction cycle + nightly history-depth extension.
+
+    Research telemetry only: predictions are generated/scored on candle
+    boundaries during market hours and never feed execution.  The paced
+    5m/15m backfill extension runs once per IST evening (~20:00) so
+    training history accumulates without bursting Angel rate limits.
+    """
+    from datetime import time as _time
+
+    from app.core.time_utils import to_ist, utc_now
+    from app.market_data.backfill import extend_intraday_history_depth
+    from app.market_data.next_candle import run_next_candle_cycle
+
+    await asyncio.sleep(25)
+    session_factory = get_session_factory()
+    last_extension_date: date | None = None
+    while True:
+        try:
+            if await try_acquire_lease("loop:next_candle", _PROCESS_OWNER, ttl_seconds=55):
+                async with session_factory() as db:
+                    await run_next_candle_cycle(db, get_broker_adapter())
+            now_ist = to_ist(utc_now())
+            if now_ist.time() >= _time(20, 0) and last_extension_date != now_ist.date():
+                if await try_acquire_lease("loop:history_extension", _PROCESS_OWNER, ttl_seconds=3500):
+                    last_extension_date = now_ist.date()
+                    async with session_factory() as db:
+                        out = await extend_intraday_history_depth(db, get_broker_adapter())
+                    logger.info("history_extension_completed", total_inserted=out.get("total_inserted"))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("inprocess_next_candle_loop_error", error=str(exc))
+        await asyncio.sleep(30)
+
+
 async def _inprocess_notification_alerts_loop() -> None:
     """Outbox dispatcher + approval sweeper + health/digest alert scheduler.
 
@@ -727,6 +763,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         bg_tasks.append(asyncio.create_task(_inprocess_history_recorder_loop()))
         bg_tasks.append(asyncio.create_task(_inprocess_fii_dii_sync_loop()))
         bg_tasks.append(asyncio.create_task(_inprocess_notification_alerts_loop()))
+        bg_tasks.append(asyncio.create_task(_inprocess_next_candle_loop()))
         if settings.inprocess_predictor_enabled:
             bg_tasks.append(asyncio.create_task(_inprocess_predictor_loop()))
         # Register the Telegram webhook (with secret token) when configured so
