@@ -213,17 +213,23 @@ def compute_adx(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, period:
     return adx_val
 
 
-def compute_supertrend(
+def compute_supertrend_series(
     highs: np.ndarray,
     lows: np.ndarray,
     closes: np.ndarray,
     period: int = 10,
     multiplier: float = 3.0,
-) -> tuple[Decimal | None, str]:
-    """Compute Supertrend (ATR-based trend trailing stop) value and direction."""
+) -> tuple[np.ndarray, list[str]]:
+    """Supertrend value/direction per bar (NaN/UNAVAILABLE during warm-up).
+
+    Single implementation: ``compute_supertrend`` (last value) delegates
+    here so chart series and signal bundles can never diverge.
+    """
     n = len(closes)
+    values = np.full(n, np.nan, dtype=float)
+    directions = ["UNAVAILABLE"] * n
     if n < period + 2:
-        return None, "UNAVAILABLE"
+        return values, directions
     atr = compute_atr_wilder(highs, lows, closes, period=period)
     hl2 = (highs + lows) / 2.0
 
@@ -256,8 +262,72 @@ def compute_supertrend(
         else:
             trend_up[i] = closes[i] > final_upper[i]
 
-    val = final_lower[-1] if trend_up[-1] else final_upper[-1]
-    return _to_dec(float(val), "0.01"), ("BULLISH" if trend_up[-1] else "BEARISH")
+    for i in range(period - 1, n):
+        values[i] = final_lower[i] if trend_up[i] else final_upper[i]
+        directions[i] = "BULLISH" if trend_up[i] else "BEARISH"
+    return values, directions
+
+
+def compute_supertrend(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    period: int = 10,
+    multiplier: float = 3.0,
+) -> tuple[Decimal | None, str]:
+    """Compute Supertrend (ATR-based trend trailing stop) value and direction."""
+    values, directions = compute_supertrend_series(highs, lows, closes, period=period, multiplier=multiplier)
+    if len(values) == 0 or not np.isfinite(values[-1]):
+        return None, "UNAVAILABLE"
+    return _to_dec(float(values[-1]), "0.01"), directions[-1]
+
+
+def compute_vwap_bands_series(
+    bars: list[BrokerCandle],
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    volumes: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """Session-anchored VWAP ±1σ/±2σ per bar (resets per IST date).
+
+    Extracted from ``calculate_indicators`` unchanged: volume-weighted
+    typical price with volume-weighted variance bands.  Zero-volume
+    sessions fall back to close (index spot bars before the futures-volume
+    proxy is attached), matching the bundle behaviour.
+    """
+    n = len(bars)
+    typical = (highs + lows + closes) / 3.0
+    vwap = np.full(n, np.nan, dtype=float)
+    upper1 = np.full(n, np.nan, dtype=float)
+    lower1 = np.full(n, np.nan, dtype=float)
+    upper2 = np.full(n, np.nan, dtype=float)
+    lower2 = np.full(n, np.nan, dtype=float)
+    cum_pv = 0.0
+    cum_v = 0.0
+    cum_pv2 = 0.0
+    last_ist_date = None
+    for idx, bar in enumerate(bars):
+        ist_date = to_ist(bar.candle_ts_utc).date()
+        if ist_date != last_ist_date:
+            cum_pv = 0.0
+            cum_v = 0.0
+            cum_pv2 = 0.0
+            last_ist_date = ist_date
+        cum_pv += typical[idx] * volumes[idx]
+        cum_pv2 += (typical[idx] ** 2) * volumes[idx]
+        cum_v += volumes[idx]
+        vwap[idx] = (cum_pv / cum_v) if cum_v > 0 else closes[idx]
+        if cum_v > 0:
+            var = max(0.0, (cum_pv2 / cum_v) - (vwap[idx] ** 2))
+            sd = math.sqrt(var)
+            upper1[idx] = vwap[idx] + sd
+            lower1[idx] = vwap[idx] - sd
+            upper2[idx] = vwap[idx] + 2.0 * sd
+            lower2[idx] = vwap[idx] - 2.0 * sd
+        else:
+            upper1[idx] = lower1[idx] = upper2[idx] = lower2[idx] = vwap[idx]
+    return {"vwap": vwap, "upper1": upper1, "lower1": lower1, "upper2": upper2, "lower2": lower2}
 
 
 def compute_cpr_and_pivots(bars: list[BrokerCandle]) -> dict[str, str]:
@@ -640,31 +710,20 @@ def calculate_indicators(
     ema50_arr = compute_ema_series(closes, 50)
 
     # Session-anchored VWAP + standard deviation bands (resets per IST date)
-    typical = (highs + lows + closes) / 3.0
-    vwap_arr = np.full(len(bars), np.nan, dtype=float)
-    vwap_upper_1sd: Decimal | None = None
-    vwap_lower_1sd: Decimal | None = None
-    cum_pv = 0.0
-    cum_v = 0.0
-    cum_pv2 = 0.0
-    last_ist_date = None
-    for idx, bar in enumerate(bars):
-        ist_date = to_ist(bar.candle_ts_utc).date()
-        if ist_date != last_ist_date:
-            cum_pv = 0.0
-            cum_v = 0.0
-            cum_pv2 = 0.0
-            last_ist_date = ist_date
-        cum_pv += typical[idx] * volumes[idx]
-        cum_pv2 += (typical[idx] ** 2) * volumes[idx]
-        cum_v += volumes[idx]
-        vwap_arr[idx] = (cum_pv / cum_v) if cum_v > 0 else closes[idx]
-
-    if cum_v > 0 and np.isfinite(vwap_arr[-1]):
-        var = max(0.0, (cum_pv2 / cum_v) - (vwap_arr[-1] ** 2))
-        sd = math.sqrt(var)
-        vwap_upper_1sd = _to_dec(vwap_arr[-1] + sd, "0.01")
-        vwap_lower_1sd = _to_dec(vwap_arr[-1] - sd, "0.01")
+    vwap_bands = compute_vwap_bands_series(bars, highs, lows, closes, volumes)
+    vwap_arr = vwap_bands["vwap"]
+    # Bundle exposes ±1σ only when the session actually traded volume
+    # (zero-volume fallback collapses bands onto VWAP; reporting that as a
+    # measured band would be fabrication).
+    last_session_vol = float(
+        sum(
+            volumes[i]
+            for i, b in enumerate(bars)
+            if to_ist(b.candle_ts_utc).date() == to_ist(bars[-1].candle_ts_utc).date()
+        )
+    )
+    vwap_upper_1sd = _to_dec(float(vwap_bands["upper1"][-1]), "0.01") if last_session_vol > 0 else None
+    vwap_lower_1sd = _to_dec(float(vwap_bands["lower1"][-1]), "0.01") if last_session_vol > 0 else None
 
     supertrend_val, supertrend_dir = compute_supertrend(highs, lows, closes)
     cpr_levels = compute_cpr_and_pivots(bars)

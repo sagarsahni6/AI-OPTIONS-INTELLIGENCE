@@ -26,13 +26,7 @@ from app.brokers.angel_one.client import AngelOneAdapter
 from app.brokers.factory import get_broker_adapter, prime_broker_credentials_from_db, reset_broker_adapter
 from app.core.config import TradingMode, apply_runtime_overrides, get_settings
 from app.core.exceptions import AppError
-from app.core.locks import (
-    acquire_sqlite_write_lock,
-    is_delivery_worker_active,
-    is_worker_monitor_active,
-    renew_lease,
-    try_acquire_lease,
-)
+from app.core.locks import is_delivery_worker_active, is_worker_monitor_active, renew_lease, try_acquire_lease
 from app.core.logging import configure_logging, correlation_id_ctx, get_logger, user_id_ctx
 from app.core.market_session import get_nse_market_status
 from app.core.security import SlidingWindowRateLimiter
@@ -141,15 +135,12 @@ async def _inprocess_quotes_loop() -> None:
                             for q in indices:
                                 await ws_hub.broadcast("market:quotes", "INDEX_QUOTE", q)
 
-                    if need_quotes and (loop_count % 5 == 1):
-                        from app.notifications.scanner import is_scan_in_progress
-
+                    if need_quotes and (loop_count % 2 == 0):
                         watchlist_items = await mkt.get_watchlist(db)
                         for item in watchlist_items:
                             if item.get("instrument_type") != "INDEX":
                                 await ws_hub.broadcast("market:quotes", "QUOTE_UPDATE", item)
-                        # Emit /market priority stocks (RELIANCE, TCS) and Equity Delivery symbols in
-                        # one batched broker call instead of N sequential /quote/ calls on 0.9 req/s.
+                        # Ensure /market priority stocks (RELIANCE, TCS) and active Equity Delivery stocks emit updates
                         w_syms = {str(w.get("underlying_name", "")).upper() for w in watchlist_items}
                         del_syms = list(
                             (
@@ -165,45 +156,25 @@ async def _inprocess_quotes_loop() -> None:
                                 )
                             ).all()
                         )
-                        extra_syms = [
-                            s
-                            for s in dict.fromkeys(["RELIANCE", "TCS", *del_syms, *sig_syms])
-                            if s.upper() not in w_syms
-                        ]
-                        if extra_syms and not is_scan_in_progress():
-                            with contextlib.suppress(Exception):
-                                extra_quotes = await mkt.get_quotes_for_symbols(db, extra_syms)
-                                for p_sym, pq in extra_quotes.items():
-                                    await ws_hub.broadcast(
-                                        "market:quotes",
-                                        "QUOTE_UPDATE",
-                                        {
-                                            "trading_symbol": p_sym,
-                                            "underlying_name": p_sym,
-                                            "ltp": str(pq["ltp"]),
-                                            "prev_close": (
-                                                str(pq["prev_close"]) if pq.get("prev_close") is not None else None
-                                            ),
-                                            "quote_ts_utc": pq["quote_ts_utc"].isoformat(),
-                                            "provenance": pq["provenance"],
-                                        },
-                                    )
-
-                    if need_options and (loop_count % 5 == 1):
-                        from app.notifications.scanner import is_scan_in_progress
-
-                        if not is_scan_in_progress():
-                            analytics = AnalyticsService(broker)
-                            for underlying, exp_str in ws_hub.get_subscribed_option_targets()[:2]:
-                                exp_dt: date | None = None
-                                if exp_str:
-                                    with contextlib.suppress(ValueError):
-                                        exp_dt = date.fromisoformat(exp_str)
+                        extra_syms = list(dict.fromkeys(["RELIANCE", "TCS", *del_syms, *sig_syms]))
+                        for p_sym in extra_syms:
+                            if p_sym.upper() not in w_syms:
                                 with contextlib.suppress(Exception):
-                                    chain = await analytics.get_enriched_option_chain(
-                                        db, underlying, expiry_date=exp_dt, include_term_structure=False
-                                    )
-                                    await ws_hub.broadcast("market:options", "OPTION_CHAIN_UPDATE", chain)
+                                    pq = await mkt.get_quote_for_symbol(db, p_sym)
+                                    await ws_hub.broadcast("market:quotes", "QUOTE_UPDATE", pq)
+
+                    if need_options and (loop_count % 2 == 0):
+                        analytics = AnalyticsService(broker)
+                        for underlying, exp_str in ws_hub.get_subscribed_option_targets()[:3]:
+                            exp_dt: date | None = None
+                            if exp_str:
+                                with contextlib.suppress(ValueError):
+                                    exp_dt = date.fromisoformat(exp_str)
+                            with contextlib.suppress(Exception):
+                                chain = await analytics.get_enriched_option_chain(
+                                    db, underlying, expiry_date=exp_dt, include_term_structure=False
+                                )
+                                await ws_hub.broadcast("market:options", "OPTION_CHAIN_UPDATE", chain)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -271,15 +242,13 @@ async def _inprocess_position_monitor_loop() -> None:
                     # H-20: the Celery delivery monitor owns CNC monitoring
                     # when its heartbeat is live; avoid double-monitoring.
                     if await is_delivery_worker_active():
-                        del_mon: dict[str, Any] = {"checked": 0, "closed": [], "mtm_updates": []}
+                        del_mon = {"checked": 0, "closed": [], "mtm_updates": []}
                     else:
                         del_mon = await delivery_svc.monitor_open_positions(db, user_id=uid)
-                    closed_rows = del_mon.get("closed")
-                    if isinstance(closed_rows, list):
-                        u_live_closed.extend(closed_rows)
-                    mtm_rows = del_mon.get("mtm_updates")
-                    if isinstance(mtm_rows, list):
-                        u_delivery_mtm.extend(mtm_rows)
+                    if del_mon.get("closed"):
+                        u_live_closed.extend(del_mon["closed"])
+                    if del_mon.get("mtm_updates"):
+                        u_delivery_mtm.extend(del_mon["mtm_updates"])
                     if del_mon.get("checked"):
                         u_has_positions = True
                     # Collect live PaperPosition MTM snapshots so UI updates instantly via WS
@@ -336,8 +305,7 @@ async def _inprocess_position_monitor_loop() -> None:
                             )
                         )
                 live_streamer.set_position_triggers(active_triggers)
-                async with acquire_sqlite_write_lock(db):
-                    await db.commit()
+                await db.commit()
                 for uid, payload in per_user_events:
                     await publish_ws_event(
                         f"user:{uid}:positions",
@@ -485,6 +453,42 @@ async def _inprocess_fii_dii_sync_loop() -> None:
         await asyncio.sleep(3600)
 
 
+async def _inprocess_next_candle_loop() -> None:
+    """Next-candle prediction cycle + nightly history-depth extension.
+
+    Research telemetry only: predictions are generated/scored on candle
+    boundaries during market hours and never feed execution.  The paced
+    5m/15m backfill extension runs once per IST evening (~20:00) so
+    training history accumulates without bursting Angel rate limits.
+    """
+    from datetime import time as _time
+
+    from app.core.time_utils import to_ist, utc_now
+    from app.market_data.backfill import extend_intraday_history_depth
+    from app.market_data.next_candle import run_next_candle_cycle
+
+    await asyncio.sleep(25)
+    session_factory = get_session_factory()
+    last_extension_date: date | None = None
+    while True:
+        try:
+            if await try_acquire_lease("loop:next_candle", _PROCESS_OWNER, ttl_seconds=55):
+                async with session_factory() as db:
+                    await run_next_candle_cycle(db, get_broker_adapter())
+            now_ist = to_ist(utc_now())
+            if now_ist.time() >= _time(20, 0) and last_extension_date != now_ist.date():
+                if await try_acquire_lease("loop:history_extension", _PROCESS_OWNER, ttl_seconds=3500):
+                    last_extension_date = now_ist.date()
+                    async with session_factory() as db:
+                        out = await extend_intraday_history_depth(db, get_broker_adapter())
+                    logger.info("history_extension_completed", total_inserted=out.get("total_inserted"))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("inprocess_next_candle_loop_error", error=str(exc))
+        await asyncio.sleep(30)
+
+
 async def _inprocess_notification_alerts_loop() -> None:
     """Outbox dispatcher + approval sweeper + health/digest alert scheduler.
 
@@ -567,7 +571,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
                             detail=(
                                 "A persisted runtime_execution_mode row had live_execution_enabled=true. "
                                 "Live execution is never re-armed at startup; re-enable it explicitly "
-                                "through the password-confirmed mode switch after restart."
+                                "through the MFA-gated mode switch after restart."
                             ),
                         )
                     try:
@@ -577,7 +581,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
                             else None,
                             broker_adapter=mode_val.get("broker_adapter"),
                             # Startup re-validation: live stays locked until an
-                            # operator re-enables it with password confirmation.
+                            # operator re-enables it with MFA step-up.
                             live_execution_enabled=False,
                         )
                         reset_broker_adapter()
@@ -610,7 +614,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
 
                 # L-16: LIVE mode at startup must re-pass the compliance
                 # gate (modulo the startup live_execution lock, which an
-                # operator re-arms via the password-confirmed mode switch). If no
+                # operator re-arms via the MFA-gated mode switch). If no
                 # active user passes, drop to PAPER with a CRITICAL event.
                 if get_settings().trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED:
                     from app.audit.service import record_audit_log
@@ -657,8 +661,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
                             actor_user_id=None,
                             details={"blockers": gate_blockers},
                         )
-                        async with acquire_sqlite_write_lock(db):
-                            await db.commit()
+                        await db.commit()
 
     redis = await get_redis()
     bg_tasks: list[asyncio.Task[None]] = []
@@ -687,6 +690,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         bg_tasks.append(asyncio.create_task(_inprocess_history_recorder_loop()))
         bg_tasks.append(asyncio.create_task(_inprocess_fii_dii_sync_loop()))
         bg_tasks.append(asyncio.create_task(_inprocess_notification_alerts_loop()))
+        bg_tasks.append(asyncio.create_task(_inprocess_next_candle_loop()))
         # Register the Telegram webhook (with secret token) when configured so
         # inline buttons work without manual Bot API calls.
         with contextlib.suppress(Exception):
@@ -784,13 +788,18 @@ def create_app() -> FastAPI:
         user_token = user_id_ctx.set(None)
         started = time.perf_counter()
 
-        # Rate limiting (skip CORS preflights; restrict strict bucket to credential endpoints)
+        # Rate limiting (skip CORS preflights; restrict strict bucket to credential/MFA endpoints)
         is_auth_path = request.url.path.startswith("/api/v1/auth/")
+        # M-12: step-up and every X-MFA-Code-bearing request belong in the
+        # strict bucket (TOTP guessing must not ride the general limit).
         is_sensitive_auth = request.url.path in {
             "/api/v1/auth/login",
             "/api/v1/auth/refresh",
             "/api/v1/auth/bootstrap",
-        } or bool(request.headers.get("x-confirm-password"))
+            "/api/v1/auth/mfa/verify",
+            "/api/v1/auth/mfa/setup",
+            "/api/v1/auth/mfa/step-up",
+        } or bool(request.headers.get("x-mfa-code"))
         is_health_probe = request.url.path in {
             "/api/v1/system/health",
             "/api/v1/system/healthz",
@@ -866,7 +875,7 @@ def create_app() -> FastAPI:
         allow_origins=settings.cors_origin_list,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Correlation-ID", "X-CSRF-Token", "X-Confirm-Password"],
+        allow_headers=["Authorization", "Content-Type", "X-Correlation-ID", "X-CSRF-Token"],
     )
 
     @app.exception_handler(AppError)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import asyncio
-from datetime import date
+import uuid
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Any
 
@@ -16,7 +16,7 @@ from app.auth.dependencies import get_current_user, require_roles
 from app.brokers.factory import cross_check_broker_quotes, get_broker_adapter, get_secondary_quote_adapter
 from app.core.cache import shared_cache
 from app.core.config import UserRole
-from app.core.exceptions import SafetyViolationError
+from app.core.exceptions import NotFoundError, SafetyViolationError, ValidationError
 from app.core.logging import get_logger
 from app.core.time_utils import IST, utc_now
 from app.database.session import get_db_session
@@ -249,14 +249,27 @@ async def get_candles(
     symbol: str = Query(default="NIFTY"),
     timeframe: str = Query(default="5m"),
     limit: int = Query(default=100, ge=10, le=500),
+    before: datetime | None = Query(
+        default=None, description="ISO cursor: bars strictly before this time (scroll-back)"
+    ),
 ) -> CandleSeriesResponse:
-    inst, candles = await _service().get_candles(db, symbol, timeframe=timeframe, limit=limit)
+    svc = _service()
+    if before is not None:
+        inst, candles, has_more = await svc.get_candles_before(
+            db, symbol, timeframe=timeframe, limit=limit, before=before
+        )
+    else:
+        inst, candles = await svc.get_candles(db, symbol, timeframe=timeframe, limit=limit)
+        # A full page implies older history may exist (scroll-back probe
+        # returns the authoritative has_more); a short page is the end.
+        has_more = len(candles) >= limit
     return CandleSeriesResponse(
         trading_symbol=inst.trading_symbol,
         underlying_name=inst.underlying_name,
         exchange=inst.exchange,
         token=inst.token,
         timeframe=timeframe,
+        has_more=has_more,
         candles=[
             CandleItem(
                 candle_ts_utc=c.candle_ts_utc,
@@ -300,10 +313,7 @@ async def get_option_chain(
     analytics = AnalyticsService(get_broker_adapter())
     chain = await analytics.get_enriched_option_chain(db, underlying, expiry_date=expiry_date)
     try:
-        regime, ind = await asyncio.wait_for(
-            analytics.get_market_regime(db, underlying, timeframe="5m"),
-            timeout=4.0,
-        )
+        regime, ind = await analytics.get_market_regime(db, underlying, timeframe="5m")
         chain = {
             **chain,
             "gamma_blast": evaluate_gamma_blast(
@@ -533,3 +543,430 @@ async def get_broker_quote_crosscheck(
         token=inst.token,
         trading_symbol=inst.trading_symbol,
     )
+
+
+# ------------------------------------------------------- live chart advance
+# Tier A/B/C + next-candle endpoints (plan 2026-12-24).  All read-only
+# except per-user prefs/drawings and prediction generation; nothing here
+# places orders or feeds execution/EV/risk/sizing.
+
+
+@router.get("/indicators")
+async def get_indicator_series(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    symbol: str = Query(default="NIFTY"),
+    timeframe: str = Query(default="5m"),
+    limit: int = Query(default=200, ge=10, le=500),
+    set: str | None = Query(default=None, description="e.g. ema:9,ema:20,rsi:14,macd:12:26:9,vwap_bands:1:2"),
+) -> dict[str, Any]:
+    from app.indicators.series import compute_indicator_series, parse_indicator_set, warmup_bars
+
+    specs = parse_indicator_set(set)
+    svc = _service()
+    # Warm-up window longer than displayed so EMA/MACD/RSI values at the
+    # left edge are already converged.
+    fetch_limit = min(1000, limit + warmup_bars(specs))
+    inst, candles = await svc.get_candles(db, symbol, timeframe=timeframe, limit=fetch_limit)
+    candles = await svc.attach_index_futures_proxy(db, inst, candles, timeframe)
+    series = compute_indicator_series(candles, specs, display_limit=limit)
+    return {
+        "symbol": inst.underlying_name,
+        "trading_symbol": inst.trading_symbol,
+        "timeframe": timeframe,
+        "as_of": candles[-1].candle_ts_utc.isoformat() if candles else None,
+        "candle_count": min(len(candles), limit),
+        "warmup_candles": max(0, len(candles) - limit),
+        "series": series,
+        "provenance": candles[-1].provenance.value if candles else "UNAVAILABLE",
+    }
+
+
+class ChartPrefsRequest(BaseModel):
+    prefs: dict[str, Any] = Field(default_factory=dict)
+
+
+@router.get("/chart-prefs")
+async def get_chart_prefs(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    from app.models.chart import ChartPrefs
+
+    row = await db.scalar(select(ChartPrefs).where(ChartPrefs.user_id == current_user.id))
+    return {"prefs": row.prefs if row is not None else {}, "exists": row is not None}
+
+
+@router.put("/chart-prefs")
+async def put_chart_prefs(
+    payload: ChartPrefsRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    from app.models.chart import ChartPrefs
+
+    if len(str(payload.prefs)) > 65536:
+        raise ValidationError("Chart prefs payload too large", code="PREFS_TOO_LARGE")
+    row = await db.scalar(select(ChartPrefs).where(ChartPrefs.user_id == current_user.id))
+    if row is None:
+        row = ChartPrefs(user_id=current_user.id, prefs=payload.prefs)
+        db.add(row)
+    else:
+        row.prefs = payload.prefs
+    await db.commit()
+    return {"prefs": row.prefs, "exists": True}
+
+
+_DRAWING_KINDS = {"trendline": 2, "hline": 1, "fibonacci": 2, "rectangle": 2}
+_FIB_LEVELS = [0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0]
+
+
+class DrawingPoint(BaseModel):
+    time: str
+    price: float = Field(gt=0)
+
+
+class DrawingRequest(BaseModel):
+    symbol: str = Field(min_length=1, max_length=64)
+    timeframe: str = Field(min_length=1, max_length=16)
+    kind: str
+    points: list[DrawingPoint]
+    style: dict[str, Any] | None = None
+
+
+def _validate_drawing(payload: DrawingRequest) -> None:
+    if payload.kind not in _DRAWING_KINDS:
+        raise ValidationError(f"Drawing kind must be one of {sorted(_DRAWING_KINDS)}", code="INVALID_DRAWING_KIND")
+    expected = _DRAWING_KINDS[payload.kind]
+    if len(payload.points) != expected:
+        raise ValidationError(
+            f"{payload.kind} requires exactly {expected} point(s), got {len(payload.points)}",
+            code="INVALID_DRAWING_POINTS",
+        )
+    for point in payload.points:
+        try:
+            datetime.fromisoformat(point.time.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValidationError(f"Invalid point time '{point.time}'", code="INVALID_DRAWING_POINTS") from exc
+
+
+def _drawing_payload(row: Any) -> dict[str, Any]:
+    payload = {
+        "id": str(row.id),
+        "symbol": row.symbol,
+        "timeframe": row.timeframe,
+        "kind": row.kind,
+        "points": row.points,
+        "style": row.style or {},
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+    if row.kind == "fibonacci" and len(row.points or []) == 2:
+        p0, p1 = float(row.points[0]["price"]), float(row.points[1]["price"])
+        payload["fib_levels"] = [{"level": level, "price": round(p0 + (p1 - p0) * level, 2)} for level in _FIB_LEVELS]
+    return payload
+
+
+@router.get("/drawings")
+async def list_drawings(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    symbol: str = Query(default="NIFTY"),
+    timeframe: str = Query(default="5m"),
+) -> dict[str, Any]:
+    from app.models.chart import ChartDrawing
+
+    rows = (
+        await db.scalars(
+            select(ChartDrawing)
+            .where(
+                ChartDrawing.user_id == current_user.id,
+                ChartDrawing.symbol == symbol.strip().upper(),
+                ChartDrawing.timeframe == timeframe,
+            )
+            .order_by(ChartDrawing.created_at.asc())
+        )
+    ).all()
+    return {"drawings": [_drawing_payload(r) for r in rows]}
+
+
+@router.post("/drawings", status_code=201)
+async def create_drawing(
+    payload: DrawingRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    from app.models.chart import ChartDrawing
+
+    _validate_drawing(payload)
+    row = ChartDrawing(
+        user_id=current_user.id,
+        symbol=payload.symbol.strip().upper(),
+        timeframe=payload.timeframe,
+        kind=payload.kind,
+        points=[p.model_dump() for p in payload.points],
+        style=payload.style or {},
+    )
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    return _drawing_payload(row)
+
+
+async def _owned_drawing(db: AsyncSession, user_id: uuid.UUID, drawing_id: uuid.UUID) -> Any:
+    from app.models.chart import ChartDrawing
+
+    row = await db.scalar(select(ChartDrawing).where(ChartDrawing.id == drawing_id))
+    # Cross-user access is indistinguishable from absence (404, no leak).
+    if row is None or row.user_id != user_id:
+        raise NotFoundError("drawing", str(drawing_id))
+    return row
+
+
+@router.put("/drawings/{drawing_id}")
+async def update_drawing(
+    drawing_id: uuid.UUID,
+    payload: DrawingRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    _validate_drawing(payload)
+    row = await _owned_drawing(db, current_user.id, drawing_id)
+    row.symbol = payload.symbol.strip().upper()
+    row.timeframe = payload.timeframe
+    row.kind = payload.kind
+    row.points = [p.model_dump() for p in payload.points]
+    row.style = payload.style or {}
+    await db.commit()
+    await db.refresh(row)
+    return _drawing_payload(row)
+
+
+@router.delete("/drawings/{drawing_id}")
+async def delete_drawing(
+    drawing_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    row = await _owned_drawing(db, current_user.id, drawing_id)
+    await db.delete(row)
+    await db.commit()
+    return {"deleted": True, "id": str(drawing_id)}
+
+
+@router.get("/chart-overlays")
+async def get_chart_overlays(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    symbol: str = Query(default="NIFTY"),
+) -> dict[str, Any]:
+    from app.market_data.chart_service import chart_overlays
+
+    return await chart_overlays(db, get_broker_adapter(), user_id=current_user.id, symbol=symbol)
+
+
+@router.get("/breadth")
+async def get_breadth(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    from app.market_data.chart_service import breadth_panel
+
+    return await breadth_panel(db, get_broker_adapter())
+
+
+@router.get("/movers")
+async def get_movers(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    from app.market_data.chart_service import movers_panel
+
+    return await movers_panel(db, get_broker_adapter())
+
+
+@router.get("/vix")
+async def get_vix(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    from app.market_data.chart_service import vix_panel
+
+    return await vix_panel(db, get_broker_adapter())
+
+
+@router.get("/fii-dii")
+async def get_fii_dii(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    from app.market_data.chart_service import fii_dii_panel
+
+    return await fii_dii_panel(db)
+
+
+@router.get("/events/upcoming")
+async def get_upcoming_events(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    limit: int = Query(default=20, ge=1, le=50),
+) -> dict[str, Any]:
+    from app.market_data.chart_service import upcoming_events
+
+    return await upcoming_events(db, limit=limit)
+
+
+@router.get("/strike-candles")
+async def get_strike_candles(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    underlying: str = Query(default="NIFTY"),
+    expiry: date = Query(...),
+    strike: Decimal = Query(...),
+    option_type: str = Query(..., pattern=r"^(CE|PE)$"),
+    timeframe: str = Query(default="5m"),
+    limit: int = Query(default=200, ge=10, le=500),
+) -> dict[str, Any]:
+    from app.market_data.chart_service import strike_candles
+
+    if timeframe not in {"1m", "3m", "5m", "15m", "30m", "60m"}:
+        raise ValidationError(f"Unsupported strike timeframe '{timeframe}'", code="INVALID_TIMEFRAME")
+    return await strike_candles(
+        db,
+        underlying=underlying,
+        expiry=expiry,
+        strike=strike,
+        option_type=option_type,
+        timeframe=timeframe,
+        limit=limit,
+    )
+
+
+@router.get("/strike-ladder")
+async def get_strike_ladder(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    underlying: str = Query(default="NIFTY"),
+    expiry: date | None = Query(default=None),
+    radius: int = Query(default=10, ge=3, le=25),
+) -> dict[str, Any]:
+    from app.market_data.chart_service import strike_ladder
+
+    return await strike_ladder(db, get_broker_adapter(), underlying=underlying, expiry=expiry, radius=radius)
+
+
+class NextCandleGenerateRequest(BaseModel):
+    symbol: str = "NIFTY"
+    timeframe: str = "5m"
+
+
+@router.get("/next-candle")
+async def get_next_candle(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    symbol: str = Query(default="NIFTY"),
+    timeframe: str = Query(default="5m"),
+) -> dict[str, Any]:
+    from app.market_data.next_candle import (
+        generate_prediction,
+        latest_prediction,
+        prediction_payload,
+        score_pending,
+        track_record,
+        validate_symbol_timeframe,
+    )
+
+    sym, tf = validate_symbol_timeframe(symbol, timeframe)
+    broker = get_broker_adapter()
+    await score_pending(db, broker)
+    row = await latest_prediction(db, sym, tf)
+    # Lazy generation when the scheduler has not produced the upcoming
+    # prediction yet (immutability is preserved by the unique target row).
+    if row is None or row.status == "SCORED":
+        try:
+            row = await generate_prediction(db, broker, sym, tf)
+        except Exception as exc:
+            get_logger(__name__).info("next_candle_lazy_generate_failed", symbol=sym, error=str(exc))
+    record = await track_record(db, sym, tf)
+    return {
+        "symbol": sym,
+        "timeframe": tf,
+        "prediction": prediction_payload(row) if row is not None and row.status != "REFUSED" else None,
+        "status": row.status if row is not None else "UNAVAILABLE",
+        "refusal_reason": row.refusal_reason if row is not None else "No prediction generated yet",
+        "track_record": record,
+        "never_auto_trades": True,
+    }
+
+
+@router.post("/next-candle/generate")
+async def generate_next_candle(
+    payload: NextCandleGenerateRequest,
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    from app.market_data.next_candle import generate_prediction, prediction_payload, track_record
+
+    row = await generate_prediction(db, get_broker_adapter(), payload.symbol, payload.timeframe)
+    return {
+        "prediction": prediction_payload(row) if row.status != "REFUSED" else None,
+        "status": row.status,
+        "refusal_reason": row.refusal_reason,
+        "track_record": await track_record(db, row.symbol, row.timeframe),
+        "never_auto_trades": True,
+    }
+
+
+@router.get("/next-candle/history")
+async def get_next_candle_history(
+    _user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    symbol: str = Query(default="NIFTY"),
+    timeframe: str = Query(default="5m"),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict[str, Any]:
+    from app.market_data.next_candle import prediction_payload, validate_symbol_timeframe
+    from app.models.chart import NextCandlePrediction
+
+    sym, tf = validate_symbol_timeframe(symbol, timeframe)
+    rows = (
+        await db.scalars(
+            select(NextCandlePrediction)
+            .where(
+                NextCandlePrediction.symbol == sym,
+                NextCandlePrediction.timeframe == tf,
+                NextCandlePrediction.status == "SCORED",
+            )
+            .order_by(desc(NextCandlePrediction.target_candle_start))
+            .limit(limit)
+        )
+    ).all()
+    return {
+        "symbol": sym,
+        "timeframe": tf,
+        "count": len(rows),
+        "predictions": [prediction_payload(r) for r in reversed(rows)],
+    }
+
+
+@router.post("/next-candle/train")
+async def train_next_candle(
+    payload: NextCandleGenerateRequest,
+    _user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Phase 4 walk-forward training; INSUFFICIENT_HISTORY keeps v1 active."""
+    from app.market_data.next_candle import train_ml_model
+
+    return await train_ml_model(db, get_broker_adapter(), payload.symbol, payload.timeframe)
+
+
+@router.post("/history/extend-depth")
+async def trigger_history_depth_extension(
+    _user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    max_chunks_per_pair: int = Query(default=3, ge=1, le=10),
+) -> dict[str, Any]:
+    from app.market_data.backfill import extend_intraday_history_depth
+
+    return await extend_intraday_history_depth(db, get_broker_adapter(), max_chunks_per_pair=max_chunks_per_pair)

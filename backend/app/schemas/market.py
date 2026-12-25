@@ -54,6 +54,7 @@ class CandleSeriesResponse(BaseModel):
     trading_symbol: str
     underlying_name: str
     exchange: str
+    has_more: bool = False
     token: str
     timeframe: str
     candles: list[CandleItem]
