@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any
 
@@ -28,6 +29,7 @@ from app.analytics.payoff import (
     analyze_strategy_payoff,
     compute_surface_implied_pop_and_ev,
 )
+from app.core.time_utils import IST, to_ist
 from app.generator.structures import ChainView
 from app.volatility.svi import evaluate_raw_svi_total_variance
 
@@ -41,6 +43,8 @@ class DensityGrid:
     spots: np.ndarray
     probs: np.ndarray  # probability masses per grid point, sum ~= 1
     method: str  # BL_SVI | BL_MARKET | LOGNORMAL_SMILE | LOGNORMAL_ATM | PHYSICAL_LOGNORMAL
+    cdf: np.ndarray | None = None
+    dens_per_pt: np.ndarray | None = None
 
 
 @dataclass(slots=True)
@@ -64,6 +68,37 @@ class PopResult:
     tp_hit_pct: Decimal
     sl_hit_pct: Decimal
     warnings: list[str]
+    horizon_used: str = "AUTO"
+    holding_minutes_used: int = 240
+
+
+def resolve_holding_minutes(
+    horizon: str,
+    *,
+    expiry_date: date,
+    as_of_utc: datetime,
+    strategy_default_minutes: int = 240,
+) -> tuple[str, int]:
+    """Resolve effective holding horizon (mode, ACT/365 minutes) matching expiry DTE.
+
+    - INTRADAY: min(strategy_default_minutes, remaining mins to 15:30 IST on snapshot day), floor 15m.
+    - TO_EXPIRY: minutes from snapshot time to expiry_date 15:30 IST, floor 15m.
+    - AUTO: INTRADAY on 0-DTE, TO_EXPIRY on multi-day expiries.
+    """
+    as_of_ist = to_ist(as_of_utc)
+    mode_u = (horizon or "AUTO").strip().upper()
+    if mode_u not in {"AUTO", "INTRADAY", "TO_EXPIRY"}:
+        mode_u = "AUTO"
+    effective_mode = ("INTRADAY" if expiry_date <= as_of_ist.date() else "TO_EXPIRY") if mode_u == "AUTO" else mode_u
+    if effective_mode == "INTRADAY":
+        eod_ist = datetime.combine(as_of_ist.date(), time(15, 30), tzinfo=IST)
+        remaining = int((eod_ist - as_of_ist).total_seconds() // 60)
+        cap = max(15, int(strategy_default_minutes or 240))
+        mins = max(15, min(cap, remaining)) if remaining > 0 else cap
+        return "INTRADAY", mins
+    exp_ist = datetime.combine(expiry_date, time(15, 30), tzinfo=IST)
+    exp_mins = int((exp_ist - as_of_ist).total_seconds() // 60)
+    return "TO_EXPIRY", max(15, exp_mins)
 
 
 def _pct(value: float) -> Decimal:
@@ -94,7 +129,7 @@ def _interp_vol_fn(iv_map: dict[Decimal, float], vol_shift_pts: float):
     vs = np.array([v for _, v in items], dtype=float)
 
     def vol_at(k_val: np.ndarray) -> np.ndarray:
-        return np.clip((np.interp(k_val, ks, vs) + vol_shift_pts) / 100.0, 0.01, 2.5)
+        return np.asarray(np.clip((np.interp(k_val, ks, vs) + vol_shift_pts) / 100.0, 0.01, 2.5), dtype=float)
 
     return vol_at
 
@@ -120,7 +155,7 @@ def _svi_vol_fn(view: ChainView, vol_shift_pts: float):
             dtype=float,
         )
         vol = np.sqrt(np.maximum(w, 1e-10) / t_fit) + vol_shift_pts / 100.0
-        return np.clip(vol, 0.01, 2.5)
+        return np.asarray(np.clip(vol, 0.01, 2.5), dtype=float)
 
     return vol_at
 
@@ -141,7 +176,17 @@ def _bsm_call_vec(spot: float, strikes: np.ndarray, t_years: float, vols: np.nda
     d1 = (np.log(max(spot, 1e-6) / np.maximum(strikes, 1e-6)) + (rate + 0.5 * vols * vols) * t_years) / v_sqrt_t
     d2 = d1 - v_sqrt_t
     disc = math.exp(-rate * t_years)
-    return np.maximum(0.0, spot * ndtr(d1) - strikes * disc * ndtr(d2))
+    return np.asarray(np.maximum(0.0, spot * ndtr(d1) - strikes * disc * ndtr(d2)), dtype=float)
+
+
+def _finalize_density(spots: np.ndarray, probs: np.ndarray, method: str) -> DensityGrid:
+    total = float(np.sum(probs))
+    norm_probs = np.asarray(probs / max(total, 1e-12), dtype=float)
+    cdf = np.asarray(np.cumsum(norm_probs), dtype=float)
+    cdf = cdf / max(float(cdf[-1]), 1e-12)
+    ds = np.gradient(spots)
+    dens_per_pt = np.asarray(norm_probs / np.maximum(ds, 1e-12), dtype=float)
+    return DensityGrid(spots=spots, probs=norm_probs, method=method, cdf=cdf, dens_per_pt=dens_per_pt)
 
 
 def _bl_density(
@@ -178,7 +223,7 @@ def _bl_density(
     total = float(np.sum(probs))
     if total <= 0:
         return None
-    return DensityGrid(spots=spots, probs=probs / total, method=method)
+    return _finalize_density(spots, probs, method)
 
 
 def _lognormal_density(
@@ -197,8 +242,7 @@ def _lognormal_density(
     dens = np.exp(-0.5 * z * z) / np.maximum(spots * sd_log * math.sqrt(2.0 * math.pi), 1e-12)
     ds = np.gradient(spots)
     probs = np.maximum(dens * ds, 0.0)
-    total = float(np.sum(probs))
-    return DensityGrid(spots=spots, probs=probs / max(total, 1e-12), method=method)
+    return _finalize_density(spots, probs, method)
 
 
 def _grid_spots(spot: float, atm_vol: float, t_years: float) -> np.ndarray:
@@ -222,7 +266,7 @@ def build_density(
     ``spot_mult`` build the sensitivity densities (same vols by strike).
     """
     cache_key = ("RN", round(float(t_years), 8), float(rate), float(vol_shift_pts), float(spot_mult))
-    cached = view.density_cache.get(cache_key)
+    cached: DensityGrid | None = view.density_cache.get(cache_key)
     if cached is not None:
         return cached
     if vol_shift_pts == 0.0 and spot_mult == 1.0 and view.density is not None:
@@ -325,9 +369,9 @@ def build_physical_density(
         round(float(realized_vol_pct), 4),
         tuple(sorted((str(k), float(v)) for k, v in (regime_probs or {}).items() if isinstance(v, (int, float)))),
     )
-    cached = view.density_cache.get(cache_key)
-    if cached is not None:
-        return cached
+    cached_phys: DensityGrid | None = view.density_cache.get(cache_key)
+    if cached_phys is not None:
+        return cached_phys
 
     t_eff = max(1e-6, float(t_years))
     sigma_rv = float(realized_vol_pct) / 100.0
@@ -378,12 +422,19 @@ def integrate_pop_ev(
     density. Shared by ``evaluate_pop_ev`` and the adjustment-plan scan.
     """
     spots = density.spots
-    ds = np.gradient(spots)
-    dens = density.probs / np.maximum(ds, 1e-12)
+    if density.dens_per_pt is not None:
+        dens = density.dens_per_pt
+    else:
+        ds = np.gradient(spots)
+        dens = density.probs / np.maximum(ds, 1e-12)
     lo, hi = float(spots[0]), float(spots[-1])
     snap = [b for b in breakevens if lo < b < hi] + [float(leg.strike) for leg in legs if lo < float(leg.strike) < hi]
-    aug = np.unique(np.concatenate([spots, np.array(snap, dtype=float)])) if snap else spots
-    dens_aug = np.interp(aug, spots, dens)
+    if snap:
+        aug = np.unique(np.concatenate([spots, np.array(snap, dtype=float)]))
+        dens_aug = np.interp(aug, spots, dens)
+    else:
+        aug = spots
+        dens_aug = dens
     payoff_aug = _payoff_vec(legs, aug, total_costs_inr)
     widths = np.diff(aug)
     seg_mass = 0.5 * (dens_aug[1:] + dens_aug[:-1]) * widths
@@ -412,6 +463,7 @@ def evaluate_pop_ev(
     regime_probs: dict[str, float] | None,
     mc_paths: int = 20000,
     mc_seed: int = 20261222,
+    horizon_used: str = "AUTO",
 ) -> PopResult:
     """Full POP/EV evaluation: RN + physical POP, MC check, sensitivities, managed EV.
 
@@ -446,11 +498,14 @@ def evaluate_pop_ev(
     if physical is None:
         warnings.append("PHYSICAL_POP_UNAVAILABLE")
 
-    # Seeded MC cross-check sampling the density grid (inverse CDF).
+    # Seeded MC cross-check sampling the density grid (precomputed inverse CDF).
     paths = max(100, int(mc_paths))
     rng = np.random.default_rng(int(mc_seed))
-    cdf = np.cumsum(density.probs)
-    cdf = cdf / max(float(cdf[-1]), 1e-12)
+    if density.cdf is not None:
+        cdf = density.cdf
+    else:
+        cdf = np.cumsum(density.probs)
+        cdf = cdf / max(float(cdf[-1]), 1e-12)
     samples = np.interp(rng.random(paths), cdf, density.spots)
     mc_pop = float(np.mean(_payoff_vec(legs, samples, total_costs) > 0.0)) * 100.0
     mc_agreement = abs(mc_pop - pop_rn)
@@ -519,4 +574,6 @@ def evaluate_pop_ev(
         tp_hit_pct=managed.tp_hit_prob_pct,
         sl_hit_pct=managed.sl_hit_prob_pct,
         warnings=warnings,
+        horizon_used=horizon_used,
+        holding_minutes_used=int(max_holding_minutes),
     )

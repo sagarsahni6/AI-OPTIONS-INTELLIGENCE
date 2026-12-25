@@ -316,8 +316,8 @@ def settle_candidate(
             px = bid if side == "BUY" else ask
             exit_marks.append(px)
             legs_meta[idx]["current_price"] = px
-            qty = Decimal(_leg_qty(leg, lots_settled))
-            mtm += ((px - entry_fills[idx]) if side == "BUY" else (entry_fills[idx] - px)) * qty
+            qty_dec = Decimal(_leg_qty(leg, lots_settled))
+            mtm += ((px - entry_fills[idx]) if side == "BUY" else (entry_fills[idx] - px)) * qty_dec
         if not complete:
             continue
         net_mtm = (mtm - entry_charges).quantize(Decimal("0.01"))

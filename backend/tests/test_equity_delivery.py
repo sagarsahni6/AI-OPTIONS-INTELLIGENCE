@@ -1038,3 +1038,75 @@ async def test_signals_list_respects_auto_scan_false_and_nonblocking_lock(client
         payload = locked_res.json()
         assert payload["signals"] == []
         assert payload["scan_in_progress"] is True
+
+
+@pytest.mark.asyncio
+async def test_market_data_service_candle_budget_and_rate_limit_fast_fail(db_session: AsyncSession) -> None:
+    from app.core.cache import shared_cache
+    from app.core.exceptions import BrokerError
+    from app.market_data.ingestion.service import MarketDataService
+
+    class _CountingAngelBroker(MockBrokerAdapter):
+        adapter_name = "angel_one"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.hist_calls = 0
+
+        async def get_historical_candles(self, exchange, token, timeframe, from_dt_utc, to_dt_utc):
+            self.hist_calls += 1
+            return await super().get_historical_candles(exchange, token, timeframe, from_dt_utc, to_dt_utc)
+
+    broker = _CountingAngelBroker()
+    svc = MarketDataService(broker)
+    await svc.ensure_instruments_synced(db_session)
+    await svc.get_instrument(db_session, "RELIANCE")
+
+    rl_key = "candles:hist_rate_limited"
+    await shared_cache.set_json(rl_key, {"active": True}, ttl_seconds=12)
+    try:
+        with pytest.raises(BrokerError) as exc_rl:
+            await svc.get_candles(db_session, "RELIANCE", timeframe="1D", limit=220)
+        assert exc_rl.value.code == "RATE_LIMITED"
+        assert broker.hist_calls == 0
+    finally:
+        await shared_cache.delete(rl_key)
+
+    svc.allow_broker_candle_fetch = False
+    with pytest.raises(BrokerError) as exc_budget:
+        await svc.get_candles(db_session, "RELIANCE", timeframe="1D", limit=220)
+    assert exc_budget.value.code == "CANDLE_BUDGET_EXCEEDED"
+    assert broker.hist_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_nse_delivery_fetcher_cache_only_reads_prefetched_days() -> None:
+    from app.core.cache import shared_cache
+    from app.core.time_utils import IST, utc_now
+
+    fetcher = NSEDeliveryFetcher()
+    now_ist = utc_now().astimezone(IST)
+    dt = now_ist
+    while dt.weekday() >= 5:
+        dt = dt - timedelta(days=1)
+    cache_key = f"delivery:nse_bhav:{dt.strftime('%Y%m%d')}"
+    await shared_cache.set_json(
+        cache_key,
+        {
+            "symbols": {
+                "RELIANCE": {
+                    "delivery_pct": 64.5,
+                    "delivery_qty": 1250000,
+                    "turnover_cr": 320.5,
+                    "trade_date": dt.strftime("%Y-%m-%d"),
+                }
+            }
+        },
+        ttl_seconds=60,
+    )
+    try:
+        history = await fetcher.get_delivery_history("RELIANCE", sessions=1, cache_only=True)
+        assert len(history) == 1
+        assert history[0]["delivery_pct"] == 64.5
+    finally:
+        await shared_cache.delete(cache_key)

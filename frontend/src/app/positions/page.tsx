@@ -35,7 +35,6 @@ import {
   type LiveExitResult,
 } from "@/lib/outcomes";
 import { reconcileByKey } from "@/lib/reconcile";
-import { isValidTotpCode } from "@/lib/totp";
 
 interface PositionRow {
   id: string;
@@ -498,12 +497,11 @@ export default function PositionsPage() {
   const [exitConfirm, setExitConfirm] = useState<PositionRow | null>(null);
   const [exitingId, setExitingId] = useState<string | null>(null);
   const [riskExpandedId, setRiskExpandedId] = useState<string | null>(null);
-  // Square-off-all (C6): preview-bound, MFA-gated bulk live exit.
+  // Square-off-all (C6): preview-bound bulk live exit.
   const [sqPreview, setSqPreview] = useState<SquareOffPreview | null>(null);
   const [sqOpen, setSqOpen] = useState(false);
   const [sqPreviewLoading, setSqPreviewLoading] = useState(false);
   const [sqBusy, setSqBusy] = useState(false);
-  const [sqTotp, setSqTotp] = useState("");
   const [sqError, setSqError] = useState<string | null>(null);
   const [sqRefreshedNote, setSqRefreshedNote] = useState<string | null>(null);
   const [sqResults, setSqResults] = useState<SquareOffResponse | null>(null);
@@ -628,7 +626,6 @@ export default function PositionsPage() {
     setSqPreviewLoading(true);
     setSqError(null);
     setSqRefreshedNote(null);
-    setSqTotp("");
     const preview = await fetchSquareOffPreview();
     setSqPreviewLoading(false);
     if (!preview) return;
@@ -644,10 +641,6 @@ export default function PositionsPage() {
   async function confirmSquareOffAll() {
     // Never fire without a preview snapshot hash binding the exact position set.
     if (sqBusy || !sqPreview?.snapshot_hash) return;
-    if (!isValidTotpCode(sqTotp)) {
-      setSqError("Square-off-all requires a fresh 6-digit TOTP. Enter the code to continue.");
-      return;
-    }
     setSqBusy(true);
     setSqError(null);
     try {
@@ -655,12 +648,10 @@ export default function PositionsPage() {
         method: "POST",
         body: JSON.stringify({
           snapshot_hash: sqPreview.snapshot_hash,
-          mfa_code: sqTotp.trim(),
           confirm: true,
         }),
       });
       setSqOpen(false);
-      setSqTotp("");
       setSqPreview(null);
       setSqResults(res);
       setNotice(null);
@@ -670,7 +661,6 @@ export default function PositionsPage() {
         // Positions changed since the preview: close, re-preview, reopen on fresh
         // facts so the acknowledgement checkbox resets against the new set.
         setSqOpen(false);
-        setSqTotp("");
         const preview = await fetchSquareOffPreview();
         if (preview && preview.snapshot_hash && preview.count > 0) {
           setSqPreview(preview);
@@ -695,7 +685,6 @@ export default function PositionsPage() {
           }), so some or all exits may already have been placed. Positions below have been refreshed: verify each one in the Order Book before retrying.`
         );
         setSqOpen(false);
-        setSqTotp("");
         setSqPreview(null);
         await refresh();
       } else {
@@ -1112,7 +1101,6 @@ export default function PositionsPage() {
           requireCheckboxLabel={`I understand this exits ALL ${sqPreview?.count ?? 0} positions listed above${sqLiveCount > 0 ? `, including ${sqLiveCount} LIVE position(s) with real broker exit orders` : " (paper positions only)"}.`}
           onCancel={() => {
             setSqOpen(false);
-            setSqTotp("");
             setSqError(null);
           }}
           onConfirm={() => void confirmSquareOffAll()}
@@ -1195,29 +1183,6 @@ export default function PositionsPage() {
                   it; failed positions stay open. If positions change before you confirm, the
                   server rejects the stale preview and this dialog reloads a fresh one.
                 </p>
-                <div className="space-y-1.5">
-                  <label htmlFor="sq-totp" className="block font-medium text-terminal-text">
-                    6-digit TOTP (fresh MFA step-up, required)
-                  </label>
-                  <input
-                    id="sq-totp"
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="one-time-code"
-                    pattern="[0-9]*"
-                    maxLength={6}
-                    value={sqTotp}
-                    disabled={sqBusy}
-                    aria-invalid={sqError ? true : undefined}
-                    onChange={(e) => setSqTotp(e.target.value.replace(/[^\d]/g, "").slice(0, 6))}
-                    placeholder="123456"
-                    className="terminal-input w-full font-mono min-h-[44px]"
-                  />
-                  <p className="text-data text-terminal-muted">
-                    The code is verified by the server with this request. A wrong or expired code
-                    places no exit orders.
-                  </p>
-                </div>
                 {sqError && (
                   <p role="alert" className="font-semibold text-loss">
                     {sqError}

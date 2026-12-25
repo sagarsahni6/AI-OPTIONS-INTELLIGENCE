@@ -89,6 +89,8 @@ class StructureTemplate:
     direction: str  # BULLISH/BEARISH/NEUTRAL
     legs: list[tuple[Decimal, str, str, int]]  # (strike, CE/PE, BUY/SELL, ratio)
     label: str
+    wing_steps: int = 0
+    expiry_date: date | None = None
 
     def signature(self) -> tuple[tuple[Decimal, str, str, int], ...]:
         return tuple(sorted(self.legs))
@@ -268,10 +270,13 @@ def build_chain_view(chain: dict[str, Any], *, as_of_utc: datetime) -> ChainView
 
     atm_iv_pct = _dec(body.get("atm_iv") if body.get("atm_iv") is not None else body.get("atm_iv_pct"))
     if atm_iv_pct is None:
-        atm_ivs = [legs[(atm_strike, t)].iv_pct for t in ("CE", "PE") if (atm_strike, t) in legs]
-        atm_ivs = [v for v in atm_ivs if v is not None]
+        atm_ivs: list[Decimal] = []
+        for opt_t in ("CE", "PE"):
+            atm_leg = legs.get((atm_strike, opt_t))
+            if atm_leg is not None and atm_leg.iv_pct is not None:
+                atm_ivs.append(atm_leg.iv_pct)
         if atm_ivs:
-            atm_iv_pct = (sum(atm_ivs) / Decimal(len(atm_ivs))).quantize(Decimal("0.01"))
+            atm_iv_pct = (sum(atm_ivs, Decimal("0")) / Decimal(len(atm_ivs))).quantize(Decimal("0.01"))
 
     snapshot_ts = (
         _parse_ts(body.get("snapshot_ts_utc"))
@@ -384,11 +389,26 @@ def _fmt_strike(strike: Decimal) -> str:
     return str(int(strike)) if strike == int(strike) else str(strike.normalize())
 
 
+def _template_wing_steps(tpl: StructureTemplate, idx_of: dict[Decimal, int]) -> int:
+    """Maximum adjacent strike-step gap within same-option-type legs of a template."""
+    if tpl.wing_steps > 0:
+        return tpl.wing_steps
+    max_gap = 0
+    for opt_type in ("CE", "PE"):
+        idxs = sorted({idx_of[s] for s, t, _side, _r in tpl.legs if t == opt_type and s in idx_of})
+        for a, b in zip(idxs, idxs[1:], strict=False):
+            max_gap = max(max_gap, b - a)
+    return max_gap
+
+
 def enumerate_structures(
     view: ChainView,
     *,
     liquid: set[tuple[Decimal, str]],
     families: set[str] | None = None,
+    direction: str | None = None,
+    wing_width_min_steps: int | None = None,
+    wing_width_max_steps: int | None = None,
     max_templates: int = 400,
 ) -> list[StructureTemplate]:
     """Enumerate defined-risk templates from liquid legs only.
@@ -700,7 +720,7 @@ def enumerate_structures(
             if not ok(p_wing, "PE"):
                 continue
             put_width = strikes[p_short] - strikes[p_wing]
-            put_credit = _bid(p_short, "PE") - _ask(p_wing, "PE")
+            put_spread_credit = _bid(p_short, "PE") - _ask(p_wing, "PE")
             for c_short in range(atm_idx + 1, atm_idx + 7):
                 if not ok(c_short, "CE"):
                     continue
@@ -709,7 +729,7 @@ def enumerate_structures(
                     if not ok(c_wing, "CE"):
                         continue
                     call_width = strikes[c_wing] - strikes[c_short]
-                    net_credit = put_credit + (_bid(c_short, "CE") - _ask(c_wing, "CE"))
+                    net_credit = put_spread_credit + (_bid(c_short, "CE") - _ask(c_wing, "CE"))
                     legs4 = [
                         leg(p_wing, "PE", "BUY"),
                         leg(p_short, "PE", "SELL"),
@@ -742,7 +762,8 @@ def enumerate_structures(
                         )
 
     # Dedupe by leg signature (first family in FAMILY_ORDER wins), apply the
-    # family/catalog filter, then round-robin merge under the cap.
+    # family/catalog, direction, and wing-width filters, then round-robin merge.
+    dir_filter = direction.strip().upper() if direction and direction.strip().upper() != "ALL" else None
     seen: set[tuple[tuple[Decimal, str, str, int], ...]] = set()
     filtered: dict[str, list[StructureTemplate]] = {}
     for fam in FAMILY_ORDER:
@@ -753,6 +774,15 @@ def enumerate_structures(
                 continue
             seen.add(sig)
             if families is not None and fam not in families and tpl.catalog_code not in families:
+                continue
+            if dir_filter is not None and tpl.direction.upper() != dir_filter:
+                continue
+            w_steps = _template_wing_steps(tpl, idx_of)
+            tpl.wing_steps = w_steps
+            tpl.expiry_date = view.expiry_date
+            if wing_width_min_steps is not None and w_steps < wing_width_min_steps:
+                continue
+            if wing_width_max_steps is not None and w_steps > wing_width_max_steps:
                 continue
             kept.append(tpl)
         filtered[fam] = kept

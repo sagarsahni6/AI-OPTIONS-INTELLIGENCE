@@ -5,11 +5,12 @@ import math
 import uuid
 from collections.abc import Sequence
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import desc, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
@@ -553,7 +554,7 @@ class PaperTradingEngine:
                 )
                 .values(status="CLOSING")
             )
-            if (cas.rowcount or 0) == 0:
+            if (cast("CursorResult[Any]", cas).rowcount or 0) == 0:
                 raise SafetyViolationError("Paper position is already closed", code="POSITION_CLOSED")
             pos.status = "CLOSING"
 
@@ -1445,10 +1446,11 @@ class PaperTradingEngine:
         )
         exec_lots = min(lots, max(1, risk_out.computed_lots), affordable_lots)
         normalized_holding = holding_mode.upper() if holding_mode.upper() in {"INTRADAY", "SWING"} else "INTRADAY"
+        per_lot_loss_val = per_lot_loss if per_lot_loss is not None else margin_est.total_margin_inr
         resolved_b_sl = (
             -abs(basket_stop_loss_inr).quantize(Decimal("0.01"))
             if basket_stop_loss_inr is not None
-            else -(abs(per_lot_loss) * Decimal(exec_lots)).quantize(Decimal("0.01"))
+            else -(abs(per_lot_loss_val) * Decimal(exec_lots)).quantize(Decimal("0.01"))
         )
         resolved_b_tgt = (
             abs(basket_target_inr).quantize(Decimal("0.01"))

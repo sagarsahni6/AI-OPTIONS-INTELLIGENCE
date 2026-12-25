@@ -32,6 +32,8 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
+import numpy as np
+
 from app.brokers.base import BrokerCandle
 from app.equity_delivery.ensemble import (
     HORIZON_WEIGHTS,
@@ -287,7 +289,7 @@ class WalkForwardDeliveryBacktester:
                     qty = pp.plan.suggested_qty
                     open_risk = [
                         OpenRiskPosition(
-                            symbol=s.symbol,
+                            symbol=s.candidate.symbol,
                             sector=s.candidate.sector,
                             qty=s.state.qty_open,
                             entry_price=s.state.entry_price,
@@ -353,20 +355,20 @@ class WalkForwardDeliveryBacktester:
             ranks = rank_percentiles(rs_inputs)
 
             for symbol, ctx in per_symbol.items():
-                cand: EquityCandidate = ctx["cand"]
-                bars: list[BrokerCandle] = ctx["bars"]
-                closes: list[float] = ctx["closes"]
+                eval_cand: EquityCandidate = ctx["cand"]
+                eval_bars: list[BrokerCandle] = ctx["bars"]
+                eval_closes: list[float] = ctx["closes"]
                 verdict = evaluate_universe_candidate(
-                    cand,
-                    closes=closes,
-                    volumes=[float(b.volume) for b in bars],
+                    eval_cand,
+                    closes=eval_closes,
+                    volumes=[float(b.volume) for b in eval_bars],
                     surveillance_status="UNAVAILABLE",
                 )
-                ind = calculate_indicators(bars[-120:], timeframe="1D")
-                price = closes[-1]
+                ind = calculate_indicators(eval_bars[-120:], timeframe="1D")
+                price = eval_closes[-1]
                 ema20 = float(ind.ema_20 or price)
                 ema50 = float(ind.ema_50 or ema20)
-                ema200_arr = compute_ema_series(closes, min(200, len(closes)))
+                ema200_arr = compute_ema_series(np.asarray(eval_closes, dtype=np.float64), min(200, len(eval_closes)))
                 ema200 = float(ema200_arr[-1]) if len(ema200_arr) else ema50
                 atr14 = float(ind.atr_14 or price * 0.015)
                 tech = self.ensemble.compute_technical_score(
@@ -386,7 +388,7 @@ class WalkForwardDeliveryBacktester:
                     avg_delivery_pct_20d=44.0,
                     volume_ratio=vol_ratio,
                 )
-                fund = self.ensemble.compute_fundamental_score(cand.fundamentals)
+                fund = self.ensemble.compute_fundamental_score(eval_cand.fundamentals)
                 sector_score = 78.0 if regime.state == "RISK_ON" else (38.0 if regime.state == "RISK_OFF" else 58.0)
                 factor_scores = {
                     "technical": tech,
@@ -400,7 +402,7 @@ class WalkForwardDeliveryBacktester:
 
                 open_risk = [
                     OpenRiskPosition(
-                        symbol=s.symbol,
+                        symbol=s.candidate.symbol,
                         sector=s.candidate.sector,
                         qty=s.state.qty_open,
                         entry_price=s.state.entry_price,

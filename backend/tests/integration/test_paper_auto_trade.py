@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import timedelta
 from decimal import Decimal
 
-import pyotp
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -19,25 +18,6 @@ from app.models.user import User
 from app.paper_trading.auto_trader import manage_open_auto_positions, maybe_auto_trade_for_user
 from app.paper_trading.engine import PaperTradingEngine
 from app.strategies.registry import sync_strategy_catalog
-
-
-async def _enroll_and_login_mfa(
-    client: AsyncClient,
-    identifier: str,
-    password: str,
-    headers: dict[str, str],
-) -> dict[str, str]:
-    setup = await client.post("/api/v1/auth/mfa/setup", headers=headers, json={})
-    assert setup.status_code == 200
-    secret = setup.json()["secret"]
-    ver = await client.post("/api/v1/auth/mfa/verify", headers=headers, json={"code": pyotp.TOTP(secret).now()})
-    assert ver.status_code == 200
-    mfa_login = await client.post(
-        "/api/v1/auth/login",
-        json={"identifier": identifier, "password": password, "mfa_code": pyotp.TOTP(secret).now()},
-    )
-    assert mfa_login.status_code == 200
-    return {"Authorization": f"Bearer {mfa_login.json()['access_token']}"}
 
 
 async def test_paper_auto_trade_strict_threshold_validation_and_risk_gate(
@@ -57,12 +37,8 @@ async def test_paper_auto_trade_strict_threshold_validation_and_risk_gate(
         "/api/v1/auth/login",
         json={"identifier": "auto_trader", "password": "StrongPassword#2026"},
     )
-    headers = await _enroll_and_login_mfa(
-        client,
-        "auto_trader",
-        "StrongPassword#2026",
-        {"Authorization": f"Bearer {login.json()['access_token']}"},
-    )
+    assert login.status_code == 200
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
     # 1. Default status and config persistence
     st_res = await client.get("/api/v1/paper/auto-trade/status", headers=headers)
@@ -474,12 +450,8 @@ async def test_advanced_auto_trade_gates_sizing_and_lifecycle_exits(
         "/api/v1/auth/login",
         json={"identifier": "adv_auto_trader", "password": "StrongPassword#2026"},
     )
-    headers = await _enroll_and_login_mfa(
-        client,
-        "adv_auto_trader",
-        "StrongPassword#2026",
-        {"Authorization": f"Bearer {login.json()['access_token']}"},
-    )
+    assert login.status_code == 200
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
     apply_runtime_overrides(risk_loosening_next_session_only=False)
     await client.put(
@@ -1522,6 +1494,610 @@ async def test_partial_exit_cash_basket_profit_lock_hedge_preference_and_guardia
             trigger_source="MONITOR",
         )
         assert len(g_closed) == 1 and g_closed[0]["status"] == "GUARDIAN_EXIT_INVALIDATED"
+    finally:
+        apply_runtime_overrides(
+            trading_mode=orig_mode,
+            broker_adapter=orig_broker,
+            live_execution_enabled=orig_live,
+        )
+
+
+@pytest.mark.asyncio
+async def test_live_angel_batch_selection_and_busy_scan_lock(db_session: AsyncSession) -> None:
+    from app.notifications.scanner import _get_scan_lock, _select_live_angel_batch, run_trade_suggestion_scan
+
+    watchlist = ["NIFTY", "BANKNIFTY", "FINNIFTY", "RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK", "SBIN", "LT"]
+    batch1 = _select_live_angel_batch(watchlist, batch_size=6)
+    batch2 = _select_live_angel_batch(watchlist, batch_size=6)
+    assert len(batch1) == 6
+    assert len(batch2) == 6
+    assert batch1[:3] == ["NIFTY", "BANKNIFTY", "FINNIFTY"]
+    assert batch2[:3] == ["NIFTY", "BANKNIFTY", "FINNIFTY"]
+    assert batch1[3:] != batch2[3:]
+
+    lock = _get_scan_lock()
+    async with lock:
+        out = await run_trade_suggestion_scan(instruments=["NIFTY"], force=False, db=db_session)
+        assert out["skipped_reason"] == "SCAN_ALREADY_IN_PROGRESS"
+        assert out["scanned_instruments"] == []
+
+
+@pytest.mark.asyncio
+async def test_auto_trade_wait_diagnostics_when_require_ai_false_and_scan_skipped_reason(
+    client: AsyncClient,
+) -> None:
+    from app.intel.market_pulse import NIFTY50_CONSTITUENTS
+    from app.notifications.scanner import _get_scan_lock
+    from app.paper_trading.auto_trader import _select_best_candidate_for_symbol
+
+    assert "TMPV" in NIFTY50_CONSTITUENTS
+    assert "TATAMOTORS" not in NIFTY50_CONSTITUENTS
+
+    cfg = {
+        "min_confidence": 70.0,
+        "min_reward_to_risk": 1.2,
+        "min_credit_reward_to_risk": 0.30,
+        "require_ev_positive": True,
+        "min_liquidity_score": 25.0,
+        "require_ai_alignment": False,
+    }
+    # 1. WAIT + capital_feasible=False with require_ai_alignment=False must surface SKIPPED_RISK_BUDGET
+    chosen, _, _, _, skips_budget, _ = _select_best_candidate_for_symbol(
+        sym="NIFTY",
+        sym_cands=[
+            {
+                "strategy_code": "EXPIRY_ZERO_DTE_DECAY",
+                "asset_class": "OPTIONS",
+                "status": "WAIT",
+                "quality_score": 93.6,
+                "capital_feasible": False,
+                "sizing_note": "Per-lot risk ₹2,748.59 exceeds ₹2,500.00 budget",
+                "veto_reasons": ["BELOW_EXPECTANCY_HURDLE_15PCT"],
+            }
+        ],
+        source_name="STRATEGY_ENGINE",
+        ai_ctx=None,
+        config=cfg,
+    )
+    assert chosen is None
+    assert skips_budget and skips_budget[0]["status"] == "SKIPPED_RISK_BUDGET"
+    assert "2,748.59" in skips_budget[0]["reason"]
+
+    # 2. WAIT + capital_feasible=True with veto_reasons must surface SKIPPED_RULE_VETO
+    chosen2, _, _, _, skips_veto, _ = _select_best_candidate_for_symbol(
+        sym="BANKNIFTY",
+        sym_cands=[
+            {
+                "strategy_code": "BEAR_PUT_SPREAD",
+                "asset_class": "OPTIONS",
+                "status": "WAIT",
+                "quality_score": 81.5,
+                "capital_feasible": True,
+                "veto_reasons": ["BELOW_EXPECTANCY_HURDLE_15PCT"],
+            }
+        ],
+        source_name="STRATEGY_ENGINE",
+        ai_ctx=None,
+        config=cfg,
+    )
+    assert chosen2 is None
+    assert skips_veto and skips_veto[0]["status"] == "SKIPPED_RULE_VETO"
+    assert "BELOW_EXPECTANCY_HURDLE_15PCT" in skips_veto[0]["reason"]
+
+    # 3. POST /paper/auto-trade/run forwards skipped_reason when scan lock is already held
+    await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "waitdiag@aioptions.in",
+            "username": "wait_diag_user",
+            "full_name": "Wait Diag User",
+            "password": "StrongPassword#2026",
+        },
+    )
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "wait_diag_user", "password": "StrongPassword#2026"},
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    async with _get_scan_lock():
+        run_res = await client.post("/api/v1/paper/auto-trade/run", headers=headers, json={"force": False})
+    assert run_res.status_code == 200
+    assert run_res.json()["scan_summary"]["skipped_reason"] == "SCAN_ALREADY_IN_PROGRESS"
+
+
+@pytest.mark.asyncio
+async def test_rms_cache_and_rss_backoff_and_et_cache(db_session: AsyncSession, monkeypatch) -> None:
+    """Read-only risk status caches get_funds for 20s; pre-trade stays live; RSS caches ET & backs off 429."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    from app.core.cache import shared_cache
+    from app.equity_delivery.sentiment_feeds import NewsAndSocialCollector
+    from app.risk.kill_switch import get_or_create_risk_profile
+    from app.risk.state import compute_live_risk_state
+
+    # 1. RMS cache behavior in compute_live_risk_state
+    user = User(
+        email="rmscache@aioptions.in",
+        username="rms_cache_user",
+        full_name="RMS Cache User",
+        password_hash="not-a-real-hash",
+        role="ADMIN",
+        is_active=True,
+    )
+    db_session.add(user)
+    await db_session.flush()
+    profile = await get_or_create_risk_profile(db_session, user.id)
+    calls = {"funds": 0}
+
+    class _FundsBroker:
+        async def get_funds(self):
+            calls["funds"] += 1
+            return SimpleNamespace(net_available_inr=Decimal("100000.00"), utilized_margin_inr=Decimal("0.00"))
+
+        async def get_positions(self):
+            return []
+
+    cache_key = f"broker:rms:{user.id}"
+    await shared_cache.delete(cache_key)
+    try:
+        fb = _FundsBroker()
+        await compute_live_risk_state(
+            db_session, broker=fb, user_id=user.id, execution_mode="LIVE", profile=profile, use_funds_cache=True
+        )
+        await compute_live_risk_state(
+            db_session, broker=fb, user_id=user.id, execution_mode="LIVE", profile=profile, use_funds_cache=True
+        )
+        assert calls["funds"] == 1
+        await compute_live_risk_state(
+            db_session, broker=fb, user_id=user.id, execution_mode="LIVE", profile=profile, use_funds_cache=False
+        )
+        assert calls["funds"] == 2
+    finally:
+        await shared_cache.delete(cache_key)
+
+    # 2. ET RSS cached globally & Google News 429 backoff
+    collector = NewsAndSocialCollector()
+    await shared_cache.delete("rss:et_markets")
+    await shared_cache.delete("rss:gnews_429:HDFCBANK")
+    et_hits = {"n": 0}
+    gn_hits = {"n": 0}
+
+    async def _fake_get(url: str, **_kw):
+        if "economictimes" in url:
+            et_hits["n"] += 1
+            return httpx.Response(
+                200,
+                text=(
+                    "<rss><channel><item><title>HDFCBANK profit jump</title>"
+                    "<link>https://example.com</link></item></channel></rss>"
+                ),
+            )
+        gn_hits["n"] += 1
+        return httpx.Response(429, text="Too Many Requests")
+
+    class _FakeClient:
+        get = staticmethod(_fake_get)
+
+    try:
+        r1 = await collector._fetch_et_rss(_FakeClient(), "HDFCBANK")  # type: ignore[arg-type]
+        r2 = await collector._fetch_et_rss(_FakeClient(), "RELIANCE")  # type: ignore[arg-type]
+        assert et_hits["n"] == 1
+        assert len(r1) == 1 and r2 == []
+
+        g1 = await collector._fetch_google_news(_FakeClient(), "HDFCBANK")  # type: ignore[arg-type]
+        g2 = await collector._fetch_google_news(_FakeClient(), "HDFCBANK")  # type: ignore[arg-type]
+        assert g1 == [] and g2 == []
+        assert gn_hits["n"] == 1
+    finally:
+        await shared_cache.delete("rss:et_markets")
+        await shared_cache.delete("rss:gnews_429:HDFCBANK")
+
+
+async def test_paper_research_mode_safety_and_execution(
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    """PAPER_RESEARCH is hard-blocked outside PAPER, caps at 1 lot, keeps structural vetoes, and skips shadow proof."""
+    from datetime import date, timedelta
+
+    from app.models.market import Instrument
+    from app.models.shadow import ShadowCandidate
+    from app.models.system import AuditLog
+    from app.paper_trading.auto_trader import update_auto_trade_config
+    from app.risk.kill_switch import get_or_create_risk_profile
+
+    await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "paper_research@aioptions.in",
+            "username": "paper_research_user",
+            "full_name": "Paper Research User",
+            "password": "StrongPassword#2026",
+        },
+    )
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "paper_research_user", "password": "StrongPassword#2026"},
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    user = await db_session.scalar(select(User).where(User.username == "paper_research_user"))
+    assert user is not None
+
+    broker = MockBrokerAdapter()
+    paper_engine = PaperTradingEngine(broker)
+    acc = await paper_engine.get_or_create_account(db_session, user.id)
+    acc.cash_balance_inr = Decimal("1000000.00")
+    profile = await get_or_create_risk_profile(db_session, user.id)
+    profile.capital_inr = Decimal("1000000.00")
+    profile.risk_per_trade_pct = Decimal("1.50")
+    profile.max_risk_per_trade_pct = Decimal("1.50")
+    await sync_strategy_catalog(db_session)
+    await MarketDataService(broker).sync_instruments(db_session)
+    await db_session.commit()
+
+    orig_mode = get_settings().trading_mode
+    orig_broker = get_settings().broker_adapter
+    orig_live = get_settings().live_execution_enabled
+    try:
+        # 1. Hard-blocked outside PAPER mode at the API boundary
+        apply_runtime_overrides(
+            trading_mode=TradingMode.LIVE_APPROVAL_REQUIRED,
+            broker_adapter="mock",
+            live_execution_enabled=False,
+        )
+        blocked_resp = await client.put(
+            "/api/v1/paper/auto-trade/config",
+            headers=headers,
+            json={"enabled": True, "paper_research_mode": True},
+        )
+        assert blocked_resp.status_code in {400, 403, 422}, blocked_resp.text
+        assert "PAPER_RESEARCH_FORBIDDEN_IN_LIVE" in blocked_resp.text or "PAPER" in blocked_resp.text
+
+        # 2. Switch to PAPER mode and seed a clean 2-leg NIFTY spread candidate
+        apply_runtime_overrides(trading_mode=TradingMode.PAPER, broker_adapter="mock", live_execution_enabled=False)
+        today_ist = utc_now().astimezone(IST).date()
+        ces = (
+            await db_session.scalars(
+                select(Instrument)
+                .where(
+                    Instrument.underlying_name == "NIFTY",
+                    Instrument.option_type == "CE",
+                    Instrument.expiry_date >= today_ist + timedelta(days=2),
+                )
+                .order_by(Instrument.expiry_date.asc(), Instrument.strike_price.asc())
+                .limit(2)
+            )
+        ).all()
+        assert len(ces) == 2
+        low_ce, high_ce = ces[0], ces[1]
+
+        def _make_spread(cid: str, vetos: list[str], *, direction: str = "BULLISH", research_ev: str = "650.00"):
+            return {
+                "candidate_id": cid,
+                "strategy_code": "BULL_CALL_SPREAD",
+                "direction": direction,
+                "trading_style": "INTRADAY",
+                "quality_score": "84.0",
+                "status": "WAIT",
+                "capital_feasible": True,
+                "suggested_lots": 2,
+                "reward_to_risk": "1.55",
+                "expected_value_inr": "-145.00",
+                "paper_research_ev_inr": research_ev,
+                "max_loss_per_lot_inr": "4200.00",
+                "estimated_margin_per_lot_inr": "6500.00",
+                "score_breakdown": {
+                    "category": "BUYING",
+                    "min_leg_liquidity_score": 82,
+                    "paper_research_ev_inr": research_ev,
+                },
+                "legs": [
+                    {
+                        "trading_symbol": low_ce.trading_symbol,
+                        "side": "BUY",
+                        "option_type": "CE",
+                        "strike_price": str(low_ce.strike_price),
+                        "expiry_date": (low_ce.expiry_date or date.today()).isoformat(),
+                        "lot_size": low_ce.lot_size,
+                        "entry_price": "120.00",
+                    },
+                    {
+                        "trading_symbol": high_ce.trading_symbol,
+                        "side": "SELL",
+                        "option_type": "CE",
+                        "strike_price": str(high_ce.strike_price),
+                        "expiry_date": (high_ce.expiry_date or date.today()).isoformat(),
+                        "lot_size": high_ce.lot_size,
+                        "entry_price": "60.00",
+                    },
+                ],
+                "veto_reasons": vetos,
+                "entry_rule_failures": [],
+            }
+
+        # 3. With paper_research_mode=False, WAIT + NEGATIVE_EXPECTED_VALUE must NOT execute
+        await update_auto_trade_config(
+            db_session,
+            user_id=user.id,
+            updates={
+                "enabled": True,
+                "min_confidence": 70.0,
+                "require_ai_alignment": False,
+                "require_ev_positive": True,
+                "paper_research_mode": False,
+                "avoid_opening_closing_window": False,
+                "avoid_midday_chop_ist": False,
+                "max_daily_auto_trades": 5,
+            },
+        )
+        res_off = await maybe_auto_trade_for_user(
+            db_session,
+            broker=broker,
+            user=user,
+            candidates_by_symbol={"NIFTY": [_make_spread("pr-off", ["NEGATIVE_EXPECTED_VALUE"])]},
+            ai_results=[],
+            trigger_source="MANUAL",
+        )
+        assert res_off["executed"] == []
+
+        # 4. With paper_research_mode=True, non-EV vetoes & NEUTRAL direction stay BLOCKED
+        await update_auto_trade_config(
+            db_session,
+            user_id=user.id,
+            updates={"paper_research_mode": True},
+        )
+        res_vetoed = await maybe_auto_trade_for_user(
+            db_session,
+            broker=broker,
+            user=user,
+            candidates_by_symbol={
+                "NIFTY": [
+                    _make_spread("pr-spread-veto", ["NEGATIVE_EXPECTED_VALUE", "ENTRY_WIDE_BID_ASK_SPREAD"]),
+                    _make_spread("pr-neutral", ["NEGATIVE_EXPECTED_VALUE"], direction="NEUTRAL"),
+                ]
+            },
+            ai_results=[],
+            trigger_source="MANUAL",
+        )
+        assert res_vetoed["executed"] == []
+
+        # 5. Eligible directional WAIT setup executes at strict 1-lot cap, tagged PAPER_RESEARCH,
+        #    and excluded from ShadowCandidate.executed linkage.
+        res_on = await maybe_auto_trade_for_user(
+            db_session,
+            broker=broker,
+            user=user,
+            candidates_by_symbol={"NIFTY": [_make_spread("pr-ok-1", ["NEGATIVE_EXPECTED_VALUE"])]},
+            ai_results=[],
+            trigger_source="MANUAL",
+        )
+        assert len(res_on["executed"]) == 1, res_on["skipped"]
+        ex = res_on["executed"][0]
+        assert ex["lots"] == 1
+        assert ex["paper_research"] is True
+        assert "PAPER_RESEARCH" in ex["source"]
+        assert ex["reason"].startswith("[PAPER_RESEARCH]")
+
+        research_audit = await db_session.scalar(
+            select(AuditLog).where(
+                AuditLog.actor_user_id == user.id,
+                AuditLog.action == "PAPER_AUTO_TRADE_RESEARCH_EXECUTED",
+            )
+        )
+        assert research_audit is not None
+        shadow_row = await db_session.scalar(
+            select(ShadowCandidate).where(ShadowCandidate.candidate_ref == "pr-ok-1")
+        )
+        if shadow_row is not None:
+            assert shadow_row.executed is False
+    finally:
+        apply_runtime_overrides(
+            trading_mode=orig_mode,
+            broker_adapter=orig_broker,
+            live_execution_enabled=orig_live,
+        )
+
+
+async def test_paper_research_mode_safety_and_execution(
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    """PAPER_RESEARCH is hard-blocked outside PAPER, caps at 1 lot, keeps structural vetoes, and skips shadow proof."""
+    from datetime import date, timedelta
+
+    from app.core.time_utils import IST
+    from app.models.market import Instrument
+    from app.models.shadow import ShadowCandidate
+    from app.models.system import AuditLog
+    from app.paper_trading.auto_trader import update_auto_trade_config
+    from app.risk.kill_switch import get_or_create_risk_profile
+
+    await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "paper_research@aioptions.in",
+            "username": "paper_research_user",
+            "full_name": "Paper Research User",
+            "password": "StrongPassword#2026",
+        },
+    )
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "paper_research_user", "password": "StrongPassword#2026"},
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    user = await db_session.scalar(select(User).where(User.username == "paper_research_user"))
+    assert user is not None
+
+    broker = MockBrokerAdapter()
+    paper_engine = PaperTradingEngine(broker)
+    acc = await paper_engine.get_or_create_account(db_session, user.id)
+    acc.cash_balance_inr = Decimal("1000000.00")
+    profile = await get_or_create_risk_profile(db_session, user.id)
+    profile.capital_inr = Decimal("1000000.00")
+    profile.risk_per_trade_pct = Decimal("1.50")
+    profile.max_risk_per_trade_pct = Decimal("1.50")
+    await sync_strategy_catalog(db_session)
+    await MarketDataService(broker).sync_instruments(db_session)
+    await db_session.commit()
+
+    orig_mode = get_settings().trading_mode
+    orig_broker = get_settings().broker_adapter
+    orig_live = get_settings().live_execution_enabled
+    try:
+        # 1. Hard-blocked outside PAPER mode at the API boundary
+        apply_runtime_overrides(
+            trading_mode=TradingMode.LIVE_APPROVAL_REQUIRED,
+            broker_adapter="mock",
+            live_execution_enabled=False,
+        )
+        blocked_resp = await client.put(
+            "/api/v1/paper/auto-trade/config",
+            headers=headers,
+            json={"enabled": True, "paper_research_mode": True},
+        )
+        assert blocked_resp.status_code in {400, 403, 422}, blocked_resp.text
+        assert "PAPER_RESEARCH_FORBIDDEN_IN_LIVE" in blocked_resp.text or "PAPER" in blocked_resp.text
+
+        # 2. Switch to PAPER mode and seed a clean 2-leg NIFTY spread candidate
+        apply_runtime_overrides(trading_mode=TradingMode.PAPER, broker_adapter="mock", live_execution_enabled=False)
+        today_ist = utc_now().astimezone(IST).date()
+        ces = (
+            await db_session.scalars(
+                select(Instrument)
+                .where(
+                    Instrument.underlying_name == "NIFTY",
+                    Instrument.option_type == "CE",
+                    Instrument.expiry_date >= today_ist + timedelta(days=2),
+                )
+                .order_by(Instrument.expiry_date.asc(), Instrument.strike_price.asc())
+                .limit(2)
+            )
+        ).all()
+        assert len(ces) == 2
+        low_ce, high_ce = ces[0], ces[1]
+
+        def _make_spread(cid: str, vetos: list[str], *, direction: str = "BULLISH", research_ev: str = "650.00"):
+            return {
+                "candidate_id": cid,
+                "strategy_code": "BULL_CALL_SPREAD",
+                "direction": direction,
+                "trading_style": "INTRADAY",
+                "quality_score": "84.0",
+                "status": "WAIT",
+                "capital_feasible": True,
+                "suggested_lots": 2,
+                "reward_to_risk": "1.55",
+                "expected_value_inr": "-145.00",
+                "paper_research_ev_inr": research_ev,
+                "max_loss_per_lot_inr": "4200.00",
+                "estimated_margin_per_lot_inr": "6500.00",
+                "score_breakdown": {
+                    "category": "BUYING",
+                    "min_leg_liquidity_score": 82,
+                    "paper_research_ev_inr": research_ev,
+                },
+                "legs": [
+                    {
+                        "trading_symbol": low_ce.trading_symbol,
+                        "side": "BUY",
+                        "option_type": "CE",
+                        "strike_price": str(low_ce.strike_price),
+                        "expiry_date": (low_ce.expiry_date or date.today()).isoformat(),
+                        "lot_size": low_ce.lot_size,
+                        "entry_price": "120.00",
+                    },
+                    {
+                        "trading_symbol": high_ce.trading_symbol,
+                        "side": "SELL",
+                        "option_type": "CE",
+                        "strike_price": str(high_ce.strike_price),
+                        "expiry_date": (high_ce.expiry_date or date.today()).isoformat(),
+                        "lot_size": high_ce.lot_size,
+                        "entry_price": "60.00",
+                    },
+                ],
+                "veto_reasons": vetos,
+                "entry_rule_failures": [],
+            }
+
+        # 3. With paper_research_mode=False, WAIT + NEGATIVE_EXPECTED_VALUE must NOT execute
+        await update_auto_trade_config(
+            db_session,
+            user_id=user.id,
+            updates={
+                "enabled": True,
+                "min_confidence": 70.0,
+                "require_ai_alignment": False,
+                "require_ev_positive": True,
+                "paper_research_mode": False,
+                "avoid_opening_closing_window": False,
+                "avoid_midday_chop_ist": False,
+                "max_daily_auto_trades": 5,
+            },
+        )
+        res_off = await maybe_auto_trade_for_user(
+            db_session,
+            broker=broker,
+            user=user,
+            candidates_by_symbol={"NIFTY": [_make_spread("pr-off", ["NEGATIVE_EXPECTED_VALUE"])]},
+            ai_results=[],
+            trigger_source="MANUAL",
+        )
+        assert res_off["executed"] == []
+
+        # 4. With paper_research_mode=True, non-EV vetoes & NEUTRAL direction stay BLOCKED
+        await update_auto_trade_config(
+            db_session,
+            user_id=user.id,
+            updates={"paper_research_mode": True},
+        )
+        res_vetoed = await maybe_auto_trade_for_user(
+            db_session,
+            broker=broker,
+            user=user,
+            candidates_by_symbol={
+                "NIFTY": [
+                    _make_spread("pr-spread-veto", ["NEGATIVE_EXPECTED_VALUE", "ENTRY_WIDE_BID_ASK_SPREAD"]),
+                    _make_spread("pr-neutral", ["NEGATIVE_EXPECTED_VALUE"], direction="NEUTRAL"),
+                ]
+            },
+            ai_results=[],
+            trigger_source="MANUAL",
+        )
+        assert res_vetoed["executed"] == []
+
+        # 5. Eligible directional WAIT setup executes at strict 1-lot cap, tagged PAPER_RESEARCH,
+        #    and excluded from ShadowCandidate.executed linkage.
+        res_on = await maybe_auto_trade_for_user(
+            db_session,
+            broker=broker,
+            user=user,
+            candidates_by_symbol={"NIFTY": [_make_spread("pr-ok-1", ["NEGATIVE_EXPECTED_VALUE"])]},
+            ai_results=[],
+            trigger_source="MANUAL",
+        )
+        assert len(res_on["executed"]) == 1, res_on["skipped"]
+        ex = res_on["executed"][0]
+        assert ex["lots"] == 1
+        assert ex["paper_research"] is True
+        assert "PAPER_RESEARCH" in ex["source"]
+        assert ex["reason"].startswith("[PAPER_RESEARCH]")
+
+        research_audit = await db_session.scalar(
+            select(AuditLog).where(
+                AuditLog.actor_user_id == user.id,
+                AuditLog.action == "PAPER_AUTO_TRADE_RESEARCH_EXECUTED",
+            )
+        )
+        assert research_audit is not None
+        shadow_row = await db_session.scalar(
+            select(ShadowCandidate).where(ShadowCandidate.candidate_ref == "pr-ok-1")
+        )
+        if shadow_row is not None:
+            assert shadow_row.executed is False
     finally:
         apply_runtime_overrides(
             trading_mode=orig_mode,

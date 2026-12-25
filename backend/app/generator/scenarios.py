@@ -236,22 +236,26 @@ def _roll_adjustment(
     old_wing = view.legs[(wing_leg[0], opt_type)]
     new_short = view.legs[(strikes[new_s_idx], opt_type)]
     new_wing = view.legs[(strikes[new_w_idx], opt_type)]
-    if None in (old_short.ask, old_wing.bid, new_short.bid, new_wing.ask):
+    old_short_ask = old_short.ask
+    old_wing_bid = old_wing.bid
+    new_short_bid = new_short.bid
+    new_wing_ask = new_wing.ask
+    if old_short_ask is None or old_wing_bid is None or new_short_bid is None or new_wing_ask is None:
         return None
     lot_size = old_short.lot_size
 
     roll_charges = Decimal("0.00")
     for side, price in (
-        ("BUY", old_short.ask),
-        ("SELL", new_short.bid),
-        ("SELL", old_wing.bid),
-        ("BUY", new_wing.ask),
+        ("BUY", old_short_ask),
+        ("SELL", new_short_bid),
+        ("SELL", old_wing_bid),
+        ("BUY", new_wing_ask),
     ):
         roll_charges += calculate_trade_charges(
             side=side, price=price, quantity=lot_size, asset_class="OPTIONS"
         ).total_charges_inr
     # Cash outflow of the roll itself (close + reopen), before charges.
-    roll_cash = (old_short.ask - new_short.bid + new_wing.ask - old_wing.bid) * Decimal(lot_size)
+    roll_cash = (old_short_ask - new_short_bid + new_wing_ask - old_wing_bid) * Decimal(lot_size)
     est_cost = float((roll_cash + roll_charges).quantize(Decimal("0.01")))
 
     new_legs_tpl: list[tuple[Decimal, str, str, int]] = []

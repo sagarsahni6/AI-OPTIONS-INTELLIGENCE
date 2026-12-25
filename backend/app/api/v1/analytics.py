@@ -216,8 +216,8 @@ async def get_adaptive_regime_allocator(
     resolved_regime = regime
     if not resolved_regime:
         try:
-            res = await _svc().classify_market_regime(db, symbol)
-            resolved_regime = str(res.get("regime") or "SIDEWAYS")
+            reg_cls, _ind = await _svc().get_market_regime(db, symbol)
+            resolved_regime = str(reg_cls.regime or "SIDEWAYS")
         except Exception:
             resolved_regime = "SIDEWAYS"
     alloc = compute_sleeve_allocation_for_macro_regime(

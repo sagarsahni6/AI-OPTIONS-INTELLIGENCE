@@ -16,7 +16,7 @@ if str(BACKEND_DIR) not in sys.path:
 from app.audit.service import record_audit_log
 from app.core.security import CryptoVault
 from app.database.session import get_session_factory
-from app.models.user import EncryptedBrokerCredential, User
+from app.models.user import EncryptedBrokerCredential
 
 
 def _next_key_version(current: str) -> str:
@@ -36,7 +36,6 @@ async def rotate_master_key(*, old_key: str, new_key: str, dry_run: bool = False
     new_vault = CryptoVault(new_key)
     session_factory = get_session_factory()
     broker_rotated = 0
-    mfa_rotated = 0
 
     async with session_factory() as db:
         creds = (await db.scalars(select(EncryptedBrokerCredential))).all()
@@ -48,28 +47,18 @@ async def rotate_master_key(*, old_key: str, new_key: str, dry_run: bool = False
                 cred.key_version = _next_key_version(cred.key_version)
             broker_rotated += 1
 
-        users = (await db.scalars(select(User).where(User.mfa_secret_encrypted.is_not(None)))).all()
-        for user in users:
-            if not user.mfa_secret_encrypted:
-                continue
-            aad = str(user.id)
-            secret_data = old_vault.decrypt_dict(user.mfa_secret_encrypted, aad=aad)
-            if not dry_run:
-                user.mfa_secret_encrypted = new_vault.encrypt_dict(secret_data, aad=aad)
-            mfa_rotated += 1
-
         if not dry_run:
             await record_audit_log(
                 db,
                 action="ENCRYPTION_MASTER_KEY_ROTATED",
                 resource_type="crypto_vault",
-                details={"broker_credentials_rotated": broker_rotated, "mfa_secrets_rotated": mfa_rotated},
+                details={"broker_credentials_rotated": broker_rotated},
             )
             await db.commit()
         else:
             await db.rollback()
 
-    return {"broker_credentials_rotated": broker_rotated, "mfa_secrets_rotated": mfa_rotated}
+    return {"broker_credentials_rotated": broker_rotated}
 
 
 def _resolve_key(cli_value: str | None, env_name: str, prompt: str) -> str:

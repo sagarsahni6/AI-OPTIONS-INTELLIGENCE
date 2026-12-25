@@ -54,7 +54,7 @@ NIFTY_CORE_UNIVERSE: tuple[EquityCandidate, ...] = (
     EquityCandidate("HCLTECH", "IT", "NIFTY_IT", fundamentals=FundamentalProfile(24.6, 0.08, 13.4, 0.91)),
     EquityCandidate("WIPRO", "IT", "NIFTY_IT", fundamentals=FundamentalProfile(16.4, 0.19, 8.9, 0.85)),
     EquityCandidate("TECHM", "IT", "NIFTY_IT", fundamentals=FundamentalProfile(15.8, 0.07, 17.5, 1.02)),
-    EquityCandidate("LTIM", "IT", "NIFTY_IT", fundamentals=FundamentalProfile(25.4, 0.09, 14.2, 1.06)),
+    EquityCandidate("LTM", "IT", "NIFTY_IT", fundamentals=FundamentalProfile(25.4, 0.09, 14.2, 1.06)),
     EquityCandidate("PERSISTENT", "IT", "NIFTY_IT", fundamentals=FundamentalProfile(26.9, 0.05, 25.6, 1.18)),
     EquityCandidate("COFORGE", "IT", "NIFTY_IT", fundamentals=FundamentalProfile(23.5, 0.14, 21.0, 1.10)),
     # Energy & Power
@@ -69,7 +69,7 @@ NIFTY_CORE_UNIVERSE: tuple[EquityCandidate, ...] = (
     # Auto & EV
     EquityCandidate("MARUTI", "Auto", "NIFTY_AUTO", fundamentals=FundamentalProfile(17.1, 0.02, 22.0, 0.92)),
     EquityCandidate("M&M", "Auto", "NIFTY_AUTO", fundamentals=FundamentalProfile(19.8, 0.15, 24.5, 0.96)),
-    EquityCandidate("TATAMOTORS", "Auto", "NIFTY_AUTO", fundamentals=FundamentalProfile(24.2, 0.85, 26.8, 0.78)),
+    EquityCandidate("TMPV", "Auto", "NIFTY_AUTO", fundamentals=FundamentalProfile(24.2, 0.85, 26.8, 0.78)),
     EquityCandidate("BAJAJ-AUTO", "Auto", "NIFTY_AUTO", fundamentals=FundamentalProfile(28.4, 0.03, 21.0, 1.04)),
     EquityCandidate("EICHERMOT", "Auto", "NIFTY_AUTO", fundamentals=FundamentalProfile(23.1, 0.02, 18.5, 0.99)),
     EquityCandidate("HEROMOTOCO", "Auto", "NIFTY_AUTO", fundamentals=FundamentalProfile(22.6, 0.03, 17.2, 0.88)),

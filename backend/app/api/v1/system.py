@@ -10,7 +10,7 @@ from sqlalchemy import desc, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
-from app.auth.dependencies import get_current_user, require_roles, verify_fresh_mfa_step_up
+from app.auth.dependencies import get_current_user, require_roles, verify_password_confirmation
 from app.brokers.angel_one.rate_limiter import get_exchange_ops_snapshot
 from app.brokers.factory import get_broker_adapter, prime_broker_credentials_from_db, reset_broker_adapter
 from app.compliance.service import evaluate_live_compliance_gate
@@ -315,7 +315,7 @@ async def switch_runtime_mode(
         )
 
     if payload.trading_mode == TradingMode.LIVE_APPROVAL_REQUIRED or payload.live_execution_enabled:
-        await verify_fresh_mfa_step_up(request, current_user, db)
+        await verify_password_confirmation(request, current_user)
         from app.risk.kill_switch import get_or_create_risk_profile
 
         risk_prof = await get_or_create_risk_profile(db, current_user.id)

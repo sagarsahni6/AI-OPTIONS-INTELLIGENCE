@@ -58,7 +58,7 @@ NIFTY50_CONSTITUENTS: tuple[str, ...] = (
     "SHRIRAMFIN",
     "SUNPHARMA",
     "TATACONSUM",
-    "TATAMOTORS",
+    "TMPV",
     "TATASTEEL",
     "TCS",
     "TECHM",

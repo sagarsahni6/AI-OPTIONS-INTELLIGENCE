@@ -13,6 +13,7 @@ from dataclasses import dataclass
 SESSIONS_3M = 63
 SESSIONS_6M = 126
 TOP_QUINTILE_PCT = 80.0
+MIN_RS_UNIVERSE_SIZE = 3
 
 
 @dataclass(frozen=True)
@@ -74,17 +75,19 @@ def compute_rs_metrics(
     return RSMetrics(symbol, ret3, ret6, rs_nifty, rs_sector, blended, status)
 
 
-def rank_percentiles(metrics: list[RSMetrics]) -> dict[str, float]:
+def rank_percentiles(metrics: list[RSMetrics], *, min_peers: int = 1) -> dict[str, float]:
     """Percentile rank (0-100) of rs_blended across the scanned universe.
 
     Symbols without RS data are omitted (caller treats them as unranked,
-    which fails the top-quintile gate honestly).
+    which fails the top-quintile gate honestly). When fewer than ``min_peers``
+    symbols have valid RS data, returns ``{}`` so a lone survivor during a
+    degraded/rate-limited scan cannot self-rank at 100.0%.
     """
     ranked = sorted(
         (m for m in metrics if m.rs_blended is not None),
-        key=lambda m: float(m.rs_blended),
+        key=lambda m: float(m.rs_blended or 0.0),
     )
-    if not ranked:
+    if not ranked or len(ranked) < max(1, min_peers):
         return {}
     out: dict[str, float] = {}
     n = len(ranked)

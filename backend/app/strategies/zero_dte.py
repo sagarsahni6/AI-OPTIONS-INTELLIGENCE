@@ -108,6 +108,7 @@ async def build_tuesday_zero_dte_playbook(
             ),
             65,
         )
+        or 65
     )
     mid_idx = min(
         range(len(strikes)),
@@ -208,8 +209,9 @@ async def build_tuesday_zero_dte_playbook(
         profile = await get_or_create_risk_profile(db, user_id)
         capital_inr = profile.capital_inr
     budget_0dte = (capital_inr * settings.zero_dte_risk_budget_pct / Decimal("100")).quantize(Decimal("0.01"))
-    max_loss_1l = payoff.max_loss_inr if payoff else Decimal("0.00")
-    within_budget = bool(payoff and payoff.is_defined_risk and max_loss_1l <= budget_0dte)
+    max_loss_raw = payoff.max_loss_inr if payoff else None
+    max_loss_1l = max_loss_raw if max_loss_raw is not None else Decimal("0.00")
+    within_budget = bool(payoff and payoff.is_defined_risk and max_loss_raw is not None and max_loss_raw <= budget_0dte)
 
     blockers: list[str] = []
     if quote_unavailable:

@@ -8,7 +8,6 @@ from decimal import Decimal
 from typing import Any
 
 import httpx
-import pyotp
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import func, select
@@ -63,13 +62,9 @@ async def _seed_admin_user(
     *,
     username: str = "phase6_admin",
     capital_inr: Decimal = Decimal("500000.00"),
-    mfa_verified: bool = True,
-    mfa_age_minutes: int = 10,
-) -> tuple[User, str, str]:
+) -> tuple[User, str]:
     settings = get_settings()
-    totp_secret = pyotp.random_base32()
     uid = uuid.uuid4()
-    vault = CryptoVault(settings.encryption_master_key)
     user = User(
         id=uid,
         email=f"{username}@aioptions.in",
@@ -78,22 +73,17 @@ async def _seed_admin_user(
         password_hash=hash_password("StrongPass#2026"),
         role="ADMIN",
         is_active=True,
-        mfa_enabled=True,
-        mfa_secret_encrypted=vault.encrypt_dict({"secret": totp_secret}, aad=str(uid)),
     )
     db.add(user)
     await db.flush()
 
     sess_id = uuid.uuid4()
-    mfa_ts = (utc_now() - timedelta(minutes=mfa_age_minutes)) if mfa_verified else None
     db.add(
         UserSession(
             id=sess_id,
             user_id=user.id,
             family_id=f"fam-{uuid.uuid4().hex[:12]}",
             current_jti=f"jti-{uuid.uuid4().hex[:12]}",
-            mfa_verified=mfa_verified,
-            mfa_verified_at=mfa_ts,
             expires_at=utc_now() + timedelta(days=1),
         )
     )
@@ -146,10 +136,8 @@ async def _seed_admin_user(
         user_id=str(user.id),
         role="ADMIN",
         session_id=str(sess_id),
-        mfa_verified=mfa_verified,
-        mfa_verified_at=mfa_ts,
     )
-    return user, totp_secret, token
+    return user, token
 
 
 @pytest.mark.asyncio
@@ -304,7 +292,7 @@ async def test_zerodha_kite_adapter_and_fail_closed_quote_crosscheck() -> None:
 
 @pytest.mark.asyncio
 async def test_svi_surface_fit_and_vrp_dashboard(db_session: AsyncSession, client: AsyncClient) -> None:
-    _, _, token = await _seed_admin_user(db_session, username="vrp_user")
+    _, token = await _seed_admin_user(db_session, username="vrp_user")
 
     strike_iv_pairs = [
         (Decimal("23500"), 18.2),
@@ -347,7 +335,7 @@ async def test_svi_surface_fit_and_vrp_dashboard(db_session: AsyncSession, clien
 
 @pytest.mark.asyncio
 async def test_gex_v2_outcome_validation_gate_and_kill_criterion(db_session: AsyncSession) -> None:
-    user, _, _ = await _seed_admin_user(db_session, username="gex_user")
+    user, _ = await _seed_admin_user(db_session, username="gex_user")
 
     chain_sample = {
         "spot_price": "24500.00",
@@ -434,7 +422,7 @@ async def test_gex_v2_outcome_validation_gate_and_kill_criterion(db_session: Asy
 
 @pytest.mark.asyncio
 async def test_tuesday_0dte_playbook_budget_and_cutoff(db_session: AsyncSession) -> None:
-    user, _, _ = await _seed_admin_user(db_session, username="zero_dte_user")
+    user, _ = await _seed_admin_user(db_session, username="zero_dte_user")
     broker = MockBrokerAdapter()
     mkt = MarketDataService(broker)
     await mkt.sync_instruments(db_session)
@@ -470,7 +458,7 @@ async def test_tuesday_0dte_playbook_budget_and_cutoff(db_session: AsyncSession)
 
 @pytest.mark.asyncio
 async def test_event_engine_blackout_halving_and_audit_log(db_session: AsyncSession) -> None:
-    user, _, _ = await _seed_admin_user(db_session, username="event_user")
+    user, _ = await _seed_admin_user(db_session, username="event_user")
     broker = MockBrokerAdapter()
     mkt = MarketDataService(broker)
     await mkt.sync_instruments(db_session)
@@ -563,7 +551,7 @@ async def test_event_engine_blackout_halving_and_audit_log(db_session: AsyncSess
 
 @pytest.mark.asyncio
 async def test_stock_fno_momentum_scanner_routed_through_risk_engine(db_session: AsyncSession) -> None:
-    user, _, _ = await _seed_admin_user(db_session, username="stock_fno_user")
+    user, _ = await _seed_admin_user(db_session, username="stock_fno_user")
     broker = MockBrokerAdapter()
     mkt = MarketDataService(broker)
     await mkt.sync_instruments(db_session)
@@ -636,7 +624,7 @@ async def _seed_recorded_snapshots(db_session: AsyncSession, sessions: int = 12)
 
 @pytest.mark.asyncio
 async def test_adjustment_engine_backtest_gate_and_roll_proposal(db_session: AsyncSession) -> None:
-    user, _, _ = await _seed_admin_user(
+    user, _ = await _seed_admin_user(
         db_session,
         username="adj_user",
         capital_inr=Decimal("2000000.00"),
@@ -767,7 +755,7 @@ async def test_adjustment_engine_backtest_gate_and_roll_proposal(db_session: Asy
 
 @pytest.mark.asyncio
 async def test_trade_memory_citations_strictly_grounded_no_external_tips(db_session: AsyncSession) -> None:
-    user, _, _ = await _seed_admin_user(db_session, username="mem_user")
+    user, _ = await _seed_admin_user(db_session, username="mem_user")
     await MarketDataService(MockBrokerAdapter()).sync_instruments(db_session)
     nifty_inst = await db_session.scalar(select(Instrument).where(Instrument.trading_symbol == "NIFTY"))
     assert nifty_inst is not None
@@ -832,7 +820,7 @@ async def test_trade_memory_citations_strictly_grounded_no_external_tips(db_sess
 
 @pytest.mark.asyncio
 async def test_adaptive_regime_allocator_and_shadow_proof_gate(db_session: AsyncSession) -> None:
-    user, _, _ = await _seed_admin_user(db_session, username="reg_user")
+    user, _ = await _seed_admin_user(db_session, username="reg_user")
 
     alloc = compute_sleeve_allocation_for_macro_regime("BULLISH_TREND", iv_percentile=45.0)
     assert alloc["macro_regime"] == "TREND"
@@ -886,11 +874,11 @@ async def test_adaptive_regime_allocator_and_shadow_proof_gate(db_session: Async
 
 
 @pytest.mark.asyncio
-async def test_risk_cockpit_and_mobile_mfa_approval_and_telegram_no_one_tap(
+async def test_risk_cockpit_and_app_confirmation_and_telegram_no_one_tap(
     db_session: AsyncSession,
     client: AsyncClient,
 ) -> None:
-    user, totp_secret, token = await _seed_admin_user(db_session, username="cockpit_user")
+    user, token = await _seed_admin_user(db_session, username="cockpit_user")
     db_session.add(
         DailyRiskSnapshot(
             user_id=user.id,
@@ -907,8 +895,9 @@ async def test_risk_cockpit_and_mobile_mfa_approval_and_telegram_no_one_tap(
     cockpit = cockpit_resp.json()
     assert "portfolio_greeks" in cockpit
     assert any(s["scenario"] == "SPOT_-3PCT_VOL_+10PTS" for s in cockpit["portfolio_stress"]["scenarios"])
-    assert cockpit["mfa_controls"]["proposal_approval_requires_mfa"] is True
-    assert cockpit["mfa_controls"]["proposal_rejection_requires_mfa"] is True
+    assert cockpit["confirmation_controls"]["proposal_approval_requires_confirmation"] is True
+    assert cockpit["confirmation_controls"]["proposal_rejection_requires_confirmation"] is True
+    assert cockpit["confirmation_controls"]["safety_review_clear_requires_password"] is True
 
     # Stage a proposal directly
     broker = MockBrokerAdapter()
@@ -942,38 +931,14 @@ async def test_risk_cockpit_and_mobile_mfa_approval_and_telegram_no_one_tap(
     items = list_resp.json()
     row = next(r for r in items if r["id"] == str(prop.id))
     assert Decimal(row["mobile_review"]["max_loss_inr"]) == prop.max_loss_inr
-    assert row["mobile_review"]["requires_mfa_step_up"] is True
+    assert row["mobile_review"]["requires_app_confirmation"] is True
     assert len(row["mobile_review"]["payoff_preview"]) >= 5
 
-    # Approve and reject MUST require fresh MFA step-up
-    no_mfa_app = await client.post(
-        f"/api/v1/approvals/{prop.id}/approve",
-        headers={"Authorization": f"Bearer {token}"},
-        json={"reason": "no mfa"},
-    )
-    assert no_mfa_app.status_code == 403
-
-    no_mfa_rej = await client.post(
-        f"/api/v1/approvals/{prop.id}/reject",
-        headers={"Authorization": f"Bearer {token}"},
-        json={"reason": "no mfa"},
-    )
-    assert no_mfa_rej.status_code == 403
-
-    # Perform MFA step-up -> mints fresh step-up access token -> approve succeeds
-    code = pyotp.TOTP(totp_secret).now()
-    mfa_resp = await client.post(
-        "/api/v1/auth/mfa/step-up",
-        headers={"Authorization": f"Bearer {token}"},
-        json={"code": code},
-    )
-    assert mfa_resp.status_code == 200, mfa_resp.text
-    fresh_token = mfa_resp.json()["access_token"]
-
+    # Approve directly in-app with authenticated role succeeds (no TOTP step-up required)
     ok_app = await client.post(
         f"/api/v1/approvals/{prop.id}/approve",
-        headers={"Authorization": f"Bearer {fresh_token}"},
-        json={"reason": "mfa confirmed"},
+        headers={"Authorization": f"Bearer {token}"},
+        json={"reason": "in-app confirmed"},
     )
     assert ok_app.status_code == 200, ok_app.text
 
@@ -1008,7 +973,7 @@ async def test_risk_cockpit_and_mobile_mfa_approval_and_telegram_no_one_tap(
         assert "url" in btn and f"proposal_id={prop.id}" in btn["url"]
         assert "callback_data" not in btn
 
-        # Telegram webhook MUST reject chat-tap-alone approve callbacks
+        # Telegram webhook MUST still reject chat-tap-alone approve callbacks
         signed_approve = sign_telegram_action(f"APPROVE_PROPOSAL:{prop.id}", "phase6-wh-sec")
         wh_resp = await client.post(
             "/api/v1/notifications/telegram/webhook",
@@ -1016,7 +981,7 @@ async def test_risk_cockpit_and_mobile_mfa_approval_and_telegram_no_one_tap(
             json={"callback_query": {"id": "cb1", "data": signed_approve}},
         )
         assert wh_resp.status_code == 422
-        assert wh_resp.json()["error"]["code"] == "MFA_STEP_UP_REQUIRED"
+        assert wh_resp.json()["error"]["code"] == "APP_CONFIRMATION_REQUIRED"
     finally:
         clear_runtime_overrides()
 
@@ -1026,7 +991,7 @@ async def test_journal_hourly_analytics_and_broker_reconciled_tax_export(
     db_session: AsyncSession,
     client: AsyncClient,
 ) -> None:
-    user, _, token = await _seed_admin_user(db_session, username="tax_user")
+    user, token = await _seed_admin_user(db_session, username="tax_user")
     fy_dt_1 = datetime(2026, 6, 15, 9, 30, tzinfo=IST).astimezone(UTC)
     fy_dt_2 = datetime(2026, 6, 16, 14, 15, tzinfo=IST).astimezone(UTC)
     db_session.add_all(
@@ -1117,7 +1082,7 @@ async def test_strategy_lab_payoff_simulator_and_send_to_shadow_preserves_gates(
     db_session: AsyncSession,
     client: AsyncClient,
 ) -> None:
-    user, _, token = await _seed_admin_user(db_session, username="lab_user")
+    user, token = await _seed_admin_user(db_session, username="lab_user")
 
     sim_resp = await client.post(
         "/api/v1/strategies/simulate-payoff",

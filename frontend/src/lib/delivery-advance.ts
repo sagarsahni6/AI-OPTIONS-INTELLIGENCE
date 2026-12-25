@@ -432,7 +432,7 @@ export function paperProofHeadline(proof: PaperProof): string {
     return `Live CNC locked — paper proof in progress (${met} of ${total} criteria met).`;
   }
   if (proof.all_met) {
-    return `All ${total} paper-proof criteria met — live CNC still requires your explicit enablement and MFA step-up.`;
+    return `All ${total} paper-proof criteria met — live CNC still requires your explicit enablement and password confirmation.`;
   }
   return `Paper proof: ${met} of ${total} criteria met.`;
 }

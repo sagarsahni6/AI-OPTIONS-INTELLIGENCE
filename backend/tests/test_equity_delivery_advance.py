@@ -786,3 +786,555 @@ async def test_approve_vetoed_when_price_too_close_to_plan_stop(
     )
     assert approve_res.status_code == 422
     assert approve_res.json()["error"]["code"] == "PLAN_TOO_CLOSE_TO_STOP"
+
+
+@pytest.mark.asyncio
+async def test_get_instrument_prefers_nse_over_bse(db_session: AsyncSession) -> None:
+    """Alphabetical exchange sorting must not route underlying lookups to BSE."""
+    from app.market_data.ingestion.service import MarketDataService
+    from app.models.market import Instrument
+
+    bse = Instrument(
+        exchange="BSE",
+        token="532541",
+        trading_symbol="COFORGE",
+        underlying_name="COFORGE",
+        instrument_type="EQ",
+        lot_size=1,
+        tick_size=Decimal("0.05"),
+        freeze_quantity=100000,
+        is_eligible_fno=False,
+        is_active=True,
+        raw_spec={"source": "mock"},
+    )
+    nse = Instrument(
+        exchange="NSE",
+        token="11543",
+        trading_symbol="COFORGE-EQ",
+        underlying_name="COFORGE",
+        instrument_type="EQ",
+        lot_size=1,
+        tick_size=Decimal("0.05"),
+        freeze_quantity=100000,
+        is_eligible_fno=True,
+        is_active=True,
+        raw_spec={"source": "mock"},
+    )
+    db_session.add_all([bse, nse])
+    await db_session.commit()
+
+    svc = MarketDataService(MockBrokerAdapter())
+    svc._last_sync_ist_date = datetime.now(UTC).date() + timedelta(days=1)
+    # Seed an active INDEX marker so ensure_instruments_synced does not re-sync
+    idx = Instrument(
+        exchange="NSE",
+        token="99926000",
+        trading_symbol="Nifty 50",
+        underlying_name="NIFTY",
+        instrument_type="INDEX",
+        lot_size=1,
+        tick_size=Decimal("0.05"),
+        freeze_quantity=100000,
+        is_eligible_fno=True,
+        is_active=True,
+        raw_spec={"source": "mock"},
+    )
+    db_session.add(idx)
+    await db_session.commit()
+    svc._last_sync_ist_date = None
+
+    from app.core.time_utils import IST, utc_now
+
+    svc._last_sync_ist_date = utc_now().astimezone(IST).date()
+    resolved = await svc.get_instrument(db_session, "COFORGE")
+    assert resolved.exchange == "NSE"
+    assert resolved.trading_symbol == "COFORGE-EQ"
+
+
+@pytest.mark.asyncio
+async def test_get_candles_live_broker_excludes_paper_and_deduplicates_1d(
+    db_session: AsyncSession,
+) -> None:
+    """Live 1D DB reads must ignore PAPER rows and collapse duplicate IST days."""
+    from app.core.cache import shared_cache
+    from app.core.config import DataProvenance
+    from app.core.time_utils import IST, utc_now
+    from app.market_data.ingestion.service import MarketDataService, _expected_latest_daily_session_date
+    from app.models.market import Instrument, MarketCandle
+
+    now_ist = utc_now().astimezone(IST)
+    expected_date = _expected_latest_daily_session_date(now_ist)
+    inst = Instrument(
+        exchange="NSE",
+        token="99926000",
+        trading_symbol="Nifty 50",
+        underlying_name="NIFTY",
+        instrument_type="INDEX",
+        lot_size=1,
+        tick_size=Decimal("0.05"),
+        freeze_quantity=100000,
+        is_eligible_fno=True,
+        is_active=True,
+        raw_spec={"source": "angel_one"},
+    )
+    db_session.add(inst)
+    await db_session.flush()
+
+    # 80 real LIVE daily sessions ending on expected_date
+    for i in range(80):
+        day = expected_date - timedelta(days=i)
+        ts_utc = datetime(day.year, day.month, day.day, 10, 0, tzinfo=IST).astimezone(UTC)
+        db_session.add(
+            MarketCandle(
+                candle_ts=ts_utc,
+                instrument_id=inst.id,
+                timeframe="1D",
+                open_price=Decimal("25000.00"),
+                high_price=Decimal("25100.00"),
+                low_price=Decimal("24900.00"),
+                close_price=Decimal(f"{25000 + i}.00"),
+                volume=1000,
+                provenance=DataProvenance.LIVE.value,
+            )
+        )
+    # 300 duplicate PAPER rows on the last 3 days with fake price 99999
+    for d_off in range(1, 4):
+        day = expected_date - timedelta(days=d_off)
+        for dup_i in range(100):
+            ts_utc = datetime(
+                day.year, day.month, day.day, 11, dup_i % 59, dup_i % 59, dup_i * 100, tzinfo=IST
+            ).astimezone(UTC)
+            db_session.add(
+                MarketCandle(
+                    candle_ts=ts_utc,
+                    instrument_id=inst.id,
+                    timeframe="1D",
+                    open_price=Decimal("99999.00"),
+                    high_price=Decimal("99999.00"),
+                    low_price=Decimal("99999.00"),
+                    close_price=Decimal("99999.00"),
+                    volume=1,
+                    provenance=DataProvenance.PAPER.value,
+                )
+            )
+    await db_session.commit()
+    await shared_cache.delete("candles:NSE:99926000:1D")
+
+    class _AngelLikeBroker(MockBrokerAdapter):
+        adapter_name = "angel_one"
+
+    svc = MarketDataService(_AngelLikeBroker())
+    svc._last_sync_ist_date = now_ist.date()
+    _, bars = await svc.get_candles(db_session, "NIFTY", timeframe="1D", limit=260)
+
+    assert svc.broker_candle_fetch_count == 0
+    assert len(bars) == 80
+    assert len({b.candle_ts_utc.astimezone(IST).date() for b in bars}) == 80
+    assert all(b.close_price != Decimal("99999.00") for b in bars)
+    assert all(b.provenance != DataProvenance.PAPER for b in bars)
+
+
+@pytest.mark.asyncio
+async def test_delivery_settings_persists_in_user_settings_across_cache_clear(
+    db_session: AsyncSession,
+) -> None:
+    from app.core.cache import shared_cache
+    from app.models.user import User
+
+    user = User(
+        email="persist_del@aioptions.in",
+        username="persist_del_user",
+        full_name="Persist Delivery",
+        password_hash="x",
+        role="TRADER",
+        is_active=True,
+    )
+    db_session.add(user)
+    await db_session.commit()
+
+    saved = await EquityDeliveryService.update_delivery_settings(
+        user.id,
+        capital_inr=250_000.0,
+        max_sector_pct=40.0,
+        max_deployed_pct=80.0,
+        auto_trade_paper=True,
+        risk_per_trade_pct=1.25,
+        paper_proof_mode=True,
+        max_positions=5,
+        heat_cap_pct=5.0,
+        max_sector_risk_pct=30.0,
+        cash_reserve_pct=15.0,
+        db=db_session,
+    )
+    assert saved["capital_inr"] == 250_000.0
+    assert saved["auto_trade_paper"] is True
+
+    await shared_cache.delete(f"delivery:prefs:{user.id}")
+    reloaded = await EquityDeliveryService.get_delivery_settings(user.id, db=db_session)
+    assert reloaded["capital_inr"] == 250_000.0
+    assert reloaded["capital_is_example"] is False
+    assert reloaded["auto_trade_paper"] is True
+    assert reloaded["risk_per_trade_pct"] == 1.25
+    assert reloaded["max_positions"] == 5
+
+
+@pytest.mark.asyncio
+async def test_monitor_plans_triggers_actionable_plan_into_paper_position(
+    db_session: AsyncSession,
+) -> None:
+    from app.models.market import Instrument
+    from app.models.user import User
+
+    user = User(
+        email="plan_mon@aioptions.in",
+        username="plan_mon_user",
+        full_name="Plan Monitor",
+        password_hash="x",
+        role="TRADER",
+        is_active=True,
+    )
+    inst = Instrument(
+        exchange="NSE",
+        token="1922",
+        trading_symbol="KOTAKBANK-EQ",
+        underlying_name="KOTAKBANK",
+        instrument_type="EQ",
+        lot_size=1,
+        tick_size=Decimal("0.05"),
+        freeze_quantity=100000,
+        is_eligible_fno=True,
+        is_active=True,
+        raw_spec={"source": "mock"},
+    )
+    db_session.add_all([user, inst])
+    await db_session.flush()
+
+    await EquityDeliveryService.update_delivery_settings(
+        user.id,
+        capital_inr=100_000.0,
+        max_sector_pct=35.0,
+        max_deployed_pct=85.0,
+        auto_trade_paper=False,
+        paper_proof_mode=True,
+        db=db_session,
+    )
+    quote = await MockBrokerAdapter().get_quote("NSE", "1922", "KOTAKBANK-EQ")
+    trigger = quote.ltp
+    stop = (trigger - Decimal("10.00")).quantize(Decimal("0.01"))
+    sig = DeliverySignal(
+        user_id=user.id,
+        symbol="KOTAKBANK",
+        trading_symbol="KOTAKBANK-EQ",
+        exchange="NSE",
+        symbol_token="1922",
+        sector="Banking",
+        horizon="SWING",
+        ai_score=Decimal("88.00"),
+        conviction="HIGH",
+        data_provenance="LIVE",
+        factor_breakdown={},
+        ai_thesis="Test thesis",
+        entry_price=trigger,
+        stop_loss=stop,
+        target_1=trigger + Decimal("10.00"),
+        target_2=trigger + Decimal("20.00"),
+        atr_14=Decimal("5.00"),
+        suggested_qty=5,
+        max_risk_inr=Decimal("50.00"),
+        reward_risk_t1=Decimal("1.00"),
+        reward_risk_t2=Decimal("2.00"),
+        status="PENDING",
+        rationale="test",
+        actionable=True,
+        veto_reasons=[],
+    )
+    db_session.add(sig)
+    await db_session.flush()
+    plan = DeliveryTradePlan(
+        user_id=user.id,
+        signal_id=sig.id,
+        symbol="KOTAKBANK",
+        sector="Banking",
+        horizon="SWING",
+        setup_type="BREAKOUT",
+        universe_tier="CORE",
+        status=PLAN_WAITING,
+        trigger_price=trigger,
+        entry_zone_low=trigger,
+        entry_zone_high=trigger * Decimal("1.01"),
+        no_chase_price=trigger * Decimal("1.02"),
+        stop_loss=stop,
+        target_1=trigger + Decimal("10.00"),
+        target_2=trigger + Decimal("20.00"),
+        suggested_qty=5,
+        risk_inr=Decimal("50.00"),
+        r_unit=Decimal("10.00"),
+        atr_14=Decimal("5.00"),
+        rs_rank_pct=Decimal("90.000000"),
+        regime_state="RISK_ON",
+        accumulation_flag=True,
+        actionable=True,
+        veto_reasons=[],
+        valid_until=date.today() + timedelta(days=3),
+        sessions_waiting=0,
+    )
+    db_session.add(plan)
+    await db_session.flush()
+    sig.plan_id = plan.id
+    await db_session.commit()
+
+    svc = EquityDeliveryService(MockBrokerAdapter())
+    summary = await svc.monitor_plans(db_session, user_id=user.id)
+    assert summary["triggered"] == 1
+    assert summary["entered"] == 1
+    await db_session.refresh(plan)
+    assert plan.status == "ENTERED"
+    assert plan.position_id is not None
+    pos = await db_session.get(DeliveryPosition, plan.position_id)
+    assert pos is not None and pos.mode == "PAPER" and pos.status == "OPEN"
+
+
+def test_serialize_plan_distance_sign_convention() -> None:
+    """Negative distance means LTP is below trigger; positive means above."""
+    from app.equity_delivery.service import serialize_plan
+
+    plan = DeliveryTradePlan(
+        symbol="HDFCBANK",
+        sector="Banking",
+        horizon="SWING",
+        setup_type="BREAKOUT",
+        universe_tier="CORE",
+        status=PLAN_WAITING,
+        trigger_price=Decimal("886.35"),
+        entry_zone_low=Decimal("886.35"),
+        entry_zone_high=Decimal("895.20"),
+        no_chase_price=Decimal("904.10"),
+        stop_loss=Decimal("847.95"),
+        target_1=Decimal("924.75"),
+        target_2=Decimal("963.15"),
+        suggested_qty=16,
+        risk_inr=Decimal("614.00"),
+        r_unit=Decimal("38.40"),
+        atr_14=Decimal("16.87"),
+        actionable=True,
+        veto_reasons=[],
+        valid_until=date.today() + timedelta(days=3),
+        sessions_waiting=1,
+    )
+    below = serialize_plan(plan, live_ltp=856.30)
+    assert below["distance_to_trigger_pct"] == -3.39
+    above = serialize_plan(plan, live_ltp=900.00)
+    assert above["distance_to_trigger_pct"] == 1.54
+
+
+@pytest.mark.asyncio
+async def test_1d_cache_not_poisoned_by_short_limit_caller(
+    db_session: AsyncSession,
+) -> None:
+    """A limit=60 caller (analytics/vrp) must not truncate the shared 1D cache."""
+    from app.core.cache import shared_cache
+    from app.core.config import DataProvenance
+    from app.core.time_utils import IST, utc_now
+    from app.market_data.ingestion.service import MarketDataService, _expected_latest_daily_session_date
+    from app.models.market import Instrument, MarketCandle
+
+    now_ist = utc_now().astimezone(IST)
+    expected_date = _expected_latest_daily_session_date(now_ist)
+    inst = Instrument(
+        exchange="NSE",
+        token="99926000",
+        trading_symbol="Nifty 50",
+        underlying_name="NIFTY",
+        instrument_type="INDEX",
+        lot_size=1,
+        tick_size=Decimal("0.05"),
+        freeze_quantity=100000,
+        is_eligible_fno=True,
+        is_active=True,
+        raw_spec={"source": "angel_one"},
+    )
+    db_session.add(inst)
+    await db_session.flush()
+    for i in range(126):
+        day = expected_date - timedelta(days=i)
+        ts_utc = datetime(day.year, day.month, day.day, 10, 0, tzinfo=IST).astimezone(UTC)
+        db_session.add(
+            MarketCandle(
+                candle_ts=ts_utc,
+                instrument_id=inst.id,
+                timeframe="1D",
+                open_price=Decimal("25000.00"),
+                high_price=Decimal("25100.00"),
+                low_price=Decimal("24900.00"),
+                close_price=Decimal(f"{25000 + i}.00"),
+                volume=1000,
+                provenance=DataProvenance.LIVE.value,
+            )
+        )
+    await db_session.commit()
+    await shared_cache.delete("candles:NSE:99926000:1D")
+
+    class _AngelLikeBroker(MockBrokerAdapter):
+        adapter_name = "angel_one"
+
+    svc = MarketDataService(_AngelLikeBroker())
+    svc._last_sync_ist_date = now_ist.date()
+
+    _, short_bars = await svc.get_candles(db_session, "NIFTY", timeframe="1D", limit=60)
+    assert len(short_bars) == 60
+
+    _, full_bars = await svc.get_candles(db_session, "NIFTY", timeframe="1D", limit=260)
+    assert svc.broker_candle_fetch_count == 0
+    assert len(full_bars) == 126
+
+
+@pytest.mark.asyncio
+async def test_fallback_candles_do_not_overwrite_longer_cache(
+    db_session: AsyncSession,
+) -> None:
+    """Rate-limit fallback must never replace a longer cached 1D series."""
+    from app.core.cache import shared_cache
+    from app.core.config import DataProvenance
+    from app.core.exceptions import BrokerError
+    from app.core.time_utils import IST, utc_now
+    from app.market_data.ingestion.service import MarketDataService
+    from app.models.market import Instrument, MarketCandle
+
+    now_ist = utc_now().astimezone(IST)
+    inst = Instrument(
+        exchange="NSE",
+        token="1333",
+        trading_symbol="HDFCBANK-EQ",
+        underlying_name="HDFCBANK",
+        instrument_type="EQ",
+        lot_size=1,
+        tick_size=Decimal("0.05"),
+        freeze_quantity=100000,
+        is_eligible_fno=True,
+        is_active=True,
+        raw_spec={"source": "angel_one"},
+    )
+    db_session.add(inst)
+    await db_session.flush()
+    for i in range(10):
+        day = now_ist.date() - timedelta(days=i + 3)
+        ts_utc = datetime(day.year, day.month, day.day, 10, 0, tzinfo=IST).astimezone(UTC)
+        db_session.add(
+            MarketCandle(
+                candle_ts=ts_utc,
+                instrument_id=inst.id,
+                timeframe="1D",
+                open_price=Decimal("850.00"),
+                high_price=Decimal("860.00"),
+                low_price=Decimal("840.00"),
+                close_price=Decimal("855.00"),
+                volume=1000,
+                provenance=DataProvenance.LIVE.value,
+            )
+        )
+    await db_session.commit()
+
+    cache_key = "candles:NSE:1333:1D"
+    await shared_cache.delete(cache_key)
+    seeded = [
+        {
+            "candle_ts_utc": (now_ist - timedelta(days=i)).astimezone(UTC).isoformat(),
+            "open_price": "850.00",
+            "high_price": "860.00",
+            "low_price": "840.00",
+            "close_price": "855.00",
+            "volume": 1000,
+            "open_interest": None,
+            "provenance": "LIVE",
+        }
+        for i in range(80, 0, -1)
+    ]
+
+    class _RateLimitedAngel(MockBrokerAdapter):
+        adapter_name = "angel_one"
+
+        async def get_historical_candles(self, *args, **kwargs):
+            # Simulate a concurrent writer populating the full series before fallback writes.
+            await shared_cache.set_json(cache_key, seeded, 1800)
+            raise BrokerError("limit", code="HTTP_403")
+
+    svc = MarketDataService(_RateLimitedAngel())
+    svc._last_sync_ist_date = now_ist.date()
+    _, bars = await svc.get_candles(db_session, "HDFCBANK", timeframe="1D", limit=220)
+    assert len(bars) == 10
+    cached_after = await shared_cache.get_json(cache_key)
+    assert isinstance(cached_after, list) and len(cached_after) == 80
+
+
+@pytest.mark.asyncio
+async def test_external_scan_active_sets_is_scan_in_progress() -> None:
+    from app.notifications.scanner import external_scan_active, is_scan_in_progress
+
+    assert is_scan_in_progress() is False
+    with external_scan_active():
+        assert is_scan_in_progress() is True
+        with external_scan_active():
+            assert is_scan_in_progress() is True
+        assert is_scan_in_progress() is True
+    assert is_scan_in_progress() is False
+
+
+@pytest.mark.asyncio
+async def test_monitor_plans_expires_past_due_triggered_non_actionable(
+    db_session: AsyncSession,
+) -> None:
+    from app.models.user import User
+
+    user = User(
+        email="expire_trig@aioptions.in",
+        username="expire_trig_user",
+        full_name="Expire Triggered",
+        password_hash="x",
+        role="TRADER",
+        is_active=True,
+    )
+    db_session.add(user)
+    await db_session.flush()
+    old_plan = DeliveryTradePlan(
+        user_id=user.id,
+        symbol="OLDSTK",
+        sector="IT",
+        horizon="SWING",
+        setup_type="BREAKOUT",
+        universe_tier="WATCH_ONLY",
+        status=PLAN_TRIGGERED,
+        trigger_price=Decimal("100.00"),
+        entry_zone_low=Decimal("100.00"),
+        entry_zone_high=Decimal("101.00"),
+        no_chase_price=Decimal("102.00"),
+        stop_loss=Decimal("90.00"),
+        target_1=Decimal("110.00"),
+        target_2=Decimal("120.00"),
+        suggested_qty=1,
+        risk_inr=Decimal("10.00"),
+        r_unit=Decimal("10.00"),
+        atr_14=Decimal("5.00"),
+        actionable=False,
+        veto_reasons=["RS_UNAVAILABLE"],
+        valid_until=date.today() - timedelta(days=2),
+        sessions_waiting=1,
+    )
+    db_session.add(old_plan)
+    await db_session.commit()
+
+    svc = EquityDeliveryService(MockBrokerAdapter())
+    summary = await svc.monitor_plans(db_session, user_id=user.id)
+    assert summary["expired"] == 1
+    await db_session.refresh(old_plan)
+    assert old_plan.status == PLAN_EXPIRED
+
+
+def test_rank_percentiles_requires_min_peer_count() -> None:
+    nifty = [100.0 * (1.0004**i) for i in range(200)]
+    m1 = compute_rs_metrics("ONE", [100.0 * (1.002**i) for i in range(200)], nifty)
+    m2 = compute_rs_metrics("TWO", [100.0 * (1.001**i) for i in range(200)], nifty)
+    m3 = compute_rs_metrics("THREE", [100.0 * (0.999**i) for i in range(200)], nifty)
+    assert rank_percentiles([m1], min_peers=3) == {}
+    assert rank_percentiles([m1, m2], min_peers=3) == {}
+    ranked = rank_percentiles([m1, m2, m3], min_peers=3)
+    assert ranked["ONE"] == 100.0 and ranked["THREE"] == 33.3

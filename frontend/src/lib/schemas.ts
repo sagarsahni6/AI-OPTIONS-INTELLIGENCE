@@ -79,7 +79,7 @@ export const ProposalRowSchema = z
         payoff_preview: z.array(
           z.object({ spot: z.number(), pnl_inr: z.number() }).passthrough()
         ),
-        requires_mfa_step_up: z.boolean(),
+        requires_app_confirmation: z.boolean(),
       })
       .passthrough()
       .optional(),

@@ -5,11 +5,11 @@ from __future__ import annotations
 import uuid
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.dependencies import get_current_user, require_roles, verify_fresh_mfa_step_up
+from app.auth.dependencies import get_current_user, require_roles
 from app.brokers.factory import get_broker_adapter
 from app.core.config import UserRole
 from app.database.session import get_db_session
@@ -203,13 +203,10 @@ async def run_delivery_scan(
 async def approve_delivery_signal(
     signal_id: uuid.UUID,
     payload: ApproveSignalRequest,
-    request: Request,
     current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict:
     """1-click approval to place a CNC/DELIVERY order (Paper or Live Angel One)."""
-    if payload.mode == "LIVE":
-        await verify_fresh_mfa_step_up(request, current_user, db)
     position = await _svc().approve_signal(
         db,
         user_id=current_user.id,
@@ -316,15 +313,17 @@ async def search_delivery_instruments(
 @router.get("/settings")
 async def get_delivery_settings(
     current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict:
     """Get Equity Delivery portfolio risk caps & Paper Auto-Pilot setting."""
-    return await EquityDeliveryService.get_delivery_settings(current_user.id)
+    return await EquityDeliveryService.get_delivery_settings(current_user.id, db=db)
 
 
 @router.put("/settings")
 async def update_delivery_settings(
     payload: DeliverySettingsRequest,
     current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict:
     """Update Equity Delivery portfolio risk caps & Paper Auto-Pilot setting."""
     return await EquityDeliveryService.update_delivery_settings(
@@ -339,6 +338,7 @@ async def update_delivery_settings(
         heat_cap_pct=payload.heat_cap_pct,
         max_sector_risk_pct=payload.max_sector_risk_pct,
         cash_reserve_pct=payload.cash_reserve_pct,
+        db=db,
     )
 
 

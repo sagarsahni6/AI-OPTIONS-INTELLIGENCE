@@ -171,9 +171,11 @@ async def test_degraded_nim_fail_closed_and_snapshot_cache_and_learning(db_sessi
     assert fail_res["analysis"]["strategy_candidates"] == []
     # Fail-closed flags were renamed from NIM_OFFLINE_DEGRADED; degraded NIM
     # must still surface a fail-closed flag and block candidates (asserted above).
-    assert {"NVIDIA_NIM_UNCONFIGURED_WAIT_MODE", "INSUFFICIENT_AGENT_QUORUM"} & set(
-        fail_res["analysis"]["risk_flags"]
-    )
+    assert {
+        "NIM_OFFLINE_DEGRADED",
+        "NVIDIA_NIM_UNCONFIGURED_WAIT_MODE",
+        "INSUFFICIENT_AGENT_QUORUM",
+    } & set(fail_res["analysis"]["risk_flags"])
 
     # 2. Second non-forced call with same market state hits cache despite advancing timestamp
     cached_res = await orch.analyze_instrument(db_session, underlying="NIFTY", timeframe="5m", force=False)

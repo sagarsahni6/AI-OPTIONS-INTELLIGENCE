@@ -1,19 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
+from collections.abc import Iterator
 from datetime import timedelta
 from typing import Any
 from weakref import WeakKeyDictionary
 
 from sqlalchemy import desc, func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.ai.learning import compute_learning_scoreboard
 from app.ai.orchestration.pipeline import MultiAgentOrchestrator
 from app.analytics.service import AnalyticsService
 from app.brokers.factory import get_broker_adapter
 from app.core.config import TradingMode, get_settings
+from app.core.locks import acquire_sqlite_write_lock
 from app.core.logging import get_logger
 from app.core.time_utils import IST, to_utc, utc_now
 from app.database.session import get_session_factory
@@ -24,7 +27,7 @@ from app.models.market import Instrument, InstrumentExpiry
 from app.models.user import User
 from app.notifications.service import NotificationEvent, NotificationService, NotificationType
 from app.paper_trading.auto_trader import DEFAULT_AUTO_WATCHLIST, get_auto_trade_config, maybe_auto_trade_for_user
-from app.regimes.lab import record_regime_lab_snapshot, record_regime_lab_snapshot_from_context
+from app.regimes.lab import record_regime_lab_snapshot_from_context
 from app.risk.kill_switch import get_or_create_risk_profile
 from app.strategies.engine import StrategyEngine
 from app.strategies.gamma_blast import rank_symbols_by_expiry_dte
@@ -34,6 +37,24 @@ logger = get_logger(__name__)
 
 DEFAULT_SCAN_WATCHLIST = list(DEFAULT_AUTO_WATCHLIST)
 _SCAN_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+_LIVE_INDEX_PRIORITY: tuple[str, ...] = ("NIFTY", "BANKNIFTY", "FINNIFTY")
+_LIVE_ROTATE_CURSOR: int = 0
+
+
+def _select_live_angel_batch(targets: list[str], *, batch_size: int = 8) -> list[str]:
+    """Bound a single live Angel One scan cycle to indices + a rotating slice of F&O stocks."""
+    global _LIVE_ROTATE_CURSOR
+    if len(targets) <= batch_size:
+        return targets
+    pinned = [s for s in targets if s.upper() in _LIVE_INDEX_PRIORITY]
+    rest = [s for s in targets if s.upper() not in _LIVE_INDEX_PRIORITY]
+    room = max(0, batch_size - len(pinned))
+    if not rest or room <= 0:
+        return pinned[:batch_size]
+    start = _LIVE_ROTATE_CURSOR % len(rest)
+    rotated = [rest[(start + i) % len(rest)] for i in range(min(room, len(rest)))]
+    _LIVE_ROTATE_CURSOR = (start + room) % len(rest)
+    return pinned + rotated
 
 
 def _get_scan_lock() -> asyncio.Lock:
@@ -43,6 +64,35 @@ def _get_scan_lock() -> asyncio.Lock:
         lock = asyncio.Lock()
         _SCAN_LOCKS[loop] = lock
     return lock
+
+
+_EXTERNAL_SCAN_COUNTS: dict[int, int] = {}
+
+
+@contextlib.contextmanager
+def external_scan_active() -> Iterator[None]:
+    """Mark an external scan (e.g. equity-delivery) active on this loop so
+    background F&O scanning and the history recorder yield historical quota."""
+    loop_id = id(asyncio.get_running_loop())
+    _EXTERNAL_SCAN_COUNTS[loop_id] = _EXTERNAL_SCAN_COUNTS.get(loop_id, 0) + 1
+    try:
+        yield
+    finally:
+        rem = _EXTERNAL_SCAN_COUNTS.get(loop_id, 1) - 1
+        if rem <= 0:
+            _EXTERNAL_SCAN_COUNTS.pop(loop_id, None)
+        else:
+            _EXTERNAL_SCAN_COUNTS[loop_id] = rem
+
+
+def is_scan_in_progress() -> bool:
+    """Return True if an opportunity or external scan is active on this loop."""
+    try:
+        loop = asyncio.get_running_loop()
+        lock = _SCAN_LOCKS.get(loop)
+        return bool((lock is not None and lock.locked()) or _EXTERNAL_SCAN_COUNTS.get(id(loop), 0) > 0)
+    except RuntimeError:
+        return False
 
 
 def _votes_from_result(result: dict[str, Any]) -> tuple[list[dict[str, Any]], float | None]:
@@ -368,6 +418,16 @@ async def _execute_scan_with_session(
     min_exp_map = {str(sym).upper(): exp_dt for sym, exp_dt in exp_rows if exp_dt is not None}
     effective_targets = rank_symbols_by_expiry_dte(effective_targets, min_exp_map, today_ist=today_ist)
 
+    is_live_angel = (
+        getattr(broker, "adapter_name", "mock") == "angel_one"
+        and get_settings().environment != "test"
+    )
+    if targets is None and is_live_angel and len(effective_targets) > 4:
+        effective_targets = _select_live_angel_batch(effective_targets, batch_size=4)
+
+    scan_clock = asyncio.get_running_loop().time
+    scan_started = scan_clock()
+
     profile = await get_or_create_risk_profile(db, user_ids[0]) if user_ids else None
     # Capture now: per-symbol tasks run in fresh sessions after commits that
     # expire ORM instances; touching profile.user_id there lazy-loads.
@@ -376,37 +436,53 @@ async def _execute_scan_with_session(
     eff_risk_pct = min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct) if profile is not None else None
 
     versions_by_code = await sync_strategy_catalog(db)
+    t_pre = scan_clock()
     shared_intel: dict[str, Any] = {}
     try:
         shared_intel = await get_intel_context(db)
     except Exception:
         shared_intel = {}
+    t_intel = scan_clock()
     shared_pulse: dict[str, Any] = {}
     try:
         shared_pulse = await get_market_pulse(db, broker)
     except Exception:
         shared_pulse = {}
+    t_pulse = scan_clock()
     shared_scoreboard: dict[str, Any] = {}
     if get_settings().adaptive_learning_enabled:
         try:
             shared_scoreboard = await compute_learning_scoreboard(db, lookback_days=45)
         except Exception:
             shared_scoreboard = {}
+    t_sb = scan_clock()
+    logger.info(
+        "trade_suggestion_scan_preloop_timing",
+        intel_ms=int((t_intel - t_pre) * 1000),
+        pulse_ms=int((t_pulse - t_intel) * 1000),
+        scoreboard_ms=int((t_sb - t_pulse) * 1000),
+        targets=effective_targets,
+    )
 
     preloaded_contexts: dict[str, dict[str, Any]] = {}
-    if len(effective_targets) > 1 and get_settings().environment != "test":
-        ctx_sem = asyncio.Semaphore(6)
+    if len(effective_targets) > 1 and not is_live_angel and get_settings().environment != "test":
+        ctx_sem = asyncio.Semaphore(2 if is_live_angel else 6)
         ctx_factory = get_session_factory()
         analytics_svc = AnalyticsService(broker)
 
         async def _build_ctx_task(sym: str) -> tuple[str, dict[str, Any] | None]:
+            if is_live_angel and (scan_clock() - scan_started) > 35.0:
+                return sym.upper(), None
             async with ctx_sem:
+                if is_live_angel and (scan_clock() - scan_started) > 35.0:
+                    return sym.upper(), None
                 async with ctx_factory() as ctx_db:
                     try:
-                        return sym.upper(), await analytics_svc.build_symbol_context(
-                            ctx_db, sym, timeframe=timeframe
-                        )
+                        coro = analytics_svc.build_symbol_context(ctx_db, sym, timeframe=timeframe)
+                        ctx_data = await (asyncio.wait_for(coro, timeout=18.0) if is_live_angel else coro)
+                        return sym.upper(), ctx_data
                     except Exception as exc:
+                        await ctx_db.rollback()
                         logger.debug("symbol_context_preload_failed", symbol=sym, error=str(exc))
                         return sym.upper(), None
 
@@ -418,9 +494,75 @@ async def _execute_scan_with_session(
     candidates_by_sym: dict[str, list[dict[str, Any]]] = {}
     strategy_out_by_sym: dict[str, dict[str, Any]] = {}
     notified_pairs: set[tuple[str, str]] = set()
+    db_bind = getattr(db, "bind", None)
+    use_isolated_sym_db = (
+        get_settings().environment != "test"
+        and isinstance(db_bind, AsyncEngine)
+        and ":memory:" not in str(getattr(db_bind, "url", ""))
+    )
     for sym in effective_targets:
+        if is_live_angel and strategy_out_by_sym and (scan_clock() - scan_started) > 150.0:
+            break
+        if use_isolated_sym_db:
+            assert isinstance(db_bind, AsyncEngine)
+            async with AsyncSession(bind=db_bind, expire_on_commit=False, autoflush=False) as sym_db:
+                try:
+                    strat_coro = strat_engine.generate_candidates(
+                        sym_db,
+                        user_id=user_ids[0] if user_ids else None,
+                        underlying=sym,
+                        timeframe=timeframe,
+                        capital_inr=eff_cap,
+                        risk_pct=eff_risk_pct,
+                        use_fast_cost_estimate=True,
+                        versions_by_code=None,
+                        preloaded_context=preloaded_contexts.get(sym.upper()),
+                        preloaded_pulse=shared_pulse,
+                        preloaded_intel=shared_intel,
+                        preloaded_scoreboard=shared_scoreboard,
+                    )
+                    strat_out = await (asyncio.wait_for(strat_coro, timeout=60.0) if is_live_angel else strat_coro)
+                    cands = list(strat_out.get("candidates") or [])
+                    candidates_by_sym[sym.upper()] = cands
+                    strategy_out_by_sym[sym.upper()] = strat_out
+                    lab_ctx = preloaded_contexts.get(sym.upper())
+                    async with acquire_sqlite_write_lock(sym_db):
+                        if lab_ctx is not None:
+                            try:
+                                async with sym_db.begin_nested():
+                                    await record_regime_lab_snapshot_from_context(
+                                        sym_db,
+                                        context=lab_ctx,
+                                        pulse=shared_pulse,
+                                        intel=shared_intel,
+                                        source="SCAN",
+                                    )
+                            except Exception as exc:
+                                logger.debug("regime_lab_snapshot_skipped", symbol=sym, error=str(exc))
+                        evs_strat = await notify_from_strategy_candidates(
+                            sym_db,
+                            underlying=sym,
+                            regime=str(strat_out.get("market_regime") or strat_out.get("regime") or "WAIT"),
+                            candidates=cands,
+                            user_ids=user_ids,
+                            dedup_bucket=bucket,
+                            spot_price=str(strat_out.get("spot_price") or "") or None,
+                            require_feasible=not force,
+                        )
+                        for ev in evs_strat:
+                            p = ev.payload or {}
+                            notified_pairs.add(
+                                (str(p.get("instrument") or sym).upper(), str(p.get("strategy_code") or ""))
+                            )
+                        emitted_count += len(evs_strat)
+                        await sym_db.commit()
+                except Exception as exc:
+                    await sym_db.rollback()
+                    logger.warning("strategy_scan_symbol_failed", symbol=sym, error=str(exc) or type(exc).__name__)
+            continue
+
         try:
-            strat_out = await strat_engine.generate_candidates(
+            strat_coro_fb = strat_engine.generate_candidates(
                 db,
                 user_id=user_ids[0] if user_ids else None,
                 underlying=sym,
@@ -434,50 +576,42 @@ async def _execute_scan_with_session(
                 preloaded_intel=shared_intel,
                 preloaded_scoreboard=shared_scoreboard,
             )
+            strat_out = await (asyncio.wait_for(strat_coro_fb, timeout=60.0) if is_live_angel else strat_coro_fb)
             cands = list(strat_out.get("candidates") or [])
             candidates_by_sym[sym.upper()] = cands
             strategy_out_by_sym[sym.upper()] = strat_out
-            # Regime Lab telemetry (read-only analytics): record a throttled
-            # regime snapshot for evidence joins. Runs in a savepoint and
-            # never alters candidates/decisions; any failure is logged and
-            # skipped so analytics can never break or slow-fail the scan.
-            # Flush-only: the per-symbol commit below persists it.
-            try:
-                async with db.begin_nested():
-                    lab_ctx = preloaded_contexts.get(sym.upper())
-                    if lab_ctx is not None:
-                        await record_regime_lab_snapshot_from_context(
-                            db, context=lab_ctx, pulse=shared_pulse, intel=shared_intel, source="SCAN"
-                        )
-                    else:
-                        await record_regime_lab_snapshot(
-                            db,
-                            underlying=sym,
-                            pulse=shared_pulse,
-                            intel=shared_intel,
-                            source="SCAN",
-                            timeframe=timeframe,
-                        )
-            except Exception as exc:
-                logger.debug("regime_lab_snapshot_skipped", symbol=sym, error=str(exc))
-            evs_strat = await notify_from_strategy_candidates(
-                db,
-                underlying=sym,
-                regime=str(strat_out.get("market_regime") or strat_out.get("regime") or "WAIT"),
-                candidates=cands,
-                user_ids=user_ids,
-                dedup_bucket=bucket,
-                spot_price=str(strat_out.get("spot_price") or "") or None,
-                require_feasible=not force,
-            )
-            for ev in evs_strat:
-                p = ev.payload or {}
-                notified_pairs.add((str(p.get("instrument") or sym).upper(), str(p.get("strategy_code") or "")))
-            emitted_count += len(evs_strat)
-            await db.commit()
+            lab_ctx = preloaded_contexts.get(sym.upper())
+            async with acquire_sqlite_write_lock(db):
+                if lab_ctx is not None:
+                    try:
+                        async with db.begin_nested():
+                            await record_regime_lab_snapshot_from_context(
+                                db, context=lab_ctx, pulse=shared_pulse, intel=shared_intel, source="SCAN"
+                            )
+                    except Exception as exc:
+                        logger.debug("regime_lab_snapshot_skipped", symbol=sym, error=str(exc))
+                evs_strat = await notify_from_strategy_candidates(
+                    db,
+                    underlying=sym,
+                    regime=str(strat_out.get("market_regime") or strat_out.get("regime") or "WAIT"),
+                    candidates=cands,
+                    user_ids=user_ids,
+                    dedup_bucket=bucket,
+                    spot_price=str(strat_out.get("spot_price") or "") or None,
+                    require_feasible=not force,
+                )
+                for ev in evs_strat:
+                    p = ev.payload or {}
+                    notified_pairs.add((str(p.get("instrument") or sym).upper(), str(p.get("strategy_code") or "")))
+                emitted_count += len(evs_strat)
+                await db.commit()
         except Exception as exc:
             await db.rollback()
             logger.warning("strategy_scan_symbol_failed", symbol=sym, error=str(exc))
+            try:
+                versions_by_code = await sync_strategy_catalog(db)
+            except Exception:
+                pass
 
     fresh_ai_syms: set[str] = set()
     if not force:
@@ -524,7 +658,10 @@ async def _execute_scan_with_session(
     scored_ai_targets.sort(key=lambda item: (item[0], item[1]), reverse=True)
     qualifying_ai_targets = [sym for _, _, sym in scored_ai_targets]
     max_cfg_targets = max(1, int(get_settings().ai_max_deep_candidates_per_scan))
-    if len(effective_targets) > 12:
+    if is_live_angel:
+        cap = 4 if force else 3
+        qualifying_ai_targets = qualifying_ai_targets[: min(max_cfg_targets, cap) if not force else cap]
+    elif len(effective_targets) > 12:
         max_ai_targets = max(max_cfg_targets, 12) if force else max(max_cfg_targets, 8)
         qualifying_ai_targets = qualifying_ai_targets[:max_ai_targets]
     elif len(qualifying_ai_targets) > max_cfg_targets and not force:
@@ -568,22 +705,25 @@ async def _execute_scan_with_session(
                 dedup_bucket=bucket,
             )
             new_evs = len(evs_ai)
-        await session.commit()
+        async with acquire_sqlite_write_lock(session):
+            await session.commit()
         return res, new_evs
 
     if len(ai_targets) > 1 and get_settings().environment != "test":
         await orch.ensure_agent_metadata(db)
-        sem = asyncio.Semaphore(4)
+        sem = asyncio.Semaphore(2 if is_live_angel else 4)
+        ai_timeout_s = 90.0 if force else 65.0
         session_factory = get_session_factory()
 
         async def _run_concurrent(sym: str) -> tuple[dict[str, Any] | None, int]:
             async with sem:
                 async with session_factory() as task_db:
                     try:
-                        return await _run_ai_symbol_single(task_db, sym)
+                        coro = _run_ai_symbol_single(task_db, sym)
+                        return await (asyncio.wait_for(coro, timeout=ai_timeout_s) if is_live_angel else coro)
                     except Exception as exc:
                         await task_db.rollback()
-                        logger.warning("ai_scan_symbol_failed", symbol=sym, error=str(exc))
+                        logger.warning("ai_scan_symbol_failed", symbol=sym, error=str(exc) or type(exc).__name__)
                         return None, 0
 
         gather_out = await asyncio.gather(*(_run_concurrent(sym) for sym in ai_targets))
@@ -600,7 +740,7 @@ async def _execute_scan_with_session(
                     emitted_count += ev_cnt
             except Exception as exc:
                 await db.rollback()
-                logger.warning("ai_scan_symbol_failed", symbol=sym, error=str(exc))
+                logger.warning("ai_scan_symbol_failed", symbol=sym, error=str(exc) or type(exc).__name__)
 
     auto_trade_results: list[dict[str, Any]] = []
     auto_traded_count = 0
@@ -615,7 +755,8 @@ async def _execute_scan_with_session(
                     ai_results=results,
                     trigger_source="MANUAL" if force else "SCANNER",
                 )
-                await db.commit()
+                async with acquire_sqlite_write_lock(db):
+                    await db.commit()
                 if auto_res.get("enabled"):
                     auto_traded_count += len(auto_res.get("executed") or [])
                     auto_trade_results.append({"user_id": str(uid), **auto_res})
@@ -623,7 +764,19 @@ async def _execute_scan_with_session(
                 await db.rollback()
                 logger.warning("paper_auto_trade_user_failed", user_id=str(uid), error=str(exc))
 
-    await db.commit()
+    async with acquire_sqlite_write_lock(db):
+        await db.commit()
+    duration_ms = int((scan_clock() - scan_started) * 1000)
+    logger.info(
+        "trade_suggestion_scan_completed",
+        duration_ms=duration_ms,
+        symbols_requested=len(effective_targets),
+        symbols_scanned=len(strategy_out_by_sym),
+        ai_analyzed_count=len(results),
+        notifications_emitted=emitted_count,
+        auto_traded_count=auto_traded_count,
+        force=force,
+    )
     return {
         "scanned_instruments": effective_targets,
         "ai_analyzed_count": len(results),
@@ -644,20 +797,32 @@ async def run_trade_suggestion_scan(
 ) -> dict[str, Any]:
     """Scan watchlist across StrategyEngine + MultiAgentOrchestrator and push live trade suggestion alerts."""
     scan_lock = _get_scan_lock()
-    if scan_lock.locked() and not force:
-        logger.info("trade_suggestion_scan_skipped_already_running")
-        return {
-            "scanned_instruments": [],
-            "ai_analyzed_count": 0,
-            "notifications_emitted": 0,
-            "auto_traded_count": 0,
-            "auto_trade_results": [],
-            "results": [],
-            "skipped_reason": "SCAN_ALREADY_IN_PROGRESS",
-        }
+    skipped_payload = {
+        "scanned_instruments": [],
+        "ai_analyzed_count": 0,
+        "notifications_emitted": 0,
+        "auto_traded_count": 0,
+        "auto_trade_results": [],
+        "results": [],
+        "skipped_reason": "SCAN_ALREADY_IN_PROGRESS",
+    }
+    acquired = False
+    if scan_lock.locked():
+        if not force:
+            logger.info("trade_suggestion_scan_skipped_already_running")
+            return skipped_payload
+        try:
+            await asyncio.wait_for(scan_lock.acquire(), timeout=10.0)
+            acquired = True
+        except TimeoutError:
+            logger.info("trade_suggestion_scan_busy_timeout")
+            return skipped_payload
+    else:
+        await scan_lock.acquire()
+        acquired = True
 
     targets = instruments
-    async with scan_lock:
+    try:
         if db is not None:
             return await _execute_scan_with_session(
                 db, targets=targets, timeframe=timeframe, force=force, target_user_id=target_user_id
@@ -668,3 +833,6 @@ async def run_trade_suggestion_scan(
             return await _execute_scan_with_session(
                 owned_db, targets=targets, timeframe=timeframe, force=force, target_user_id=target_user_id
             )
+    finally:
+        if acquired and scan_lock.locked():
+            scan_lock.release()

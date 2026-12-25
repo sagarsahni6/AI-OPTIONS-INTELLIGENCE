@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import contextvars
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
+
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.orm import Session
 
 from app.database.redis_client import get_redis, invalidate_redis
 
@@ -30,6 +36,172 @@ end
 
 _LOCAL_THREAD_LOCK = threading.Lock()
 _LOCAL_LEASES: dict[str, tuple[str, float]] = {}
+_SQLITE_WRITE_LOCKS: dict[int, asyncio.Lock] = {}
+_HELD_SQLITE_LOCK_LOOPS: contextvars.ContextVar[frozenset[int]] = contextvars.ContextVar(
+    "_held_sqlite_lock_loops", default=frozenset()
+)
+
+
+@asynccontextmanager
+async def acquire_sqlite_write_lock(db: Any | None = None) -> AsyncIterator[None]:
+    """Serialize SQLite write transactions per event loop (re-entrant per asyncio task)."""
+    bind = getattr(db, "bind", None)
+    dialect_name = getattr(getattr(bind, "dialect", None), "name", None)
+    if dialect_name is not None and dialect_name != "sqlite":
+        yield
+        return
+    loop_id = id(asyncio.get_running_loop())
+    held = _HELD_SQLITE_LOCK_LOOPS.get()
+    if loop_id in held:
+        yield
+        return
+    lock = _SQLITE_WRITE_LOCKS.get(loop_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SQLITE_WRITE_LOCKS[loop_id] = lock
+    async with lock:
+        token = _HELD_SQLITE_LOCK_LOOPS.set(held | {loop_id})
+        try:
+            yield
+        finally:
+            _HELD_SQLITE_LOCK_LOOPS.reset(token)
+
+
+@event.listens_for(Session, "after_flush")
+def _mark_session_uncommitted_write(session: Session, _flush_context: Any) -> None:
+    session.info["_has_uncommitted_write"] = True
+
+
+@event.listens_for(Session, "do_orm_execute")
+def _mark_session_uncommitted_write_dml(orm_execute_state: Any) -> None:
+    stmt = orm_execute_state.statement
+    is_dml = bool(
+        orm_execute_state.is_insert
+        or orm_execute_state.is_update
+        or orm_execute_state.is_delete
+        or getattr(stmt, "is_dml", False)
+    )
+    if not is_dml and hasattr(stmt, "text"):
+        prefix = str(stmt.text).lstrip()[:12].upper()
+        is_dml = prefix.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE"))
+    if is_dml:
+        orm_execute_state.session.info["_has_uncommitted_write"] = True
+
+
+@event.listens_for(Session, "after_commit")
+def _clear_session_uncommitted_write_on_commit(session: Session) -> None:
+    if not session.in_transaction():
+        session.info.pop("_has_uncommitted_write", None)
+
+
+@event.listens_for(Session, "after_rollback")
+def _clear_session_uncommitted_write_on_rollback(session: Session) -> None:
+    if not session.in_transaction():
+        session.info.pop("_has_uncommitted_write", None)
+
+
+def _can_isolate_best_effort_write(db: Any) -> AsyncEngine | None:
+    bind = getattr(db, "bind", None)
+    if not isinstance(bind, AsyncEngine):
+        return None
+    if ":memory:" in str(bind.url):
+        return None
+    if getattr(db, "new", None) or getattr(db, "dirty", None) or getattr(db, "deleted", None):
+        return None
+    info = getattr(db, "info", None)
+    if isinstance(info, dict) and info.get("_has_uncommitted_write"):
+        return None
+    return bind
+
+
+async def run_best_effort_sqlite_write(
+    db: Any,
+    write_fn: Callable[[Any], Awaitable[bool | None]],
+    *,
+    acquire_lock: bool = True,
+) -> bool:
+    """Persist best-effort telemetry/cache rows without rolling back caller's session.
+
+    When ``db`` is backed by a file/network ``AsyncEngine`` and holds no
+    uncommitted ORM writes, executes ``write_fn`` inside an isolated short-lived
+    ``AsyncSession`` so lock contention or constraint conflicts can never call
+    ``db.rollback()`` or expire ORM objects on the caller's session. Otherwise
+    falls back to a SQL ``SAVEPOINT`` (or direct session when mocked).
+    """
+    isolated_engine = _can_isolate_best_effort_write(db)
+    if isolated_engine is not None:
+        from app.database import session as db_session_mod
+
+        using_telemetry_engine = False
+        target_engine = isolated_engine
+        if isolated_engine is db_session_mod._engine:
+            tel_engine = db_session_mod.get_telemetry_engine()
+            if tel_engine is not None:
+                target_engine = tel_engine
+                using_telemetry_engine = True
+
+        if using_telemetry_engine:
+            # Dedicated telemetry pool is disjoint from HTTP request QueuePool:
+            # check out connection BEFORE acquiring _SQLITE_WRITE_LOCKS so pool
+            # saturation can never deadlock the process-wide write lock.
+            try:
+                async with target_engine.connect() as conn:
+                    async with acquire_sqlite_write_lock(target_engine) if acquire_lock else contextlib.nullcontext():
+                        async with AsyncSession(bind=conn, expire_on_commit=False, autoflush=False) as wdb:
+                            try:
+                                should_commit = await write_fn(wdb)
+                                if should_commit is not False:
+                                    await wdb.commit()
+                                    await conn.commit()
+                                return True
+                            except Exception:
+                                with contextlib.suppress(Exception):
+                                    await wdb.rollback()
+                                with contextlib.suppress(Exception):
+                                    await conn.rollback()
+                                return False
+            except Exception:
+                return False
+
+        async with acquire_sqlite_write_lock(target_engine) if acquire_lock else contextlib.nullcontext():
+            async with AsyncSession(bind=target_engine, expire_on_commit=False, autoflush=False) as wdb:
+                is_sqlite = target_engine.dialect.name == "sqlite"
+                if is_sqlite:
+                    with contextlib.suppress(Exception):
+                        await wdb.execute(text("PRAGMA busy_timeout=2000"))
+                try:
+                    should_commit = await write_fn(wdb)
+                    if should_commit is not False:
+                        await wdb.commit()
+                    return True
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        await wdb.rollback()
+                    return False
+                finally:
+                    if is_sqlite:
+                        with contextlib.suppress(Exception):
+                            await wdb.execute(text("PRAGMA busy_timeout=30000"))
+
+    begin_nested = getattr(db, "begin_nested", None)
+    if callable(begin_nested):
+        async with acquire_sqlite_write_lock(db) if acquire_lock else contextlib.nullcontext():
+            try:
+                async with begin_nested():
+                    await write_fn(db)
+                return True
+            except Exception:
+                return False
+
+    try:
+        should_commit = await write_fn(db)
+        if should_commit is not False:
+            await db.commit()
+        return True
+    except Exception:
+        with contextlib.suppress(Exception):
+            await db.rollback()
+        return False
 
 
 def _local_try_acquire(key: str, owner: str, ttl_seconds: int) -> bool:

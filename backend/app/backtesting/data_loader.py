@@ -572,6 +572,7 @@ async def load_dataset_from_recorded_history(
                     MarketCandle.timeframe == "5m",
                     MarketCandle.candle_ts >= start_utc,
                     MarketCandle.candle_ts <= end_utc,
+                    MarketCandle.provenance.in_(allowed_provenance),
                 )
                 .order_by(MarketCandle.candle_ts.asc())
             )
@@ -748,7 +749,9 @@ async def load_dataset_from_recorded_history(
                 OptionContractHistory.underlying_name == u_name,
                 OptionContractHistory.bar_ts >= start_utc,
                 OptionContractHistory.bar_ts <= end_utc,
-                or_(
+                OptionContractHistory.provenance.in_(allowed_provenance)
+                if not include_paper
+                else or_(
                     OptionContractHistory.provenance.in_(allowed_provenance),
                     OptionContractHistory.data_source == "ANGEL_HISTORICAL_BACKFILL",
                 ),

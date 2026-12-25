@@ -4,9 +4,10 @@ import asyncio
 import contextlib
 import uuid
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import func, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
@@ -52,7 +53,7 @@ async def submit_live_position_exit(
             )
             .values(status="EXIT_PENDING", exit_reason=reason)
         )
-        if cas_res.rowcount != 1:
+        if cast("CursorResult[Any]", cas_res).rowcount != 1:
             await db.rollback()
             raise ConflictError(f"Position is already '{pos.status}'", code="POSITION_NOT_OPEN")
         prior_status = pos.status if pos.status in {"OPEN", "EXIT_REJECTED"} else "OPEN"

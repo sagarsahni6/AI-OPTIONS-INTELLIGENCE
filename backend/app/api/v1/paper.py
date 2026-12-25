@@ -11,12 +11,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user, require_roles
 from app.brokers.factory import get_broker_adapter
-from app.core.config import UserRole, get_settings
+from app.core.config import TradingMode, UserRole, get_settings
+from app.core.exceptions import SafetyViolationError
+from app.core.locks import acquire_sqlite_write_lock
 from app.core.market_session import get_nse_market_status
 from app.database.session import get_db_session
 from app.models.paper import PaperAccount, PaperOrder, PaperPosition
 from app.models.user import User
-from app.notifications.scanner import run_trade_suggestion_scan
+from app.notifications.scanner import is_scan_in_progress, run_trade_suggestion_scan
 from app.paper_trading.auto_trader import get_auto_trade_status, manage_open_auto_positions, update_auto_trade_config
 from app.paper_trading.engine import PaperTradingEngine
 
@@ -66,6 +68,7 @@ class AutoTradeConfigRequest(BaseModel):
     holding_mode: str = Field(default="INTRADAY", pattern=r"^(INTRADAY|SWING)$")
     max_trades_per_scan: int = Field(default=2, ge=1, le=5)
     require_ai_alignment: bool | None = None
+    paper_research_mode: bool | None = None
     min_reward_to_risk: float | None = Field(default=None, ge=0.5, le=5.0)
     min_liquidity_score: float | None = Field(default=None, ge=0.0, le=95.0)
     lot_sizing_mode: str | None = Field(default=None, pattern=r"^(FIXED_1_LOT|RISK_BUDGET|CONFIDENCE_SCALED)$")
@@ -104,8 +107,23 @@ async def get_paper_account(
     acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == current_user.id))
     if acc is None:
         acc = await engine.get_or_create_account(db, current_user.id)
-        await db.commit()
-    live_overlay = await engine.get_open_positions_live_overlay(db, current_user.id, acc=acc)
+        async with acquire_sqlite_write_lock(db):
+            await db.commit()
+    open_rows = list(
+        (
+            await db.scalars(
+                select(PaperPosition).where(
+                    PaperPosition.paper_account_id == acc.id,
+                    PaperPosition.status == "OPEN",
+                )
+            )
+        ).all()
+    )
+    live_overlay = (
+        await engine.get_open_positions_live_overlay(db, current_user.id, acc=acc, positions=open_rows)
+        if open_rows
+        else {}
+    )
     unrealized_pnl = sum((mtm for _, mtm in live_overlay.values()), Decimal("0.00")).quantize(Decimal("0.01"))
     net_pnl = (acc.realized_pnl_inr + unrealized_pnl).quantize(Decimal("0.01"))
     return {
@@ -229,7 +247,8 @@ async def list_paper_positions(
     acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == current_user.id))
     if acc is None:
         acc = await engine.get_or_create_account(db, current_user.id)
-        await db.commit()
+        async with acquire_sqlite_write_lock(db):
+            await db.commit()
     rows = (
         await db.scalars(
             select(PaperPosition)
@@ -239,7 +258,11 @@ async def list_paper_positions(
         )
     ).all()
     open_rows = [r for r in rows if r.status == "OPEN"]
-    live_overlay = await engine.get_open_positions_live_overlay(db, current_user.id, acc=acc, positions=open_rows)
+    live_overlay = (
+        await engine.get_open_positions_live_overlay(db, current_user.id, acc=acc, positions=open_rows)
+        if open_rows
+        else {}
+    )
     out: list[dict[str, Any]] = []
     for r in rows:
         live_ltp, live_mtm = (
@@ -336,7 +359,8 @@ async def get_paper_auto_trade_status(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    return await get_auto_trade_status(db, current_user.id)
+    status = await get_auto_trade_status(db, current_user.id)
+    return {"scan_in_progress": is_scan_in_progress(), **status}
 
 
 @router.put("/auto-trade/config")
@@ -345,6 +369,11 @@ async def update_paper_auto_trade_config(
     current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
+    if payload.paper_research_mode is True and get_settings().trading_mode != TradingMode.PAPER:
+        raise SafetyViolationError(
+            "paper_research_mode is strictly forbidden outside PAPER mode",
+            code="PAPER_RESEARCH_FORBIDDEN_IN_LIVE",
+        )
     await update_auto_trade_config(
         db,
         user_id=current_user.id,
@@ -388,16 +417,18 @@ async def trigger_paper_auto_trade_run(
         timeframe=req.timeframe,
         force=req.force,
         target_user_id=uid,
-        db=db,
+        db=db if settings.environment == "test" else None,
     )
     status = await get_auto_trade_status(db, uid)
     return {
+        "scan_in_progress": is_scan_in_progress(),
         "scan_summary": {
             "scanned_instruments": out.get("scanned_instruments", []),
             "ai_analyzed_count": out.get("ai_analyzed_count", 0),
             "notifications_emitted": out.get("notifications_emitted", 0),
             "auto_traded_count": out.get("auto_traded_count", 0),
             "auto_trade_results": out.get("auto_trade_results", []),
+            "skipped_reason": out.get("skipped_reason"),
         },
         **status,
     }

@@ -725,3 +725,102 @@ async def test_recorder_spot_candle_is_provisional(seeded):
     )
     assert candle is not None
     assert candle.provenance == "RECORDER_PROVISIONAL"
+
+
+@pytest.mark.asyncio
+async def test_tick_writer_flush_rolls_back_on_error_leaving_session_usable(seeded, monkeypatch):
+    from app.brokers.angel_one.websocket import NormalizedTick
+    from app.market_data import tick_store
+
+    db, spot = seeded
+    inst = await db.scalar(
+        select(Instrument).where(Instrument.trading_symbol == _sym(EXP1, 24500, "CE"))
+    )
+    assert inst is not None
+    inst_id = inst.id
+    inst_token = inst.token
+
+    writer = tick_store.AsyncTickBatchWriter(max_batch_size=10, flush_interval_seconds=1.0)
+    writer.enqueue(
+        NormalizedTick(
+            exchange="NFO",
+            token=inst_token,
+            ltp=Decimal("120.50"),
+            bid_price=Decimal("120.00"),
+            ask_price=Decimal("121.00"),
+            bid_qty=50,
+            ask_qty=50,
+            volume=1000,
+            open_interest=5000,
+            exchange_ts_utc=NOW,
+            sequence_no=1,
+        )
+    )
+
+    async def _fail_flush(*args, **kwargs):
+        raise RuntimeError("(sqlite3.OperationalError) database is locked")
+
+    monkeypatch.setattr(tick_store, "persist_normalized_ticks", _fail_flush)
+    inserted = await writer.flush(db, inst_id_by_token={inst_token: inst_id}, provenance="LIVE")
+    assert inserted == 0
+    assert writer.pending_count() == 1
+
+    # Session must remain clean (rolled back) so subsequent writes succeed without PendingRollbackError
+    saved = await record_tick_contract_bars(
+        db,
+        bars=[
+            {
+                "instrument_id": inst_id,
+                "underlying_name": "NIFTY",
+                "expiry_date": EXP1,
+                "strike_price": Decimal("24500"),
+                "option_type": "CE",
+                "bar_ts": NOW,
+                "open_price": Decimal("120"),
+                "high_price": Decimal("122"),
+                "low_price": Decimal("119"),
+                "close_price": Decimal("121"),
+                "cumulative_volume": 1000,
+                "volume_delta": 100,
+                "open_interest": 5000,
+                "provenance": "LIVE",
+            }
+        ],
+    )
+    assert saved == 1
+
+
+@pytest.mark.asyncio
+async def test_recorder_uses_240s_lease_and_renews_cleanly(db_session, monkeypatch):
+    """Recorder lease TTL must stay >=240s so slow index fetches never drop the lease after NIFTY."""
+    from app.market_data import recorder as rec_mod
+
+    seen_ttls: list[int] = []
+
+    async def _fake_try_acquire(key: str, owner: str, ttl_seconds: int = 30, **_kw):
+        seen_ttls.append(ttl_seconds)
+        return True
+
+    async def _fake_renew(key: str, owner: str, ttl_seconds: int = 30):
+        seen_ttls.append(ttl_seconds)
+        return True
+
+    async def _fake_release(key: str, owner: str):
+        return None
+
+    async def _empty_underlyings(_db, *, explicit_underlyings=None):
+        return ()
+
+    monkeypatch.setattr(rec_mod, "try_acquire_lease", _fake_try_acquire)
+    monkeypatch.setattr(rec_mod, "renew_lease", _fake_renew)
+    monkeypatch.setattr(rec_mod, "release_lease", _fake_release)
+    monkeypatch.setattr(rec_mod, "resolve_tracked_underlyings", _empty_underlyings)
+
+    out = await rec_mod.record_market_history_snapshot(
+        db_session,
+        _FakeBroker([]),  # type: ignore[arg-type]
+        now_override_utc=NOW,
+        acquire_lease=True,
+    )
+    assert out["status"] == "recorded"
+    assert seen_ttls and seen_ttls[0] >= 240

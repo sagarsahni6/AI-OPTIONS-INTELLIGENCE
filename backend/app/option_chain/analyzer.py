@@ -345,6 +345,7 @@ def enrich_option_chain(
     # computes both over the full contract set when it can; anything
     # derived here covers only the quoted ±17-strike window.
     raw_max_pain = raw_chain.get("max_pain_strike")
+    max_pain: Decimal | None
     if raw_max_pain is not None:
         max_pain = Decimal(str(raw_max_pain))
         max_pain_scope = str(raw_chain.get("max_pain_scope") or "FULL_CHAIN")

@@ -421,7 +421,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  usePolling(refreshKillStatus, 10_000, { enabled: Boolean(user) });
+  usePolling(refreshKillStatus, 15_000, { enabled: Boolean(user) });
 
   const killSwitchValue = useMemo<KillSwitchState>(
     () => ({ ...killStatus, refresh: refreshKillStatus }),
@@ -437,6 +437,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         !res.trading_mode ||
         typeof res?.live_execution_enabled !== "boolean"
       ) {
+        if (!getStoredAccessToken() && res?.status === "ok") {
+          setHealthError(null);
+          return;
+        }
         setHealthError("System health returned an unexpected shape — mode shown may be stale.");
         return;
       }
@@ -1304,8 +1308,8 @@ function EmergencySheet({
               {kill.active ? (
                 <div className="space-y-2">
                   <p>
-                    Trading is halted. Deactivation requires a fresh MFA step-up and is done in the
-                    Risk Center so the full risk picture is visible first.
+                    Trading is halted. Deactivation is done in the Risk Center so the full risk
+                    picture is visible first.
                   </p>
                   <Button
                     variant="outline"
@@ -1387,7 +1391,7 @@ function EmergencySheet({
         tone="danger"
         confirmLabel="Yes, halt trading"
         busy={busy}
-        requireCheckboxLabel="I understand this cancels open orders and blocks all new entries until deactivated with MFA in the Risk Center."
+        requireCheckboxLabel="I understand this cancels open orders and blocks all new entries until deactivated in the Risk Center."
         body={
           <div className="space-y-2">
             <p>

@@ -25,7 +25,22 @@ export const GENERATOR_UNDERLYINGS = [
   "SENSEX",
 ] as const;
 
+export const GENERATOR_FAMILIES = [
+  { code: "VERTICAL", label: "Vertical" },
+  { code: "IRON_CONDOR", label: "Iron Condor" },
+  { code: "IRON_BUTTERFLY", label: "Iron Fly" },
+  { code: "LONG_BUTTERFLY", label: "Long Fly" },
+  { code: "BWB", label: "Broken-Wing Fly" },
+  { code: "RATIO", label: "Ratio Spread" },
+  { code: "JADE_LIZARD", label: "Jade Lizard" },
+  { code: "REVERSE_JADE_LIZARD", label: "Rev. Jade Lizard" },
+] as const;
+
 export type GeneratorSource = "LIVE" | "RECORDED";
+export type GeneratorHorizon = "AUTO" | "INTRADAY" | "TO_EXPIRY";
+export type GeneratorExpiryMode = "SINGLE" | "MULTI";
+export type GeneratorDirection = "ALL" | "BULLISH" | "BEARISH" | "NEUTRAL";
+export type GeneratorPayoffType = "ALL" | "CREDIT" | "DEBIT";
 
 export interface GeneratorFormState {
   popTargetPct: number;
@@ -38,6 +53,14 @@ export interface GeneratorFormState {
   underlying: string;
   source: GeneratorSource;
   presetCode: string | null;
+  expiryDate?: string;
+  expiryMode?: GeneratorExpiryMode;
+  horizon?: GeneratorHorizon;
+  families?: string[];
+  direction?: GeneratorDirection;
+  payoffType?: GeneratorPayoffType;
+  wingWidthMinSteps?: string;
+  wingWidthMaxSteps?: string;
 }
 
 export interface GeneratorFormErrors {
@@ -47,6 +70,7 @@ export interface GeneratorFormErrors {
   capitalInr?: string;
   underlying?: string;
   source?: string;
+  wingWidth?: string;
 }
 
 export interface GeneratorPresetDef {
@@ -153,6 +177,21 @@ export function validateGeneratorForm(form: GeneratorFormState): GeneratorFormEr
     errors.source = "Choose a chain source.";
   }
 
+  const wMin = (form.wingWidthMinSteps ?? "").trim();
+  const wMax = (form.wingWidthMaxSteps ?? "").trim();
+  if (wMin !== "" || wMax !== "") {
+    const minN = wMin === "" ? null : Number(wMin);
+    const maxN = wMax === "" ? null : Number(wMax);
+    if (
+      (minN !== null && (!Number.isInteger(minN) || minN < 1 || minN > 6)) ||
+      (maxN !== null && (!Number.isInteger(maxN) || maxN < 1 || maxN > 6))
+    ) {
+      errors.wingWidth = "Wing width steps must be whole numbers between 1 and 6.";
+    } else if (minN !== null && maxN !== null && minN > maxN) {
+      errors.wingWidth = "Min wing width cannot exceed max wing width.";
+    }
+  }
+
   return errors;
 }
 
@@ -161,7 +200,23 @@ export function buildGenerateBody(form: GeneratorFormState): Record<string, unkn
     underlying: form.underlying,
     pop_target_pct: form.popTargetPct,
     source: form.source,
+    expiry_mode: form.expiryMode ?? "SINGLE",
+    horizon: form.horizon ?? "AUTO",
+    direction: form.direction ?? "ALL",
+    payoff_type: form.payoffType ?? "ALL",
   };
+  if (form.expiryDate && form.expiryDate.trim() !== "" && (form.expiryMode ?? "SINGLE") === "SINGLE") {
+    body.expiry_date = form.expiryDate.trim();
+  }
+  if (form.families && form.families.length > 0) {
+    body.families = form.families;
+  }
+  if (form.wingWidthMinSteps && form.wingWidthMinSteps.trim() !== "") {
+    body.wing_width_min_steps = Number(form.wingWidthMinSteps);
+  }
+  if (form.wingWidthMaxSteps && form.wingWidthMaxSteps.trim() !== "") {
+    body.wing_width_max_steps = Number(form.wingWidthMaxSteps);
+  }
   if (form.profitTargetPct.trim() !== "") {
     body.profit_target_pct = Number(form.profitTargetPct);
   }
@@ -190,12 +245,20 @@ const VETO_LABELS: Record<string, string> = {
   PORTFOLIO_HEAT_CAP:
     "Adding this would push total open risk past the daily loss limit",
   POP_BELOW_TARGET: "Probability of profit is below your POP target",
+  POP_TARGET_NOT_MET: "Probability of profit is below your POP target",
+  POP_CALIBRATED_BELOW_TARGET: "Calibrated probability of profit is below your POP target",
   PROFIT_TARGET_NOT_MET: "Maximum profit does not reach your profit target",
   MAX_LOSS_ABOVE_LIMIT: "Maximum loss is above your max-loss limit",
+  MAX_LOSS_EXCEEDED: "Maximum loss is above your max-loss limit",
   ILLIQUID_LEG: "One or more legs are too illiquid (wide spread or low open interest)",
   STALE_CHAIN: "The live option chain is stale, so generation was refused",
   NO_RECORDED_CHAIN: "No recorded option chain snapshot is available",
   CANDIDATE_NOT_ACTIONABLE: "This candidate is not actionable and cannot be sent to paper",
+  CAPITAL: "Capital / risk budget cannot carry 1 lot of this structure",
+  POP: "Probability of profit is below your POP target",
+  EV: "Expected value after costs is below the required hurdle",
+  MAX_LOSS: "Maximum loss exceeds your max-loss % limit",
+  PROFIT: "Maximum profit is below your profit target %",
 };
 
 export function vetoLabel(code: string): string {
@@ -274,19 +337,48 @@ export interface GeneratorGreeksModel {
   ivSource: string | null;
 }
 
+export interface GeneratorAdjustmentLeg {
+  strike: number | null;
+  optionType: string;
+  side: string;
+  ratio: number | null;
+  action: string;
+  entryPrice: number | null;
+}
+
 export interface GeneratorAdjustmentModel {
   action: string | null;
+  testedSide: string | null;
+  popFloorPct: number | null;
+  deltaCap: number | null;
   triggers: Array<{
+    side: string | null;
     spot: number | null;
     spotShockPct: number | null;
     reason: string | null;
     popPct: number | null;
     netDelta: number | null;
   }>;
+  adjustmentLegs: GeneratorAdjustmentLeg[];
   estCostInr: number | null;
+  exitCostInr: number | null;
   newMaxLossInr: number | null;
   newPopPct: number | null;
+  displayOnly: boolean;
   note: string | null;
+}
+
+export interface BindingSuggestion {
+  code: string;
+  label: string;
+  patch: Partial<{
+    pop_target_pct: number;
+    capital_inr: number;
+    max_loss_pct: number;
+    profit_target_pct: number;
+    horizon: GeneratorHorizon;
+    expiry_mode: GeneratorExpiryMode;
+  }>;
 }
 
 export interface GeneratorCandidate {
@@ -296,7 +388,12 @@ export interface GeneratorCandidate {
   family: string;
   catalogCode: string;
   direction: string;
+  expiryDate: string | null;
+  dte: number | null;
   actionable: boolean;
+  pareto: boolean;
+  saved: boolean;
+  proposalId: string | null;
   vetoReasons: string[];
   legs: GeneratorLegModel[];
   payoff: {
@@ -318,6 +415,8 @@ export interface GeneratorCandidate {
     popIvMinus2Pct: number | null;
     stabilityPp: number | null;
     managedPopPct: number | null;
+    horizonUsed: string | null;
+    holdingMinutesUsed: number | null;
     warnings: string[];
   };
   ev: {
@@ -342,6 +441,7 @@ export interface GeneratorCandidate {
     lossPctOfCapital: number | null;
     marginEstimatePerLotInr: number | null;
     marginIsEstimated: boolean | null;
+    minCapitalFor1LotInr: number | null;
   };
   constraintResults: Array<{
     name: string;
@@ -354,10 +454,16 @@ export interface GeneratorCandidate {
   scenarios: GeneratorScenarioCell[];
   adjustment: GeneratorAdjustmentModel | null;
   portfolioImpact: {
+    executionMode: string | null;
+    openPositions: number | null;
+    heatBeforeInr: number | null;
+    heatAfterInr: number | null;
     heatBeforePct: number | null;
     heatAfterPct: number | null;
+    heatCapPct: number | null;
     sameDirectionOpen: boolean | null;
     scorePenalty: number | null;
+    veto: boolean | null;
     note: string | null;
   } | null;
   explanation: {
@@ -417,6 +523,7 @@ export interface GeneratorRun {
     bindingConstraint: string | null;
     explanation: string | null;
     nearestCandidateId: string | null;
+    bindingSuggestions: BindingSuggestion[];
   };
   calibration: CalibrationModel;
   regime: {
@@ -425,13 +532,20 @@ export interface GeneratorRun {
     calibrated: boolean | null;
   };
   portfolio: {
+    executionMode: string | null;
     openPositions: number | null;
     heatBeforePct: number | null;
+    paper: { openPositions: number; heatBeforeInr: number | null } | null;
+    live: { openPositions: number; heatBeforeInr: number | null } | null;
   };
   candidates: GeneratorCandidate[];
   pareto: ParetoPointModel[];
   evaluatedCount: number | null;
   actionableCount: number | null;
+  expiriesScanned: string[];
+  expiryMode: string | null;
+  horizon: string | null;
+  durationMs: number | null;
   generatedAt: string | null;
 }
 
@@ -441,14 +555,20 @@ export interface GeneratorBacktest {
   underlying: string | null;
   startDate: string | null;
   endDate: string | null;
+  includePaper: boolean;
+  provenanceWarning: string | null;
+  provenanceMix: Record<string, number>;
+  dataSource: string | null;
   evaluatedCount: number | null;
   settledCount: number | null;
+  skippedCount: number | null;
   folds: Array<{
     fold: string;
     expiryDate: string | null;
     n: number | null;
     winRatePct: number | null;
     meanR: number | null;
+    meanPnlInr: number | null;
     predictedPopPct: number | null;
     realizedWinRatePct: number | null;
   }>;
@@ -457,6 +577,67 @@ export interface GeneratorBacktest {
   evRealisedInr: number | null;
   caveats: string[];
   message: string | null;
+}
+
+export interface GeneratorPreflight {
+  underlying: string;
+  checkedAtUtc: string | null;
+  market: { state: string; isOpen: boolean; label: string };
+  liveChain: {
+    available: boolean;
+    snapshotTsUtc: string | null;
+    ageSeconds: number | null;
+    isStale: boolean;
+    spotPrice: number | null;
+    expiryDate: string | null;
+  };
+  recordedChain: {
+    available: boolean;
+    latestSnapshotTsUtc: string | null;
+    provenance: string | null;
+    snapshotCount: number;
+  };
+  expiries: Array<{ expiryDate: string; dte: number; tag: string }>;
+  profile: {
+    capitalInr: number | null;
+    riskPerTradePct: number | null;
+    tierRiskBudgetInr: number | null;
+    dailyLossLimitPct: number | null;
+    maxBidAskSpreadPct: number | null;
+    executionMode: string;
+  };
+  portfolio: {
+    paper: { openPositions: number; heatBeforeInr: number | null; heatBeforePct: number | null };
+    live: { openPositions: number; heatBeforeInr: number | null; heatBeforePct: number | null };
+  };
+  calibrationProgress: {
+    nOpen: number;
+    nSettled: number;
+    maxBucketN: number;
+    targetPerBucket: number;
+  };
+}
+
+export interface GeneratorRunSummary {
+  runId: string;
+  runType: string;
+  status: string;
+  underlying: string;
+  expiryDate: string | null;
+  expiriesScanned: string[];
+  expiryMode: string;
+  horizon: string;
+  preset: string | null;
+  popTargetPct: number | null;
+  capitalInr: number | null;
+  maxLossPct: number | null;
+  profitTargetPct: number | null;
+  evaluatedCount: number;
+  actionableCount: number;
+  bindingConstraint: string | null;
+  chainProvenance: string | null;
+  durationMs: number | null;
+  generatedAt: string | null;
 }
 
 /* ------------------------------------------------------------ normalization */
@@ -501,20 +682,42 @@ function normalizeGreeks(value: unknown): GeneratorGreeksModel | null {
 function normalizeAdjustment(value: unknown): GeneratorAdjustmentModel | null {
   const raw = asRecord(value);
   if (Object.keys(raw).length === 0) return null;
-  const triggersRaw = Array.isArray(raw.triggers) ? raw.triggers : [];
-  const triggers = triggersRaw.map((entry) => {
-    const t = asRecord(entry);
-    return {
-      spot: num(pick(t, ["spot", "trigger_spot"])),
-      spotShockPct: num(pick(t, ["spot_shock_pct"])),
-      reason: str(pick(t, ["reason"])) || null,
-      popPct: num(pick(t, ["pop_pct", "pop_rank_pct"])),
-      netDelta: num(pick(t, ["net_delta", "delta"])),
-    };
-  });
+  const triggers: GeneratorAdjustmentModel["triggers"] = [];
+
+  // Primary backend contract: trigger_levels.{upside, downside, pop_floor_pct, delta_cap}
+  const levels = asRecord(raw.trigger_levels);
+  for (const side of ["upside", "downside"] as const) {
+    const entry = levels[side];
+    if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+      const t = asRecord(entry);
+      triggers.push({
+        side: side.toUpperCase(),
+        spot: num(pick(t, ["spot", "trigger_spot"])),
+        spotShockPct: num(pick(t, ["shock_pct", "spot_shock_pct"])),
+        reason: str(pick(t, ["reason"])) || null,
+        popPct: num(pick(t, ["pop_pct", "pop_rank_pct"])),
+        netDelta: num(pick(t, ["net_delta", "delta"])),
+      });
+    }
+  }
+  // Legacy triggers[] fallback.
+  if (triggers.length === 0 && Array.isArray(raw.triggers)) {
+    for (const entry of raw.triggers) {
+      const t = asRecord(entry);
+      triggers.push({
+        side: str(pick(t, ["side"])) || null,
+        spot: num(pick(t, ["spot", "trigger_spot"])),
+        spotShockPct: num(pick(t, ["spot_shock_pct", "shock_pct"])),
+        reason: str(pick(t, ["reason"])) || null,
+        popPct: num(pick(t, ["pop_pct", "pop_rank_pct"])),
+        netDelta: num(pick(t, ["net_delta", "delta"])),
+      });
+    }
+  }
   // Single-trigger shape fallback.
   if (triggers.length === 0 && raw.trigger_spot !== undefined) {
     triggers.push({
+      side: null,
       spot: num(raw.trigger_spot),
       spotShockPct: num(pick(raw, ["trigger_spot_shock_pct"])),
       reason: str(pick(raw, ["trigger_reason"])) || null,
@@ -522,12 +725,30 @@ function normalizeAdjustment(value: unknown): GeneratorAdjustmentModel | null {
       netDelta: null,
     });
   }
+  const adjLegsRaw = Array.isArray(raw.adjustment_legs) ? raw.adjustment_legs : [];
+  const adjustmentLegs: GeneratorAdjustmentLeg[] = adjLegsRaw.map((entry) => {
+    const leg = asRecord(entry);
+    return {
+      strike: num(pick(leg, ["strike", "strike_price"])),
+      optionType: str(pick(leg, ["option_type"]), "—"),
+      side: str(pick(leg, ["side"]), "—"),
+      ratio: num(pick(leg, ["ratio"])),
+      action: str(pick(leg, ["action"]), "—"),
+      entryPrice: num(pick(leg, ["entry_price"])),
+    };
+  });
   return {
     action: str(pick(raw, ["action"])) || null,
+    testedSide: str(pick(raw, ["tested_side"])) || null,
+    popFloorPct: num(pick(levels, ["pop_floor_pct"])),
+    deltaCap: num(pick(levels, ["delta_cap"])),
     triggers,
+    adjustmentLegs,
     estCostInr: num(pick(raw, ["est_cost_inr", "estimated_cost_inr"])),
+    exitCostInr: num(pick(raw, ["exit_cost_inr"])),
     newMaxLossInr: num(pick(raw, ["new_max_loss_inr"])),
     newPopPct: num(pick(raw, ["new_pop_pct"])),
+    displayOnly: boolOrNull(raw.display_only) ?? true,
     note: str(pick(raw, ["note", "description"])) || null,
   };
 }
@@ -608,7 +829,12 @@ export function normalizeCandidate(value: unknown): GeneratorCandidate {
     family: str(pick(raw, ["family"]), "—"),
     catalogCode: str(pick(raw, ["catalog_code"]), "—"),
     direction: str(pick(raw, ["direction"]), "—"),
+    expiryDate: str(pick(raw, ["expiry_date"])) || str(pick(sizing, ["expiry_date"])) || null,
+    dte: num(pick(raw, ["dte"])),
     actionable: boolOrNull(pick(raw, ["actionable"])) ?? false,
+    pareto: boolOrNull(pick(raw, ["pareto"])) ?? false,
+    saved: boolOrNull(pick(raw, ["saved"])) ?? false,
+    proposalId: str(pick(raw, ["proposal_id"])) || null,
     vetoReasons: stringList(raw.veto_reasons),
     legs: legsRaw.map(normalizeLeg),
     payoff: {
@@ -630,6 +856,8 @@ export function normalizeCandidate(value: unknown): GeneratorCandidate {
       popIvMinus2Pct: num(pick(pop, ["pop_iv_minus2_pct"])),
       stabilityPp: num(pick(pop, ["stability_pp"])),
       managedPopPct: num(pick(pop, ["managed_pop_pct"])),
+      horizonUsed: str(pick(pop, ["horizon_used"])) || null,
+      holdingMinutesUsed: num(pick(pop, ["holding_minutes_used"])),
       warnings: stringList(pop.warnings),
     },
     ev: {
@@ -653,6 +881,7 @@ export function normalizeCandidate(value: unknown): GeneratorCandidate {
       lossPctOfCapital: num(pick(sizing, ["loss_pct_of_capital"])),
       marginEstimatePerLotInr: num(pick(sizing, ["margin_estimate_per_lot_inr"])),
       marginIsEstimated: boolOrNull(pick(sizing, ["margin_is_estimated"])),
+      minCapitalFor1LotInr: num(pick(sizing, ["min_capital_for_1_lot_inr"])),
     },
     constraintResults,
     score: num(pick(raw, ["score"])),
@@ -663,10 +892,17 @@ export function normalizeCandidate(value: unknown): GeneratorCandidate {
       Object.keys(portfolioRaw).length === 0
         ? null
         : {
+            executionMode: str(pick(portfolioRaw, ["execution_mode"])) || null,
+            openPositions: num(pick(portfolioRaw, ["open_positions"])),
+            heatBeforeInr: num(pick(portfolioRaw, ["heat_before_inr"])),
+            heatAfterInr: num(pick(portfolioRaw, ["heat_after_inr"])),
             heatBeforePct: num(pick(portfolioRaw, ["heat_before_pct"])),
             heatAfterPct: num(pick(portfolioRaw, ["heat_after_pct"])),
-            sameDirectionOpen: boolOrNull(pick(portfolioRaw, ["same_direction_open"])),
+            heatCapPct: num(pick(portfolioRaw, ["heat_cap_pct"])),
+            sameDirectionOpen:
+              boolOrNull(pick(portfolioRaw, ["concentration_penalty_applied", "same_direction_open"])) ?? null,
             scorePenalty: num(pick(portfolioRaw, ["score_penalty"])),
+            veto: boolOrNull(pick(portfolioRaw, ["veto"])),
             note: str(pick(portfolioRaw, ["note"])) || null,
           },
     explanation: normalizeExplanation(raw.explanation),
@@ -770,6 +1006,20 @@ export function normalizeRun(value: unknown): GeneratorRun {
       bindingConstraint: str(pick(feasibility, ["binding_constraint"])) || null,
       explanation: str(pick(feasibility, ["explanation"])) || null,
       nearestCandidateId: str(pick(feasibility, ["nearest_candidate_id"])) || null,
+      bindingSuggestions: Array.isArray(feasibility.binding_suggestions)
+        ? feasibility.binding_suggestions
+            .map((entry) => {
+              const s = asRecord(entry);
+              const label = str(pick(s, ["label"]));
+              if (!label) return null;
+              return {
+                code: str(pick(s, ["code"]), "ADJUST"),
+                label,
+                patch: asRecord(s.patch) as BindingSuggestion["patch"],
+              };
+            })
+            .filter((x): x is BindingSuggestion => x !== null)
+        : [],
     },
     calibration: normalizeCalibration(raw.calibration),
     regime: {
@@ -778,36 +1028,70 @@ export function normalizeRun(value: unknown): GeneratorRun {
       calibrated: boolOrNull(pick(regime, ["calibrated"])),
     },
     portfolio: {
+      executionMode: str(pick(portfolio, ["execution_mode"])) || null,
       openPositions: num(pick(portfolio, ["open_positions"])),
       heatBeforePct: num(pick(portfolio, ["heat_before_pct"])),
+      paper: portfolio.paper
+        ? {
+            openPositions: num(asRecord(portfolio.paper).open_positions) ?? 0,
+            heatBeforeInr: num(asRecord(portfolio.paper).heat_before_inr),
+          }
+        : null,
+      live: portfolio.live
+        ? {
+            openPositions: num(asRecord(portfolio.live).open_positions) ?? 0,
+            heatBeforeInr: num(asRecord(portfolio.live).heat_before_inr),
+          }
+        : null,
     },
     candidates,
     pareto,
     evaluatedCount: num(pick(raw, ["evaluated_count"])),
     actionableCount: num(pick(raw, ["actionable_count"])),
+    expiriesScanned: stringList(raw.expiries_scanned),
+    expiryMode: str(pick(raw, ["expiry_mode"])) || null,
+    horizon: str(pick(raw, ["horizon"])) || null,
+    durationMs: num(pick(raw, ["duration_ms"])),
     generatedAt: str(pick(raw, ["generated_at"])) || null,
   };
 }
 
 export function normalizeBacktest(value: unknown): GeneratorBacktest {
   const raw = asRecord(value);
-  const report = asRecord(raw.backtest_report);
+  // Backend returns `raw.report`; also accept `raw.backtest_report` (stored run payload).
+  const report =
+    Object.keys(asRecord(raw.report)).length > 0
+      ? asRecord(raw.report)
+      : asRecord(raw.backtest_report);
+  const counts = asRecord(report.counts);
+  const evComp = asRecord(report.ev_predicted_vs_realised);
   const foldsRaw = Array.isArray(raw.folds)
     ? raw.folds
     : Array.isArray(report.folds)
       ? report.folds
       : [];
-  const bucketsSource = raw.buckets ?? report.buckets;
+  const bucketsSource = raw.buckets ?? report.pop_buckets ?? report.buckets;
   const caveatsSource = raw.caveats ?? report.caveats;
+  const provMixRaw = asRecord(counts.provenance_mix);
+  const provenanceMix: Record<string, number> = {};
+  for (const [k, v] of Object.entries(provMixRaw)) {
+    const n = num(v);
+    if (n !== null) provenanceMix[k] = n;
+  }
 
   return {
     runId: str(pick(raw, ["run_id", "id"])) || null,
-    status: str(pick(raw, ["status"]), "UNKNOWN"),
+    status: str(pick(raw, ["status"]), str(pick(report, ["status"]), "UNKNOWN")),
     underlying: str(pick(raw, ["underlying", "underlying_name"])) || null,
     startDate: str(pick(raw, ["start_date"])) || null,
     endDate: str(pick(raw, ["end_date"])) || null,
-    evaluatedCount: num(pick(raw, ["evaluated_count"])),
-    settledCount: num(pick(raw, ["settled_count"])),
+    includePaper: boolOrNull(pick(report, ["include_paper"])) ?? boolOrNull(raw.include_paper) ?? false,
+    provenanceWarning: str(pick(report, ["provenance_warning"])) || null,
+    provenanceMix,
+    dataSource: str(pick(counts, ["data_source"])) || null,
+    evaluatedCount: num(pick(counts, ["evaluations"])) ?? num(pick(raw, ["evaluated_count"])),
+    settledCount: num(pick(counts, ["settled"])) ?? num(pick(raw, ["settled_count"])),
+    skippedCount: num(pick(counts, ["skipped"])),
     folds: foldsRaw.map((entry, i) => {
       const f = asRecord(entry);
       const foldVal = pick(f, ["fold"]);
@@ -818,15 +1102,16 @@ export function normalizeBacktest(value: unknown): GeneratorBacktest {
         n: num(pick(f, ["n"])),
         winRatePct: num(pick(f, ["win_rate_pct", "win_rate"])),
         meanR: num(pick(f, ["mean_r"])),
-        predictedPopPct: num(pick(f, ["predicted_pop_pct", "mean_predicted_pop_pct"])),
+        meanPnlInr: num(pick(f, ["mean_pnl_inr"])),
+        predictedPopPct: num(pick(f, ["predicted_pop_pct", "mean_predicted_pop_pct", "predicted_pop_mean_pct"])),
         realizedWinRatePct: num(
           pick(f, ["realized_win_rate_pct", "realised_win_rate_pct", "win_rate_pct"])
         ),
       };
     }),
     buckets: normalizeCalibration({ buckets: bucketsSource }).buckets,
-    evPredictedInr: num(pick(raw, ["ev_predicted_inr"])),
-    evRealisedInr: num(pick(raw, ["ev_realised_inr", "ev_realized_inr"])),
+    evPredictedInr: num(pick(evComp, ["predicted_ev_mean_inr"])) ?? num(pick(raw, ["ev_predicted_inr"])),
+    evRealisedInr: num(pick(evComp, ["realised_mean_pnl_inr"])) ?? num(pick(raw, ["ev_realised_inr", "ev_realized_inr"])),
     caveats: stringList(caveatsSource),
     message: str(pick(raw, ["message"])) || null,
   };
@@ -907,7 +1192,177 @@ export function paretoScale(points: ParetoPointModel[]): ParetoScale {
   };
 }
 
+export type CandidateSortKey = "rank" | "score" | "pop" | "ev" | "maxLoss" | "dte";
+export type CandidateQuickFilter = "ALL" | "ACTIONABLE" | "PARETO" | "NEAR_MISS";
+
+export function filterAndSortCandidates(
+  candidates: GeneratorCandidate[],
+  filter: CandidateQuickFilter,
+  sortKey: CandidateSortKey,
+  sortDir: "asc" | "desc"
+): GeneratorCandidate[] {
+  const filtered = candidates.filter((c) => {
+    if (filter === "ACTIONABLE") return c.actionable;
+    if (filter === "PARETO") return c.pareto;
+    if (filter === "NEAR_MISS") return !c.actionable;
+    return true;
+  });
+  const mult = sortDir === "asc" ? 1 : -1;
+  return [...filtered].sort((a, b) => {
+    const val = (c: GeneratorCandidate): number => {
+      switch (sortKey) {
+        case "rank":
+          return c.rank ?? 9999;
+        case "score":
+          return c.score ?? -Infinity;
+        case "pop":
+          return c.pop.popRankPct ?? -Infinity;
+        case "ev":
+          return c.ev.evPerLotInr ?? -Infinity;
+        case "maxLoss":
+          return c.payoff.maxLossPerLotInr ?? Infinity;
+        case "dte":
+          return c.dte ?? 9999;
+      }
+    };
+    return (val(a) - val(b)) * mult;
+  });
+}
+
 /* ------------------------------------------------------------------- fetch */
+
+export async function fetchPreflight(underlying: string): Promise<GeneratorPreflight> {
+  const data = await apiRequest<Record<string, unknown>>(
+    `/generator/preflight?underlying=${encodeURIComponent(underlying)}`
+  );
+  const raw = asRecord(data);
+  const market = asRecord(raw.market);
+  const live = asRecord(raw.live_chain);
+  const rec = asRecord(raw.recorded_chain);
+  const prof = asRecord(raw.profile);
+  const port = asRecord(raw.portfolio);
+  const pPaper = asRecord(port.paper);
+  const pLive = asRecord(port.live);
+  const cal = asRecord(raw.calibration_progress);
+  const expiriesRaw = Array.isArray(raw.expiries) ? raw.expiries : [];
+  return {
+    underlying: str(raw.underlying, underlying),
+    checkedAtUtc: str(raw.checked_at_utc) || null,
+    market: {
+      state: str(market.state, "CLOSED"),
+      isOpen: boolOrNull(market.is_open) ?? false,
+      label: str(market.label, "Closed"),
+    },
+    liveChain: {
+      available: boolOrNull(live.available) ?? false,
+      snapshotTsUtc: str(live.snapshot_ts_utc) || null,
+      ageSeconds: num(live.age_seconds),
+      isStale: boolOrNull(live.is_stale) ?? true,
+      spotPrice: num(live.spot_price),
+      expiryDate: str(live.expiry_date) || null,
+    },
+    recordedChain: {
+      available: boolOrNull(rec.available) ?? false,
+      latestSnapshotTsUtc: str(rec.latest_snapshot_ts_utc) || null,
+      provenance: str(rec.provenance) || null,
+      snapshotCount: num(rec.snapshot_count) ?? 0,
+    },
+    expiries: expiriesRaw.map((e) => {
+      const r = asRecord(e);
+      return {
+        expiryDate: str(r.expiry_date),
+        dte: num(r.dte) ?? 0,
+        tag: str(r.tag, "WEEKLY"),
+      };
+    }).filter((e) => e.expiryDate !== ""),
+    profile: {
+      capitalInr: num(prof.capital_inr),
+      riskPerTradePct: num(prof.risk_per_trade_pct),
+      tierRiskBudgetInr: num(prof.tier_risk_budget_inr),
+      dailyLossLimitPct: num(prof.daily_loss_limit_pct),
+      maxBidAskSpreadPct: num(prof.max_bid_ask_spread_pct),
+      executionMode: str(prof.execution_mode, "PAPER"),
+    },
+    portfolio: {
+      paper: {
+        openPositions: num(pPaper.open_positions) ?? 0,
+        heatBeforeInr: num(pPaper.heat_before_inr),
+        heatBeforePct: num(pPaper.heat_before_pct),
+      },
+      live: {
+        openPositions: num(pLive.open_positions) ?? 0,
+        heatBeforeInr: num(pLive.heat_before_inr),
+        heatBeforePct: num(pLive.heat_before_pct),
+      },
+    },
+    calibrationProgress: {
+      nOpen: num(cal.n_open) ?? 0,
+      nSettled: num(cal.n_settled) ?? 0,
+      maxBucketN: num(cal.max_bucket_n) ?? 0,
+      targetPerBucket: num(cal.target_per_bucket) ?? 30,
+    },
+  };
+}
+
+export async function fetchRunById(runId: string): Promise<GeneratorRun> {
+  const data = await apiRequest<GeneratorRunResponse>(`/generator/runs/${encodeURIComponent(runId)}`);
+  return normalizeRun(data);
+}
+
+export async function fetchRuns(params?: {
+  underlying?: string;
+  runType?: string;
+  limit?: number;
+}): Promise<GeneratorRunSummary[]> {
+  const qs = new URLSearchParams();
+  if (params?.underlying) qs.set("underlying", params.underlying);
+  if (params?.runType) qs.set("run_type", params.runType);
+  if (params?.limit) qs.set("limit", String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const data = await apiRequest<Array<Record<string, unknown>>>(`/generator/runs${suffix}`);
+  return (Array.isArray(data) ? data : []).map((raw) => ({
+    runId: str(raw.run_id),
+    runType: str(raw.run_type, "LIVE"),
+    status: str(raw.status, "UNKNOWN"),
+    underlying: str(raw.underlying, "NIFTY"),
+    expiryDate: str(raw.expiry_date) || null,
+    expiriesScanned: stringList(raw.expiries_scanned),
+    expiryMode: str(raw.expiry_mode, "SINGLE"),
+    horizon: str(raw.horizon, "AUTO"),
+    preset: str(raw.preset) || null,
+    popTargetPct: num(raw.pop_target_pct),
+    capitalInr: num(raw.capital_inr),
+    maxLossPct: num(raw.max_loss_pct),
+    profitTargetPct: num(raw.profit_target_pct),
+    evaluatedCount: num(raw.evaluated_count) ?? 0,
+    actionableCount: num(raw.actionable_count) ?? 0,
+    bindingConstraint: str(raw.binding_constraint) || null,
+    chainProvenance: str(raw.chain_provenance) || null,
+    durationMs: num(raw.duration_ms),
+    generatedAt: str(raw.generated_at) || null,
+  }));
+}
+
+export async function fetchSavedCandidates(): Promise<GeneratorCandidate[]> {
+  const data = await apiRequest<Array<Record<string, unknown>>>("/generator/saved");
+  return (Array.isArray(data) ? data : []).map(normalizeCandidate);
+}
+
+export async function compareCandidates(ids: string[]): Promise<GeneratorCandidate[]> {
+  const qs = encodeURIComponent(ids.slice(0, 3).join(","));
+  const data = await apiRequest<{ candidates?: Array<Record<string, unknown>> }>(
+    `/generator/candidates/compare?ids=${qs}`
+  );
+  return (Array.isArray(data?.candidates) ? data.candidates : []).map(normalizeCandidate);
+}
+
+export async function fetchCandidateMargin(candidateId: string): Promise<GeneratorCandidate> {
+  const data = await apiRequest<Record<string, unknown>>(
+    `/generator/candidates/${encodeURIComponent(candidateId)}/margin`,
+    { method: "POST", body: JSON.stringify({}), timeoutMs: 20_000 }
+  );
+  return normalizeCandidate(data);
+}
 
 export async function generateStrategies(
   form: GeneratorFormState
@@ -942,13 +1397,23 @@ export async function runBacktest(body: {
   profitTargetPct?: number;
   maxLossPct?: number;
   capitalInr?: number;
+  horizon?: GeneratorHorizon;
+  direction?: GeneratorDirection;
+  payoffType?: GeneratorPayoffType;
+  families?: string[];
+  includePaper?: boolean;
 }): Promise<GeneratorBacktest> {
   const payload: Record<string, unknown> = {
     underlying: body.underlying,
     start_date: body.startDate,
     end_date: body.endDate,
     pop_target_pct: body.popTargetPct,
+    horizon: body.horizon ?? "AUTO",
+    direction: body.direction ?? "ALL",
+    payoff_type: body.payoffType ?? "ALL",
+    include_paper: Boolean(body.includePaper),
   };
+  if (body.families && body.families.length > 0) payload.families = body.families;
   if (body.profitTargetPct !== undefined) payload.profit_target_pct = body.profitTargetPct;
   if (body.maxLossPct !== undefined) payload.max_loss_pct = body.maxLossPct;
   if (body.capitalInr !== undefined) payload.capital_inr = body.capitalInr;
@@ -968,8 +1433,6 @@ export async function explainCandidate(
     { method: "POST", body: JSON.stringify({}), timeoutMs: 120_000 }
   );
   const raw = asRecord(data);
-  // The endpoint may return the full candidate payload or just the
-  // explanation object; accept both without inventing fields.
   if (raw.candidate_id !== undefined || raw.legs !== undefined) {
     return normalizeCandidate(data).explanation;
   }
@@ -1000,13 +1463,20 @@ export async function sendCandidateToPaper(
 export async function saveCandidate(candidateId: string): Promise<void> {
   await apiRequest(`/generator/candidates/${encodeURIComponent(candidateId)}/save`, {
     method: "POST",
-    body: JSON.stringify({}),
+    body: JSON.stringify({ saved: true }),
   });
 }
 
-export async function shadowWatchCandidate(candidateId: string): Promise<void> {
-  await apiRequest(`/generator/candidates/${encodeURIComponent(candidateId)}/shadow-watch`, {
-    method: "POST",
-    body: JSON.stringify({ confirmed: true }),
+export async function unsaveCandidate(candidateId: string): Promise<void> {
+  await apiRequest(`/generator/candidates/${encodeURIComponent(candidateId)}/save`, {
+    method: "DELETE",
   });
+}
+
+export async function shadowWatchCandidate(candidateId: string): Promise<{ duplicate: boolean }> {
+  const data = await apiRequest<{ duplicate?: boolean }>(
+    `/generator/candidates/${encodeURIComponent(candidateId)}/shadow-watch`,
+    { method: "POST", body: JSON.stringify({ confirmed: true }) }
+  );
+  return { duplicate: Boolean(data?.duplicate) };
 }

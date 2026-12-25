@@ -921,11 +921,12 @@ class EventDrivenBacktester:
                 return Decimal("0.00")
             if open_pos.get("linear_asset"):
                 qty_u = Decimal(int(open_pos["quantity"]))
-                px_u = bar_ref.close_price
+                px_u: Decimal = bar_ref.close_price
+                entry_disp_px: Decimal = open_pos["entry_display_px"]
                 if open_pos["side"] == "BUY":
-                    return ((px_u - open_pos["entry_display_px"]) * qty_u).quantize(Decimal("0.01"))
-                return ((open_pos["entry_display_px"] - px_u) * qty_u).quantize(Decimal("0.01"))
-            pnl_u = -open_pos["entry_charges"]
+                    return ((px_u - entry_disp_px) * qty_u).quantize(Decimal("0.01"))
+                return ((entry_disp_px - px_u) * qty_u).quantize(Decimal("0.01"))
+            pnl_u: Decimal = -open_pos["entry_charges"]
             for leg in open_pos["legs"]:
                 ob = opts_map.get(leg["trading_symbol"])
                 mark = (

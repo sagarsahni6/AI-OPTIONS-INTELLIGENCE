@@ -12,6 +12,7 @@ from app.auth.dependencies import get_current_user, require_roles
 from app.brokers.factory import get_broker_adapter
 from app.core.config import UserRole, get_settings
 from app.core.exceptions import AppError, NotFoundError, SafetyViolationError
+from app.core.locks import acquire_sqlite_write_lock
 from app.core.logging import get_logger
 from app.core.time_utils import to_utc, utc_now
 from app.database.session import get_db_session
@@ -79,7 +80,8 @@ async def mark_notification_read(
     if row is None:
         raise NotFoundError("Notification", str(notification_id))
     row.is_read = True
-    await db.commit()
+    async with acquire_sqlite_write_lock(db):
+        await db.commit()
     return {"id": str(row.id), "is_read": True}
 
 
@@ -318,8 +320,8 @@ async def telegram_callback_webhook(
     # Approvals are never executable from chat, regardless of sender.
     if verified_action.startswith(("APPROVE:", "APPROVE_PROPOSAL:", "REJECT_PROPOSAL:")):
         raise SafetyViolationError(
-            "Trade approvals/rejections require MFA step-up on /approvals, not a chat tap alone.",
-            code="MFA_STEP_UP_REQUIRED",
+            "Trade approvals/rejections require explicit confirmation on /approvals, not a chat tap alone.",
+            code="APP_CONFIRMATION_REQUIRED",
         )
 
     if not sender_is_allowed(from_id=from_id, chat_id=chat_id):

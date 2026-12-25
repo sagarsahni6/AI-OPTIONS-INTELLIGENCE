@@ -171,7 +171,7 @@ def evaluate_meta_filter(
     def _precision(idxs: list[int]) -> float | None:
         if not idxs:
             return None
-        return round(sum(dataset["y"][i] for i in idxs) / len(idxs), 4)
+        return round(sum(float(dataset["y"][i]) for i in idxs) / len(idxs), 4)
 
     primary_prec = _precision(primary_idx)
     # L7: lift is measured against the scored subset for both arms —

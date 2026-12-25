@@ -233,8 +233,10 @@ def _vec_bsm_price(
     nd2 = np.fromiter((0.5 * (1.0 + math.erf(float(x) * inv_rt2)) for x in d2), dtype=float, count=len(d2))
     disc = math.exp(-rate * t_years)
     if is_call:
-        return np.maximum(0.0, spots * nd1 - strike * disc * nd2)
-    return np.maximum(0.0, strike * disc * (1.0 - nd2) - spots * (1.0 - nd1))
+        call_payoff: np.ndarray = np.maximum(0.0, spots * nd1 - strike * disc * nd2)
+        return call_payoff
+    put_payoff: np.ndarray = np.maximum(0.0, strike * disc * (1.0 - nd2) - spots * (1.0 - nd1))
+    return put_payoff
 
 
 def holding_years_act365(max_holding_minutes: int) -> float:
@@ -284,7 +286,11 @@ def compute_surface_implied_pop_and_ev(
     has_fallback = fallback_iv_pct is not None and float(fallback_iv_pct) > 0
     if not has_surface and not has_fallback:
         raise ValueError("IV_UNAVAILABLE: surface EV requires an IV surface or ATM IV")
-    base_vol = max(0.05, min(1.50, float(fallback_iv_pct) / 100.0)) if has_fallback else 0.15
+    base_vol = (
+        max(0.05, min(1.50, float(fallback_iv_pct) / 100.0))
+        if fallback_iv_pct is not None and float(fallback_iv_pct) > 0
+        else 0.15
+    )
 
     # Build monotonic strike -> vol surface interpolator (linear interpolation, flat wings)
     surf_items = sorted(

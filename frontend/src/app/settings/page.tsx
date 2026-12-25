@@ -9,8 +9,7 @@ import { Button, PanelError, SectionHeader, StatusPill } from "@/components/comm
 import { ApiError, apiRequest, getStoredAccessToken } from "@/lib/api";
 import { formatInr } from "@/lib/format";
 import { isOutcomeUnknownError } from "@/lib/outcomes";
-import { useNow, usePolling } from "@/lib/polling";
-import QRCode from "qrcode";
+import { usePolling } from "@/lib/polling";
 import type { UserProfile } from "@/types/trading";
 
 interface ModelProfileRow {
@@ -76,7 +75,7 @@ const DEFAULT_REASONS = new Set([
 
 const SECTION_NAV = [
   { id: "settings-models", label: "AI Models" },
-  { id: "settings-broker", label: "Broker Vault & MFA" },
+  { id: "settings-broker", label: "Broker Vault" },
   { id: "settings-automation", label: "Automation & Telegram" },
   { id: "settings-compliance", label: "Compliance Gate" },
   { id: "settings-danger-zone", label: "Danger Zone: Live Execution" },
@@ -153,26 +152,10 @@ export default function SettingsPage() {
   const [modeReason, setModeReason] = useState("");
   const [modeReasonError, setModeReasonError] = useState<string | null>(null);
   const [systemConfig, setSystemConfig] = useState<SystemConfiguration | null>(null);
-  const [stepUpCode, setStepUpCode] = useState("");
-  const [stepUpVerifiedUntil, setStepUpVerifiedUntil] = useState<number | null>(null);
-  const [stepUpError, setStepUpError] = useState<string | null>(null);
-  const [verifyingStepUp, setVerifyingStepUp] = useState(false);
-  const [showStepUp, setShowStepUp] = useState(false);
+  const [modeConfirmPassword, setModeConfirmPassword] = useState("");
+  const [modePasswordError, setModePasswordError] = useState<string | null>(null);
   const [modeConfirmOpen, setModeConfirmOpen] = useState(false);
   const [applyingMode, setApplyingMode] = useState(false);
-  const now = useNow(1000);
-
-  const [mfaSecret, setMfaSecret] = useState<string | null>(null);
-  const [mfaUri, setMfaUri] = useState<string | null>(null);
-  const [mfaQrDataUrl, setMfaQrDataUrl] = useState<string | null>(null);
-  const [mfaSecretHidden, setMfaSecretHidden] = useState(false);
-  const [mfaExpiresAt, setMfaExpiresAt] = useState<number | null>(null);
-  const [mfaCode, setMfaCode] = useState("");
-  const [mfaCurrentCode, setMfaCurrentCode] = useState("");
-  const [needsCurrentCode, setNeedsCurrentCode] = useState(false);
-  const [mfaError, setMfaError] = useState<string | null>(null);
-  const [mfaBusy, setMfaBusy] = useState(false);
-  const [copiedWhat, setCopiedWhat] = useState<string | null>(null);
 
   const [brokerConfigured, setBrokerConfigured] = useState(false);
   const [vaultClientMasked, setVaultClientMasked] = useState<string | null>(null);
@@ -185,16 +168,18 @@ export default function SettingsPage() {
   const [totpSecret, setTotpSecret] = useState("");
   const [staticIp, setStaticIp] = useState("");
   const [staticIpError, setStaticIpError] = useState<string | null>(null);
-  const [brokerMfaCode, setBrokerMfaCode] = useState("");
-  const [brokerMfaError, setBrokerMfaError] = useState<string | null>(null);
+  const [brokerConfirmPassword, setBrokerConfirmPassword] = useState("");
+  const [brokerPasswordError, setBrokerPasswordError] = useState<string | null>(null);
   const [vaultDeleteOpen, setVaultDeleteOpen] = useState(false);
-  const [vaultDeleteMfaCode, setVaultDeleteMfaCode] = useState("");
+  const [vaultDeletePassword, setVaultDeletePassword] = useState("");
   const [vaultDeleteBusy, setVaultDeleteBusy] = useState(false);
   const [vaultDeleteError, setVaultDeleteError] = useState<string | null>(null);
 
   const [evidenceNotes, setEvidenceNotes] = useState<Record<string, string>>({});
   const [evidenceErrors, setEvidenceErrors] = useState<Record<string, string>>({});
   const [pendingAttest, setPendingAttest] = useState<{ checkCode: string; satisfied: boolean } | null>(null);
+  const [attestConfirmPassword, setAttestConfirmPassword] = useState("");
+  const [attestPasswordError, setAttestPasswordError] = useState<string | null>(null);
   const [attestingCode, setAttestingCode] = useState<string | null>(null);
 
   const [tgEnabled, setTgEnabled] = useState(false);
@@ -363,33 +348,6 @@ export default function SettingsPage() {
     }
   }, [profiles, selectedProfile]);
 
-  // Auto-hide the MFA secret after 60s (H27).
-  useEffect(() => {
-    if (!mfaSecret || mfaExpiresAt === null) return;
-    const t = window.setTimeout(() => setMfaSecretHidden(true), Math.max(0, mfaExpiresAt - Date.now()));
-    return () => window.clearTimeout(t);
-  }, [mfaSecret, mfaExpiresAt]);
-
-  // Render the otpauth QR locally (A8); the data URL never leaves the page
-  // and is cleared with the secret when it auto-hides.
-  useEffect(() => {
-    if (!mfaUri || mfaSecretHidden) {
-      setMfaQrDataUrl(null);
-      return;
-    }
-    let cancelled = false;
-    QRCode.toDataURL(mfaUri, { width: 192, margin: 1 })
-      .then((url) => {
-        if (!cancelled) setMfaQrDataUrl(url);
-      })
-      .catch(() => {
-        if (!cancelled) setMfaQrDataUrl(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [mfaUri, mfaSecretHidden]);
-
   const pendingMode: ModeState = useMemo(
     () => ({ tradingMode: tradingModeInput, brokerAdapter: brokerAdapterInput, liveEnabled: liveEnabledInput }),
     [tradingModeInput, brokerAdapterInput, liveEnabledInput]
@@ -433,9 +391,6 @@ export default function SettingsPage() {
       if (profile && profile.role !== "ADMIN") {
         blockers.push(`Your role is ${profile.role}; only ADMIN may enable live execution.`);
       }
-      if (profile && !profile.mfa_enabled) {
-        blockers.push("MFA is not enabled on your account — enable TOTP first.");
-      }
     }
     return blockers;
   }, [isLiveTransition, unverifiedChecks, brokerConfigured, activeClientMasked, profile]);
@@ -455,8 +410,6 @@ export default function SettingsPage() {
     };
   }, [systemConfig]);
 
-  const stepUpValid = stepUpVerifiedUntil !== null && now !== null && now < stepUpVerifiedUntil;
-
   function validateModeReason(): boolean {
     const reason = modeReason.trim();
     if (reason.length < 3) {
@@ -474,40 +427,12 @@ export default function SettingsPage() {
   function handleApplyModeClick() {
     if (!validateModeReason()) return;
     if (modeValidationErrors.length > 0) return;
-    if (isLiveTransition && !stepUpValid) {
-      setShowStepUp(true);
-      setStepUpError(null);
+    if (isLiveTransition && !modeConfirmPassword.trim()) {
+      setModePasswordError("Enter your current account password to enable live execution.");
       return;
     }
+    setModePasswordError(null);
     setModeConfirmOpen(true);
-  }
-
-  async function verifyStepUp() {
-    const code = stepUpCode.trim();
-    if (!/^\d{6}$/.test(code)) {
-      setStepUpError("Enter the 6-digit TOTP code from your authenticator app.");
-      return;
-    }
-    setVerifyingStepUp(true);
-    setStepUpError(null);
-    try {
-      const res = await apiRequest<{ verified: boolean; expires_in_seconds: number }>("/auth/mfa/step-up", {
-        method: "POST",
-        body: JSON.stringify({ code }),
-      });
-      setStepUpVerifiedUntil(Date.now() + (res.expires_in_seconds || 300) * 1000);
-      setModeConfirmOpen(true);
-    } catch (err) {
-      if (err instanceof ApiError && err.code === "MFA_NOT_INITIALIZED") {
-        setStepUpError("MFA is not enabled on this account. Enable TOTP in the Broker Vault & section first.");
-      } else if (err instanceof ApiError && err.code === "INVALID_MFA_CODE") {
-        setStepUpError("That code was not accepted. Enter the current 6-digit (codes rotate every 30 seconds).");
-      } else {
-        setStepUpError(err instanceof Error ? err.message : "MFA step-up verification failed");
-      }
-    } finally {
-      setVerifyingStepUp(false);
-    }
   }
 
   async function applyMode() {
@@ -520,7 +445,10 @@ export default function SettingsPage() {
         live_execution_enabled: boolean;
       }>("/system/mode", {
         method: "POST",
-        headers: isLiveTransition && stepUpCode.trim() ? { "X-MFA-Code": stepUpCode.trim() } : undefined,
+        headers:
+          isLiveTransition && modeConfirmPassword.trim()
+            ? { "X-Confirm-Password": modeConfirmPassword.trim() }
+            : undefined,
         body: JSON.stringify({
           trading_mode: pendingMode.tradingMode,
           broker_adapter: pendingMode.brokerAdapter,
@@ -543,9 +471,8 @@ export default function SettingsPage() {
       }
       setLiveEnabledInput(state.liveEnabled);
       setModeReason("");
-      setStepUpCode("");
-      setStepUpVerifiedUntil(null);
-      setShowStepUp(false);
+      setModeConfirmPassword("");
+      setModePasswordError(null);
       setModeConfirmOpen(false);
       setSectionNotice(
         "mode",
@@ -628,11 +555,11 @@ export default function SettingsPage() {
       return;
     }
     setStaticIpError(null);
-    if (!/^\d{6}$/.test(brokerMfaCode.trim())) {
-      setBrokerMfaError("Saving broker credentials requires a fresh MFA code — enter the current 6-digit TOTP code.");
+    if (!brokerConfirmPassword.trim()) {
+      setBrokerPasswordError("Saving broker credentials requires your current account password.");
       return;
     }
-    setBrokerMfaError(null);
+    setBrokerPasswordError(null);
     // Whitespace-only secrets must not be stored as "configured" (L8).
     const missingFields = [
       !apiKey.trim() ? "API key" : null,
@@ -651,7 +578,7 @@ export default function SettingsPage() {
     try {
       await apiRequest("/compliance/broker-credentials", {
         method: "PUT",
-        headers: { "X-MFA-Code": brokerMfaCode.trim() },
+        headers: { "X-Confirm-Password": brokerConfirmPassword.trim() },
         body: JSON.stringify({
           api_key: apiKey.trim(),
           client_id: clientId.trim(),
@@ -673,11 +600,14 @@ export default function SettingsPage() {
       setClientId("");
       setPin("");
       setTotpSecret("");
-      setBrokerMfaCode("");
+      setBrokerConfirmPassword("");
       setSectionNotice("broker", "Angel One SmartAPI credentials encrypted and stored server-side.");
     } catch (err) {
-      if (err instanceof ApiError && (err.code === "MFA_STEP_UP_REQUIRED" || err.code === "MFA_STEP_UP_EXPIRED" || err.code === "INVALID_MFA_CODE")) {
-        setBrokerMfaError("MFA verification failed or expired — enter a fresh 6-digit code and retry.");
+      if (
+        err instanceof ApiError &&
+        (err.code === "PASSWORD_CONFIRMATION_REQUIRED" || err.code === "INVALID_PASSWORD_CONFIRMATION")
+      ) {
+        setBrokerPasswordError("Password confirmation failed — enter your current account password and retry.");
       } else {
         setSectionError("broker", err instanceof Error ? err.message : "Failed to save broker credentials");
       }
@@ -687,8 +617,8 @@ export default function SettingsPage() {
   }
 
   async function deleteVaultCreds() {
-    if (!/^\d{6}$/.test(vaultDeleteMfaCode.trim())) {
-      setVaultDeleteError("Enter the current 6-digit MFA code to clear vault.");
+    if (!vaultDeletePassword.trim()) {
+      setVaultDeleteError("Enter your current account password to clear the vault.");
       return;
     }
     setVaultDeleteBusy(true);
@@ -696,87 +626,18 @@ export default function SettingsPage() {
     try {
       const res = await apiRequest<{ active_client_id_masked?: string | null }>(
         "/compliance/broker-credentials",
-        { method: "DELETE", headers: { "X-MFA-Code": vaultDeleteMfaCode.trim() } }
+        { method: "DELETE", headers: { "X-Confirm-Password": vaultDeletePassword.trim() } }
       );
       setBrokerConfigured(false);
       setVaultClientMasked(null);
       setActiveClientMasked(res.active_client_id_masked ?? null);
       setVaultDeleteOpen(false);
-      setVaultDeleteMfaCode("");
+      setVaultDeletePassword("");
       setSectionNotice("broker", "Cleared DB Vault override; reverted to .env SmartAPI credentials.");
     } catch (err) {
       setVaultDeleteError(err instanceof Error ? err.message : "Failed to clear vault");
     } finally {
       setVaultDeleteBusy(false);
-    }
-  }
-
-  async function startMfaSetup(currentCode?: string) {
-    setMfaError(null);
-    setMfaBusy(true);
-    try {
-      const res = await apiRequest<{ secret: string; provisioning_uri: string }>("/auth/mfa/setup", {
-        method: "POST",
-        body: currentCode ? JSON.stringify({ current_code: currentCode }) : undefined,
-      });
-      setMfaSecret(res.secret);
-      setMfaUri(res.provisioning_uri);
-      setMfaSecretHidden(false);
-      setMfaExpiresAt(Date.now() + 60_000);
-      setNeedsCurrentCode(false);
-      setMfaCurrentCode("");
-      setCopiedWhat(null);
-    } catch (err) {
-      if (err instanceof ApiError && err.code === "CURRENT_MFA_REQUIRED") {
-        setNeedsCurrentCode(true);
-        setMfaError("MFA is already enabled. Enter your current TOTP code to rotate the secret.");
-      } else if (err instanceof ApiError && err.code === "INVALID_MFA_CODE") {
-        setMfaError("That current code was not accepted. Enter the 6-digit and retry.");
-      } else {
-        setMfaError(err instanceof Error ? err.message : "MFA setup error");
-      }
-    } finally {
-      setMfaBusy(false);
-    }
-  }
-
-  async function verifyMfa(e: React.FormEvent) {
-    e.preventDefault();
-    if (!/^\d{6}$/.test(mfaCode.trim())) {
-      setMfaError("Enter the 6-digit code from your authenticator app.");
-      return;
-    }
-    setMfaBusy(true);
-    setMfaError(null);
-    try {
-      await apiRequest("/auth/mfa/verify", {
-        method: "POST",
-        body: JSON.stringify({ code: mfaCode.trim() }),
-      });
-      setSectionNotice("broker", "TOTP MFA enabled on your account. The secret has been hidden.");
-      setMfaSecret(null);
-      setMfaUri(null);
-      setMfaCode("");
-      setProfile((prev) => (prev ? { ...prev, mfa_enabled: true } : prev));
-    } catch (err) {
-      setMfaError(
-        err instanceof ApiError && err.code === "INVALID_MFA_CODE"
-          ? "That code was not accepted. Check the secret entered correctly and enter current 6-digit code."
-          : err instanceof Error
-            ? err.message
-            : "MFA verification failed"
-      );
-    } finally {
-      setMfaBusy(false);
-    }
-  }
-
-  async function copyText(text: string, what: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedWhat(what);
-    } catch {
-      setMfaError("Copy failed — select the text manually instead.");
     }
   }
 
@@ -792,18 +653,26 @@ export default function SettingsPage() {
       return;
     }
     setEvidenceErrors((prev) => ({ ...prev, [checkCode]: "" }));
+    setAttestConfirmPassword("");
+    setAttestPasswordError(null);
     setPendingAttest({ checkCode, satisfied });
   }
 
   async function confirmAttest() {
     if (!pendingAttest) return;
+    if (!attestConfirmPassword.trim()) {
+      setAttestPasswordError("Enter your current account password to record this attestation.");
+      return;
+    }
     const { checkCode, satisfied } = pendingAttest;
     const note = (evidenceNotes[checkCode] || "").trim();
     setAttestingCode(checkCode);
+    setAttestPasswordError(null);
     setSectionError("compliance", null);
     try {
       await apiRequest("/compliance/attest", {
         method: "POST",
+        headers: { "X-Confirm-Password": attestConfirmPassword.trim() },
         body: JSON.stringify({
           check_code: checkCode,
           is_satisfied: satisfied,
@@ -812,12 +681,20 @@ export default function SettingsPage() {
       });
       await loadCompliance();
       setEvidenceNotes((prev) => ({ ...prev, [checkCode]: "" }));
+      setAttestConfirmPassword("");
       setSectionNotice(
         "compliance",
         `Compliance check ${checkCode} ${satisfied ? "VERIFIED" : "revoked (PENDING)"} with recorded evidence.`
       );
       setPendingAttest(null);
     } catch (err) {
+      if (
+        err instanceof ApiError &&
+        (err.code === "PASSWORD_CONFIRMATION_REQUIRED" || err.code === "INVALID_PASSWORD_CONFIRMATION")
+      ) {
+        setAttestPasswordError("Password confirmation failed — enter your current account password and retry.");
+        return;
+      }
       setSectionError("compliance", err instanceof Error ? err.message : "Compliance attestation failed");
       setPendingAttest(null);
     } finally {
@@ -826,16 +703,13 @@ export default function SettingsPage() {
   }
 
   const signedOut = authenticated === false;
-  const mfaSecondsLeft =
-    mfaExpiresAt !== null && now !== null ? Math.max(0, Math.ceil((mfaExpiresAt - now) / 1000)) : 0;
-  const groupedSecret = mfaSecret ? mfaSecret.replace(/(.{4})/g, "$1 ").trim() : "";
 
   return (
     <AppShell>
       <div className="space-y-4">
         <PageHeader
           title="Model, Broker & Security Settings"
-          subtitle="NVIDIA NIM model profiles, encrypted SmartAPI storage, TOTP MFA, and SEBI/NSE compliance gate"
+          subtitle="NVIDIA NIM model profiles, encrypted SmartAPI storage, and SEBI/NSE compliance gate"
         />
 
         <nav aria-label="Settings sections" className="flex flex-wrap gap-1.5">
@@ -856,7 +730,7 @@ export default function SettingsPage() {
 
         {signedOut && (
           <NoticeBanner
-            message="Sign in to configure AI models, broker vault, MFA, compliance checks and execution mode. All forms below are disabled while signed out."
+            message="Sign in to configure AI models, broker vault, compliance checks and execution mode. All forms below are disabled while signed out."
             tone="warning"
             showSignIn
           />
@@ -1220,29 +1094,26 @@ export default function SettingsPage() {
                   )}
                 </div>
                 <div className="sm:col-span-2">
-                  <label htmlFor="broker-mfa-code" className="block font-medium text-terminal-secondary mb-1">
-                    MFA code (required — fresh step-up)
+                  <label htmlFor="broker-confirm-password" className="block font-medium text-terminal-secondary mb-1">
+                    Current account password (required to save vault credentials)
                   </label>
                   <input
-                    id="broker-mfa-code"
-                    type="text"
-                    inputMode="numeric"
-                    pattern="[0-9]*"
-                    autoComplete="one-time-code"
-                    maxLength={6}
-                    aria-invalid={brokerMfaError ? true : undefined}
-                    aria-describedby={brokerMfaError ? "broker-mfa-error" : undefined}
-                    value={brokerMfaCode}
+                    id="broker-confirm-password"
+                    type="password"
+                    autoComplete="current-password"
+                    aria-invalid={brokerPasswordError ? true : undefined}
+                    aria-describedby={brokerPasswordError ? "broker-password-error" : undefined}
+                    value={brokerConfirmPassword}
                     onChange={(e) => {
-                      setBrokerMfaCode(e.target.value.replace(/\D/g, "").slice(0, 6));
-                      setBrokerMfaError(null);
+                      setBrokerConfirmPassword(e.target.value);
+                      setBrokerPasswordError(null);
                     }}
-                    placeholder="123456"
-                    className="terminal-input w-full font-mono min-h-[40px]"
+                    placeholder="Enter your account password"
+                    className="terminal-input w-full min-h-[40px]"
                   />
-                  {brokerMfaError && (
-                    <p id="broker-mfa-error" role="alert" className="mt-1 text-xs font-medium text-loss">
-                      {brokerMfaError}
+                  {brokerPasswordError && (
+                    <p id="broker-password-error" role="alert" className="mt-1 text-xs font-medium text-loss">
+                      {brokerPasswordError}
                     </p>
                   )}
                 </div>
@@ -1251,132 +1122,6 @@ export default function SettingsPage() {
                 </Button>
               </fieldset>
             </form>
-
-            <div className="border-t border-terminal-border pt-3 space-y-2">
-              <h3 className="text-xs font-semibold text-terminal-text">
-                TOTP Multi-Factor Authentication {profile ? (profile.mfa_enabled ? "(enabled)" : "(not enabled)") : ""}
-              </h3>
-              <fieldset disabled={signedOut} className="space-y-2">
-                {!mfaSecret && (
-                  <div className="space-y-2">
-                    <Button variant="primary" busy={mfaBusy} busyLabel="Generating…" onClick={() => void startMfaSetup()}>
-                      {profile?.mfa_enabled ? "Rotate MFA Secret" : "Generate MFA Secret"}
-                    </Button>
-                    {needsCurrentCode && (
-                      <div className="flex flex-wrap gap-2 items-end">
-                        <div>
-                          <label htmlFor="mfa-current-code" className="block text-xs font-medium text-terminal-secondary mb-1">
-                            Current TOTP code
-                          </label>
-                          <input
-                            id="mfa-current-code"
-                            type="text"
-                            inputMode="numeric"
-                            pattern="[0-9]*"
-                            autoComplete="one-time-code"
-                            maxLength={6}
-                            value={mfaCurrentCode}
-                            onChange={(e) => setMfaCurrentCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                            placeholder="123456"
-                            className="terminal-input font-mono min-h-[40px]"
-                          />
-                        </div>
-                        <Button
-                          variant="outline"
-                          busy={mfaBusy}
-                          onClick={() => void startMfaSetup(mfaCurrentCode.trim())}
-                        >
-                          Verify &amp; rotate
-                        </Button>
-                      </div>
-                    )}
-                  </div>
-                )}
-                {mfaSecret && (
-                  <form onSubmit={verifyMfa} noValidate className="space-y-2 text-xs">
-                    {mfaSecretHidden ? (
-                      <div className="rounded border border-warn-border bg-warn-bg text-warn px-3 py-2" role="status">
-                        Secret hidden after 60 seconds for safety. If you did not save it in your
-                        authenticator, generate a new secret.
-                        <div className="mt-2">
-                          <Button variant="outline" busy={mfaBusy} onClick={() => void startMfaSetup()}>
-                            Generate new secret
-                          </Button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="space-y-2">
-                        <div className="font-mono bg-warn-bg p-2.5 rounded border border-warn-border text-warn space-y-1.5">
-                          <div>
-                            Scan the QR code with your authenticator app, or add the secret manually.
-                            Both auto-hide in{" "}
-                            <span className="font-semibold tabular-nums">{mfaSecondsLeft}s</span>.
-                          </div>
-                          {mfaQrDataUrl && (
-                            // eslint-disable-next-line @next/next/no-img-element
-                            <img
-                              src={mfaQrDataUrl}
-                              alt="QR code to enrol this TOTP secret in your authenticator app"
-                              width={192}
-                              height={192}
-                              className="rounded border border-warn-border bg-white p-1"
-                            />
-                          )}
-                          <div className="break-all font-semibold text-sm tracking-wider">{groupedSecret}</div>
-                          <div className="flex flex-wrap gap-2">
-                            <Button variant="outline" onClick={() => void copyText(mfaSecret, "secret")}>
-                              {copiedWhat === "secret" ? "Copied secret" : "Copy secret"}
-                            </Button>
-                            {mfaUri && (
-                              <Button variant="outline" onClick={() => void copyText(mfaUri, "uri")}>
-                                {copiedWhat === "uri" ? "Copied otpauth URI" : "Copy otpauth URI"}
-                              </Button>
-                            )}
-                          </div>
-                          <p className="font-sans text-data">
-                            The QR code, secret and otpauth URI all enrol the same account — use
-                            whichever your authenticator prefers.
-                          </p>
-                        </div>
-                      </div>
-                    )}
-                    <div className="flex flex-wrap gap-2 items-end">
-                      <div className="flex-1 min-w-[160px]">
-                        <label htmlFor="mfa-verify-code" className="block font-medium text-terminal-secondary mb-1">
-                          Verification code
-                        </label>
-                        <input
-                          id="mfa-verify-code"
-                          type="text"
-                          required
-                          inputMode="numeric"
-                          pattern="[0-9]*"
-                          autoComplete="one-time-code"
-                          maxLength={6}
-                          aria-invalid={mfaError ? true : undefined}
-                          aria-describedby={mfaError ? "mfa-verify-error" : undefined}
-                          value={mfaCode}
-                          onChange={(e) => {
-                            setMfaCode(e.target.value.replace(/\D/g, "").slice(0, 6));
-                            setMfaError(null);
-                          }}
-                          placeholder="123456"
-                          className="terminal-input w-full font-mono min-h-[40px]"
-                        />
-                      </div>
-                      <Button type="submit" variant="primary" busy={mfaBusy} busyLabel="Verifying…">
-                        Verify &amp; enable MFA
-                      </Button>
-                    </div>
-                  </form>
-                )}
-                {mfaError && (
-                  <p id="mfa-verify-error" role="alert" className="text-xs font-medium text-loss">
-                    {mfaError}
-                  </p>
-                )}
-              </fieldset>
-            </div>
           </section>
         </div>
 
@@ -1755,7 +1500,7 @@ export default function SettingsPage() {
             }
           />
           <p className="text-xs text-terminal-muted">
-            LIVE_APPROVAL_REQUIRED + angel_one requires the ADMIN role, fresh MFA, vault/.env
+            LIVE_APPROVAL_REQUIRED + angel_one requires the ADMIN role, password confirmation, vault/.env
             credentials, and every SEBI/NSE compliance check verified. Every switch is audit-logged
             with your reason.
           </p>
@@ -1866,47 +1611,33 @@ export default function SettingsPage() {
               )}
             </div>
 
-            {showStepUp && isLiveTransition && (
+            {isLiveTransition && (
               <div className="rounded-md border border-loss-border bg-loss-bg/60 p-3 space-y-2">
                 <div className="text-xs font-semibold text-loss">
-                  Fresh MFA step-up required before live execution can be enabled.
+                  Current account password required before live execution can be enabled.
                 </div>
-                {stepUpValid ? (
-                  <div className="text-xs text-profit font-medium" role="status">
-                    MFA verified — valid for {Math.max(0, Math.ceil(((stepUpVerifiedUntil ?? now ?? 0) - (now ?? 0)) / 1000))}s.
-                  </div>
-                ) : (
-                  <div className="flex flex-wrap gap-2 items-end">
-                    <div>
-                      <label htmlFor="mode-stepup-code" className="block text-xs font-medium text-terminal-secondary mb-1">
-                        TOTP code
-                      </label>
-                      <input
-                        id="mode-stepup-code"
-                        type="text"
-                        inputMode="numeric"
-                        pattern="[0-9]*"
-                        autoComplete="one-time-code"
-                        maxLength={6}
-                        aria-invalid={stepUpError ? true : undefined}
-                        aria-describedby={stepUpError ? "mode-stepup-error" : undefined}
-                        value={stepUpCode}
-                        onChange={(e) => {
-                          setStepUpCode(e.target.value.replace(/\D/g, "").slice(0, 6));
-                          setStepUpError(null);
-                        }}
-                        placeholder="123456"
-                        className="terminal-input font-mono min-h-[44px]"
-                      />
-                    </div>
-                    <Button variant="live" busy={verifyingStepUp} busyLabel="Verifying…" onClick={() => void verifyStepUp()}>
-                      Verify MFA &amp; continue
-                    </Button>
-                  </div>
-                )}
-                {stepUpError && (
-                  <p id="mode-stepup-error" role="alert" className="text-xs font-medium text-loss">
-                    {stepUpError}
+                <div>
+                  <label htmlFor="mode-confirm-password" className="block text-xs font-medium text-terminal-secondary mb-1">
+                    Current password
+                  </label>
+                  <input
+                    id="mode-confirm-password"
+                    type="password"
+                    autoComplete="current-password"
+                    aria-invalid={modePasswordError ? true : undefined}
+                    aria-describedby={modePasswordError ? "mode-password-error" : undefined}
+                    value={modeConfirmPassword}
+                    onChange={(e) => {
+                      setModeConfirmPassword(e.target.value);
+                      setModePasswordError(null);
+                    }}
+                    placeholder="Enter your account password"
+                    className="terminal-input w-full min-h-[44px]"
+                  />
+                </div>
+                {modePasswordError && (
+                  <p id="mode-password-error" role="alert" className="text-xs font-medium text-loss">
+                    {modePasswordError}
                   </p>
                 )}
               </div>
@@ -1925,11 +1656,7 @@ export default function SettingsPage() {
                 }
                 onClick={handleApplyModeClick}
               >
-                {isLiveTransition
-                  ? stepUpValid
-                    ? "Review & Enable Live Execution"
-                    : "Verify MFA to Enable Live"
-                  : "Review Mode Switch"}
+                {isLiveTransition ? "Review & Enable Live Execution" : "Review Mode Switch"}
               </Button>
               {!modeChanged && currentMode && (
                 <span className="text-xs text-terminal-muted">Change a pending value to apply a switch.</span>
@@ -1994,7 +1721,7 @@ export default function SettingsPage() {
                   )}
                 </div>
                 <p className="font-mono" role="status">
-                  MFA step-up: {stepUpValid ? `verified (${Math.max(0, Math.ceil(((stepUpVerifiedUntil ?? now ?? 0) - (now ?? 0)) / 1000))}s left)` : "not verified"}
+                  Password confirmation: {modeConfirmPassword.trim() ? "entered" : "missing"}
                 </p>
               </>
             )}
@@ -2040,11 +1767,39 @@ export default function SettingsPage() {
                 Check: {pendingAttest.checkCode}
                 {profile ? ` · Attesting as ${profile.email} (${profile.role})` : ""}
               </p>
+              <div>
+                <label htmlFor="attest-confirm-password" className="block font-medium text-terminal-text mb-1">
+                  Current account password (required)
+                </label>
+                <input
+                  id="attest-confirm-password"
+                  type="password"
+                  autoComplete="current-password"
+                  aria-invalid={attestPasswordError ? true : undefined}
+                  aria-describedby={attestPasswordError ? "attest-password-error" : undefined}
+                  value={attestConfirmPassword}
+                  onChange={(e) => {
+                    setAttestConfirmPassword(e.target.value);
+                    setAttestPasswordError(null);
+                  }}
+                  placeholder="Enter your account password"
+                  className="terminal-input w-full min-h-[44px]"
+                />
+                {attestPasswordError && (
+                  <p id="attest-password-error" role="alert" className="mt-1 text-xs font-medium text-loss">
+                    {attestPasswordError}
+                  </p>
+                )}
+              </div>
             </div>
           ) : null
         }
         onConfirm={() => void confirmAttest()}
-        onCancel={() => setPendingAttest(null)}
+        onCancel={() => {
+          setPendingAttest(null);
+          setAttestConfirmPassword("");
+          setAttestPasswordError(null);
+        }}
       />
 
       <ConfirmAction
@@ -2059,28 +1814,25 @@ export default function SettingsPage() {
             <p>
               The DB vault credential (client {vaultClientMasked ?? "Unavailable"}) will be deactivated.
               The terminal falls back to the .env SmartAPI credentials (active client after clear is
-              reported by the server). This requires a fresh MFA code.
+              reported by the server). This requires your current account password.
             </p>
             <div>
-              <label htmlFor="vault-delete-mfa" className="block font-medium text-terminal-text mb-1">
-                MFA code
+              <label htmlFor="vault-delete-password" className="block font-medium text-terminal-text mb-1">
+                Current account password
               </label>
               <input
-                id="vault-delete-mfa"
-                type="text"
-                inputMode="numeric"
-                pattern="[0-9]*"
-                autoComplete="one-time-code"
-                maxLength={6}
+                id="vault-delete-password"
+                type="password"
+                autoComplete="current-password"
                 aria-invalid={vaultDeleteError ? true : undefined}
                 aria-describedby={vaultDeleteError ? "vault-delete-error" : undefined}
-                value={vaultDeleteMfaCode}
+                value={vaultDeletePassword}
                 onChange={(e) => {
-                  setVaultDeleteMfaCode(e.target.value.replace(/\D/g, "").slice(0, 6));
+                  setVaultDeletePassword(e.target.value);
                   setVaultDeleteError(null);
                 }}
-                placeholder="123456"
-                className="terminal-input w-full font-mono min-h-[44px]"
+                placeholder="Enter your account password"
+                className="terminal-input w-full min-h-[44px]"
               />
               {vaultDeleteError && (
                 <p id="vault-delete-error" role="alert" className="mt-1 text-xs font-medium text-loss">
@@ -2091,7 +1843,11 @@ export default function SettingsPage() {
           </div>
         }
         onConfirm={() => void deleteVaultCreds()}
-        onCancel={() => setVaultDeleteOpen(false)}
+        onCancel={() => {
+          setVaultDeleteOpen(false);
+          setVaultDeletePassword("");
+          setVaultDeleteError(null);
+        }}
       />
     </AppShell>
   );

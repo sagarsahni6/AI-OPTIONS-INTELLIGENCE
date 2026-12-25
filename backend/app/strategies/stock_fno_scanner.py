@@ -201,7 +201,8 @@ async def scan_stock_fno_momentum(
         )
         sl_px = max(Decimal("0.05"), (net_entry * Decimal("0.55")).quantize(Decimal("0.05")))
         tgt_px = (net_entry * Decimal("1.90")).quantize(Decimal("0.05"))
-        max_loss_1l = max(Decimal("1.00"), payoff.max_loss_inr)
+        raw_max_loss = payoff.max_loss_inr if payoff.max_loss_inr is not None else margin_est.total_margin_inr
+        max_loss_1l = max(Decimal("1.00"), raw_max_loss)
         max_profit_1l = payoff.max_profit_inr or (max_loss_1l * Decimal("1.60"))
         rr = (max_profit_1l / max_loss_1l).quantize(Decimal("0.01"))
         exp_val_1l = ((Decimal("0.52") * max_profit_1l) - (Decimal("0.48") * max_loss_1l) - charges_est).quantize(

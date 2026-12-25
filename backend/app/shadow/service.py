@@ -8,12 +8,14 @@ failures (inside a savepoint, so the caller's transaction is never poisoned)
 from __future__ import annotations
 
 import hashlib
+import re
 import uuid
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.backtesting.charges import calculate_option_trade_charges
@@ -25,6 +27,35 @@ from app.shadow.settlement import DEFAULT_SLIPPAGE_BPS, EXPIRED_NO_DATA_REASON, 
 from app.strategies.registry import STRATEGY_BY_CODE
 
 logger = get_logger(__name__)
+
+_SYMBOL_EXPIRY_RE = re.compile(r"(\d{2})([A-Z]{3})(\d{2})\d+(?:CE|PE)$")
+_MONTH_MAP = {
+    "JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+    "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+}
+
+
+def _infer_leg_expiries(legs: list[Any]) -> list[str]:
+    """Return ISO YYYY-MM-DD expiries from leg expiry_date or option trading_symbol."""
+    out: list[str] = []
+    for leg in legs:
+        if not isinstance(leg, dict):
+            continue
+        raw = str(leg.get("expiry_date") or "")[:10]
+        if len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
+            out.append(raw)
+            continue
+        sym = str(leg.get("trading_symbol") or "").upper()
+        match = _SYMBOL_EXPIRY_RE.search(sym)
+        if match:
+            day_s, mon_s, yr_s = match.groups()
+            month = _MONTH_MAP.get(mon_s)
+            if month:
+                try:
+                    out.append(date(2000 + int(yr_s), month, int(day_s)).isoformat())
+                except ValueError:
+                    pass
+    return out
 
 # H8: ~20k snapshots at the 3-minute tick cadence ≈ 62 trading days of marks.
 # A candidate whose path would exceed the cap is expired as EXPIRED_NO_DATA
@@ -482,7 +513,7 @@ async def mark_executed(
                 .where(ShadowCandidate.candidate_ref.in_(refs), ShadowCandidate.executed.is_(False))
                 .values(executed=True)
             )
-            updated = int(res.rowcount or 0)
+            updated = int(cast("CursorResult[Any]", res).rowcount or 0)
             if journal_linkage:
                 rows = list(
                     (
@@ -578,11 +609,7 @@ async def settle_due_candidates(
                 ).all()
             )
             for aged in aged_rows:
-                expiries = [
-                    str(leg.get("expiry_date") or "")[:10]
-                    for leg in (aged.legs or [])
-                    if isinstance(leg, dict) and leg.get("expiry_date")
-                ]
+                expiries = _infer_leg_expiries(list(aged.legs or []))
                 nearest_expiry = min(expiries) if expiries else None
                 if nearest_expiry is not None and nearest_expiry >= today_ist.isoformat():
                     continue
@@ -602,16 +629,34 @@ async def settle_due_candidates(
     except Exception:
         logger.warning("shadow_age_expiry_failed", exc_info=True)
     try:
-        rows = list(
+        # Reserve up to half the settlement batch for POP_GENERATOR so large
+        # PAPER backlogs cannot permanently starve POP calibration evidence.
+        pop_cap = min(200, max(1, limit // 2))
+        pop_rows = list(
+            (
+                await db.scalars(
+                    select(ShadowCandidate)
+                    .where(
+                        ShadowCandidate.status == "OPEN",
+                        ShadowCandidate.source == "POP_GENERATOR",
+                    )
+                    .order_by(ShadowCandidate.entry_ts.asc())
+                    .limit(pop_cap)
+                )
+            ).all()
+        )
+        pop_ids = {r.id for r in pop_rows}
+        other_rows = list(
             (
                 await db.scalars(
                     select(ShadowCandidate)
                     .where(ShadowCandidate.status == "OPEN")
                     .order_by(ShadowCandidate.entry_ts.asc())
-                    .limit(limit)
+                    .limit(max(1, limit - len(pop_rows)))
                 )
             ).all()
         )
+        rows = pop_rows + [r for r in other_rows if r.id not in pop_ids]
     except Exception:
         logger.warning("shadow_settle_load_failed", exc_info=True)
         return counts
@@ -684,9 +729,7 @@ async def settle_due_candidates(
                     }
                     counts["settled"] += 1
                 else:
-                    expiries = [
-                        str(leg.get("expiry_date") or "")[:10] for leg in legs if leg.get("expiry_date")
-                    ]
+                    expiries = _infer_leg_expiries(legs)
                     nearest = min(expiries) if expiries else None
                     stale_cutoff = now - timedelta(days=1)
                     last_mark_ts = None
@@ -818,7 +861,7 @@ async def compute_veto_precision(
             if any(needle in str(reason).lower() for reason in (r.veto_reasons or []))
         ]
     evaluated = len(vetoed)
-    saves = sum(1 for r in vetoed if float(r.r_multiple) < 0)
+    saves = sum(1 for r in vetoed if r.r_multiple is not None and float(r.r_multiple) < 0)
     precision_pct = round((saves / evaluated) * 100.0, 1) if evaluated else None
     return {
         "evaluated": evaluated,
@@ -1064,9 +1107,11 @@ def compute_validation_block(
 
     expectancy_positive = bool(net_expectancy_inr is not None and net_expectancy_inr > 0)
     drawdown_ok = bool(max_drawdown_pct is not None and max_drawdown_pct < 8.0)
-    gates = {
-        "days": {"current": shadow_days, "required": 42, "met": shadow_days >= 42},
-        "trades": {"current": len(linked), "required": 50, "met": len(linked) >= 50},
+    days_met = shadow_days >= 42
+    trades_met = len(linked) >= 50
+    gates: dict[str, Any] = {
+        "days": {"current": shadow_days, "required": 42, "met": days_met},
+        "trades": {"current": len(linked), "required": 50, "met": trades_met},
         "expectancy_positive": expectancy_positive,
         "drawdown_ok": drawdown_ok,
     }
@@ -1087,9 +1132,7 @@ def compute_validation_block(
         "base_capital_source": base_capital_source,
         "drawdown_note": drawdown_note,
         "gates": gates,
-        "all_gates_met": bool(
-            gates["days"]["met"] and gates["trades"]["met"] and expectancy_positive and drawdown_ok
-        ),
+        "all_gates_met": bool(days_met and trades_met and expectancy_positive and drawdown_ok),
     }
 
 

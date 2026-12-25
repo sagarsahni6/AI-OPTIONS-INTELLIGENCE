@@ -15,7 +15,7 @@ and persists a review row.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -128,7 +128,9 @@ def _aware(value: datetime | None) -> datetime | None:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
-def _parse_uuid(value: uuid.UUID | str) -> uuid.UUID | None:
+def _parse_uuid(value: Any) -> uuid.UUID | None:
+    if not value:
+        return None
     if isinstance(value, uuid.UUID):
         return value
     try:
@@ -1172,7 +1174,7 @@ def evaluate_rules(facts: Mapping[str, Any]) -> list[dict[str, Any]]:
     return results
 
 
-def derive_tags(rule_results: list[Mapping[str, Any]], facts: Mapping[str, Any]) -> list[str]:
+def derive_tags(rule_results: Sequence[Mapping[str, Any]], facts: Mapping[str, Any]) -> list[str]:
     """Mistake tags from failed rules, ordered by severity.
 
     ["NONE"] only when every rule could be judged and none failed; [] when
@@ -1191,7 +1193,7 @@ def derive_tags(rule_results: list[Mapping[str, Any]], facts: Mapping[str, Any])
     return ["NONE"]
 
 
-def tags_known(rule_results: list[Mapping[str, Any]]) -> bool:
+def tags_known(rule_results: Sequence[Mapping[str, Any]]) -> bool:
     """False only when no rule failed but some could not be judged."""
     has_fail = any(r.get("status") == "FAIL" for r in rule_results)
     has_unknown = any(r.get("status") == "UNKNOWN" for r in rule_results)

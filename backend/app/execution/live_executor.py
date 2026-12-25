@@ -4,9 +4,10 @@ import asyncio
 import contextlib
 import uuid
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import delete, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -472,7 +473,7 @@ class LiveOrderExecutor:
             )
             .values(status="EXECUTING")
         )
-        if cas_res.rowcount != 1:
+        if cast("CursorResult[Any]", cas_res).rowcount != 1:
             await db.rollback()
             raise ConflictError(
                 f"Duplicate execution blocked; proposal '{proposal_id}' already claimed",

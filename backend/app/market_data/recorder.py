@@ -31,6 +31,7 @@ constraint race logs and continues; it must never crash the trading loop.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -44,7 +45,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.analytics.service import AnalyticsService
 from app.brokers.base import BrokerAdapter
 from app.core.config import get_settings
-from app.core.locks import release_lease, renew_lease, try_acquire_lease
+from app.core.locks import (
+    acquire_sqlite_write_lock,
+    release_lease,
+    renew_lease,
+    try_acquire_lease,
+)
 from app.core.logging import get_logger
 from app.core.time_utils import IST, to_utc, utc_now
 from app.greeks.bsm import time_to_expiry_years
@@ -659,8 +665,11 @@ async def record_market_history_snapshot(
         strike_radius = int(settings.recorder_strike_radius)
 
     lease_held = False
+    lease_lost = False
+    heartbeat_task: asyncio.Task[None] | None = None
+    _lease_ttl_s = 240
     if acquire_lease:
-        lease_held = await try_acquire_lease(RECORDER_LEASE_KEY, _RECORDER_OWNER, ttl_seconds=90)
+        lease_held = await try_acquire_lease(RECORDER_LEASE_KEY, _RECORDER_OWNER, ttl_seconds=_lease_ttl_s)
         if not lease_held:
             return {
                 "status": "skipped_lease_held",
@@ -672,6 +681,17 @@ async def record_market_history_snapshot(
                 "greeks_saved": 0,
                 "candles_saved": 0,
             }
+
+        async def _renew_lease_loop() -> None:
+            nonlocal lease_lost
+            while True:
+                await asyncio.sleep(45.0)
+                ok = await renew_lease(RECORDER_LEASE_KEY, _RECORDER_OWNER, ttl_seconds=_lease_ttl_s)
+                if not ok:
+                    lease_lost = True
+                    return
+
+        heartbeat_task = asyncio.create_task(_renew_lease_loop())
 
     try:
         analytics = AnalyticsService(broker)
@@ -703,7 +723,19 @@ async def record_market_history_snapshot(
         recorded_underlyings: list[str] = []
         skipped_paper: list[str] = []
 
+        from app.notifications.scanner import is_scan_in_progress
+
+        is_live_angel = (
+            getattr(broker, "adapter_name", "mock") == "angel_one"
+            and settings.environment != "test"
+        )
         for sym in target_underlyings:
+            if is_live_angel and is_scan_in_progress():
+                logger.info("history_recorder_yielding_to_scanner", next_underlying=sym)
+                break
+            if lease_held and lease_lost:
+                logger.warning("history_recorder_lease_lost", underlying=sym)
+                break
             u_name = sym.strip().upper()
             # Per-underlying transaction (audit C2): commit each underlying
             # on its own so one bad chain cannot roll back the whole
@@ -714,7 +746,8 @@ async def record_market_history_snapshot(
             try:
                 build_started = utc_now()
                 spot_inst = await analytics.market_svc.get_instrument(db, u_name)
-                chain = await analytics.get_enriched_option_chain(db, u_name, include_term_structure=True)
+                chain_coro = analytics.get_enriched_option_chain(db, u_name, include_term_structure=True)
+                chain = await (asyncio.wait_for(chain_coro, timeout=45.0) if is_live_angel else chain_coro)
                 prov = str(chain.get("provenance") or "LIVE")
                 if prov != "LIVE" and not settings.record_paper_chains:
                     skipped_paper.append(u_name)
@@ -722,104 +755,140 @@ async def record_market_history_snapshot(
                     await db.rollback()
                     continue
 
-                u_gaps += await _record_gap_if_any(db, underlying_name=u_name, bar_ts=bar_ts)
-
-                spot_px = Decimal(str(chain["spot_price"]))
-                if await _upsert_spot_candle(
-                    db,
-                    spot_inst_id=spot_inst.id,
-                    timeframe=timeframe,
-                    candle_ts=bar_ts,
-                    spot_px=spot_px,
-                    provenance=prov,
-                ):
-                    u_candles += 1
-                if timeframe != "5m":
-                    await _upsert_spot_candle(
-                        db,
-                        spot_inst_id=spot_inst.id,
-                        timeframe="5m",
-                        candle_ts=bar_ts_5m,
-                        spot_px=spot_px,
-                        provenance=prov,
-                    )
-
-                build_finished = utc_now()
                 try:
-                    vol_ctx = await analytics.get_volatility(db, u_name, preloaded_chain=chain)
+                    vol_ctx = await asyncio.wait_for(
+                        analytics.get_volatility(db, u_name, preloaded_chain=chain),
+                        timeout=12.0,
+                    )
                 except Exception:
                     vol_ctx = {}
-                c_saved, k_saved, g_saved = await _record_one_expiry(
-                    db,
-                    chain=chain,
-                    u_name=u_name,
-                    spot_inst=spot_inst,
-                    bar_ts=bar_ts,
-                    timeframe=timeframe,
-                    strike_radius=strike_radius,
-                    build_started_ts=build_started,
-                    build_finished_ts=build_finished,
-                    vol_ctx=vol_ctx,
-                )
-                u_chains += c_saved
-                u_contracts += k_saved
-                u_greeks += g_saved
 
-                # E2: record the next expiry chain(s) too, each in its own
-                # savepoint so an extra-expiry failure cannot poison the
-                # nearest-expiry rows of the same underlying.
+                # Pre-fetch extra expiry chains BEFORE starting any SQLite write
+                # transaction on ``db`` so slow broker HTTP calls never hold the
+                # SQLite writer lock (which caused an AB-BA deadlock against
+                # _SQLITE_WRITE_LOCKS and stalled ticks/quotes/scans).
+                # Skip extra expiries when the cycle already spent >45s so the
+                # remaining tracked underlyings still get their nearest snapshot.
                 avail = [str(e) for e in (chain.get("available_expiries") or [])]
                 nearest = str(chain.get("expiry_date") or "")
                 extra_expiries = [e for e in avail if e and e != nearest][: expiries_to_record - 1]
-                for extra_exp in extra_expiries:
-                    try:
-                        async with db.begin_nested():
+                prefetched_extras: list[tuple[str, dict[str, Any], datetime, datetime]] = []
+                elapsed_s = (utc_now() - cycle_started).total_seconds()
+                if not (is_live_angel and elapsed_s > 45.0):
+                    for extra_exp in extra_expiries:
+                        if is_live_angel and (utc_now() - cycle_started).total_seconds() > 55.0:
+                            break
+                        try:
                             extra_started = utc_now()
-                            extra_chain = await analytics.get_enriched_option_chain(
+                            extra_coro = analytics.get_enriched_option_chain(
                                 db,
                                 u_name,
                                 expiry_date=date.fromisoformat(extra_exp),
                                 include_term_structure=False,
+                            )
+                            extra_chain = await (
+                                asyncio.wait_for(extra_coro, timeout=25.0) if is_live_angel else extra_coro
                             )
                             if (
                                 str(extra_chain.get("provenance") or "LIVE") != "LIVE"
                                 and not settings.record_paper_chains
                             ):
                                 continue
-                            c2, k2, g2 = await _record_one_expiry(
-                                db,
-                                chain=extra_chain,
-                                u_name=u_name,
-                                spot_inst=spot_inst,
-                                bar_ts=bar_ts,
-                                timeframe=timeframe,
-                                strike_radius=strike_radius,
-                                build_started_ts=extra_started,
-                                build_finished_ts=utc_now(),
+                            prefetched_extras.append((extra_exp, extra_chain, extra_started, utc_now()))
+                        except Exception as exc:
+                            logger.warning(
+                                "history_record_extra_expiry_failed",
+                                underlying=u_name,
+                                expiry=extra_exp,
+                                error=str(exc) or type(exc).__name__,
                             )
-                            u_chains += c2
-                            u_contracts += k2
-                            u_greeks += g2
-                    except Exception as exc:
-                        logger.warning(
-                            "history_record_extra_expiry_failed",
-                            underlying=u_name,
-                            expiry=extra_exp,
-                            error=str(exc),
+
+                # Now acquire _SQLITE_WRITE_LOCKS FIRST and execute all DB writes +
+                # commit for this underlying in one short burst with zero HTTP I/O.
+                spot_inst_id = spot_inst.id
+                async with acquire_sqlite_write_lock(db):
+                    u_gaps += await _record_gap_if_any(db, underlying_name=u_name, bar_ts=bar_ts)
+
+                    spot_px = Decimal(str(chain["spot_price"]))
+                    if await _upsert_spot_candle(
+                        db,
+                        spot_inst_id=spot_inst_id,
+                        timeframe=timeframe,
+                        candle_ts=bar_ts,
+                        spot_px=spot_px,
+                        provenance=prov,
+                    ):
+                        u_candles += 1
+                    if timeframe != "5m":
+                        await _upsert_spot_candle(
+                            db,
+                            spot_inst_id=spot_inst_id,
+                            timeframe="5m",
+                            candle_ts=bar_ts_5m,
+                            spot_px=spot_px,
+                            provenance=prov,
                         )
 
-                await db.commit()
+                    build_finished = utc_now()
+                    c_saved, k_saved, g_saved = await _record_one_expiry(
+                        db,
+                        chain=chain,
+                        u_name=u_name,
+                        spot_inst=spot_inst,
+                        bar_ts=bar_ts,
+                        timeframe=timeframe,
+                        strike_radius=strike_radius,
+                        build_started_ts=build_started,
+                        build_finished_ts=build_finished,
+                        vol_ctx=vol_ctx,
+                    )
+                    u_chains += c_saved
+                    u_contracts += k_saved
+                    u_greeks += g_saved
+
+                    for extra_exp, extra_chain, extra_started, extra_finished in prefetched_extras:
+                        try:
+                            async with db.begin_nested():
+                                c2, k2, g2 = await _record_one_expiry(
+                                    db,
+                                    chain=extra_chain,
+                                    u_name=u_name,
+                                    spot_inst=spot_inst,
+                                    bar_ts=bar_ts,
+                                    timeframe=timeframe,
+                                    strike_radius=strike_radius,
+                                    build_started_ts=extra_started,
+                                    build_finished_ts=extra_finished,
+                                )
+                                u_chains += c2
+                                u_contracts += k2
+                                u_greeks += g2
+                        except Exception as exc:
+                            logger.warning(
+                                "history_record_extra_expiry_failed",
+                                underlying=u_name,
+                                expiry=extra_exp,
+                                error=str(exc) or type(exc).__name__,
+                            )
+
+                    await db.commit()
                 chains_saved += u_chains
                 contracts_saved += u_contracts
                 greeks_saved += u_greeks
                 candles_saved += u_candles
                 gaps_detected += u_gaps
                 recorded_underlyings.append(u_name)
-                if lease_held and not await renew_lease(RECORDER_LEASE_KEY, _RECORDER_OWNER, ttl_seconds=90):
+                if lease_held and (
+                    lease_lost or not await renew_lease(RECORDER_LEASE_KEY, _RECORDER_OWNER, ttl_seconds=_lease_ttl_s)
+                ):
                     logger.warning("history_recorder_lease_lost", underlying=u_name)
                     break
             except Exception as exc:
-                logger.warning("history_record_underlying_failed", underlying=u_name, error=str(exc))
+                logger.warning(
+                    "history_record_underlying_failed",
+                    underlying=u_name,
+                    error=str(exc) or type(exc).__name__,
+                )
                 await db.rollback()
                 continue
 
@@ -837,6 +906,14 @@ async def record_market_history_snapshot(
             "cycle_duration_ms": int((utc_now() - cycle_started).total_seconds() * 1000),
         }
     finally:
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            try:
+                await heartbeat_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
         if lease_held:
             await release_lease(RECORDER_LEASE_KEY, _RECORDER_OWNER)
 
@@ -854,72 +931,82 @@ async def record_tick_contract_bars(
     recorder bars for the same minute are upgraded in place (tick bars carry
     real extremes and traded volume); backfilled bars are never downgraded.
     """
-    saved = 0
-    for bar in bars:
-        try:
-            bar_ts = _floor_1m_utc(bar["bar_ts"])
-            existing = await db.scalar(
-                select(OptionContractHistory).where(
-                    OptionContractHistory.underlying_name == bar["underlying_name"],
-                    OptionContractHistory.expiry_date == bar["expiry_date"],
-                    OptionContractHistory.strike_price == bar["strike_price"],
-                    OptionContractHistory.option_type == bar["option_type"],
-                    OptionContractHistory.timeframe == "1m",
-                    OptionContractHistory.bar_ts == bar_ts,
-                )
-            )
-            bid = _dec_or_none(bar.get("bid_price"))
-            ask = _dec_or_none(bar.get("ask_price"))
-            two_sided = bool(bid is not None and ask is not None and bid > 0 and ask >= bid)
-            if existing is None:
-                db.add(
-                    OptionContractHistory(
-                        bar_ts=bar_ts,
-                        instrument_id=bar["instrument_id"],
-                        underlying_name=bar["underlying_name"],
-                        expiry_date=bar["expiry_date"],
-                        strike_price=bar["strike_price"],
-                        option_type=bar["option_type"],
-                        timeframe="1m",
-                        open_price=bar["open_price"],
-                        high_price=bar["high_price"],
-                        low_price=bar["low_price"],
-                        close_price=bar["close_price"],
-                        bid_price=bid,
-                        ask_price=ask,
-                        bid_qty=_int_or_none(bar.get("bid_qty")),
-                        ask_qty=_int_or_none(bar.get("ask_qty")),
-                        quote_ts_utc=_parse_quote_ts(bar.get("quote_ts_utc")),
-                        has_two_sided_quote=two_sided,
-                        volume=int(bar.get("cumulative_volume") or 0),
-                        volume_delta=_int_or_none(bar.get("volume_delta")),
-                        open_interest=int(bar.get("open_interest") or 0),
-                        implied_volatility=_dec_or_none(bar.get("implied_volatility")),
-                        data_source="TICK_AGGREGATED",
-                        provenance=str(bar.get("provenance") or "LIVE"),
+    for attempt in range(2):
+        saved = 0
+        async with acquire_sqlite_write_lock(db):
+            try:
+                for bar in bars:
+                    bar_ts = _floor_1m_utc(bar["bar_ts"])
+                    existing = await db.scalar(
+                        select(OptionContractHistory).where(
+                            OptionContractHistory.underlying_name == bar["underlying_name"],
+                            OptionContractHistory.expiry_date == bar["expiry_date"],
+                            OptionContractHistory.strike_price == bar["strike_price"],
+                            OptionContractHistory.option_type == bar["option_type"],
+                            OptionContractHistory.timeframe == "1m",
+                            OptionContractHistory.bar_ts == bar_ts,
+                        )
                     )
-                )
-                saved += 1
-            elif existing.data_source == "LIVE_STREAM_RECORDER":
-                existing.open_price = bar["open_price"]
-                existing.high_price = bar["high_price"]
-                existing.low_price = bar["low_price"]
-                existing.close_price = bar["close_price"]
-                if bid is not None:
-                    existing.bid_price = bid
-                if ask is not None:
-                    existing.ask_price = ask
-                existing.has_two_sided_quote = two_sided or existing.has_two_sided_quote
-                delta = _int_or_none(bar.get("volume_delta"))
-                if delta is not None:
-                    existing.volume_delta = delta
-                existing.data_source = "TICK_AGGREGATED"
-                saved += 1
-        except Exception as exc:
-            logger.warning("tick_contract_bar_persist_failed", error=str(exc))
-            continue
-    await db.commit()
-    return saved
+                    bid = _dec_or_none(bar.get("bid_price"))
+                    ask = _dec_or_none(bar.get("ask_price"))
+                    two_sided = bool(bid is not None and ask is not None and bid > 0 and ask >= bid)
+                    if existing is None:
+                        db.add(
+                            OptionContractHistory(
+                                bar_ts=bar_ts,
+                                instrument_id=bar["instrument_id"],
+                                underlying_name=bar["underlying_name"],
+                                expiry_date=bar["expiry_date"],
+                                strike_price=bar["strike_price"],
+                                option_type=bar["option_type"],
+                                timeframe="1m",
+                                open_price=bar["open_price"],
+                                high_price=bar["high_price"],
+                                low_price=bar["low_price"],
+                                close_price=bar["close_price"],
+                                bid_price=bid,
+                                ask_price=ask,
+                                bid_qty=_int_or_none(bar.get("bid_qty")),
+                                ask_qty=_int_or_none(bar.get("ask_qty")),
+                                quote_ts_utc=_parse_quote_ts(bar.get("quote_ts_utc")),
+                                has_two_sided_quote=two_sided,
+                                volume=int(bar.get("cumulative_volume") or 0),
+                                volume_delta=_int_or_none(bar.get("volume_delta")),
+                                open_interest=int(bar.get("open_interest") or 0),
+                                implied_volatility=_dec_or_none(bar.get("implied_volatility")),
+                                data_source="TICK_AGGREGATED",
+                                provenance=str(bar.get("provenance") or "LIVE"),
+                            )
+                        )
+                        saved += 1
+                    elif existing.data_source == "LIVE_STREAM_RECORDER":
+                        existing.open_price = bar["open_price"]
+                        existing.high_price = bar["high_price"]
+                        existing.low_price = bar["low_price"]
+                        existing.close_price = bar["close_price"]
+                        if bid is not None:
+                            existing.bid_price = bid
+                        if ask is not None:
+                            existing.ask_price = ask
+                        existing.has_two_sided_quote = two_sided or existing.has_two_sided_quote
+                        delta = _int_or_none(bar.get("volume_delta"))
+                        if delta is not None:
+                            existing.volume_delta = delta
+                        existing.data_source = "TICK_AGGREGATED"
+                        saved += 1
+                await db.commit()
+                return saved
+            except Exception as exc:
+                try:
+                    await db.rollback()
+                except Exception:
+                    pass
+                if attempt == 0 and "database is locked" in str(exc).lower():
+                    await asyncio.sleep(0.06)
+                    continue
+                logger.warning("tick_contract_bar_persist_failed", error=str(exc))
+                return 0
+    return 0
 
 
 def _expected_session_minutes(now_utc: datetime) -> int:
@@ -1043,7 +1130,8 @@ async def check_recorder_stall(db: AsyncSession, *, now_utc: datetime | None = N
                         db, underlying_name=u["underlying_name"], session_date=now_ist.date()
                     )
                 if trailing:
-                    await db.commit()
+                    async with acquire_sqlite_write_lock(db):
+                        await db.commit()
                     health["trailing_gap_minutes_recorded"] = trailing
             except Exception as exc:
                 logger.warning("recorder_trailing_gap_failed", error=str(exc))
@@ -1091,7 +1179,8 @@ async def check_recorder_stall(db: AsyncSession, *, now_utc: datetime | None = N
             )
             if event is not None:
                 emitted += 1
-        await db.commit()
+        async with acquire_sqlite_write_lock(db):
+            await db.commit()
         health["alert_emitted"] = emitted > 0
         health["alert_reasons"] = reasons
     except Exception as exc:

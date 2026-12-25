@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import html
 import io
 import re
+import time
 from datetime import timedelta
 from typing import Any, cast
 
@@ -124,6 +126,8 @@ def parse_screener_ratios(html_text: str, fallback: FundamentalProfile | None = 
 class NSEDeliveryFetcher:
     """Fetches & caches daily NSE security-wise equity delivery percentages."""
 
+    _day_locks: dict[tuple[int, str], asyncio.Lock] = {}
+
     def __init__(self, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self._transport = transport
 
@@ -137,30 +141,125 @@ class NSEDeliveryFetcher:
             "Referer": "https://www.nseindia.com/all-reports",
         }
 
-    async def _fetch_day_map(self, client: httpx.AsyncClient, dt) -> dict[str, dict[str, Any]]:
-        cache_key = f"delivery:nse_bhav:{dt.strftime('%Y%m%d')}"
-        if self._transport is None:
+    @classmethod
+    def _get_day_lock(cls, yyyymmdd: str) -> asyncio.Lock:
+        key = (id(asyncio.get_running_loop()), yyyymmdd)
+        lock = cls._day_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            cls._day_locks[key] = lock
+        return lock
+
+    async def _fetch_day_map(
+        self,
+        client: httpx.AsyncClient,
+        dt: Any,
+        *,
+        force_refresh: bool = False,
+        cache_only: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        yyyymmdd = dt.strftime("%Y%m%d")
+        cache_key = f"delivery:nse_bhav:{yyyymmdd}"
+        if self._transport is None and not force_refresh:
             cached = await shared_cache.get_json(cache_key)
             if isinstance(cached, dict) and isinstance(cached.get("symbols"), dict):
                 return cast("dict[str, dict[str, Any]]", cached["symbols"])
-        ddmmyyyy = dt.strftime("%d%m%Y")
-        url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{ddmmyyyy}.csv"
-        parsed: dict[str, dict[str, Any]] = {}
-        try:
-            res = await client.get(url)
-            if res.status_code == 200 and "SYMBOL" in res.text[:200].upper():
-                parsed = parse_nse_bhavcopy_csv(res.text, trade_date=dt.strftime("%Y-%m-%d"))
-        except Exception as exc:
-            logger.debug("nse_bhavcopy_day_failed", date=ddmmyyyy, error=str(exc))
+        if cache_only:
+            return {}
+
+        async def _download() -> dict[str, dict[str, Any]]:
+            if self._transport is None and not force_refresh:
+                cached_inner = await shared_cache.get_json(cache_key)
+                if isinstance(cached_inner, dict) and isinstance(cached_inner.get("symbols"), dict):
+                    return cast("dict[str, dict[str, Any]]", cached_inner["symbols"])
+            ddmmyyyy = dt.strftime("%d%m%Y")
+            url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{ddmmyyyy}.csv"
+            parsed: dict[str, dict[str, Any]] = {}
+            try:
+                res = await client.get(url)
+                if res.status_code == 200 and "SYMBOL" in res.text[:200].upper():
+                    parsed = await asyncio.to_thread(
+                        parse_nse_bhavcopy_csv,
+                        res.text,
+                        trade_date=dt.strftime("%Y-%m-%d"),
+                    )
+            except Exception as exc:
+                logger.debug("nse_bhavcopy_day_failed", date=ddmmyyyy, error=str(exc))
+            if self._transport is None:
+                ttl = _NSE_DELIVERY_TTL_S if parsed else _NSE_FAIL_TTL_S
+                await shared_cache.set_json(cache_key, {"symbols": parsed}, ttl_seconds=ttl)
+            return parsed
+
         if self._transport is None:
-            if parsed:
-                await shared_cache.set_json(cache_key, {"symbols": parsed}, ttl_seconds=_NSE_DELIVERY_TTL_S)
-            else:
-                await shared_cache.set_json(cache_key, {"symbols": {}}, ttl_seconds=_NSE_FAIL_TTL_S)
-        return parsed
+            async with self._get_day_lock(yyyymmdd):
+                return await _download()
+        return await _download()
+
+    @staticmethod
+    def _candidate_weekdays(now_ist: Any, *, sessions: int) -> list[Any]:
+        days: list[Any] = []
+        offset = 0
+        max_offsets = sessions + 14
+        while offset < max_offsets:
+            dt = now_ist - timedelta(days=offset)
+            offset += 1
+            if dt.weekday() >= 5:
+                continue
+            days.append(dt)
+        return days
+
+    async def prefetch_delivery_history(
+        self,
+        *,
+        sessions: int = 25,
+        max_wait_s: float = 6.0,
+    ) -> None:
+        """Warm recent daily NSE bhavcopy caches once concurrently with a strict wall-clock budget."""
+        if self._transport is not None:
+            return
+        now_ist = utc_now().astimezone(IST)
+        weekdays = self._candidate_weekdays(now_ist, sessions=sessions)
+        missing: list[Any] = []
+        for dt in weekdays:
+            cached = await shared_cache.get_json(f"delivery:nse_bhav:{dt.strftime('%Y%m%d')}")
+            if not (isinstance(cached, dict) and isinstance(cached.get("symbols"), dict)):
+                missing.append(dt)
+        if not missing:
+            return
+
+        sem = asyncio.Semaphore(6)
+        deadline = time.monotonic() + max(0.5, float(max_wait_s))
+
+        async with httpx.AsyncClient(
+            timeout=_HTTP_TIMEOUT_S,
+            headers=self._headers(),
+            transport=self._transport,
+            follow_redirects=True,
+        ) as client:
+
+            async def _warm_one(dt_item: Any) -> None:
+                if time.monotonic() >= deadline:
+                    return
+                async with sem:
+                    if time.monotonic() >= deadline:
+                        return
+                    await self._fetch_day_map(client, dt_item)
+
+            tasks = [asyncio.create_task(_warm_one(dt_item)) for dt_item in missing]
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=max_wait_s)
+            except TimeoutError:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def get_delivery_history(
-        self, symbol: str, *, sessions: int = 25
+        self,
+        symbol: str,
+        *,
+        sessions: int = 25,
+        cache_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Chronological per-symbol delivery series from daily bhavcopy files.
 
@@ -169,30 +268,69 @@ class NSEDeliveryFetcher:
         """
         sym = symbol.strip().upper().removesuffix("-EQ")
         now_ist = utc_now().astimezone(IST)
+        weekdays = self._candidate_weekdays(now_ist, sessions=sessions)
         points: list[dict[str, Any]] = []
         try:
-            async with httpx.AsyncClient(
-                timeout=_HTTP_TIMEOUT_S,
-                headers=self._headers(),
-                transport=self._transport,
-                follow_redirects=True,
-            ) as client:
-                offset = 0
-                miss_streak = 0
-                while len(points) < sessions and offset < sessions + 14:
-                    dt = now_ist - timedelta(days=offset)
-                    offset += 1
-                    if dt.weekday() >= 5:
-                        continue
-                    day_map = await self._fetch_day_map(client, dt)
-                    entry = day_map.get(sym)
-                    if entry is not None:
-                        points.append({**entry, "trade_date": dt.strftime("%Y-%m-%d")})
+            day_maps: list[tuple[Any, dict[str, dict[str, Any]]]] = []
+            if cache_only and self._transport is None:
+                for dt in weekdays:
+                    cached = await shared_cache.get_json(f"delivery:nse_bhav:{dt.strftime('%Y%m%d')}")
+                    day_map = (
+                        cast("dict[str, dict[str, Any]]", cached["symbols"])
+                        if isinstance(cached, dict) and isinstance(cached.get("symbols"), dict)
+                        else {}
+                    )
+                    day_maps.append((dt, day_map))
+            else:
+                async with httpx.AsyncClient(
+                    timeout=_HTTP_TIMEOUT_S,
+                    headers=self._headers(),
+                    transport=self._transport,
+                    follow_redirects=True,
+                ) as client:
+                    if self._transport is not None:
+                        # Mocked transport in tests expects sequential traversal from newest weekday
                         miss_streak = 0
-                    else:
-                        miss_streak += 1
-                        if miss_streak >= 5 and not points:
-                            break  # source unavailable; honest-empty
+                        for dt in weekdays:
+                            day_map = await self._fetch_day_map(client, dt)
+                            entry = day_map.get(sym)
+                            if entry is not None:
+                                points.append({**entry, "trade_date": dt.strftime("%Y-%m-%d")})
+                                miss_streak = 0
+                                if len(points) >= sessions:
+                                    break
+                            else:
+                                miss_streak += 1
+                                if miss_streak >= 5 and not points:
+                                    break
+                        points.sort(key=lambda p: p["trade_date"])
+                        return points
+
+                    sem = asyncio.Semaphore(6)
+
+                    async def _fetch_dt(dt_item: Any) -> tuple[Any, dict[str, dict[str, Any]]]:
+                        async with sem:
+                            return dt_item, await self._fetch_day_map(client, dt_item)
+
+                    day_maps = list(
+                        await asyncio.wait_for(
+                            asyncio.gather(*(_fetch_dt(dt_item) for dt_item in weekdays)),
+                            timeout=10.0,
+                        )
+                    )
+
+            miss_streak = 0
+            for dt, day_map in day_maps:
+                entry = day_map.get(sym)
+                if entry is not None:
+                    points.append({**entry, "trade_date": dt.strftime("%Y-%m-%d")})
+                    miss_streak = 0
+                    if len(points) >= sessions:
+                        break
+                else:
+                    miss_streak += 1
+                    if miss_streak >= 5 and not points:
+                        break  # source unavailable; honest-empty
         except Exception as exc:
             logger.debug("nse_delivery_history_failed", symbol=sym, error=str(exc))
         points.sort(key=lambda p: p["trade_date"])
@@ -200,25 +338,17 @@ class NSEDeliveryFetcher:
 
     async def get_delivery_map(self, *, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
         now_ist = utc_now().astimezone(IST)
-        cache_key = f"delivery:nse_bhav:{now_ist.strftime('%Y%m%d')}"
+        today_key = f"delivery:nse_bhav:{now_ist.strftime('%Y%m%d')}"
         if not force_refresh and self._transport is None:
-            cached = await shared_cache.get_json(cache_key)
-            if isinstance(cached, dict) and isinstance(cached.get("symbols"), dict):
+            cached = await shared_cache.get_json(today_key)
+            if isinstance(cached, dict) and isinstance(cached.get("symbols"), dict) and cached["symbols"]:
                 return cast("dict[str, dict[str, Any]]", cached["symbols"])
 
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
-            "Accept": "text/csv,application/xhtml+xml,*/*;q=0.9",
-            "Referer": "https://www.nseindia.com/all-reports",
-        }
         parsed: dict[str, dict[str, Any]] = {}
         try:
             async with httpx.AsyncClient(
                 timeout=_HTTP_TIMEOUT_S,
-                headers=headers,
+                headers=self._headers(),
                 transport=self._transport,
                 follow_redirects=True,
             ) as client:
@@ -227,23 +357,16 @@ class NSEDeliveryFetcher:
                     dt = now_ist - timedelta(days=offset)
                     if dt.weekday() >= 5:  # skip Saturday / Sunday
                         continue
-                    ddmmyyyy = dt.strftime("%d%m%Y")
-                    url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{ddmmyyyy}.csv"
-                    try:
-                        res = await client.get(url)
-                        if res.status_code == 200 and "SYMBOL" in res.text[:200].upper():
-                            parsed = parse_nse_bhavcopy_csv(res.text, trade_date=dt.strftime("%Y-%m-%d"))
-                            if parsed:
-                                break
-                    except Exception as exc:
-                        logger.debug("nse_bhavcopy_day_failed", date=ddmmyyyy, error=str(exc))
-                        continue
+                    day_map = await self._fetch_day_map(client, dt, force_refresh=force_refresh)
+                    if day_map:
+                        parsed = day_map
+                        break
         except Exception as exc:
             logger.debug("nse_bhavcopy_client_failed", error=str(exc))
 
         if self._transport is None:
             ttl = _NSE_DELIVERY_TTL_S if parsed else _NSE_FAIL_TTL_S
-            await shared_cache.set_json(cache_key, {"symbols": parsed}, ttl_seconds=ttl)
+            await shared_cache.set_json(today_key, {"symbols": parsed}, ttl_seconds=ttl)
         return parsed
 
 

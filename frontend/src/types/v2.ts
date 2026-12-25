@@ -607,7 +607,7 @@ export interface RiskCockpitResponse {
     open_positions_count: number;
     utilization_pct: number;
   }>;
-  mfa_controls: Record<string, boolean>;
+  confirmation_controls: Record<string, boolean>;
 }
 
 export interface JournalAnalyticsResponse {

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import pyotp
 from alembic import command
 from alembic.config import Config
 from httpx import AsyncClient
@@ -76,7 +75,7 @@ async def test_setup_status_reflects_bootstrap_state(client: AsyncClient) -> Non
     assert after.json() == {"initialized": True, "bootstrap_available": False}
 
 
-async def test_bootstrap_login_refresh_mfa_and_rbac_flow(client: AsyncClient) -> None:
+async def test_bootstrap_login_refresh_and_rbac_flow(client: AsyncClient) -> None:
     # 1. Bootstrap first ADMIN user
     boot_res = await client.post(
         "/api/v1/auth/bootstrap",
@@ -163,50 +162,20 @@ async def test_bootstrap_login_refresh_mfa_and_rbac_flow(client: AsyncClient) ->
     )
     assert replayed_after_restart.status_code == 401
 
-    # 5. Re-login and setup MFA
+    # 5. Re-login is password-only (user MFA fully removed)
     login_res_2 = await client.post(
         "/api/v1/auth/login",
         json={"identifier": "admin@aioptions.in", "password": "AdminStrongPassword#2026"},
     )
-    headers_2 = {"Authorization": f"Bearer {login_res_2.json()['access_token']}"}
-
-    mfa_setup = await client.post("/api/v1/auth/mfa/setup", headers=headers_2)
-    assert mfa_setup.status_code == 200
-    secret = mfa_setup.json()["secret"]
-    totp_code = pyotp.TOTP(secret).now()
-
-    mfa_verify = await client.post(
-        "/api/v1/auth/mfa/verify",
-        json={"code": totp_code},
-        headers=headers_2,
-    )
-    assert mfa_verify.status_code == 200
-    assert mfa_verify.json()["mfa_enabled"] is True
-
-    # Login without MFA code must now fail with MFA_REQUIRED
-    no_mfa_login = await client.post(
-        "/api/v1/auth/login",
-        json={"identifier": "admin_trader", "password": "AdminStrongPassword#2026"},
-    )
-    assert no_mfa_login.status_code == 401
-    assert no_mfa_login.json()["error"]["code"] == "MFA_REQUIRED"
-
-    # Login with valid MFA code succeeds
-    mfa_login = await client.post(
-        "/api/v1/auth/login",
-        json={
-            "identifier": "admin_trader",
-            "password": "AdminStrongPassword#2026",
-            "mfa_code": pyotp.TOTP(secret).now(),
-        },
-    )
-    assert mfa_login.status_code == 200
-    mfa_headers = {"Authorization": f"Bearer {mfa_login.json()['access_token']}"}
+    assert login_res_2.status_code == 200
+    admin_headers = {"Authorization": f"Bearer {login_res_2.json()['access_token']}"}
+    assert "mfa_enabled" not in (await client.get("/api/v1/auth/me", headers=admin_headers)).json()
+    assert "mfa_required" not in login_res_2.json()
 
     # 6. Create VIEWER user and verify RBAC blocks VIEWER from /system/logs
     create_viewer = await client.post(
         "/api/v1/auth/users",
-        headers=mfa_headers,
+        headers=admin_headers,
         json={
             "email": "viewer@aioptions.in",
             "username": "viewer1",
@@ -226,7 +195,7 @@ async def test_bootstrap_login_refresh_mfa_and_rbac_flow(client: AsyncClient) ->
     assert logs_forbidden.status_code == 403
 
     # Admin can inspect audit logs
-    logs_admin = await client.get("/api/v1/system/logs", headers=mfa_headers)
+    logs_admin = await client.get("/api/v1/system/logs", headers=admin_headers)
     assert logs_admin.status_code == 200
     assert len(logs_admin.json()) >= 2
 
@@ -302,3 +271,93 @@ async def test_market_status_controls_and_health_session_payload(client: AsyncCl
             after_hours_testing_override=orig_ovr,
             nse_custom_holidays=orig_hol,
         )
+
+
+async def test_user_mfa_endpoints_removed_and_password_confirmation_enforced(client: AsyncClient) -> None:
+    password = "AdminStrongPassword#2026"
+    await client.post(
+        "/api/v1/auth/bootstrap",
+        json={
+            "email": "nomfa@aioptions.in",
+            "username": "nomfa_admin",
+            "full_name": "No MFA Admin",
+            "password": password,
+        },
+    )
+    login_res = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "nomfa_admin", "password": password},
+    )
+    assert login_res.status_code == 200
+    headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+
+    # All removed user-MFA endpoints must return 404
+    for path in (
+        "/api/v1/auth/mfa/setup",
+        "/api/v1/auth/mfa/verify",
+        "/api/v1/auth/mfa/step-up",
+        "/api/v1/auth/mfa/disable",
+    ):
+        res = await client.post(path, headers=headers, json={})
+        assert res.status_code == 404, f"Expected 404 for {path}, got {res.status_code}"
+
+    # Creating an ADMIN user requires X-Confirm-Password
+    missing_pw = await client.post(
+        "/api/v1/auth/users",
+        headers=headers,
+        json={
+            "email": "admin2@aioptions.in",
+            "username": "admin2",
+            "full_name": "Second Admin",
+            "password": "AnotherStrongPassword#2026",
+            "role": "ADMIN",
+        },
+    )
+    assert missing_pw.status_code == 403
+    assert missing_pw.json()["error"]["code"] == "PASSWORD_CONFIRMATION_REQUIRED"
+
+    wrong_pw = await client.post(
+        "/api/v1/auth/users",
+        headers={**headers, "X-Confirm-Password": "WrongPassword#999"},
+        json={
+            "email": "admin2@aioptions.in",
+            "username": "admin2",
+            "full_name": "Second Admin",
+            "password": "AnotherStrongPassword#2026",
+            "role": "ADMIN",
+        },
+    )
+    assert wrong_pw.status_code == 403
+    assert wrong_pw.json()["error"]["code"] == "INVALID_PASSWORD_CONFIRMATION"
+
+    ok_pw = await client.post(
+        "/api/v1/auth/users",
+        headers={**headers, "X-Confirm-Password": password},
+        json={
+            "email": "admin2@aioptions.in",
+            "username": "admin2",
+            "full_name": "Second Admin",
+            "password": "AnotherStrongPassword#2026",
+            "role": "ADMIN",
+        },
+    )
+    assert ok_pw.status_code == 201
+
+
+async def test_cors_preflight_allows_confirm_password_header(client: AsyncClient) -> None:
+    preflight = await client.options(
+        "/api/v1/risk/limits",
+        headers={
+            "Origin": "http://localhost:3000",
+            "Access-Control-Request-Method": "PUT",
+            "Access-Control-Request-Headers": "authorization,content-type,x-confirm-password",
+        },
+    )
+    assert preflight.status_code == 200
+    allowed = {
+        h.strip().lower()
+        for h in preflight.headers.get("access-control-allow-headers", "").split(",")
+        if h.strip()
+    }
+    assert {"authorization", "content-type", "x-confirm-password"}.issubset(allowed)
+    assert "x-mfa-code" not in allowed

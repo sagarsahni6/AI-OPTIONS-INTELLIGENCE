@@ -29,7 +29,12 @@ from app.equity_delivery.ensemble import (
 from app.equity_delivery.market_enrichment import LiveFundamentalFetcher, NSEDeliveryFetcher
 from app.equity_delivery.mtf import analyze_weekly_daily_mtf
 from app.equity_delivery.regime import RegimeDecision, compute_regime
-from app.equity_delivery.relative_strength import RSMetrics, compute_rs_metrics, rank_percentiles
+from app.equity_delivery.relative_strength import (
+    MIN_RS_UNIVERSE_SIZE,
+    RSMetrics,
+    compute_rs_metrics,
+    rank_percentiles,
+)
 from app.equity_delivery.risk_manager import DeliveryRiskManager, DeliveryRiskPlan
 from app.equity_delivery.sentiment_feeds import NewsAndSocialBundle, NewsAndSocialCollector
 from app.equity_delivery.universe import EquityCandidate, get_delivery_universe
@@ -148,7 +153,7 @@ class EquityDeliveryScanner:
         nifty_ret_20d = 0.0
         nifty_closes: list[float] = []
         regime_decision = compute_regime([])
-        with contextlib.suppress(Exception):
+        try:
             _, nifty_bars = await market_svc.get_candles(db, "NIFTY", timeframe="1D", limit=260)
             if len(nifty_bars) >= 20:
                 closed_only = get_settings().enforce_closed_bars_for_signals
@@ -168,6 +173,17 @@ class EquityDeliveryScanner:
                 if c0 > 0:
                     nifty_ret_20d = (c1 - c0) / c0
                 nifty_closes = [float(b.close_price) for b in eff_nifty]
+            if len(nifty_closes) < 64:
+                logger.warning(
+                    "delivery_scan_nifty_candles_insufficient",
+                    raw_bars=len(nifty_bars),
+                    closed_bars=len(nifty_closes),
+                )
+        except Exception as exc:
+            logger.warning(
+                "delivery_scan_nifty_candles_unavailable",
+                error=str(exc) or type(exc).__name__,
+            )
 
         breadth_score: float | None = None
         with contextlib.suppress(Exception):
@@ -181,21 +197,39 @@ class EquityDeliveryScanner:
         surveillance_symbols, surveillance_status = await self.surveillance_fetcher.get_surveillance_symbols()
 
         # Sector index closes (once per distinct sector index) for RS ranking.
+        scan_clock = asyncio.get_running_loop().time
+        is_angel = getattr(broker, "adapter_name", "mock") == "angel_one"
+        candle_phase_start = scan_clock()
         sector_closes_map: dict[str, list[float]] = {}
         for sector_index in sorted({c.sector_index for c in universe}):
             if sector_index in {"NIFTY", ""}:
                 continue
+            if is_angel:
+                market_svc.allow_broker_candle_fetch = (scan_clock() - candle_phase_start) < 12.0
             with contextlib.suppress(Exception):
                 _, sec_bars = await market_svc.get_candles(db, sector_index, timeframe="1D", limit=160)
                 if len(sec_bars) >= 60:
                     sector_closes_map[sector_index] = [float(b.close_price) for b in sec_bars]
+        market_svc.allow_broker_candle_fetch = True
+
+        use_prefetched_bhav = (
+            hasattr(self.delivery_fetcher, "prefetch_delivery_history")
+            and getattr(self.delivery_fetcher, "_transport", "custom") is None
+        )
+
+        async def _prefetch_bhav_history() -> None:
+            if not use_prefetched_bhav:
+                return
+            with contextlib.suppress(Exception):
+                await self.delivery_fetcher.prefetch_delivery_history(sessions=25, max_wait_s=6.0)
 
         intel_ctx: dict[str, Any] = {}
         delivery_map: dict[str, dict[str, Any]] = {}
         with contextlib.suppress(Exception):
-            intel_ctx, delivery_map = await asyncio.gather(
+            intel_ctx, delivery_map, _ = await asyncio.gather(
                 get_intel_context(db),
                 self.delivery_fetcher.get_delivery_map(),
+                _prefetch_bhav_history(),
             )
         fii_bias = str((intel_ctx.get("fii_dii") or {}).get("net_bias") or "NEUTRAL").upper()
         event_risk_active = bool(intel_ctx.get("event_risk_active", False))
@@ -221,25 +255,43 @@ class EquityDeliveryScanner:
 
         # 2. Fetch candidate daily candles & compute quantitative multi-factor scores sequentially
         # (AsyncSession is not concurrency-safe across gathered tasks and Angel One historical is <=1 req/s).
-        is_angel = getattr(broker, "adapter_name", "mock") == "angel_one"
         preliminary: list[tuple[EquityCandidate, FactorInputs, float, float, str, str, str]] = []
         scan_ctx: dict[str, dict[str, Any]] = {}
         consecutive_rl_failures = 0
+        rl_tripped = False
+        candle_budget_s = 28.0 if not use_nim_ai else 42.0
+        max_cold_fetches = 20 if not use_nim_ai else 28
+        cand_cold_base = market_svc.broker_candle_fetch_count
 
         for cand in universe:
+            if is_angel:
+                market_svc.allow_broker_candle_fetch = (
+                    (not rl_tripped)
+                    and ((scan_clock() - candle_phase_start) < candle_budget_s)
+                    and ((market_svc.broker_candle_fetch_count - cand_cold_base) < max_cold_fetches)
+                )
             try:
                 inst, candles = await market_svc.get_candles(db, cand.symbol, timeframe="1D", limit=220)
                 consecutive_rl_failures = 0
             except BrokerError as exc:
-                if is_angel and exc.code in {"HTTP_403", "HTTP_429", "RATE_LIMITED"}:
+                if is_angel and exc.code in {"HTTP_403", "HTTP_429"}:
                     consecutive_rl_failures += 1
-                    if consecutive_rl_failures >= 5:
+                    if not rl_tripped and consecutive_rl_failures >= 2:
+                        rl_tripped = True
+                        market_svc.allow_broker_candle_fetch = False
                         logger.warning(
                             "delivery_scan_aborted_rate_limit",
                             symbol=cand.symbol,
                             consecutive_failures=consecutive_rl_failures,
                         )
-                        break
+                elif is_angel and exc.code == "RATE_LIMITED" and not rl_tripped:
+                    # Cooldown active: stop cold broker fetches so DB-cached symbols still finish.
+                    rl_tripped = True
+                    market_svc.allow_broker_candle_fetch = False
+                    logger.warning(
+                        "delivery_scan_cold_fetch_paused_cooldown",
+                        symbol=cand.symbol,
+                    )
                 continue
             except Exception as exc:
                 logger.debug("delivery_candidate_candles_skipped", symbol=cand.symbol, error=str(exc))
@@ -263,7 +315,13 @@ class EquityDeliveryScanner:
             )
             accumulation: AccumulationSignal | None = None
             with contextlib.suppress(Exception):
-                history = await self.delivery_fetcher.get_delivery_history(cand.symbol, sessions=25)
+                history = (
+                    await self.delivery_fetcher.get_delivery_history(
+                        cand.symbol, sessions=25, cache_only=True
+                    )
+                    if use_prefetched_bhav
+                    else await self.delivery_fetcher.get_delivery_history(cand.symbol, sessions=25)
+                )
                 accumulation = score_accumulation(history, closes=closes_list, volumes=vols_list)
             inputs, price, atr14, prov = self._compute_candidate_inputs(
                 cand,
@@ -293,9 +351,20 @@ class EquityDeliveryScanner:
                 "candles": candles,
             }
 
+        market_svc.allow_broker_candle_fetch = True
+
         # Cross-sectional RS ranking across everything scanned.
-        rs_ranks = rank_percentiles(
-            [ctx["rs"] for ctx in scan_ctx.values() if ctx.get("rs") is not None]
+        rs_metrics_list = [ctx["rs"] for ctx in scan_ctx.values() if ctx.get("rs") is not None]
+        rs_ranks = rank_percentiles(rs_metrics_list, min_peers=MIN_RS_UNIVERSE_SIZE)
+        logger.info(
+            "delivery_scan_summary",
+            horizon=horizon.value,
+            universe_count=len(universe),
+            scanned_count=len(preliminary),
+            rs_ranked_count=len(rs_ranks),
+            nifty_bars_count=len(nifty_closes),
+            sector_indices_loaded=len(sector_closes_map),
+            rl_tripped=rl_tripped,
         )
         preliminary = [
             (
@@ -379,20 +448,40 @@ class EquityDeliveryScanner:
                     horizon=horizon,
                     nifty_regime_label=nifty_regime_label,
                 )
-                comm_res = await self.orchestrator.evaluate_candidate(
-                    db,
-                    candidate=cand,
-                    score=blended_sig,
-                    inputs=blended_inputs,
-                    risk_plan=plan,
-                    horizon=horizon,
-                    nifty_regime=nifty_regime_label,
-                    fii_bias=fii_bias,
-                    event_risk_active=event_risk_active,
-                    sentiment_bundle=sb,
-                    use_nim_ai=use_nim_ai,
-                    resolved_runtime=resolved_runtime,
-                )
+                try:
+                    comm_res = await asyncio.wait_for(
+                        self.orchestrator.evaluate_candidate(
+                            db,
+                            candidate=cand,
+                            score=blended_sig,
+                            inputs=blended_inputs,
+                            risk_plan=plan,
+                            horizon=horizon,
+                            nifty_regime=nifty_regime_label,
+                            fii_bias=fii_bias,
+                            event_risk_active=event_risk_active,
+                            sentiment_bundle=sb,
+                            use_nim_ai=use_nim_ai,
+                            resolved_runtime=resolved_runtime,
+                        ),
+                        timeout=28.0 if use_nim_ai else 15.0,
+                    )
+                except TimeoutError:
+                    logger.warning("delivery_committee_nim_timeout_fallback", symbol=cand.symbol)
+                    comm_res = await self.orchestrator.evaluate_candidate(
+                        db,
+                        candidate=cand,
+                        score=blended_sig,
+                        inputs=blended_inputs,
+                        risk_plan=plan,
+                        horizon=horizon,
+                        nifty_regime=nifty_regime_label,
+                        fii_bias=fii_bias,
+                        event_risk_active=event_risk_active,
+                        sentiment_bundle=sb,
+                        use_nim_ai=False,
+                        resolved_runtime=(False, {}, []),
+                    )
                 return cand.symbol, comm_res
 
         comm_pairs = await asyncio.gather(
@@ -443,7 +532,7 @@ class EquityDeliveryScanner:
             )
             ctx = scan_ctx.get(cand.symbol, {})
             ctx_candles: list[BrokerCandle] = ctx.get("candles") or []
-            ctx_closes = [float(b.close_price) for b in ctx_candles]
+            ctx_closes = np.asarray([float(b.close_price) for b in ctx_candles], dtype=np.float64)
             ema20_v = float(compute_ema_series(ctx_closes, 20)[-1]) if len(ctx_closes) >= 20 else price
             ema50_v = float(compute_ema_series(ctx_closes, 50)[-1]) if len(ctx_closes) >= 50 else ema20_v
             final_results.append(

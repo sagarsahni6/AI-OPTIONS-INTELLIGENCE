@@ -109,7 +109,8 @@ def _parse_hhmm(raw: str | None) -> time | None:
 def _load_economic_events_cached(path_str: str, mtime_ns: int) -> list[dict[str, Any]]:
     del mtime_ns
     raw = json.loads(Path(path_str).read_text(encoding="utf-8"))
-    events = raw.get("events") if isinstance(raw, dict) else []
+    events_raw = raw.get("events") if isinstance(raw, dict) else []
+    events = events_raw if isinstance(events_raw, list) else []
     return [dict(item) for item in events if isinstance(item, dict)]
 
 

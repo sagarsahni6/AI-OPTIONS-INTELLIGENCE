@@ -11,7 +11,7 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
-from app.auth.dependencies import get_current_user, require_fresh_mfa, require_roles
+from app.auth.dependencies import get_current_user, require_roles
 from app.brokers.factory import get_broker_adapter
 from app.core.config import UserRole
 from app.core.exceptions import NotFoundError
@@ -152,7 +152,7 @@ def _build_mobile_review_summary(p: TradeProposal) -> dict[str, Any]:
         "expectancy_to_max_loss_ratio": exp_ratio,
         "breakevens": breakevens,
         "payoff_preview": payoff_curve,
-        "requires_mfa_step_up": True,
+        "requires_app_confirmation": True,
     }
 
 
@@ -289,7 +289,7 @@ async def get_proposal_detail(
 @router.post("/{proposal_id}/approve")
 async def approve_proposal(
     proposal_id: uuid.UUID,
-    current_user: Annotated[User, Depends(require_fresh_mfa(UserRole.ADMIN, UserRole.TRADER))],
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     payload: DecisionRequest | None = None,
 ) -> dict[str, Any]:
@@ -311,7 +311,7 @@ async def approve_proposal(
 @router.post("/{proposal_id}/reject")
 async def reject_proposal(
     proposal_id: uuid.UUID,
-    current_user: Annotated[User, Depends(require_fresh_mfa(UserRole.ADMIN, UserRole.TRADER))],
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     payload: DecisionRequest | None = None,
 ) -> dict[str, Any]:

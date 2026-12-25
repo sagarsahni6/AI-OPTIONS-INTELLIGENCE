@@ -138,11 +138,20 @@ class SharedRedisTokenBucket:
     async def try_acquire_wait_seconds(self) -> float:
         """Consume 1 token globally if available; otherwise return seconds to wait."""
         redis = await get_redis()
-        # M-23: track Redis degradation for local-fallback derating.
+        # M-23: derate the local fallback 4x when Redis is configured but
+        # unreachable in multi-process/production deployments, so N processes
+        # do not each spend the full budget. Single-process local dev
+        # (in-process monitors, no separate workers) uses the full local bucket.
         from app.core.config import get_settings
 
         _settings = get_settings()
-        self._redis_degraded = redis is None and _settings.environment != "test" and bool(_settings.redis_url)
+        single_process_dev = _settings.environment == "development" and bool(_settings.inprocess_monitors_enabled)
+        self._redis_degraded = (
+            redis is None
+            and _settings.environment != "test"
+            and not single_process_dev
+            and bool(_settings.redis_url)
+        )
         if redis is not None and callable(getattr(redis, "eval", None)):
             try:
                 now_ms = int(time.time() * 1000)

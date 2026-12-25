@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
-from app.auth.dependencies import get_current_user, require_fresh_mfa, require_roles
+from app.auth.dependencies import get_current_user, require_password_confirmation, require_roles
 from app.brokers.factory import get_broker_adapter, prime_broker_credentials_from_db, reset_broker_adapter
 from app.compliance.service import (
     attest_compliance_check,
@@ -73,8 +73,8 @@ async def get_compliance_status(
 @router.post("/attest")
 async def update_compliance_attestation(
     payload: AttestCheckRequest,
-    # M-14: attestation is a live-enablement action; require fresh MFA.
-    current_user: Annotated[User, Depends(require_fresh_mfa(UserRole.ADMIN))],
+    # M-14: attestation is a live-enablement action; require password confirmation.
+    current_user: Annotated[User, Depends(require_password_confirmation(UserRole.ADMIN))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     row = await attest_compliance_check(
@@ -94,7 +94,7 @@ async def update_compliance_attestation(
 @router.put("/broker-credentials")
 async def save_encrypted_broker_credentials(
     payload: SaveBrokerCredentialsRequest,
-    current_user: Annotated[User, Depends(require_fresh_mfa(UserRole.ADMIN, UserRole.TRADER))],
+    current_user: Annotated[User, Depends(require_password_confirmation(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     """Encrypt Angel One credentials at rest using AES-256-GCM; never returns secrets."""
@@ -232,7 +232,7 @@ async def verify_active_broker_credentials(
 
 @router.delete("/broker-credentials")
 async def clear_broker_credentials_vault(
-    current_user: Annotated[User, Depends(require_fresh_mfa(UserRole.ADMIN, UserRole.TRADER))],
+    current_user: Annotated[User, Depends(require_password_confirmation(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     """Deactivate DB Vault credentials and fall back cleanly to environment .env values."""

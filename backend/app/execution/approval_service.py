@@ -6,9 +6,10 @@ import json
 import uuid
 from datetime import date, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
@@ -476,29 +477,34 @@ class ProposalApprovalService:
                 _basket_uuid = uuid.UUID(str(_src_basket))
             except ValueError:
                 _basket_uuid = None
+            _rows: list[Position | PaperPosition] = []
             if _basket_uuid is not None:
                 if mode_key == "LIVE":
-                    _rows = (
-                        await db.scalars(
-                            select(Position).where(
-                                Position.user_id == user_id,
-                                Position.basket_id == _basket_uuid,
-                                Position.status.in_(["OPEN", "EXIT_PENDING", "EXIT_REJECTED"]),
-                            )
-                        )
-                    ).all()
-                else:
-                    _acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == user_id))
-                    _rows = (
+                    _rows = list(
                         (
                             await db.scalars(
-                                select(PaperPosition).where(
-                                    PaperPosition.paper_account_id == _acc.id,
-                                    PaperPosition.basket_id == _basket_uuid,
-                                    PaperPosition.status == "OPEN",
+                                select(Position).where(
+                                    Position.user_id == user_id,
+                                    Position.basket_id == _basket_uuid,
+                                    Position.status.in_(["OPEN", "EXIT_PENDING", "EXIT_REJECTED"]),
                                 )
                             )
                         ).all()
+                    )
+                else:
+                    _acc = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == user_id))
+                    _rows = (
+                        list(
+                            (
+                                await db.scalars(
+                                    select(PaperPosition).where(
+                                        PaperPosition.paper_account_id == _acc.id,
+                                        PaperPosition.basket_id == _basket_uuid,
+                                        PaperPosition.status == "OPEN",
+                                    )
+                                )
+                            ).all()
+                        )
                         if _acc is not None
                         else []
                     )
@@ -1034,7 +1040,7 @@ class ProposalApprovalService:
             .where(TradeProposal.id == proposal.id, TradeProposal.status == "PROPOSED")
             .values(status="APPROVED")
         )
-        if cas.rowcount != 1:
+        if cast("CursorResult[Any]", cas).rowcount != 1:
             await db.rollback()
             raise ConflictError("Proposal was already decided", code="PROPOSAL_NOT_PENDING")
         proposal.status = "APPROVED"
@@ -1084,7 +1090,7 @@ class ProposalApprovalService:
             .where(TradeProposal.id == proposal.id, TradeProposal.status == "PROPOSED")
             .values(status="REJECTED")
         )
-        if cas.rowcount != 1:
+        if cast("CursorResult[Any]", cas).rowcount != 1:
             await db.rollback()
             raise ConflictError("Proposal was already decided", code="PROPOSAL_NOT_PENDING")
         proposal.status = "REJECTED"

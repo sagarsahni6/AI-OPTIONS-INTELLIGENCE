@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import math
 import uuid
 from datetime import date, datetime, time, timedelta
@@ -7,7 +8,7 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import desc, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.ai.learning import compute_learning_scoreboard
 from app.analytics.payoff import (
@@ -18,7 +19,6 @@ from app.analytics.payoff import (
     compute_surface_implied_pop_and_ev,
     holding_years_act365,
 )
-from app.analytics.sector import compute_sector_rotation_and_correlation
 from app.analytics.service import AnalyticsService
 from app.backtesting.charges import (
     LegChargeSpec,
@@ -29,13 +29,14 @@ from app.backtesting.charges import (
 from app.brokers.base import BrokerAdapter, BrokerOrderRequest, MarginLegRequest
 from app.core.cache import shared_cache
 from app.core.config import get_settings
+from app.core.locks import acquire_sqlite_write_lock
 from app.core.logging import get_logger
 from app.core.time_utils import IST, NSE_0DTE_ENTRY_CUTOFF, NSE_MARKET_CLOSE, UTC, utc_now
 from app.greeks.bsm import time_to_expiry_years
 from app.intel.market_pulse import get_market_pulse
 from app.intel.service import get_intel_context
 from app.ml.features import extract_options_features_from_context
-from app.ml.models import get_options_meta_model, log_ml_shadow_prediction
+from app.ml.models import build_shadow_prediction_record, get_options_meta_model
 from app.models.backtest import BacktestMetric, BacktestParameter, BacktestRun
 from app.models.market import Instrument
 from app.models.risk import RiskProfile
@@ -971,6 +972,7 @@ class StrategyEngine:
     ) -> dict[str, Any]:
         versions_by_code = versions_by_code or await sync_strategy_catalog(db)
         u_name = underlying.strip().upper()
+        t_gen0 = asyncio.get_running_loop().time()
         if preloaded_context is not None:
             regime = preloaded_context["regime"]
             indicators = preloaded_context["indicators"]
@@ -979,14 +981,29 @@ class StrategyEngine:
             mtf = preloaded_context["mtf"]
             spot_inst = preloaded_context["spot_inst"]
             spot_quote = preloaded_context["spot_quote"]
+            t_reg = t_ch = t_vol = t_mtf = t_spot = t_gen0
         else:
             regime, indicators = await self.analytics.get_market_regime(db, u_name, timeframe=timeframe)
+            t_reg = asyncio.get_running_loop().time()
             chain = await self.analytics.get_enriched_option_chain(db, u_name)
+            t_ch = asyncio.get_running_loop().time()
             vol = await self.analytics.get_volatility(db, u_name)
+            t_vol = asyncio.get_running_loop().time()
             mtf = await self.analytics.get_mtf_confluence(db, u_name)
+            t_mtf = asyncio.get_running_loop().time()
 
             spot_inst = await self.analytics.market_svc.get_instrument(db, u_name)
             spot_quote = await self.analytics.market_svc.get_quote_for_symbol(db, spot_inst.trading_symbol)
+            t_spot = asyncio.get_running_loop().time()
+        logger.info(
+            "strategy_generate_stage_timing",
+            symbol=u_name,
+            regime_ms=int((t_reg - t_gen0) * 1000),
+            chain_ms=int((t_ch - t_reg) * 1000),
+            vol_ms=int((t_vol - t_ch) * 1000),
+            mtf_ms=int((t_mtf - t_vol) * 1000),
+            spot_ms=int((t_spot - t_mtf) * 1000),
+        )
         of_ratio = float((spot_quote.get("order_flow") or {}).get("imbalance_ratio") or 0.0)
 
         if user_id is not None:
@@ -1011,6 +1028,7 @@ class StrategyEngine:
                     user_id=profile.user_id,
                     execution_mode=_settings_sa.trading_mode.value,
                     profile=profile,
+                    use_funds_cache=True,
                 )
                 _gate_equity = _rs.broker_equity_inr
             except Exception:
@@ -1186,10 +1204,21 @@ class StrategyEngine:
         )
         swing_chain = (
             await self.analytics.get_enriched_option_chain(
-                db, u_name, expiry_date=swing_expiry_dt, include_term_structure=False
+                db,
+                u_name,
+                expiry_date=swing_expiry_dt,
+                include_term_structure=False,
+                max_quote_strikes=21,
             )
             if swing_expiry_dt != expiry_dt
             else chain
+        )
+        t_sw = asyncio.get_running_loop().time()
+        logger.info(
+            "strategy_generate_swing_done",
+            symbol=u_name,
+            elapsed_ms=int((t_sw - t_gen0) * 1000),
+            swing_expiry=swing_expiry_dt.isoformat(),
         )
         swing_chain = {**swing_chain, "signal_direction": signal_dir}
         swing_strikes = swing_chain.get("strikes") or strikes
@@ -1257,6 +1286,7 @@ class StrategyEngine:
         generated: list[GeneratedStrategyCandidate] = []
         persisted_records: list[dict[str, Any]] = []
         pending_persist: list[dict[str, Any]] = []
+        pending_ml: list[Any] = []
         normalized_filter = (asset_filter or "ALL").upper()
 
         for spec in STRATEGY_CATALOG:
@@ -1427,7 +1457,7 @@ class StrategyEngine:
                     continue
                 rs_val = 0.0
                 try:
-                    sec = await compute_sector_rotation_and_correlation(db, self.broker)
+                    sec = await self.analytics.get_sector_correlation(db)
                     rs_map = {
                         s["symbol"]: float(s.get("relative_strength_vs_nifty") or 0) for s in sec.get("sectors") or []
                     }
@@ -1442,7 +1472,7 @@ class StrategyEngine:
                 lag_opt = "CE" if lead_opt == "PE" else "PE"
                 try:
                     peer_chain = await self.analytics.get_enriched_option_chain(
-                        db, peer_sym, include_term_structure=False
+                        db, peer_sym, include_term_structure=False, max_quote_strikes=7
                     )
                 except Exception as exc:
                     logger.debug("pair_peer_chain_skip", peer=peer_sym, error=str(exc))
@@ -1805,6 +1835,7 @@ class StrategyEngine:
 
             # Build option surface IV map & compute true payoff-breakeven POP + managed-exit distribution EV
             surface_stats: SurfacePopEvResult | None = None
+            research_stats: SurfacePopEvResult | None = None
             trend_edge_k: float | None = None
             trend_conditional_drift: float | None = None
             tp_target_inr: Decimal | None = None
@@ -1892,8 +1923,8 @@ class StrategyEngine:
                 # The gating EV below is computed under the risk-neutral drift so
                 # the expectancy hurdle cannot pass trades on assumed trend
                 # continuation (previously up to +0.45 sigma/sqrt(t) of drift).
-                trend_edge_k: float | None = None
-                trend_conditional_drift: float | None = None
+                trend_edge_k = None
+                trend_conditional_drift = None
                 if direction in {"BULLISH", "BEARISH"}:
                     dir_sign = 1.0 if direction == "BULLISH" else -1.0
                     regime_aligned = (direction == "BULLISH" and regime.bias == "BULLISH") or (
@@ -1947,6 +1978,27 @@ class StrategyEngine:
                         realized_vol_pct=realized_hv_pct,
                     )
                     pop_pct = surface_stats.surface_pop_pct
+                    # Non-gating PAPER_RESEARCH conditional drift EV (never used by
+                    # StrategyEngine status/veto gates or LIVE execution).
+                    if trend_conditional_drift is not None:
+                        try:
+                            research_stats = compute_surface_implied_pop_and_ev(
+                                legs=payoff_legs,
+                                spot_price=spot_dec,
+                                t_expiry_years=t_exp_yrs,
+                                surface_iv_by_strike=iv_surf,
+                                fallback_iv_pct=float(atm_iv) if atm_iv is not None else None,
+                                estimated_charges_inr=total_charges,
+                                estimated_slippage_inr=est_slippage_inr,
+                                stop_loss_inr=sl_cap_inr,
+                                target_profit_inr=tp_target_inr,
+                                max_holding_minutes=hold_mins,
+                                num_steps=12,
+                                physical_drift_annual=trend_conditional_drift,
+                                realized_vol_pct=realized_hv_pct,
+                            )
+                        except Exception:
+                            research_stats = None
             be_dist_pts: Decimal | None = None
             if payoff_breakevens and spot_dec > Decimal("0") and spec.asset_class == "OPTIONS":
                 be_dist_pts = min(abs(be - spot_dec) for be in payoff_breakevens).quantize(Decimal("0.01"))
@@ -1994,8 +2046,7 @@ class StrategyEngine:
                     fallback_p = float(pop_pct) if pop_pct is not None else 52.0
                     ml_pred = get_options_meta_model().predict_one(feat_vec, fallback_prob_pct=fallback_p)
                     if ml_pred.shadow_mode or ml_pred.model_active:
-                        await log_ml_shadow_prediction(
-                            db,
+                        ml_row = build_shadow_prediction_record(
                             artifact_name="options_meta_lgbm",
                             prediction=ml_pred,
                             underlying_name=u_name,
@@ -2004,6 +2055,8 @@ class StrategyEngine:
                             direction=direction,
                             features_payload={"spot": str(spot_dec), "rr": str(rr)},
                         )
+                        if ml_row is not None:
+                            pending_ml.append(ml_row)
                     if ml_pred.model_active:
                         bsm_p = float(pop_pct) if pop_pct is not None else 50.0
                         pop_pct = Decimal(str(round(0.40 * bsm_p + 0.60 * ml_pred.win_prob_pct, 2)))
@@ -2475,6 +2528,17 @@ class StrategyEngine:
                     "regime_cell_sample_count": regime_stats.cell_sample_count,
                     "expectancy_to_max_loss_ratio": str(ev_ratio_dec) if ev_ratio_dec is not None else None,
                     "effective_risk_pct": str(p4_risk_pct),
+                    **(
+                        {
+                            "paper_research_ev_inr": str(research_stats.managed_ev_inr),
+                            "paper_research_pop_pct": str(research_stats.managed_pop_pct),
+                            "paper_research_drift_annual": (
+                                round(trend_conditional_drift, 6) if trend_conditional_drift is not None else None
+                            ),
+                        }
+                        if research_stats is not None
+                        else {}
+                    ),
                     **({"gamma_blast": spec_gamma_blast} if spec_gamma_blast is not None else {}),
                 },
                 invalidation_rules=list(spec.invalidation_rules),
@@ -2518,6 +2582,17 @@ class StrategyEngine:
                     "sizing_reason": sizing_reason,
                     "risk_budget_inr": str(sizing_eval.max_permitted_loss_inr),
                     "max_exposure_inr": str(max_exposure_inr),
+                    **(
+                        {
+                            "paper_research_ev_inr": str(research_stats.managed_ev_inr),
+                            "paper_research_pop_pct": str(research_stats.managed_pop_pct),
+                            "paper_research_drift_annual": (
+                                round(trend_conditional_drift, 6) if trend_conditional_drift is not None else None
+                            ),
+                        }
+                        if research_stats is not None
+                        else {}
+                    ),
                     **({"gamma_blast": spec_gamma_blast} if spec_gamma_blast is not None else {}),
                 },
             )
@@ -2587,6 +2662,9 @@ class StrategyEngine:
                 if candidate_obj.return_on_margin_pct is not None
                 else None,
                 "expected_value_inr": str(ev_inr) if ev_inr is not None else None,
+                "paper_research_ev_inr": (
+                    str(research_stats.managed_ev_inr) if research_stats is not None else None
+                ),
                 "category": spec.category,
                 "legs": db_cand.legs_spec,
                 "score_breakdown": {
@@ -2603,6 +2681,17 @@ class StrategyEngine:
                             },
                         }
                         if surface_stats is not None
+                        else {}
+                    ),
+                    **(
+                        {
+                            "paper_research_ev_inr": str(research_stats.managed_ev_inr),
+                            "paper_research_pop_pct": str(research_stats.managed_pop_pct),
+                            "paper_research_drift_annual": (
+                                round(trend_conditional_drift, 6) if trend_conditional_drift is not None else None
+                            ),
+                        }
+                        if research_stats is not None
                         else {}
                     ),
                     **({"gamma_blast": spec_gamma_blast} if spec_gamma_blast is not None else {}),
@@ -2636,23 +2725,49 @@ class StrategyEngine:
             )
 
         # Persist all strategy candidates, evaluations, and signals in one short transaction
-        # after external broker quote/margin requests have completed.
-        if pending_persist:
-            db.add_all([item["cand"] for item in pending_persist])
-            await db.flush()
-            for item in pending_persist:
-                cand_id = item["cand"].id
-                item["eval"].candidate_id = cand_id
-                item["sig"].candidate_id = cand_id
-            db.add_all([item["eval"] for item in pending_persist])
-            db.add_all([item["sig"] for item in pending_persist])
-            await db.flush()
-            for item in pending_persist:
-                item["record"]["candidate_id"] = str(item["cand"].id)
-                item["record"]["signal_id"] = str(item["sig"].id)
-                persisted_records.append(item["record"])
+        # after external broker quote/margin requests have completed. On file-backed SQLite,
+        # use a fresh AsyncSession when the caller session holds no uncommitted writes so a
+        # stale WAL read snapshot from 10-20s of HTTP calls can never trigger immediate
+        # SQLITE_BUSY on read-to-write upgrade.
+        if pending_persist or pending_ml:
+            db_bind = getattr(db, "bind", None)
+            use_fresh_writer = (
+                isinstance(db_bind, AsyncEngine)
+                and ":memory:" not in str(getattr(db_bind, "url", ""))
+                and getattr(db_bind.dialect, "name", None) == "sqlite"
+                and not db.new
+                and not db.dirty
+                and not db.deleted
+                and not db.info.get("_has_uncommitted_write")
+            )
 
-        await db.commit()
+            async def _persist_batch(target_db: AsyncSession) -> None:
+                if pending_ml:
+                    target_db.add_all(pending_ml)
+                if pending_persist:
+                    target_db.add_all([item["cand"] for item in pending_persist])
+                    await target_db.flush()
+                    for item in pending_persist:
+                        cand_id = item["cand"].id
+                        item["eval"].candidate_id = cand_id
+                        item["sig"].candidate_id = cand_id
+                    target_db.add_all([item["eval"] for item in pending_persist])
+                    target_db.add_all([item["sig"] for item in pending_persist])
+                    await target_db.flush()
+                    for item in pending_persist:
+                        item["record"]["candidate_id"] = str(item["cand"].id)
+                        item["record"]["signal_id"] = str(item["sig"].id)
+                        persisted_records.append(item["record"])
+                await target_db.commit()
+
+            if use_fresh_writer:
+                assert isinstance(db_bind, AsyncEngine)
+                async with acquire_sqlite_write_lock(db_bind):
+                    async with AsyncSession(bind=db_bind, expire_on_commit=False, autoflush=False) as wdb:
+                        await _persist_batch(wdb)
+            else:
+                async with acquire_sqlite_write_lock(db):
+                    await _persist_batch(db)
         persisted_records.sort(
             key=lambda x: (
                 1 if x.get("capital_feasible") else 0,

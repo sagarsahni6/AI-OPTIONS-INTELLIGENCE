@@ -60,7 +60,7 @@ async def test_dashboard_overview_and_master_key_rotation(client: AsyncClient, d
     assert "data_freshness" in ov
     assert "weekly_pnl_inr" in ov
 
-    # Verify master key rotation helper re-encrypts broker and MFA secrets atomically
+    # Verify master key rotation helper re-encrypts broker credentials atomically
     old_key = "old_test_master_key_at_least_32_characters"
     new_key = "new_test_master_key_at_least_32_characters"
     old_vault = CryptoVault(old_key)
@@ -75,7 +75,6 @@ async def test_dashboard_overview_and_master_key_rotation(client: AsyncClient, d
     )
     db_session.add(user)
     await db_session.flush()
-    user.mfa_secret_encrypted = old_vault.encrypt_dict({"secret": "JBSWY3DPEHPK3PXP"}, aad=str(user.id))
     cred = EncryptedBrokerCredential(
         user_id=user.id,
         broker_name="angel_one",
@@ -94,8 +93,6 @@ async def test_dashboard_overview_and_master_key_rotation(client: AsyncClient, d
     plain_cred = old_vault.decrypt_dict(cred.encrypted_payload, aad=f"{user.id}:angel_one")
     cred.encrypted_payload = new_vault.encrypt_dict(plain_cred, aad=f"{user.id}:angel_one")
     cred.key_version = rotate_mod._next_key_version(cred.key_version)
-    plain_mfa = old_vault.decrypt_dict(user.mfa_secret_encrypted, aad=str(user.id))
-    user.mfa_secret_encrypted = new_vault.encrypt_dict(plain_mfa, aad=str(user.id))
     await db_session.commit()
 
     refreshed_cred = await db_session.scalar(

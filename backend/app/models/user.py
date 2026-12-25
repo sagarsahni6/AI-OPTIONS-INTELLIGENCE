@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, Uuid
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, Text, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.config import UserRole
@@ -21,14 +21,6 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
     role: Mapped[str] = mapped_column(String(32), default=UserRole.TRADER.value, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    mfa_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    mfa_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # M-11/M-12: TOTP replay counter + per-account failed-MFA lockout.
-    mfa_last_counter: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    mfa_last_session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    mfa_last_counter_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    mfa_failed_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    mfa_locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
@@ -40,8 +32,6 @@ class UserSession(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
     family_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
     current_jti: Mapped[str] = mapped_column(String(64), nullable=False)
-    mfa_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    mfa_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(512), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

@@ -4,13 +4,13 @@ import uuid
 from decimal import Decimal
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.slippage import build_weekly_slippage_report
-from app.auth.dependencies import get_current_user, require_fresh_mfa, require_roles, verify_fresh_mfa_step_up
+from app.auth.dependencies import get_current_user, require_roles
 from app.brokers.base import MarginLegRequest
 from app.brokers.factory import get_broker_adapter
 from app.core.config import UserRole, get_settings
@@ -297,7 +297,7 @@ async def estimate_trading_margin(
 @router.post("/orders")
 async def submit_approved_live_order(
     payload: ApprovedOrderSubmitRequest,
-    current_user: Annotated[User, Depends(require_fresh_mfa(UserRole.ADMIN, UserRole.TRADER))],
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     """Never allows generic unapproved order placement; derives idempotency server-side from approval_id."""
@@ -359,7 +359,6 @@ async def exit_live_position(
 
 class SquareOffAllRequest(BaseModel):
     snapshot_hash: str = Field(min_length=16, max_length=128)
-    mfa_code: str | None = Field(default=None, max_length=16)
     confirm: bool = False
 
 
@@ -375,22 +374,19 @@ async def preview_square_off_all(
 @router.post("/square-off-all")
 async def square_off_all_positions(
     payload: SquareOffAllRequest,
-    request: Request,
     current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     """Exit every position in the preview snapshot.
 
-    Fail-closed: requires confirm=true, a fresh MFA step-up (inline
-    ``mfa_code`` or a <=5-minute verified session), and an exact
-    ``snapshot_hash`` match — drift returns 409 with zero exits.
+    Fail-closed: requires confirm=true and an exact ``snapshot_hash`` match —
+    drift returns 409 with zero exits.
     """
     if not payload.confirm:
         raise SafetyViolationError(
             "Square-off-all requires explicit confirmation (confirm=true)",
             code="CONFIRMATION_REQUIRED",
         )
-    await verify_fresh_mfa_step_up(request, current_user, db, inline_code=payload.mfa_code)
     return await execute_square_off_all(
         db,
         broker=get_broker_adapter(),

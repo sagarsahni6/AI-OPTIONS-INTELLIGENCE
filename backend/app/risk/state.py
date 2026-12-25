@@ -130,6 +130,7 @@ async def compute_live_risk_state(
     execution_mode: str,
     profile: RiskProfile,
     exclude_proposal_id: uuid.UUID | None = None,
+    use_funds_cache: bool = False,
 ) -> LiveRiskState:
     """Aggregate broker equity, health, unrealized PnL, remaining max-loss exposure, and 7-day PnL."""
     mode_key = "LIVE" if execution_mode.startswith("LIVE") else "PAPER"
@@ -159,10 +160,27 @@ async def compute_live_risk_state(
         broker_equity = Decimal("0.00")
         utilized_margin = Decimal("0.00")
         try:
-            funds = await broker.get_funds()
-            available_funds = max(Decimal("0.00"), funds.net_available_inr)
-            utilized_margin = max(Decimal("0.00"), funds.utilized_margin_inr)
-            broker_equity = max(Decimal("0.00"), (funds.net_available_inr + utilized_margin).quantize(Decimal("0.01")))
+            from app.core.cache import shared_cache
+
+            rms_cache_key = f"broker:rms:{user_id}"
+            cached_rms = await shared_cache.get_json(rms_cache_key) if use_funds_cache else None
+            if isinstance(cached_rms, dict) and "net_available_inr" in cached_rms:
+                available_funds = max(Decimal("0.00"), Decimal(str(cached_rms["net_available_inr"])))
+                utilized_margin = max(Decimal("0.00"), Decimal(str(cached_rms.get("utilized_margin_inr", "0.00"))))
+            else:
+                funds = await broker.get_funds()
+                available_funds = max(Decimal("0.00"), funds.net_available_inr)
+                utilized_margin = max(Decimal("0.00"), funds.utilized_margin_inr)
+                if use_funds_cache:
+                    await shared_cache.set_json(
+                        rms_cache_key,
+                        {
+                            "net_available_inr": str(available_funds),
+                            "utilized_margin_inr": str(utilized_margin),
+                        },
+                        ttl_seconds=20,
+                    )
+            broker_equity = max(Decimal("0.00"), (available_funds + utilized_margin).quantize(Decimal("0.01")))
         except Exception:
             broker_healthy = False
 
@@ -258,12 +276,12 @@ async def compute_live_risk_state(
                 or _ord.proposal_id in _counted_inflight
             ):
                 continue
-            _prop = await db.get(TradeProposal, _ord.proposal_id)
-            if _prop is None:
+            _inflight_prop = await db.get(TradeProposal, _ord.proposal_id)
+            if _inflight_prop is None:
                 continue
-            _counted_inflight.add(_prop.id)
-            rem_max_loss += max(Decimal("0.00"), _prop.max_loss_inr or Decimal("0.00"))
-            fallback_exposure += max(Decimal("0.00"), _prop.estimated_margin_inr or Decimal("0.00"))
+            _counted_inflight.add(_inflight_prop.id)
+            rem_max_loss += max(Decimal("0.00"), _inflight_prop.max_loss_inr or Decimal("0.00"))
+            fallback_exposure += max(Decimal("0.00"), _inflight_prop.estimated_margin_inr or Decimal("0.00"))
 
         # M-17: Angel RMS `net` may exclude intraday MTM; never overstate
         # equity during a drawdown (add unrealized only when negative, so

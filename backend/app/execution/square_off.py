@@ -1,4 +1,4 @@
-"""Hash-bound, MFA-gated square-off-all (Phase C6).
+"""Hash-bound square-off-all (Phase C6).
 
 Fail-closed contract:
 - The preview snapshots every exitable open position (live ``Position`` rows
@@ -9,7 +9,7 @@ Fail-closed contract:
   opened, closed, resized, or changed status since preview) returns 409 with
   zero exits. A second POST with the same hash therefore fails naturally
   once positions have moved.
-- MFA step-up and role checks happen in the API layer before this module
+- Role checks and explicit confirmation happen in the API layer before this module
   runs. An active kill switch does NOT block square-off (it is
   risk-reducing) but is recorded in the audit trail.
 - Each position exits independently through the existing live/paper exit
@@ -146,23 +146,23 @@ async def build_square_off_preview(db: AsyncSession, *, user_id: uuid.UUID) -> d
                 "basket_id": str(pos.basket_id) if pos.basket_id else None,
             }
         )
-    for pos in paper_rows:
-        total_unrealized += pos.unrealized_pnl_inr or Decimal("0.00")
+    for ppos in paper_rows:
+        total_unrealized += ppos.unrealized_pnl_inr or Decimal("0.00")
         positions.append(
             {
-                "id": str(pos.id),
-                "trading_symbol": pos.trading_symbol,
-                "underlying_name": pos.underlying_name,
-                "quantity": int(pos.quantity),
-                "side": pos.side,
-                "unrealized_pnl_inr": str((pos.unrealized_pnl_inr or Decimal("0.00")).quantize(Decimal("0.01"))),
+                "id": str(ppos.id),
+                "trading_symbol": ppos.trading_symbol,
+                "underlying_name": ppos.underlying_name,
+                "quantity": int(ppos.quantity),
+                "side": ppos.side,
+                "unrealized_pnl_inr": str((ppos.unrealized_pnl_inr or Decimal("0.00")).quantize(Decimal("0.01"))),
                 # Paper rows are flagged PAPER so the UI can never confuse a
                 # simulated exit with a broker exit.
                 "holding_mode": "PAPER",
-                "position_holding_mode": pos.holding_mode,
+                "position_holding_mode": ppos.holding_mode,
                 "execution_mode": "PAPER",
-                "status": pos.status,
-                "basket_id": str(pos.basket_id) if pos.basket_id else None,
+                "status": ppos.status,
+                "basket_id": str(ppos.basket_id) if ppos.basket_id else None,
             }
         )
     blocked_positions, pending_entries = await _load_blockers(db, user_id=user_id)
@@ -217,8 +217,7 @@ async def execute_square_off_all(
 ) -> dict[str, Any]:
     """Exit every position bound by ``snapshot_hash``; 409 (zero exits) on drift.
 
-    Caller (API layer) must already have enforced role + fresh MFA step-up
-    and explicit confirmation.
+    Caller (API layer) must already have enforced role and explicit confirmation.
     """
     live_rows, paper_rows = await _load_open_positions(db, user_id=user_id)
     blocked_positions, pending_entries = await _load_blockers(db, user_id=user_id)

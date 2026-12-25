@@ -7,7 +7,6 @@ import uuid
 from datetime import timedelta
 from decimal import Decimal
 
-import pyotp
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -26,7 +25,7 @@ from app.compliance.service import REQUIRED_COMPLIANCE_CHECKS, attest_compliance
 from app.core.config import DataProvenance, TradingMode, apply_runtime_overrides, clear_runtime_overrides, get_settings
 from app.core.exceptions import AuthorizationError, BrokerError, ConflictError, SafetyViolationError, ValidationError
 from app.core.locks import acquire_position_lock, clear_local_locks, try_acquire_lease
-from app.core.security import CryptoVault, JWTManager, hash_password
+from app.core.security import CryptoVault, hash_password
 from app.core.time_utils import utc_now
 from app.database.session import get_db_session
 from app.equity_delivery.service import EquityDeliveryService
@@ -45,7 +44,7 @@ from app.models.market import Instrument
 from app.models.paper import PaperAccount
 from app.models.risk import RiskEvent, RiskProfile
 from app.models.trading import BrokerOrder, BrokerOrderEvent, ExecutionIdempotencyClaim, Position, TradeProposal
-from app.models.user import EncryptedBrokerCredential, User, UserSession
+from app.models.user import EncryptedBrokerCredential, User
 from app.risk.engine import DeterministicRiskEngine, RiskEvaluationInput
 from app.risk.kill_switch import activate_kill_switch, get_or_create_risk_profile
 
@@ -131,7 +130,7 @@ async def _create_live_ready_user(
     return user
 
 
-async def _bootstrap_mfa_user(client: AsyncClient, *, username: str, email: str) -> tuple[dict[str, str], str]:
+async def _bootstrap_auth_user(client: AsyncClient, *, username: str, email: str) -> dict[str, str]:
     await client.post(
         "/api/v1/auth/bootstrap",
         json={
@@ -146,22 +145,7 @@ async def _bootstrap_mfa_user(client: AsyncClient, *, username: str, email: str)
         json={"identifier": username, "password": "StrongPassword#2026"},
     )
     assert login.status_code == 200
-    raw_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-    setup = await client.post("/api/v1/auth/mfa/setup", headers=raw_headers, json={})
-    assert setup.status_code == 200
-    secret = setup.json()["secret"]
-    ver = await client.post(
-        "/api/v1/auth/mfa/verify",
-        headers=raw_headers,
-        json={"code": pyotp.TOTP(secret).now()},
-    )
-    assert ver.status_code == 200
-    mfa_login = await client.post(
-        "/api/v1/auth/login",
-        json={"identifier": username, "password": "StrongPassword#2026", "mfa_code": pyotp.TOTP(secret).now()},
-    )
-    assert mfa_login.status_code == 200
-    return {"Authorization": f"Bearer {mfa_login.json()['access_token']}"}, secret
+    return {"Authorization": f"Bearer {login.json()['access_token']}"}
 
 
 async def test_c1_cnc_live_execution_no_fabricated_fills_and_reconciler_isolation(db_session, monkeypatch) -> None:
@@ -571,31 +555,15 @@ async def test_c6_duplicate_monitor_lock_contention_and_single_ws_session(db_ses
         clear_local_locks()
 
 
-async def test_c7_mfa_step_up_on_all_sensitive_endpoints_and_setup_guard(client: AsyncClient, db_session) -> None:
-    """C7: Enforce fresh MFA (<=5m) across live enable, approve, orders, risk raise, kill-switch & vault."""
-    await client.post(
-        "/api/v1/auth/bootstrap",
-        json={
-            "email": "c7@aioptions.in",
-            "username": "c7_trader",
-            "full_name": "C7 Trader",
-            "password": "StrongPassword#2026",
-        },
-    )
-    login = await client.post(
-        "/api/v1/auth/login",
-        json={"identifier": "c7_trader", "password": "StrongPassword#2026"},
-    )
-    no_mfa_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+async def test_c7_password_confirmation_on_highest_impact_endpoints(client: AsyncClient, db_session) -> None:
+    """C7: Enforce X-Confirm-Password on vault/live mode, keep MFA routes 404, and allow password-auth trades."""
+    headers = await _bootstrap_auth_user(client, username="c7_trader", email="c7@aioptions.in")
 
-    # 1. Without MFA enabled, ALL sensitive operations return 403
-    assert (
-        await client.post("/api/v1/risk/kill-switch/deactivate", headers=no_mfa_headers, json={"reason": "test"})
-    ).status_code == 403
+    # 1. Without X-Confirm-Password, broker vault mutations and live mode switch return 403
     assert (
         await client.put(
             "/api/v1/compliance/broker-credentials",
-            headers=no_mfa_headers,
+            headers=headers,
             json={
                 "api_key": "abc",
                 "client_id": "CL1",
@@ -604,11 +572,11 @@ async def test_c7_mfa_step_up_on_all_sensitive_endpoints_and_setup_guard(client:
             },
         )
     ).status_code == 403
-    assert (await client.delete("/api/v1/compliance/broker-credentials", headers=no_mfa_headers)).status_code == 403
+    assert (await client.delete("/api/v1/compliance/broker-credentials", headers=headers)).status_code == 403
     assert (
         await client.post(
             "/api/v1/system/mode",
-            headers=no_mfa_headers,
+            headers=headers,
             json={
                 "trading_mode": "LIVE_APPROVAL_REQUIRED",
                 "broker_adapter": "angel_one",
@@ -619,78 +587,30 @@ async def test_c7_mfa_step_up_on_all_sensitive_endpoints_and_setup_guard(client:
         )
     ).status_code == 403
 
-    # Enroll MFA
-    setup = await client.post("/api/v1/auth/mfa/setup", headers=no_mfa_headers, json={})
-    assert setup.status_code == 200
-    secret = setup.json()["secret"]
-    ver = await client.post("/api/v1/auth/mfa/verify", headers=no_mfa_headers, json={"code": pyotp.TOTP(secret).now()})
-    assert ver.status_code == 200
-    mfa_headers = {"Authorization": f"Bearer {ver.json()['access_token']}"}
+    # Wrong confirmation password is also rejected
+    wrong_pw_headers = {**headers, "X-Confirm-Password": "WrongPassword#999"}
+    assert (await client.delete("/api/v1/compliance/broker-credentials", headers=wrong_pw_headers)).status_code == 403
 
-    # Re-setup MFA while already enabled MUST require current TOTP
-    assert (await client.post("/api/v1/auth/mfa/setup", headers=mfa_headers, json={})).status_code in {401, 403}
-    setup_rot = await client.post(
+    # Removed user-MFA routes return 404
+    for path in (
         "/api/v1/auth/mfa/setup",
-        headers=mfa_headers,
-        json={"current_code": pyotp.TOTP(secret).now()},
-    )
-    assert setup_rot.status_code == 200
-    rotated_secret = setup_rot.json()["secret"]
-    ver2 = await client.post(
         "/api/v1/auth/mfa/verify",
-        headers=mfa_headers,
-        json={"code": pyotp.TOTP(rotated_secret).now()},
-    )
-    mfa_headers = {"Authorization": f"Bearer {ver2.json()['access_token']}"}
+        "/api/v1/auth/mfa/step-up",
+        "/api/v1/auth/mfa/disable",
+    ):
+        assert (await client.post(path, headers=headers, json={})).status_code == 404
 
-    # Mint stale token (mfa_at = 10 min ago) & push DB session mfa_verified_at back 10 min
+    # Kill-switch activate/deactivate and risk-limit edits work with authenticated role + confirmed=true
+    assert (
+        await client.post("/api/v1/risk/kill-switch/activate", headers=headers, json={"reason": "test"})
+    ).status_code == 200
+    assert (
+        await client.post("/api/v1/risk/kill-switch/deactivate", headers=headers, json={"reason": "cleared"})
+    ).status_code == 200
+
+    # Fund paper account + risk budget so one lot fits
     user = await db_session.scalar(select(User).where(User.username == "c7_trader"))
     assert user is not None
-    sess = await db_session.scalar(select(UserSession).where(UserSession.user_id == user.id))
-    assert sess is not None
-    stale_ts = utc_now() - timedelta(minutes=10)
-    sess.mfa_verified_at = stale_ts
-    await db_session.commit()
-
-    stale_token, _ = JWTManager(get_settings()).create_access_token(
-        user_id=str(user.id),
-        role=user.role,
-        session_id=str(sess.id),
-        mfa_verified=True,
-        mfa_verified_at=stale_ts,
-    )
-    stale_headers = {"Authorization": f"Bearer {stale_token}"}
-
-    assert (
-        await client.post("/api/v1/risk/kill-switch/activate", headers=stale_headers, json={"reason": "test"})
-    ).status_code == 200
-    # Stale MFA (>5m) blocks kill-switch deactivate and risk-limit raise
-    assert (
-        await client.post("/api/v1/risk/kill-switch/deactivate", headers=stale_headers, json={"reason": "test"})
-    ).status_code == 403
-    limits = (await client.get("/api/v1/risk/limits", headers=stale_headers)).json()
-    assert (
-        await client.put(
-            "/api/v1/risk/limits",
-            headers=stale_headers,
-            json={**limits, "capital_inr": "500000.00", "confirmed": True},
-        )
-    ).status_code == 403
-
-    # Step-up via POST /auth/mfa/step-up clears kill switch, then verify stale MFA blocks approve/orders too
-    step_up = await client.post(
-        "/api/v1/auth/mfa/step-up",
-        headers=stale_headers,
-        json={"code": pyotp.TOTP(rotated_secret).now()},
-    )
-    assert step_up.status_code == 200
-    fresh_headers = {"Authorization": f"Bearer {step_up.json()['access_token']}"}
-    assert (
-        await client.post("/api/v1/risk/kill-switch/deactivate", headers=fresh_headers, json={"reason": "cleared"})
-    ).status_code == 200
-
-    # M-08 premium-floor sizing: fund the paper account + risk budget so
-    # one lot fits (fixture setup, not an API capital raise).
     _c7_profile = await get_or_create_risk_profile(db_session, user.id)
     _c7_profile.capital_inr = Decimal("1000000.00")
     _c7_profile.risk_per_trade_pct = Decimal("1.00")
@@ -703,12 +623,12 @@ async def test_c7_mfa_step_up_on_all_sensitive_endpoints_and_setup_guard(client:
     _c7_paper.cash_balance_inr = Decimal("1000000.00")
     await db_session.commit()
 
-    chain = await client.get("/api/v1/market/options/chain?underlying=NIFTY", headers=stale_headers)
+    chain = await client.get("/api/v1/market/options/chain?underlying=NIFTY", headers=headers)
     atm = next(s for s in chain.json()["strikes"] if s["is_atm"])["CE"]
     ltp = float(atm["ltp"])
     prop_res = await client.post(
         "/api/v1/approvals/proposals",
-        headers=fresh_headers,
+        headers=headers,
         json={
             "trading_symbol": atm["trading_symbol"],
             "side": "BUY",
@@ -718,22 +638,13 @@ async def test_c7_mfa_step_up_on_all_sensitive_endpoints_and_setup_guard(client:
     )
     assert prop_res.status_code == 200, prop_res.text
     p_id = prop_res.json()["id"]
-    assert (await client.post(f"/api/v1/approvals/{p_id}/approve", headers=stale_headers)).status_code == 403
-    assert (
-        await client.post(
-            "/api/v1/trading/orders",
-            headers=stale_headers,
-            json={"proposal_id": p_id, "approval_id": str(uuid.uuid4())},
-        )
-    ).status_code == 403
-
-    app_ok = await client.post(f"/api/v1/approvals/{p_id}/approve", headers=fresh_headers)
+    app_ok = await client.post(f"/api/v1/approvals/{p_id}/approve", headers=headers)
     assert app_ok.status_code == 200
 
 
 async def test_c8_ws_rejects_public_positions_updates_and_isolates_users(client: AsyncClient, db_session) -> None:
     """C8: positions:updates is rejected and users can only subscribe to their own user:{uid}:positions channel."""
-    headers1, _ = await _bootstrap_mfa_user(client, username="ws_u1", email="ws_u1@aioptions.in")
+    headers1 = await _bootstrap_auth_user(client, username="ws_u1", email="ws_u1@aioptions.in")
     u1 = await db_session.scalar(select(User).where(User.username == "ws_u1"))
     u2_id = uuid.uuid4()
     assert u1 is not None
@@ -777,7 +688,7 @@ async def test_c8_ws_rejects_public_positions_updates_and_isolates_users(client:
 
 async def test_c9_c12_equity_sizing_ratio_spread_stress_loss_and_qty_assert(client: AsyncClient, db_session) -> None:
     """C9-C12: Reject max_loss override, size by broker_equity, enforce stress loss & 1:2 ratios, assert qty."""
-    headers, _ = await _bootstrap_mfa_user(client, username="c10_user", email="c10@aioptions.in")
+    headers = await _bootstrap_auth_user(client, username="c10_user", email="c10@aioptions.in")
     # Passing deleted client max_loss_per_lot_inr field to /approvals/proposals is rejected (422)
     bad_prop = await client.post(
         "/api/v1/approvals/proposals",

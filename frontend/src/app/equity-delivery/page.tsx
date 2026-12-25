@@ -55,7 +55,7 @@ import type {
 } from "@/components/equity-delivery/types";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { isUserPositionsChannel, useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
-import { ApiError, apiRequest, getStoredAccessToken, setStoredTokens, subscribeAuthChanges } from "@/lib/api";
+import { ApiError, apiRequest, getStoredAccessToken, subscribeAuthChanges } from "@/lib/api";
 import { describeActionFailure, isOutcomeUnknownError } from "@/lib/outcomes";
 import { formatInr } from "@/lib/format";
 import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
@@ -232,11 +232,6 @@ export default function EquityDeliveryPage() {
     target_2: "",
   });
   const [liveModeConfirm, setLiveModeConfirm] = useState(false);
-  const [liveTotp, setLiveTotp] = useState("");
-  const [liveMfaBusy, setLiveMfaBusy] = useState(false);
-  const [liveMfaError, setLiveMfaError] = useState<string | null>(null);
-  const [mfaExpiresAtMs, setMfaExpiresAtMs] = useState<number | null>(null);
-  const [mfaActive, setMfaActive] = useState(false);
   const [settingsDraft, setSettingsDraft] = useState<{ capital: string; sectorPct: number; autoPilot: boolean } | null>(null);
   const [autoPilotConfirm, setAutoPilotConfirm] = useState(false);
   const [lastSyncedMs, setLastSyncedMs] = useState<number | null>(null);
@@ -259,25 +254,16 @@ export default function EquityDeliveryPage() {
   const inFlightRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const scanningRef = useRef(false);
+  const activeHorizonRef = useRef<Horizon>(horizon);
+  const autoScannedHorizonsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     scanningRef.current = scanning;
   }, [scanning]);
 
   useEffect(() => {
-    if (mfaExpiresAtMs === null) {
-      setMfaActive(false);
-      return;
-    }
-    const remain = mfaExpiresAtMs - Date.now();
-    if (remain <= 0) {
-      setMfaActive(false);
-      return;
-    }
-    setMfaActive(true);
-    const t = window.setTimeout(() => setMfaActive(false), remain);
-    return () => window.clearTimeout(t);
-  }, [mfaExpiresAtMs]);
+    activeHorizonRef.current = horizon;
+  }, [horizon]);
 
   // Live-lock state from the backend paper-proof gate (honest lock UI):
   // unknown (fetch failed) never blocks, locked always blocks LIVE switch.
@@ -295,6 +281,75 @@ export default function EquityDeliveryPage() {
       cancelled = true;
     };
   }, []);
+
+  const executeDeliveryScan = useCallback(
+    async ({
+      targetHorizon,
+      useNimAi,
+      isAuto,
+    }: {
+      targetHorizon?: Horizon;
+      useNimAi: boolean;
+      isAuto: boolean;
+    }) => {
+      const scanHorizon = targetHorizon ?? horizon;
+      if (isAuto && scanningRef.current) return;
+      scanningRef.current = true;
+      setScanning(true);
+      setNotice(
+        isAuto
+          ? {
+              message: `Scanning NSE universe for ${scanHorizon} setups...`,
+              tone: "info",
+            }
+          : null
+      );
+      try {
+        const custom_watchlist = watchlistInput
+          .split(",")
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean);
+
+        const res = await apiRequest<{ scanned: number; auto_executed?: number; signals: DeliverySignal[] }>(
+          "/equity-delivery/scan",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              horizon: scanHorizon,
+              sector_filter: sectorFilter || null,
+              custom_watchlist,
+              min_score: 58,
+              limit: 15,
+              capital_inr: capitalInr,
+              use_nim_ai: useNimAi,
+            }),
+          }
+        );
+        if (activeHorizonRef.current !== scanHorizon) return;
+        setStatusFilter("PENDING");
+        setSignals(res.signals || []);
+        setLastSyncedMs(Date.now());
+        setLastSyncedIst(
+          new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false })
+        );
+        const autoMsg = res.auto_executed ? ` • Auto-executed ${res.auto_executed} Paper STRONG_BUY setups.` : "";
+        setNotice({
+          message: `AI Delivery scan complete: ranked ${res.scanned} ${scanHorizon} setups${autoMsg}`,
+          tone: "success",
+        });
+      } catch (err) {
+        if (activeHorizonRef.current !== scanHorizon) return;
+        setNotice({
+          message: err instanceof ApiError ? err.message : "AI Delivery scan failed",
+          tone: isAuto ? "warning" : "error",
+        });
+      } finally {
+        scanningRef.current = false;
+        setScanning(false);
+      }
+    },
+    [capitalInr, horizon, sectorFilter, watchlistInput]
+  );
 
   const loadData = useCallback(
     async (showSpinner = true) => {
@@ -316,14 +371,16 @@ export default function EquityDeliveryPage() {
       inFlightRef.current = true;
       if (showSpinner) setLoading(true);
       try {
-        const qs = new URLSearchParams({ horizon, status: statusFilter });
+        const qs = new URLSearchParams({ horizon, status: statusFilter, auto_scan: "false" });
         if (sectorFilter) qs.set("sector", sectorFilter);
-        if (!showSpinner) qs.set("auto_scan", "false");
         if (showSpinner) {
           const [sigRes, posRes, secRes, agRes, setRes, anRes] = await Promise.all([
-            apiRequest<{ signals: DeliverySignal[] }>(`/equity-delivery/signals?${qs.toString()}`, {
-              signal: controller.signal,
-            }),
+            apiRequest<{ signals: DeliverySignal[]; scan_in_progress?: boolean }>(
+              `/equity-delivery/signals?${qs.toString()}`,
+              {
+                signal: controller.signal,
+              }
+            ),
             apiRequest<{ positions: DeliveryPosition[] }>("/equity-delivery/positions", {
               signal: controller.signal,
             }),
@@ -383,6 +440,23 @@ export default function EquityDeliveryPage() {
           }
           // Page provenance is derived from the whole loaded set below —
           // never from the first signal alone (C14).
+          if (sigRes.scan_in_progress) {
+            setNotice({
+              message: `Scan in progress for ${horizon} — setups will update automatically.`,
+              tone: "info",
+            });
+          } else if (
+            loadedSignals.length === 0 &&
+            statusFilter === "PENDING" &&
+            !sectorFilter &&
+            !autoScannedHorizonsRef.current.has(horizon) &&
+            !scanningRef.current
+          ) {
+            autoScannedHorizonsRef.current.add(horizon);
+            void executeDeliveryScan({ targetHorizon: horizon, useNimAi: false, isAuto: true });
+          } else {
+            setNotice(null);
+          }
         } else {
           const [sigRes, posRes, anRes] = await Promise.all([
             apiRequest<{ signals: DeliverySignal[] }>(`/equity-delivery/signals?${qs.toString()}`, {
@@ -405,12 +479,12 @@ export default function EquityDeliveryPage() {
           if (anRes.ok && anRes.v) {
             setAnalytics(anRes.v);
           }
+          setNotice(null);
         }
         setLastSyncedMs(Date.now());
         setLastSyncedIst(
           new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false })
         );
-        setNotice(null);
       } catch (err) {
         if (controller.signal.aborted || (err instanceof ApiError && err.code === "ABORTED")) {
           return;
@@ -424,7 +498,7 @@ export default function EquityDeliveryPage() {
         if (showSpinner && !controller.signal.aborted) setLoading(false);
       }
     },
-    [horizon, sectorFilter, statusFilter]
+    [executeDeliveryScan, horizon, sectorFilter, statusFilter]
   );
 
   const posChannel = useUserPositionsChannel();
@@ -605,45 +679,8 @@ export default function EquityDeliveryPage() {
   };
 
   const handleScan = async () => {
-    setScanning(true);
-    setNotice(null);
-    try {
-      const custom_watchlist = watchlistInput
-        .split(",")
-        .map((s) => s.trim().toUpperCase())
-        .filter(Boolean);
-
-      const res = await apiRequest<{ scanned: number; auto_executed?: number; signals: DeliverySignal[] }>(
-        "/equity-delivery/scan",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            horizon,
-            sector_filter: sectorFilter || null,
-            custom_watchlist,
-            min_score: 58,
-            limit: 15,
-            capital_inr: capitalInr,
-            use_nim_ai: true,
-          }),
-        }
-      );
-      setStatusFilter("PENDING");
-      setSignals(res.signals || []);
-      const autoMsg = res.auto_executed ? ` • Auto-executed ${res.auto_executed} Paper STRONG_BUY setups.` : "";
-      setNotice({
-        message: `AI Delivery scan complete: ranked ${res.scanned} ${horizon} setups${autoMsg}`,
-        tone: "success",
-      });
-      await loadData(false);
-    } catch (err) {
-      setNotice({
-        message: err instanceof ApiError ? err.message : "AI Delivery scan failed",
-        tone: "error",
-      });
-    } finally {
-      setScanning(false);
-    }
+    await executeDeliveryScan({ useNimAi: true, isAuto: false });
+    await loadData(false);
   };
 
   const handleAnalyzeSymbol = async (e: React.FormEvent) => {
@@ -1009,42 +1046,13 @@ export default function EquityDeliveryPage() {
     };
   }
 
-  async function confirmLiveMode() {
-    if (liveMfaBusy) return;
-    if (!mfaActive && !/^\d{6}$/.test(liveTotp.trim())) {
-      setLiveMfaError("Enter the 6-digit TOTP to step up MFA before enabling LIVE CNC mode.");
-      return;
-    }
-    setLiveMfaBusy(true);
-    setLiveMfaError(null);
-    try {
-      if (!mfaActive) {
-        const res = await apiRequest<{ access_token?: string; mfa_verified_at?: string; expires_in_seconds?: number }>(
-          "/auth/mfa/step-up",
-          { method: "POST", body: JSON.stringify({ code: liveTotp.trim() }) }
-        );
-        if (res.access_token && typeof window !== "undefined") {
-          const refTok = window.localStorage.getItem("aioi_refresh_token") || "";
-          setStoredTokens(res.access_token, refTok, false);
-        }
-        const ttlSec = res.expires_in_seconds && res.expires_in_seconds > 0 ? res.expires_in_seconds : 300;
-        const verifiedMs = res.mfa_verified_at ? new Date(res.mfa_verified_at).getTime() : NaN;
-        setMfaExpiresAtMs((Number.isFinite(verifiedMs) ? verifiedMs : Date.now()) + ttlSec * 1000);
-        setLiveTotp("");
-      }
-      setMode("LIVE");
-      setLiveModeConfirm(false);
-      setNotice({
-        message: "LIVE CNC mode enabled with fresh MFA. Approvals now place real-money delivery orders.",
-        tone: "warning",
-      });
-    } catch (err) {
-      setLiveMfaError(
-        `${err instanceof Error ? err.message : "MFA step-up failed"} LIVE mode was NOT enabled.`
-      );
-    } finally {
-      setLiveMfaBusy(false);
-    }
+  function confirmLiveMode() {
+    setMode("LIVE");
+    setLiveModeConfirm(false);
+    setNotice({
+      message: "LIVE CNC mode enabled. Approvals now place real-money delivery orders.",
+      tone: "warning",
+    });
   }
 
   const metrics = useMemo(() => {
@@ -1160,7 +1168,6 @@ export default function EquityDeliveryPage() {
                           tone: "warning",
                         });
                       } else if (m === "LIVE" && mode !== "LIVE") {
-                        setLiveMfaError(null);
                         setLiveModeConfirm(true);
                       } else if (m === "PAPER" && mode !== "PAPER") {
                         setMode("PAPER");
@@ -1191,7 +1198,6 @@ export default function EquityDeliveryPage() {
             className="rounded-lg border border-live-border bg-live-bg px-4 py-3 text-sm font-bold text-live"
           >
             LIVE CNC MODE — approvals place real-money delivery orders with your broker.
-            {mfaActive ? " MFA step-up is active." : " MFA step-up has expired — live approvals will be rejected until you re-verify."}
           </div>
         )}
         {paperProof?.live_locked && mode !== "LIVE" && (
@@ -1662,7 +1668,7 @@ export default function EquityDeliveryPage() {
                     const riskPctCapital = capitalInr > 0 ? (riskInr / capitalInr) * 100 : 0;
                     const rrT1 = perShareRisk > 0 ? (sig.target_1 - sig.entry_price) / perShareRisk : null;
                     const rrT2 = perShareRisk > 0 ? (sig.target_2 - sig.entry_price) / perShareRisk : null;
-                    const liveBlocked = mode === "LIVE" && (killSwitch.active || !mfaActive);
+                    const liveBlocked = mode === "LIVE" && Boolean(killSwitch.active);
                     const socialPosts = sig.ai_thesis?.social_metrics?.social_posts || [];
                     return (
                       <React.Fragment key={sig.id}>
@@ -1876,9 +1882,7 @@ export default function EquityDeliveryPage() {
                             </div>
                             {liveBlocked && sig.status === "PENDING" && (
                               <p className="mt-1 text-meta font-semibold text-loss whitespace-normal max-w-[220px] ml-auto">
-                                {killSwitch.active
-                                  ? "Kill switch active — live approvals blocked."
-                                  : "MFA step-up expired — switch to PAPER and back to LIVE to re-verify."}
+                                Kill switch active — live approvals blocked.
                               </p>
                             )}
                           </Td>
@@ -2463,21 +2467,16 @@ export default function EquityDeliveryPage() {
           </>
         )}
 
-        {/* LIVE mode switch: confirm + fresh MFA step-up (C5) */}
+        {/* LIVE mode switch: explicit confirm (C5) */}
         <ConfirmAction
           open={liveModeConfirm}
           tone="live"
           title="Enable LIVE CNC mode?"
           confirmLabel="Enable LIVE mode"
           cancelLabel="Stay in Paper mode"
-          busy={liveMfaBusy}
           requireCheckboxLabel="I understand approvals in LIVE mode place real-money CNC delivery orders with my broker."
-          onCancel={() => {
-            setLiveModeConfirm(false);
-            setLiveTotp("");
-            setLiveMfaError(null);
-          }}
-          onConfirm={() => void confirmLiveMode()}
+          onCancel={() => setLiveModeConfirm(false)}
+          onConfirm={() => confirmLiveMode()}
           body={
             <div className="space-y-3">
               <div className="rounded-md border border-live-border bg-live-bg px-3 py-2 font-semibold text-live">
@@ -2487,33 +2486,8 @@ export default function EquityDeliveryPage() {
               <p>
                 Capital base for sizing: {formatInr(capitalInr, 0)} · Sector cap{" "}
                 {settings.max_sector_pct}% · Deployed cap {settings.max_deployed_pct}%.
-                {killSwitch.active && " The kill switch is currently ACTIVE — live approvals will be blocked until it deactivated."}
+                {killSwitch.active && " The kill switch is currently ACTIVE — live approvals will be blocked until it is deactivated."}
               </p>
-              {mfaActive ? (
-                <p className="font-semibold text-profit">MFA step-up is already active — no code needed.</p>
-              ) : (
-                <div className="space-y-1.5">
-                  <label htmlFor="equity-live-totp" className="block font-medium text-terminal-text">
-                    6-digit TOTP (fresh MFA step-up)
-                  </label>
-                  <input
-                    id="equity-live-totp"
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="one-time-code"
-                    pattern="[0-9]*"
-                    maxLength={6}
-                    value={liveTotp}
-                    disabled={liveMfaBusy}
-                    onChange={(e) => setLiveTotp(e.target.value.replace(/[^\d]/g, "").slice(0, 6))}
-                    placeholder="123456"
-                    className="terminal-input w-full font-mono min-h-[44px]"
-                  />
-                </div>
-              )}
-              {liveMfaError && (
-                <p role="alert" className="font-semibold text-loss">{liveMfaError}</p>
-              )}
             </div>
           }
         />

@@ -53,7 +53,9 @@ def _load_manifest(root: Path) -> dict[str, Any]:
     path = root / MANIFEST_NAME
     if path.exists():
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                return loaded
         except Exception:
             logger.warning("recorder_archive_manifest_unreadable", path=str(path))
     return {"archives": []}
@@ -119,8 +121,11 @@ async def archive_old_chain_payloads(
             fname = f"chain_{u_name}_{month}.jsonl.gz"
             fpath = root / fname
             lines = [json.dumps(_snapshot_row(s), default=str) for s in group]
-            mode = "at" if fpath.exists() else "wt"
-            with gzip.open(fpath, mode, encoding="utf-8") as fh:
+            with (
+                gzip.open(fpath, "at", encoding="utf-8")
+                if fpath.exists()
+                else gzip.open(fpath, "wt", encoding="utf-8")
+            ) as fh:
                 for line in lines:
                     fh.write(line + "\n")
             # Verify: re-read and count lines for this group before deleting.

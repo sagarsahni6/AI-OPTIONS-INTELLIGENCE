@@ -8,9 +8,10 @@ import time
 import uuid
 from datetime import timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import desc, func, select, update
+from sqlalchemy import case, desc, func, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit_log
@@ -32,7 +33,7 @@ from app.core.exceptions import (
     SafetyViolationError,
     ValidationError,
 )
-from app.core.locks import acquire_position_lock
+from app.core.locks import acquire_position_lock, acquire_sqlite_write_lock
 from app.core.logging import get_logger
 from app.core.market_session import get_nse_market_status
 from app.core.time_utils import IST, to_ist, to_utc, utc_now
@@ -47,7 +48,11 @@ from app.equity_delivery.factor_ledger import (
     precision_weighted_weights,
 )
 from app.equity_delivery.paper_proof import JournalTrade, evaluate_paper_proof, journal_summary
-from app.equity_delivery.portfolio_risk import OpenRiskPosition, evaluate_portfolio_risk
+from app.equity_delivery.portfolio_risk import (
+    OpenRiskPosition,
+    PortfolioRiskDecision,
+    evaluate_portfolio_risk,
+)
 from app.equity_delivery.regime import compute_regime
 from app.equity_delivery.risk_manager import (
     DeliveryRiskManager,
@@ -78,6 +83,7 @@ from app.models.equity_delivery import (
 )
 from app.models.market import Instrument
 from app.models.trading import BrokerOrder
+from app.models.user import UserSetting
 from app.notifications.service import NotificationService, NotificationType
 from app.regimes.classifier import classify_market_regime
 from app.risk.engine import DeterministicRiskEngine, RiskEvaluationInput
@@ -204,7 +210,8 @@ def serialize_plan(plan: DeliveryTradePlan, *, live_ltp: float | None = None) ->
     trigger = float(plan.trigger_price)
     distance_pct = None
     if live_ltp is not None and trigger > 0:
-        distance_pct = round(((trigger - live_ltp) / trigger) * 100.0, 2)
+        # Negative = LTP below trigger; >= 0 = LTP at/above trigger (matches UI contract).
+        distance_pct = round(((live_ltp - trigger) / trigger) * 100.0, 2)
     return {
         "id": str(plan.id),
         "signal_id": str(plan.signal_id) if plan.signal_id else None,
@@ -273,22 +280,35 @@ class EquityDeliveryService:
     ) -> list[dict[str, Any]]:
         async with _get_scan_lock(user_id, horizon):
             try:
-                prefs = await self.get_delivery_settings(user_id)
+                prefs = await self.get_delivery_settings(user_id, db=db)
                 risk_mgr = DeliveryRiskManager(total_delivery_capital=capital_inr)
                 scanner = EquityDeliveryScanner(risk_manager=risk_mgr)
                 factor_weights = await self._precision_factor_weights(db, user_id, horizon)
 
-                results = await scanner.scan_live(
-                    db,
-                    self.broker,
-                    horizon=horizon,
-                    custom_watchlist=custom_watchlist,
-                    sector_filter=sector_filter,
-                    min_score=min_score,
-                    limit=limit,
-                    use_nim_ai=use_nim_ai,
-                    factor_weights=factor_weights,
-                )
+                from app.notifications.scanner import external_scan_active
+
+                with external_scan_active():
+                    results = await scanner.scan_live(
+                        db,
+                        self.broker,
+                        horizon=horizon,
+                        custom_watchlist=custom_watchlist,
+                        sector_filter=sector_filter,
+                        min_score=min_score,
+                        limit=limit,
+                        use_nim_ai=use_nim_ai,
+                        factor_weights=factor_weights,
+                    )
+
+                if not results:
+                    # Keep existing PENDING signals / WAITING plans intact if a
+                    # scan returned nothing (e.g. transient broker rate limit).
+                    logger.warning(
+                        "delivery_scan_empty_preserving_existing_plans",
+                        user_id=str(user_id),
+                        horizon=horizon.value,
+                    )
+                    return []
 
                 # Expire older PENDING signals and WAITING plans for this
                 # user & horizon so the queue stays fresh.
@@ -456,6 +476,10 @@ class EquityDeliveryService:
                         await self.monitor_plans(db, user_id=user_id)
 
                 return [serialize_signal(r) for r in created_rows]
+            except Exception:
+                with contextlib.suppress(Exception):
+                    await db.rollback()
+                raise
             finally:
                 _AUTO_SCAN_COOLDOWN_UNTIL[_scan_key(user_id, horizon)] = (
                     time.monotonic() + _AUTO_SCAN_COOLDOWN_S
@@ -544,7 +568,8 @@ class EquityDeliveryService:
         insts = list(
             (
                 await db.scalars(
-                    select(Instrument).where(
+                    select(Instrument)
+                    .where(
                         Instrument.is_active.is_(True),
                         Instrument.instrument_type == "EQ",
                         (
@@ -552,11 +577,21 @@ class EquityDeliveryService:
                             | func.upper(Instrument.trading_symbol).in_(t_syms)
                         ),
                     )
+                    .order_by(
+                        case((Instrument.exchange == "NSE", 0), (Instrument.exchange == "BSE", 1), else_=2),
+                        Instrument.exchange,
+                    )
                 )
             ).all()
         )
         if not insts:
             return {}
+        chosen_by_sym: dict[str, Instrument] = {}
+        for inst in insts:
+            sym_key = inst.underlying_name.upper()
+            if sym_key not in chosen_by_sym:
+                chosen_by_sym[sym_key] = inst
+        insts = list(chosen_by_sym.values())
         if getattr(self.broker, "adapter_name", "mock") == "angel_one":
             from app.market_data.ingestion.streamer import live_streamer
 
@@ -598,7 +633,8 @@ class EquityDeliveryService:
                 row.status = "EXPIRED"
                 expired_count += 1
         if expired_count > 0:
-            await db.commit()
+            async with acquire_sqlite_write_lock(db):
+                await db.commit()
         return expired_count
 
     async def list_signals(
@@ -878,7 +914,7 @@ class EquityDeliveryService:
                 if quote.ltp > Decimal("0"):
                     fill_price = quote.ltp
 
-        prefs = await self.get_delivery_settings(user_id)
+        prefs = await self.get_delivery_settings(user_id, db=db)
         exposure_capital = (
             live_equity_for_exposure if live_equity_for_exposure is not None else float(prefs["capital_inr"])
         )
@@ -980,7 +1016,7 @@ class EquityDeliveryService:
                 )
                 .values(status="APPROVED")
             )
-            if (cas.rowcount or 0) == 0:
+            if (cast("CursorResult[Any]", cas).rowcount or 0) == 0:
                 raise ConflictError("Delivery signal already processed")
 
             raw_limit = (fill_price * Decimal("1.005") / Decimal("0.05")).quantize(Decimal("1")) * Decimal("0.05")
@@ -1237,7 +1273,7 @@ class EquityDeliveryService:
                     )
                     .values(status="EXIT_PENDING", exit_reason=reason)
                 )
-                if (cas.rowcount or 0) == 0:
+                if (cast("CursorResult[Any]", cas).rowcount or 0) == 0:
                     raise ConflictError("Delivery position already closed or exit pending")
                 exit_order_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=exit_price)
                 pos.exit_order_id = exit_order_id
@@ -1290,8 +1326,14 @@ class EquityDeliveryService:
         ).all()
         if not positions:
             plan_summary: dict[str, Any] = {}
-            with contextlib.suppress(Exception):
+            try:
                 plan_summary = await self.monitor_plans(db, user_id=user_id)
+            except Exception as exc:
+                logger.warning(
+                    "delivery_monitor_plans_failed",
+                    user_id=str(user_id),
+                    error=str(exc) or type(exc).__name__,
+                )
             return {"checked": 0, "updated": 0, "closed": [], "mtm_updates": [], "plans": plan_summary}
 
         updated = 0
@@ -1335,9 +1377,15 @@ class EquityDeliveryService:
 
         await db.commit()
         # Plan triggers are evaluated on the same monitor cycle.
-        plan_summary: dict[str, Any] = {}
-        with contextlib.suppress(Exception):
+        plan_summary = {}
+        try:
             plan_summary = await self.monitor_plans(db, user_id=user_id)
+        except Exception as exc:
+            logger.warning(
+                "delivery_monitor_plans_failed",
+                user_id=str(user_id),
+                error=str(exc) or type(exc).__name__,
+            )
         return {
             "checked": len(positions),
             "updated": updated,
@@ -1510,7 +1558,7 @@ class EquityDeliveryService:
                 )
                 .values(**{"t1_hit": True} if is_t1 else {"t2_booked": True})
             )
-            if (cas.rowcount or 0) != 1:
+            if (cast("CursorResult[Any]", cas).rowcount or 0) != 1:
                 return True  # already claimed by a concurrent cycle
             await db.commit()
             if is_t1:
@@ -1592,7 +1640,7 @@ class EquityDeliveryService:
                     .where(DeliveryPosition.id == pos.id, DeliveryPosition.status == "OPEN")
                     .values(status="EXIT_PENDING", exit_reason=exit_reason)
                 )
-                if (cas.rowcount or 0) == 0:
+                if (cast("CursorResult[Any]", cas).rowcount or 0) == 0:
                     return
                 exit_id = await self._submit_exit_order(db, pos, qty=pos.qty, price=price)
                 pos.exit_order_id = exit_id
@@ -1763,8 +1811,10 @@ class EquityDeliveryService:
         broker_order.raw_response = res.raw_response
         return broker_order.broker_order_id
 
+    _SETTINGS_KEY = "equity_delivery_settings"
+
     @staticmethod
-    async def get_delivery_settings(user_id: uuid.UUID) -> dict[str, Any]:
+    def _normalize_delivery_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         defaults = {
             "capital_inr": 100_000.0,
             "capital_is_example": True,
@@ -1778,24 +1828,46 @@ class EquityDeliveryService:
             "max_sector_risk_pct": 25.0,
             "cash_reserve_pct": 20.0,
         }
-        cached = await shared_cache.get_json(f"delivery:prefs:{user_id}")
+        if not isinstance(raw, dict):
+            return defaults
+        return {
+            "capital_inr": float(raw.get("capital_inr", defaults["capital_inr"])),
+            "capital_is_example": bool(raw.get("capital_is_example", False)),
+            "max_sector_pct": float(raw.get("max_sector_pct", defaults["max_sector_pct"])),
+            "max_deployed_pct": float(raw.get("max_deployed_pct", defaults["max_deployed_pct"])),
+            "auto_trade_paper": bool(raw.get("auto_trade_paper", defaults["auto_trade_paper"])),
+            "risk_per_trade_pct": float(raw.get("risk_per_trade_pct", defaults["risk_per_trade_pct"])),
+            "paper_proof_mode": bool(raw.get("paper_proof_mode", defaults["paper_proof_mode"])),
+            "max_positions": int(raw.get("max_positions", defaults["max_positions"])),
+            "heat_cap_pct": float(raw.get("heat_cap_pct", defaults["heat_cap_pct"])),
+            "max_sector_risk_pct": float(
+                raw.get("max_sector_risk_pct", defaults["max_sector_risk_pct"])
+            ),
+            "cash_reserve_pct": float(raw.get("cash_reserve_pct", defaults["cash_reserve_pct"])),
+        }
+
+    @staticmethod
+    async def get_delivery_settings(
+        user_id: uuid.UUID,
+        *,
+        db: AsyncSession | None = None,
+    ) -> dict[str, Any]:
+        cache_key = f"delivery:prefs:{user_id}"
+        cached = await shared_cache.get_json(cache_key)
         if isinstance(cached, dict):
-            return {
-                "capital_inr": float(cached.get("capital_inr", defaults["capital_inr"])),
-                "capital_is_example": bool(cached.get("capital_is_example", False)),
-                "max_sector_pct": float(cached.get("max_sector_pct", defaults["max_sector_pct"])),
-                "max_deployed_pct": float(cached.get("max_deployed_pct", defaults["max_deployed_pct"])),
-                "auto_trade_paper": bool(cached.get("auto_trade_paper", defaults["auto_trade_paper"])),
-                "risk_per_trade_pct": float(cached.get("risk_per_trade_pct", defaults["risk_per_trade_pct"])),
-                "paper_proof_mode": bool(cached.get("paper_proof_mode", defaults["paper_proof_mode"])),
-                "max_positions": int(cached.get("max_positions", defaults["max_positions"])),
-                "heat_cap_pct": float(cached.get("heat_cap_pct", defaults["heat_cap_pct"])),
-                "max_sector_risk_pct": float(
-                    cached.get("max_sector_risk_pct", defaults["max_sector_risk_pct"])
-                ),
-                "cash_reserve_pct": float(cached.get("cash_reserve_pct", defaults["cash_reserve_pct"])),
-            }
-        return defaults
+            return EquityDeliveryService._normalize_delivery_settings(cached)
+        if db is not None:
+            row = await db.scalar(
+                select(UserSetting).where(
+                    UserSetting.user_id == user_id,
+                    UserSetting.setting_key == EquityDeliveryService._SETTINGS_KEY,
+                )
+            )
+            if row is not None and isinstance(row.setting_value, dict):
+                clean = EquityDeliveryService._normalize_delivery_settings(row.setting_value)
+                await shared_cache.set_json(cache_key, clean, ttl_seconds=2_592_000)
+                return clean
+        return EquityDeliveryService._normalize_delivery_settings(None)
 
     @staticmethod
     async def update_delivery_settings(
@@ -1811,6 +1883,7 @@ class EquityDeliveryService:
         heat_cap_pct: float = 4.0,
         max_sector_risk_pct: float = 25.0,
         cash_reserve_pct: float = 20.0,
+        db: AsyncSession | None = None,
     ) -> dict[str, Any]:
         clean = {
             "capital_inr": round(max(10_000.0, float(capital_inr)), 2),
@@ -1825,6 +1898,25 @@ class EquityDeliveryService:
             "max_sector_risk_pct": round(max(5.0, min(60.0, float(max_sector_risk_pct))), 1),
             "cash_reserve_pct": round(max(0.0, min(60.0, float(cash_reserve_pct))), 1),
         }
+        if db is not None:
+            row = await db.scalar(
+                select(UserSetting).where(
+                    UserSetting.user_id == user_id,
+                    UserSetting.setting_key == EquityDeliveryService._SETTINGS_KEY,
+                )
+            )
+            if row is None:
+                db.add(
+                    UserSetting(
+                        user_id=user_id,
+                        setting_key=EquityDeliveryService._SETTINGS_KEY,
+                        setting_value=clean,
+                    )
+                )
+            else:
+                row.setting_value = clean
+            async with acquire_sqlite_write_lock(db):
+                await db.commit()
         await shared_cache.set_json(f"delivery:prefs:{user_id}", clean, ttl_seconds=2_592_000)
         return clean
 
@@ -1940,7 +2032,7 @@ class EquityDeliveryService:
         proposed_sector: str | None = None,
         proposed_risk_inr: float = 0.0,
         proposed_value_inr: float = 0.0,
-    ):
+    ) -> PortfolioRiskDecision:
         capital = float(prefs["capital_inr"])
         return evaluate_portfolio_risk(
             capital_inr=capital,
@@ -1958,7 +2050,29 @@ class EquityDeliveryService:
     async def monitor_plans(self, db: AsyncSession, *, user_id: uuid.UUID) -> dict[str, Any]:
         """Evaluate WAITING plans: trigger -> paper entry (proof mode),
         expire after 3 sessions, invalidate on structure break."""
-        prefs = await self.get_delivery_settings(user_id)
+        prefs = await self.get_delivery_settings(user_id, db=db)
+        today_ist_dt = utc_now().astimezone(IST).date()
+        today_str = today_ist_dt.isoformat()
+        stale_triggered = (
+            await db.scalars(
+                select(DeliveryTradePlan).where(
+                    DeliveryTradePlan.user_id == user_id,
+                    DeliveryTradePlan.status == PLAN_TRIGGERED,
+                    DeliveryTradePlan.actionable.is_(False),
+                    DeliveryTradePlan.valid_until.is_not(None),
+                    DeliveryTradePlan.valid_until < today_ist_dt,
+                )
+            )
+        ).all()
+        expired_stale = 0
+        for st_plan in stale_triggered:
+            st_plan.status = PLAN_EXPIRED
+            st_plan.status_reason = "Expired past valid-until date (non-actionable)"
+            expired_stale += 1
+        if expired_stale:
+            async with acquire_sqlite_write_lock(db):
+                await db.commit()
+
         plans = (
             await db.scalars(
                 select(DeliveryTradePlan).where(
@@ -1968,12 +2082,12 @@ class EquityDeliveryService:
             )
         ).all()
         if not plans:
-            return {"checked": 0, "triggered": 0, "entered": 0, "expired": 0, "invalidated": 0}
+            return {"checked": 0, "triggered": 0, "entered": 0, "expired": expired_stale, "invalidated": 0}
         profile = await get_or_create_risk_profile(db, user_id)
         quotes = await self._resolve_live_quotes_for_symbols(db, [p.symbol for p in plans])
-        today_str = utc_now().astimezone(IST).date().isoformat()
-        counts = {"checked": len(plans), "triggered": 0, "entered": 0, "expired": 0, "invalidated": 0}
+        counts = {"checked": len(plans), "triggered": 0, "entered": 0, "expired": expired_stale, "invalidated": 0}
         for plan in plans:
+            entered_this_plan = False
             q = quotes.get(plan.symbol.upper())
             if q is None or q.ltp <= Decimal("0"):
                 continue
@@ -2003,6 +2117,7 @@ class EquityDeliveryService:
                             db, plan, fill_price=q.ltp, prefs=prefs
                         )
                 if entered:
+                    entered_this_plan = True
                     counts["entered"] += 1
                 else:
                     plan.status = PLAN_TRIGGERED
@@ -2027,7 +2142,9 @@ class EquityDeliveryService:
                 plan.status = PLAN_INVALIDATED
                 plan.status_reason = reason
                 counts["invalidated"] += 1
-            await db.commit()
+            if not entered_this_plan:
+                async with acquire_sqlite_write_lock(db):
+                    await db.commit()
         return counts
 
     async def _enter_paper_from_plan(
@@ -2039,7 +2156,7 @@ class EquityDeliveryService:
         prefs: dict[str, Any],
     ) -> bool:
         """Create a PAPER position from a triggered actionable plan."""
-        if plan.signal_id is None:
+        if plan.signal_id is None or plan.user_id is None:
             return False
         sig = await db.get(DeliverySignal, plan.signal_id)
         if sig is None or sig.status != "PENDING":
@@ -2109,7 +2226,8 @@ class EquityDeliveryService:
             ),
             dedup_key=f"delivery-plan-entry-{plan.id}",
         )
-        await db.commit()
+        async with acquire_sqlite_write_lock(db):
+            await db.commit()
         return True
 
     async def list_plans(
@@ -2122,7 +2240,7 @@ class EquityDeliveryService:
         stmt = stmt.order_by(desc(DeliveryTradePlan.created_at)).limit(100)
         rows = (await db.scalars(stmt)).all()
         quotes = await self._resolve_live_quotes_for_symbols(
-            db, [r.symbol for r in rows if r.status == PLAN_WAITING]
+            db, [r.symbol for r in rows if r.status in {PLAN_WAITING, PLAN_TRIGGERED}]
         )
         out: list[dict[str, Any]] = []
         for r in rows:
@@ -2131,7 +2249,7 @@ class EquityDeliveryService:
         return out
 
     async def get_portfolio_risk(self, db: AsyncSession, *, user_id: uuid.UUID) -> dict[str, Any]:
-        prefs = await self.get_delivery_settings(user_id)
+        prefs = await self.get_delivery_settings(user_id, db=db)
         decision = await self._portfolio_decision(db, user_id=user_id, prefs=prefs)
         regime_payload: dict[str, Any] = {"state": "UNAVAILABLE", "size_multiplier": 0.5, "reasons": []}
         with contextlib.suppress(Exception):
@@ -2225,7 +2343,7 @@ class EquityDeliveryService:
         }
 
     async def get_paper_proof(self, db: AsyncSession, *, user_id: uuid.UUID) -> dict[str, Any]:
-        prefs = await self.get_delivery_settings(user_id)
+        prefs = await self.get_delivery_settings(user_id, db=db)
         proof = evaluate_paper_proof(
             await self._journal_trades(db, user_id=user_id),
             capital_inr=float(prefs["capital_inr"]),
@@ -2377,7 +2495,7 @@ class EquityDeliveryService:
                 code="PYRAMID_REJECTED",
                 details={"reasons": reasons},
             )
-        prefs = await self.get_delivery_settings(user_id)
+        prefs = await self.get_delivery_settings(user_id, db=db)
         decision = await self._portfolio_decision(
             db,
             user_id=user_id,
@@ -2454,7 +2572,7 @@ class EquityDeliveryService:
         return bt.run(candidate=cand, candles=candles, horizon=horizon, lookback_days=lookback_days)
 
     async def get_analytics(self, db: AsyncSession, *, user_id: uuid.UUID) -> dict[str, Any]:
-        prefs = await self.get_delivery_settings(user_id)
+        prefs = await self.get_delivery_settings(user_id, db=db)
         positions = (
             await db.scalars(
                 select(DeliveryPosition).where(DeliveryPosition.user_id == user_id)

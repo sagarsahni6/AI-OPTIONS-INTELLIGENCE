@@ -6,7 +6,6 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
-import pyotp
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -17,7 +16,7 @@ from app.brokers.base import BrokerPositionItem
 from app.compliance.service import REQUIRED_COMPLIANCE_CHECKS, attest_compliance_check
 from app.core.config import TradingMode, apply_runtime_overrides, clear_runtime_overrides, get_settings
 from app.core.exceptions import SafetyViolationError
-from app.core.security import CryptoVault, JWTManager, hash_password
+from app.core.security import CryptoVault, hash_password
 from app.core.time_utils import utc_now
 from app.execution.approval_service import ProposalApprovalService
 from app.execution.reconciler import reconcile_broker_positions
@@ -503,14 +502,14 @@ async def test_30_trade_negative_expectancy_auto_demotion_to_shadow(
     assert dem_ev is not None
 
 
-async def test_safety_incident_turns_live_off_and_blocks_until_manual_mfa_review(
+async def test_safety_incident_turns_live_off_and_blocks_until_manual_password_review(
     client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
-    """Any safety incident immediately forces live execution OFF and locks live until MFA-verified manual review."""
+    """Any safety incident immediately forces live execution OFF and locks live until password-confirmed review."""
     try:
         clear_runtime_overrides()
-        # 1. Bootstrap admin + enroll MFA
+        # 1. Bootstrap admin
         await client.post(
             "/api/v1/auth/bootstrap",
             json={
@@ -524,17 +523,8 @@ async def test_safety_incident_turns_live_off_and_blocks_until_manual_mfa_review
             "/api/v1/auth/login",
             json={"identifier": "p5safe_admin", "password": "StrongPass#2026"},
         )
-        tok = login.json()["access_token"]
-        headers = {"Authorization": f"Bearer {tok}"}
-
-        mfa_setup = await client.post("/api/v1/auth/mfa/setup", headers=headers, json={})
-        secret = mfa_setup.json()["secret"]
-        mfa_ver = await client.post(
-            "/api/v1/auth/mfa/verify",
-            headers=headers,
-            json={"code": pyotp.TOTP(secret).now()},
-        )
-        mfa_headers = {"Authorization": f"Bearer {mfa_ver.json()['access_token']}"}
+        assert login.status_code == 200
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
         user = await db_session.scalar(select(User).where(User.username == "p5safe_admin"))
         assert user is not None
@@ -594,14 +584,14 @@ async def test_safety_incident_turns_live_off_and_blocks_until_manual_mfa_review
         # Live MUST immediately be OFF in runtime settings & RiskProfile locked
         assert get_settings().live_execution_enabled is False
         assert get_settings().trading_mode == TradingMode.PAPER
-        status_res = (await client.get("/api/v1/risk/status", headers=mfa_headers)).json()
+        status_res = (await client.get("/api/v1/risk/status", headers=headers)).json()
         assert status_res["live_safety_review_required"] is True
         assert "POSITION_DRIFT" in (status_res["live_safety_incident_reason"] or "")
 
         # Attempting to re-enable LIVE mode is blocked until manual review
         mode_block = await client.post(
             "/api/v1/system/mode",
-            headers=mfa_headers,
+            headers={**headers, "X-Confirm-Password": "StrongPass#2026"},
             json={
                 "trading_mode": "LIVE_APPROVAL_REQUIRED",
                 "broker_adapter": "angel_one",
@@ -616,34 +606,24 @@ async def test_safety_incident_turns_live_off_and_blocks_until_manual_mfa_review
         with pytest.raises(SafetyViolationError, match="manual safety review"):
             await resolve_live_ladder_lot_cap(db_session, strategy_code="LONG_CALL_MOMENTUM", user_id=user.id)
 
-        # Clear with stale (>5m) MFA -> 403; clear with unconfirmed -> 400/422; fresh MFA + confirmed -> succeeds
-        from app.models.user import UserSession
-
-        sess = await db_session.scalar(select(UserSession).where(UserSession.user_id == user.id))
-        assert sess is not None
-        stale_ts = utc_now() - timedelta(minutes=10)
-        sess.mfa_verified_at = stale_ts
-        await db_session.commit()
-        stale_tok, _ = JWTManager(get_settings()).create_access_token(
-            user_id=str(user.id),
-            role=user.role,
-            session_id=str(sess.id),
-            mfa_verified=True,
-            mfa_verified_at=stale_ts,
-        )
-        stale_clear = await client.post(
+        # Clear without X-Confirm-Password -> 403; wrong password -> 403; unconfirmed -> 400/422; valid -> 200
+        no_pw_clear = await client.post(
             "/api/v1/risk/safety-review/clear",
-            headers={"Authorization": f"Bearer {stale_tok}"},
+            headers=headers,
             json={"resolution_notes": "Audited broker netbook", "confirmed": True},
         )
-        assert stale_clear.status_code == 403
+        assert no_pw_clear.status_code == 403
+        assert no_pw_clear.json()["error"]["code"] == "PASSWORD_CONFIRMATION_REQUIRED"
 
-        step_up = await client.post(
-            "/api/v1/auth/mfa/step-up",
-            headers=mfa_headers,
-            json={"code": pyotp.TOTP(secret).now()},
+        bad_pw_clear = await client.post(
+            "/api/v1/risk/safety-review/clear",
+            headers={**headers, "X-Confirm-Password": "WrongPassword#999"},
+            json={"resolution_notes": "Audited broker netbook", "confirmed": True},
         )
-        fresh_headers = {"Authorization": f"Bearer {step_up.json()['access_token']}"}
+        assert bad_pw_clear.status_code == 403
+        assert bad_pw_clear.json()["error"]["code"] == "INVALID_PASSWORD_CONFIRMATION"
+
+        fresh_headers = {**headers, "X-Confirm-Password": "StrongPass#2026"}
         unconfirmed_clear = await client.post(
             "/api/v1/risk/safety-review/clear",
             headers=fresh_headers,

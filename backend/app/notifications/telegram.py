@@ -422,7 +422,7 @@ def format_telegram_message(event: NotificationEvent) -> str:
             except (ValueError, TypeError):
                 pass
         lines.append("")
-        lines.append(f"🕒 <i>{_esc(sent_ist)} · approval requires MFA in the app</i>")
+        lines.append(f"🕒 <i>{_esc(sent_ist)} · approval requires confirmation in the app</i>")
         return "\n".join(lines)
 
     # 6. Position exit card (paper manual/monitor exits and live fills)
@@ -728,13 +728,13 @@ class TelegramNotificationChannel(NotificationChannel):
         if event.event_type in {"TRADE_APPROVAL_PENDING", "APPROVAL_REMINDER"} and payload.get("proposal_id"):
             review_url = app_url(f"/approvals?proposal_id={payload['proposal_id']}&action=review")
             if review_url:
-                buttons.append({"text": "🔐 Review & Approve (MFA Required)", "url": review_url})
+                buttons.append({"text": "🔐 Review & Approve in App", "url": review_url})
             else:
                 raw_url = (
                     f"{settings.frontend_base_url.rstrip('/')}/approvals"
                     f"?proposal_id={payload['proposal_id']}&action=review"
                 )
-                extra_html_note = f"\n🔐 Review &amp; Approve (MFA): <code>{_esc(raw_url)}</code>"
+                extra_html_note = f"\n🔐 Review &amp; Approve in App: <code>{_esc(raw_url)}</code>"
         elif payload.get("paper_position_id") or payload.get("basket_id"):
             if payload.get("paper_position_id"):
                 action = f"EXIT_PAPER:{payload['paper_position_id']}"

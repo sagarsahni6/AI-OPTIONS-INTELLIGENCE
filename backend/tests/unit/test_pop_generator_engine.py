@@ -701,3 +701,80 @@ def test_registry_has_new_generator_specs() -> None:
     assert STRATEGY_BY_CODE["LONG_BUTTERFLY"].max_holding_minutes == 240
     assert STRATEGY_BY_CODE["JADE_LIZARD"].max_holding_minutes == 270
     assert STRATEGY_BY_CODE["RATIO_SPREAD"].max_holding_minutes == 240
+
+
+def test_resolve_holding_minutes_matches_expiry_dte() -> None:
+    from datetime import UTC, date, datetime
+
+    from app.generator.pop_engine import resolve_holding_minutes
+
+    # 2026-12-24 04:30 UTC == 10:00 IST
+    as_of = datetime(2026, 12, 24, 4, 30, tzinfo=UTC)
+    mode_0, mins_0 = resolve_holding_minutes("AUTO", expiry_date=date(2026, 12, 24), as_of_utc=as_of)
+    assert mode_0 == "INTRADAY" and mins_0 == 240
+
+    mode_5, mins_5 = resolve_holding_minutes("AUTO", expiry_date=date(2026, 12, 29), as_of_utc=as_of)
+    assert mode_5 == "TO_EXPIRY" and mins_5 > 5 * 24 * 60
+
+    mode_f, mins_f = resolve_holding_minutes("INTRADAY", expiry_date=date(2026, 12, 29), as_of_utc=as_of)
+    assert mode_f == "INTRADAY" and mins_f == 240
+
+    mode_e, mins_e = resolve_holding_minutes("TO_EXPIRY", expiry_date=date(2026, 12, 29), as_of_utc=as_of)
+    assert mode_e == "TO_EXPIRY" and mins_e == mins_5
+
+
+def test_direction_and_wing_width_filters() -> None:
+    view = _view()
+    liquid = _liquid(view)
+    bulls = enumerate_structures(view, liquid=liquid, direction="BULLISH", max_templates=200)
+    assert bulls and all(t.direction == "BULLISH" for t in bulls)
+    narrow = enumerate_structures(
+        view, liquid=liquid, wing_width_min_steps=1, wing_width_max_steps=1, max_templates=200
+    )
+    assert narrow and all(t.wing_steps == 1 for t in narrow)
+
+
+def test_nearest_candidate_prioritizes_pop_proximity_and_emits_suggestions() -> None:
+    from app.generator.solver import rank_and_pareto
+
+    # Low-POP candidate (5.1%) vs high-POP candidate (55%) on a 49% POP target with ₹50k capital.
+    low_pop = _evaluate(
+        _template(
+            "VERTICAL",
+            "BEAR_PUT_SPREAD",
+            "BEARISH",
+            [(D("25400"), "PE", "BUY", 1), (D("25300"), "PE", "SELL", 1)],
+            "Low POP",
+        ),
+        constraints=GeneratorConstraints(pop_target_pct=D("49"), capital_inr=D("50000"), max_loss_pct=D("3")),
+    )
+    high_pop = _evaluate(
+        _template(
+            "VERTICAL",
+            "BULL_PUT_SPREAD",
+            "BULLISH",
+            [(D("25400"), "PE", "SELL", 1), (D("25300"), "PE", "BUY", 1)],
+            "High POP",
+        ),
+        constraints=GeneratorConstraints(pop_target_pct=D("49"), capital_inr=D("50000"), max_loss_pct=D("3")),
+    )
+    low_pop.pop.pop_rank_pct = D("5.10")
+    low_pop.actionable = False
+    low_pop.capital_feasible = True
+    low_pop.lots = 1
+    high_pop.pop.pop_rank_pct = D("55.00")
+    high_pop.actionable = False
+    high_pop.capital_feasible = False
+    high_pop.lots = 0
+    high_pop.min_capital_for_1_lot_inr = D("120000.00")
+
+    res = rank_and_pareto(
+        [low_pop, high_pop],
+        GeneratorConstraints(pop_target_pct=D("49"), capital_inr=D("50000"), max_loss_pct=D("3"), horizon="INTRADAY"),
+    )
+    assert res["feasibility"]["feasible"] is False
+    nearest_idx = res["feasibility"]["nearest"]["candidate_index"]
+    assert nearest_idx == 1, "Must pick the 55% POP candidate over the 5.1% POP candidate"
+    codes = {s["code"] for s in res["feasibility"]["binding_suggestions"]}
+    assert "USE_TO_EXPIRY_HORIZON" in codes
+    assert "COMPARE_ALL_EXPIRIES" in codes

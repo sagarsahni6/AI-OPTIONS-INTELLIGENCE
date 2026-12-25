@@ -13,6 +13,7 @@ from app.analytics.sector import compute_sector_rotation_and_correlation
 from app.brokers.base import BrokerAdapter
 from app.core.cache import shared_cache
 from app.core.config import get_settings
+from app.core.locks import acquire_sqlite_write_lock, run_best_effort_sqlite_write
 from app.core.logging import get_logger
 from app.core.time_utils import IST, UTC, to_ist, to_utc, utc_now
 from app.greeks.bsm import compute_option_greeks, time_to_expiry_years
@@ -40,16 +41,49 @@ from app.volatility.metrics import (
     compute_parkinson_volatility,
 )
 
-_CHAIN_BUILD_LOCKS: dict[str, asyncio.Lock] = {}
+_CHAIN_BUILD_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
 _analytics_logger = get_logger(__name__)
 
 
 def _get_chain_build_lock(cache_key: str) -> asyncio.Lock:
-    lock = _CHAIN_BUILD_LOCKS.get(cache_key)
+    key = (id(asyncio.get_running_loop()), cache_key)
+    lock = _CHAIN_BUILD_LOCKS.get(key)
     if lock is None:
         lock = asyncio.Lock()
-        _CHAIN_BUILD_LOCKS[cache_key] = lock
+        _CHAIN_BUILD_LOCKS[key] = lock
     return lock
+
+
+async def _commit_snapshot_safe(db: AsyncSession) -> None:
+    """Commit analytics telemetry safely without rolling back or expiring caller ORM state."""
+    snap_objs = [obj for obj in list(db.new) if isinstance(obj, OptionChainSnapshot)]
+    if len(snap_objs) == 1 and len(db.new) == 1 and not db.dirty and not db.deleted:
+        snap = snap_objs[0]
+        db.expunge(snap)
+
+        async def _persist_chain_snap(wdb: AsyncSession) -> bool:
+            wdb.add(snap)
+            return True
+
+        await run_best_effort_sqlite_write(db, _persist_chain_snap, acquire_lock=False)
+        return
+
+    begin_nested = getattr(db, "begin_nested", None)
+    if callable(begin_nested):
+        try:
+            async with begin_nested():
+                await db.flush()
+        except Exception:
+            pass
+        return
+
+    try:
+        await db.commit()
+    except Exception:
+        try:
+            await db.rollback()
+        except Exception:
+            pass
 
 
 class AnalyticsService:
@@ -68,6 +102,8 @@ class AnalyticsService:
         closed_only = get_settings().enforce_closed_bars_for_signals
         fetch_limit = min(500, limit + 1) if closed_only else limit
         inst, candles = await self.market_svc.get_candles(db, symbol, timeframe=timeframe, limit=fetch_limit)
+        inst_id = inst.id
+        inst_symbol = inst.trading_symbol
         candles = await self.market_svc.attach_index_futures_proxy(db, inst, candles, timeframe)
         if closed_only and candles:
             closed_candles, forming_candle = split_closed_and_forming_bars(candles, timeframe=timeframe)
@@ -77,47 +113,52 @@ class AnalyticsService:
         if bundle.latest_ts_utc is not None:
             latest_ind = await db.scalar(
                 select(IndicatorSnapshot)
-                .where(IndicatorSnapshot.instrument_id == inst.id, IndicatorSnapshot.timeframe == timeframe)
+                .where(IndicatorSnapshot.instrument_id == inst_id, IndicatorSnapshot.timeframe == timeframe)
                 .order_by(desc(IndicatorSnapshot.snapshot_ts))
                 .limit(1)
             )
             if latest_ind is None or (utc_now() - to_utc(latest_ind.snapshot_ts)) >= timedelta(seconds=60):
-                db.add(
-                    IndicatorSnapshot(
-                        snapshot_ts=bundle.latest_ts_utc,
-                        instrument_id=inst.id,
-                        timeframe=timeframe,
-                        ema_9=bundle.ema_9,
-                        ema_20=bundle.ema_20,
-                        ema_50=bundle.ema_50,
-                        vwap=bundle.vwap,
-                        rsi_14=bundle.rsi_14,
-                        macd=bundle.macd,
-                        macd_signal=bundle.macd_signal,
-                        atr_14=bundle.atr_14,
-                        bb_upper=bundle.bb_upper,
-                        bb_middle=bundle.bb_middle,
-                        bb_lower=bundle.bb_lower,
-                        extra_indicators={
-                            "adx_14": str(bundle.adx_14) if bundle.adx_14 is not None else None,
-                            "breakout_signal": bundle.breakout_signal,
-                            "supertrend": str(bundle.supertrend) if bundle.supertrend is not None else None,
-                            "supertrend_direction": bundle.supertrend_direction,
-                            "cpr": bundle.cpr,
-                            "orb": bundle.orb,
-                            "volume_profile": bundle.volume_profile,
-                            "vwap_cross_count_12": bundle.vwap_cross_count_12,
-                            "choppiness_index": str(bundle.choppiness_index)
-                            if bundle.choppiness_index is not None
-                            else None,
-                            "candle_body_ratio": str(bundle.candle_body_ratio)
-                            if bundle.candle_body_ratio is not None
-                            else None,
-                        },
+                ind_payload = {
+                    "adx_14": str(bundle.adx_14) if bundle.adx_14 is not None else None,
+                    "breakout_signal": bundle.breakout_signal,
+                    "supertrend": str(bundle.supertrend) if bundle.supertrend is not None else None,
+                    "supertrend_direction": bundle.supertrend_direction,
+                    "cpr": bundle.cpr,
+                    "orb": bundle.orb,
+                    "volume_profile": bundle.volume_profile,
+                    "vwap_cross_count_12": bundle.vwap_cross_count_12,
+                    "choppiness_index": str(bundle.choppiness_index)
+                    if bundle.choppiness_index is not None
+                    else None,
+                    "candle_body_ratio": str(bundle.candle_body_ratio)
+                    if bundle.candle_body_ratio is not None
+                    else None,
+                }
+
+                async def _write_ind(wdb: AsyncSession) -> bool:
+                    wdb.add(
+                        IndicatorSnapshot(
+                            snapshot_ts=bundle.latest_ts_utc,
+                            instrument_id=inst_id,
+                            timeframe=timeframe,
+                            ema_9=bundle.ema_9,
+                            ema_20=bundle.ema_20,
+                            ema_50=bundle.ema_50,
+                            vwap=bundle.vwap,
+                            rsi_14=bundle.rsi_14,
+                            macd=bundle.macd,
+                            macd_signal=bundle.macd_signal,
+                            atr_14=bundle.atr_14,
+                            bb_upper=bundle.bb_upper,
+                            bb_middle=bundle.bb_middle,
+                            bb_lower=bundle.bb_lower,
+                            extra_indicators=ind_payload,
+                        )
                     )
-                )
-                await db.commit()
-        return inst.trading_symbol, bundle
+                    return True
+
+                await run_best_effort_sqlite_write(db, _write_ind)
+        return inst_symbol, bundle
 
     async def get_enriched_option_chain(
         self,
@@ -126,23 +167,26 @@ class AnalyticsService:
         expiry_date: date | None = None,
         *,
         include_term_structure: bool = True,
+        max_quote_strikes: int | None = None,
     ) -> dict[str, Any]:
         u_key = underlying.strip().upper()
         exp_key = expiry_date.isoformat() if expiry_date else "nearest"
-        cache_key = f"chain:{u_key}:{exp_key}:{int(include_term_structure)}"
+        width_suffix = f":w{int(max_quote_strikes)}" if max_quote_strikes is not None else ""
+        cache_key = f"chain:{u_key}:{exp_key}:{int(include_term_structure)}{width_suffix}"
         cached = await shared_cache.get_json(cache_key)
-        if isinstance(cached, dict) and cached.get("strikes"):
+        if isinstance(cached, dict) and cached.get("strikes") and cached.get("provenance") != "STALE":
             return cached
 
         async with _get_chain_build_lock(cache_key):
             cached = await shared_cache.get_json(cache_key)
-            if isinstance(cached, dict) and cached.get("strikes"):
+            if isinstance(cached, dict) and cached.get("strikes") and cached.get("provenance") != "STALE":
                 return cached
             return await self._build_enriched_option_chain(
                 db,
                 underlying=underlying,
                 expiry_date=expiry_date,
                 include_term_structure=include_term_structure,
+                max_quote_strikes=max_quote_strikes,
                 cache_key=cache_key,
             )
 
@@ -153,10 +197,16 @@ class AnalyticsService:
         underlying: str,
         expiry_date: date | None,
         include_term_structure: bool,
+        max_quote_strikes: int | None = None,
         cache_key: str,
     ) -> dict[str, Any]:
 
-        raw = await self.market_svc.get_option_chain_raw(db, underlying, expiry_date=expiry_date)
+        raw = await self.market_svc.get_option_chain_raw(
+            db,
+            underlying,
+            expiry_date=expiry_date,
+            max_quote_strikes=max_quote_strikes,
+        )
         u_name = raw["underlying_name"]
         target_exp: date = raw["expiry_date"]
 
@@ -224,8 +274,12 @@ class AnalyticsService:
             idx = avail_expiries.index(target_exp)
             if idx + 1 < len(avail_expiries):
                 try:
+                    # Term-structure only uses next-expiry ATM IV, so quote only ATM±5 strikes (1 batch call).
                     next_raw = await self.market_svc.get_option_chain_raw(
-                        db, underlying, expiry_date=avail_expiries[idx + 1]
+                        db,
+                        underlying,
+                        expiry_date=avail_expiries[idx + 1],
+                        max_quote_strikes=11,
                     )
                     next_enriched = enrich_option_chain(next_raw)
                     if next_enriched.get("atm_iv") is not None:
@@ -263,44 +317,43 @@ class AnalyticsService:
             # the recorder row and dedupes instead. build_started_ts stays
             # NULL so recorder-health queries can tell writers apart.
             floored_ts = now.replace(second=0, microsecond=0)
-            db.add(
-                OptionChainSnapshot(
-                    snapshot_ts=floored_ts,
-                    underlying_instrument_id=spot_inst.id,
-                    underlying_name=u_name,
-                    expiry_date=target_exp,
-                    spot_price=Decimal(enriched["spot_price"]),
-                    atm_strike=Decimal(enriched["atm_strike"]),
-                    pcr_oi=Decimal(enriched["pcr_oi"]) if enriched.get("pcr_oi") else None,
-                    pcr_volume=Decimal(enriched["pcr_volume"]) if enriched.get("pcr_volume") else None,
-                    chain_payload={
-                        "writer": "ANALYTICS_ON_DEMAND",
-                        "atm_iv": enriched.get("atm_iv"),
-                        "iv_skew_25d": enriched.get("iv_skew_25d"),
-                        "iv_term_spread": enriched.get("iv_term_spread"),
-                        "pcr_oi": enriched.get("pcr_oi"),
-                        "pcr_volume": enriched.get("pcr_volume"),
-                        "total_net_gex": enriched.get("total_net_gex"),
-                        "gamma_flip_strike": enriched.get("gamma_flip_strike"),
-                        "oi_resistance_strike": enriched.get("oi_resistance_strike"),
-                        "oi_support_strike": enriched.get("oi_support_strike"),
-                        "oi_resistance_walls": enriched.get("oi_resistance_walls"),
-                        "oi_support_walls": enriched.get("oi_support_walls"),
-                        "wall_headroom": enriched.get("wall_headroom"),
-                        "expected_move_points": enriched.get("expected_move_points"),
-                        "strikes": json.loads(json.dumps(enriched["strikes"], default=str)),
-                    },
-                    provenance=enriched["provenance"],
+            async with acquire_sqlite_write_lock(db):
+                db.add(
+                    OptionChainSnapshot(
+                        snapshot_ts=floored_ts,
+                        underlying_instrument_id=spot_inst.id,
+                        underlying_name=u_name,
+                        expiry_date=target_exp,
+                        spot_price=Decimal(enriched["spot_price"]),
+                        atm_strike=Decimal(enriched["atm_strike"]),
+                        pcr_oi=Decimal(enriched["pcr_oi"]) if enriched.get("pcr_oi") else None,
+                        pcr_volume=Decimal(enriched["pcr_volume"]) if enriched.get("pcr_volume") else None,
+                        chain_payload={
+                            "writer": "ANALYTICS_ON_DEMAND",
+                            "atm_iv": enriched.get("atm_iv"),
+                            "iv_skew_25d": enriched.get("iv_skew_25d"),
+                            "iv_term_spread": enriched.get("iv_term_spread"),
+                            "pcr_oi": enriched.get("pcr_oi"),
+                            "pcr_volume": enriched.get("pcr_volume"),
+                            "total_net_gex": enriched.get("total_net_gex"),
+                            "gamma_flip_strike": enriched.get("gamma_flip_strike"),
+                            "oi_resistance_strike": enriched.get("oi_resistance_strike"),
+                            "oi_support_strike": enriched.get("oi_support_strike"),
+                            "oi_resistance_walls": enriched.get("oi_resistance_walls"),
+                            "oi_support_walls": enriched.get("oi_support_walls"),
+                            "wall_headroom": enriched.get("wall_headroom"),
+                            "expected_move_points": enriched.get("expected_move_points"),
+                            "strikes": json.loads(json.dumps(enriched["strikes"], default=str)),
+                        },
+                        provenance=enriched["provenance"],
+                    )
                 )
-            )
-            try:
-                await db.commit()
-            except Exception:
-                # Recorder may have written the same minute first (unique
-                # constraint); ΔOI history only needs one of them.
-                await db.rollback()
+                await _commit_snapshot_safe(db)
 
-        await shared_cache.set_json(cache_key, enriched, ttl_seconds=12)
+        if enriched.get("provenance") != "STALE":
+            await shared_cache.set_json(cache_key, enriched, ttl_seconds=45)
+        else:
+            await shared_cache.delete(cache_key)
         return enriched
 
     async def get_greeks(
@@ -405,51 +458,57 @@ class AnalyticsService:
         now = utc_now()
         today_ist = to_ist(now).date()
         day_start_utc = datetime.combine(today_ist, time(0, 0), tzinfo=IST).astimezone(UTC)
-        existing_today = await db.scalar(
-            select(VolatilitySnapshot)
-            .where(
-                VolatilitySnapshot.instrument_id == inst.id,
-                VolatilitySnapshot.snapshot_ts >= day_start_utc,
-            )
-            .order_by(desc(VolatilitySnapshot.snapshot_ts))
-            .limit(1)
-        )
-        if existing_today is None:
-            db.add(
-                VolatilitySnapshot(
-                    instrument_id=inst.id,
-                    snapshot_ts=now,
-                    atm_iv=atm_iv,
-                    iv_percentile=ivp,
-                    iv_rank=ivr,
-                    near_expiry_iv=atm_iv,
-                    next_expiry_iv=next_iv,
-                    term_structure_slope=term_slope,
-                    iv_skew_25d=skew_25d,
-                    call_25d_iv=call_25d_iv,
-                    put_25d_iv=put_25d_iv,
-                    hv_20=hv_20,
-                    expected_move_points=exp_pts,
-                    expected_move_pct=exp_pct,
-                    payload={"iv_history_status": iv_hist_status, "history_samples": len(historical_ivs)},
+        inst_id = inst.id
+        vol_payload = {"iv_history_status": iv_hist_status, "history_samples": len(historical_ivs)}
+
+        async def _write_vol(wdb: AsyncSession) -> bool:
+            existing_today = await wdb.scalar(
+                select(VolatilitySnapshot)
+                .where(
+                    VolatilitySnapshot.instrument_id == inst_id,
+                    VolatilitySnapshot.snapshot_ts >= day_start_utc,
                 )
+                .order_by(desc(VolatilitySnapshot.snapshot_ts))
+                .limit(1)
             )
-        else:
-            existing_today.snapshot_ts = now
-            existing_today.atm_iv = atm_iv
-            existing_today.iv_percentile = ivp
-            existing_today.iv_rank = ivr
-            existing_today.near_expiry_iv = atm_iv
-            existing_today.next_expiry_iv = next_iv
-            existing_today.term_structure_slope = term_slope
-            existing_today.iv_skew_25d = skew_25d
-            existing_today.call_25d_iv = call_25d_iv
-            existing_today.put_25d_iv = put_25d_iv
-            existing_today.hv_20 = hv_20
-            existing_today.expected_move_points = exp_pts
-            existing_today.expected_move_pct = exp_pct
-            existing_today.payload = {"iv_history_status": iv_hist_status, "history_samples": len(historical_ivs)}
-        await db.commit()
+            if existing_today is None:
+                wdb.add(
+                    VolatilitySnapshot(
+                        instrument_id=inst_id,
+                        snapshot_ts=now,
+                        atm_iv=atm_iv,
+                        iv_percentile=ivp,
+                        iv_rank=ivr,
+                        near_expiry_iv=atm_iv,
+                        next_expiry_iv=next_iv,
+                        term_structure_slope=term_slope,
+                        iv_skew_25d=skew_25d,
+                        call_25d_iv=call_25d_iv,
+                        put_25d_iv=put_25d_iv,
+                        hv_20=hv_20,
+                        expected_move_points=exp_pts,
+                        expected_move_pct=exp_pct,
+                        payload=vol_payload,
+                    )
+                )
+            else:
+                existing_today.snapshot_ts = now
+                existing_today.atm_iv = atm_iv
+                existing_today.iv_percentile = ivp
+                existing_today.iv_rank = ivr
+                existing_today.near_expiry_iv = atm_iv
+                existing_today.next_expiry_iv = next_iv
+                existing_today.term_structure_slope = term_slope
+                existing_today.iv_skew_25d = skew_25d
+                existing_today.call_25d_iv = call_25d_iv
+                existing_today.put_25d_iv = put_25d_iv
+                existing_today.hv_20 = hv_20
+                existing_today.expected_move_points = exp_pts
+                existing_today.expected_move_pct = exp_pct
+                existing_today.payload = vol_payload
+            return True
+
+        await run_best_effort_sqlite_write(db, _write_vol)
 
         return {
             "underlying_name": chain["underlying_name"],
@@ -577,34 +636,42 @@ class AnalyticsService:
             higher_tf_indicators=higher_tf_ind,
             secondary_htf_indicators=secondary_htf_ind,
         )
+        inst_id = inst.id
         latest_reg = await db.scalar(
             select(RegimeSnapshot)
-            .where(RegimeSnapshot.instrument_id == inst.id, RegimeSnapshot.timeframe == timeframe)
+            .where(RegimeSnapshot.instrument_id == inst_id, RegimeSnapshot.timeframe == timeframe)
             .order_by(desc(RegimeSnapshot.snapshot_ts))
             .limit(1)
         )
         if latest_reg is None or (utc_now() - to_utc(latest_reg.snapshot_ts)) >= timedelta(seconds=60):
-            db.add(
-                RegimeSnapshot(
-                    instrument_id=inst.id,
-                    snapshot_ts=utc_now(),
-                    timeframe=timeframe,
-                    regime=regime.regime,
-                    bias=regime.bias,
-                    trend_strength=regime.trend_strength,
-                    volatility_regime=regime.volatility_regime,
-                    evidence={
-                        "supporting": regime.supporting_evidence,
-                        "invalidating": regime.invalidating_conditions,
-                    },
+            reg_evidence = {
+                "supporting": regime.supporting_evidence,
+                "invalidating": regime.invalidating_conditions,
+            }
+
+            async def _write_reg(wdb: AsyncSession) -> bool:
+                wdb.add(
+                    RegimeSnapshot(
+                        instrument_id=inst_id,
+                        snapshot_ts=utc_now(),
+                        timeframe=timeframe,
+                        regime=regime.regime,
+                        bias=regime.bias,
+                        trend_strength=regime.trend_strength,
+                        volatility_regime=regime.volatility_regime,
+                        evidence=reg_evidence,
+                    )
                 )
-            )
-            await db.commit()
+                return True
+
+            await run_best_effort_sqlite_write(db, _write_reg)
         return regime, indicators
 
     async def get_liquidity(self, db: AsyncSession, symbol: str) -> dict[str, Any]:
         inst = await self.market_svc.get_instrument(db, symbol)
-        quote = await self.market_svc.get_quote_for_symbol(db, inst.trading_symbol)
+        inst_id = inst.id
+        inst_symbol = inst.trading_symbol
+        quote = await self.market_svc.get_quote_for_symbol(db, inst_symbol)
         bid = Decimal(str(quote["bid_price"])) if quote.get("bid_price") is not None else None
         ask = Decimal(str(quote["ask_price"])) if quote.get("ask_price") is not None else None
         score, warnings = score_contract_liquidity(
@@ -616,25 +683,31 @@ class AnalyticsService:
         is_liquid = score >= Decimal("50.0") and not any("CROSS" in w or "ZERO" in w for w in warnings)
         latest_liq = await db.scalar(
             select(LiquiditySnapshot)
-            .where(LiquiditySnapshot.instrument_id == inst.id)
+            .where(LiquiditySnapshot.instrument_id == inst_id)
             .order_by(desc(LiquiditySnapshot.snapshot_ts))
             .limit(1)
         )
         if latest_liq is None or (utc_now() - to_utc(latest_liq.snapshot_ts)) >= timedelta(seconds=60):
-            db.add(
-                LiquiditySnapshot(
-                    instrument_id=inst.id,
-                    snapshot_ts=utc_now(),
-                    spread_points=Decimal(str(quote["spread_points"])) if quote.get("spread_points") else None,
-                    spread_pct=Decimal(str(quote["spread_pct"])) if quote.get("spread_pct") else None,
-                    liquidity_score=score,
-                    is_liquid=is_liquid,
-                    metrics_payload={"warnings": warnings},
+            sp_pts = Decimal(str(quote["spread_points"])) if quote.get("spread_points") else None
+            sp_pct = Decimal(str(quote["spread_pct"])) if quote.get("spread_pct") else None
+
+            async def _write_liq(wdb: AsyncSession) -> bool:
+                wdb.add(
+                    LiquiditySnapshot(
+                        instrument_id=inst_id,
+                        snapshot_ts=utc_now(),
+                        spread_points=sp_pts,
+                        spread_pct=sp_pct,
+                        liquidity_score=score,
+                        is_liquid=is_liquid,
+                        metrics_payload={"warnings": warnings},
+                    )
                 )
-            )
-            await db.commit()
+                return True
+
+            await run_best_effort_sqlite_write(db, _write_liq)
         return {
-            "trading_symbol": inst.trading_symbol,
+            "trading_symbol": inst_symbol,
             "liquidity_score": str(score),
             "is_liquid": is_liquid,
             "spread_points": str(quote["spread_points"]) if quote.get("spread_points") is not None else None,

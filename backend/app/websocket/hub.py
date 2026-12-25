@@ -62,9 +62,10 @@ def _json_safe_payload(payload: dict[str, Any]) -> dict[str, Any]:
 class WebSocketHub:
     """Authenticated WebSocket hub with per-user channel isolation and backpressure control."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, relay_enabled: bool = False) -> None:
         self._clients: dict[WebSocket, ClientSubscription] = {}
         self._lock = asyncio.Lock()
+        self._relay_enabled = relay_enabled
 
     async def register(
         self, user_id: str, websocket: WebSocket, *, session_id: str = "", token_exp: int = 0
@@ -135,8 +136,14 @@ class WebSocketHub:
             except asyncio.QueueFull:
                 pass
 
+    async def broadcast(self, channel: str, event_type: str, payload: dict[str, Any]) -> None:
+        """Broadcast locally and optionally relay once via Redis pub/sub."""
+        await self.broadcast_local(channel, event_type, payload)
+        if self._relay_enabled:
+            await _relay_to_redis(channel, event_type, payload)
 
-ws_hub = WebSocketHub()
+
+ws_hub = WebSocketHub(relay_enabled=True)
 
 
 async def _relay_to_redis(channel: str, event_type: str, payload: dict[str, Any]) -> None:
@@ -152,17 +159,6 @@ async def _relay_to_redis(channel: str, event_type: str, payload: dict[str, Any]
             )
         except Exception:
             pass
-
-
-# M-27: hub.broadcast is the single entry point: local delivery plus one
-# origin-tagged Redis relay, so clients on other processes receive the
-# event exactly once and this process never double-delivers its own.
-async def _broadcast_with_relay(channel: str, event_type: str, payload: dict[str, Any]) -> None:
-    await ws_hub.broadcast_local(channel, event_type, payload)
-    await _relay_to_redis(channel, event_type, payload)
-
-
-ws_hub.broadcast = _broadcast_with_relay  # type: ignore[method-assign]
 
 
 async def publish_ws_event(channel: str, event_type: str, payload: dict[str, Any]) -> None:

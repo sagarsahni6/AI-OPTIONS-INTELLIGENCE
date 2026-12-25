@@ -23,7 +23,6 @@ export interface UserProfile {
   full_name: string;
   role: "ADMIN" | "TRADER" | "VIEWER";
   is_active: boolean;
-  mfa_enabled: boolean;
   last_login_at: string | null;
 }
 
@@ -32,7 +31,6 @@ export interface TokenResponse {
   refresh_token: string;
   token_type: string;
   expires_in: number;
-  mfa_required: boolean;
   user: UserProfile;
 }
 

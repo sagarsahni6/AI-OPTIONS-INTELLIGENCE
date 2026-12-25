@@ -174,7 +174,7 @@ export function describeLiveExitResult(res: LiveExitResult, symbol: string): Act
  * True when a failed request proves nothing about the server-side
  * outcome: timeout, network failure, abort, any 5xx, or a non-API
  * error. A 4xx ApiError is the backend explicitly refusing the
- * request (validation, risk, MFA, kill switch) before submission.
+ * request (validation, risk, authorization, kill switch) before submission.
  */
 export function isOutcomeUnknownError(err: unknown): boolean {
   if (err instanceof ApiError) {

@@ -4,7 +4,6 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
-import pyotp
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -47,22 +46,8 @@ async def test_proposal_approval_expiry_tamper_and_compliance_block(client: Asyn
         "/api/v1/auth/login",
         json={"identifier": "live_trader", "password": "StrongPassword#2026"},
     )
-    raw_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-    mfa_setup = await client.post("/api/v1/auth/mfa/setup", headers=raw_headers, json={})
-    assert mfa_setup.status_code == 200
-    secret = mfa_setup.json()["secret"]
-    mfa_ver = await client.post(
-        "/api/v1/auth/mfa/verify",
-        headers=raw_headers,
-        json={"code": pyotp.TOTP(secret).now()},
-    )
-    assert mfa_ver.status_code == 200
-    mfa_login = await client.post(
-        "/api/v1/auth/login",
-        json={"identifier": "live_trader", "password": "StrongPassword#2026", "mfa_code": pyotp.TOTP(secret).now()},
-    )
-    assert mfa_login.status_code == 200
-    headers = {"Authorization": f"Bearer {mfa_login.json()['access_token']}"}
+    assert login.status_code == 200
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
     # M-08 premium-floor sizing needs a risk budget that can carry 1 lot
     from app.models.risk import RiskProfile
@@ -136,10 +121,10 @@ async def test_proposal_approval_expiry_tamper_and_compliance_block(client: Asyn
     # mismatch blocks before the compliance gate is even reached.
     assert submit_blocked.json()["error"]["code"] == "EXECUTION_MODE_MISMATCH"
 
-    # 4. Save encrypted broker credentials and verify secret never comes back
+    # 4. Save encrypted broker credentials (with password confirmation) and verify secret never comes back
     cred_put = await client.put(
         "/api/v1/compliance/broker-credentials",
-        headers=headers,
+        headers={**headers, "X-Confirm-Password": "StrongPassword#2026"},
         json={
             "api_key": "secret_smartapi_key",
             "client_id": "ANGEL123",

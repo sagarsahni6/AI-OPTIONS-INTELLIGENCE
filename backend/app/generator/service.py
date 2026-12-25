@@ -13,12 +13,14 @@ while those land.
 
 from __future__ import annotations
 
+import asyncio
+import time as _time_mod
 import uuid
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from sqlalchemy import desc, select, update
+from sqlalchemy import desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.payoff import OptionLegSpec
@@ -29,16 +31,18 @@ from app.brokers.factory import get_broker_adapter
 from app.core.config import get_settings
 from app.core.exceptions import NotFoundError, SafetyViolationError
 from app.core.logging import get_logger
-from app.core.time_utils import to_utc, utc_now
+from app.core.market_session import get_nse_market_status
+from app.core.time_utils import to_ist, to_utc, utc_now
 from app.execution.approval_service import ProposalApprovalService
 from app.generator.explain import deterministic_summary, nim_explanation
 from app.generator.schemas import KNOWN_FAMILIES, GenerateRequest
 from app.market_data.recorder import is_nse_market_hours
 from app.models.generator import GeneratorCandidate, GeneratorRun, PopCalibrationState
-from app.models.market import Instrument, MarketCandle, OptionChainSnapshot
+from app.models.market import Instrument, InstrumentExpiry, MarketCandle, OptionChainSnapshot
 from app.models.paper import PaperAccount, PaperPosition
 from app.models.shadow import ShadowCandidate
 from app.models.strategy import StrategyCandidate
+from app.models.trading import Position
 from app.regimes.lab import get_current_regime_lab
 from app.risk.kill_switch import get_or_create_risk_profile
 from app.risk.profit_gates import is_small_account_profile
@@ -53,8 +57,13 @@ MIN_OPEN_INTEREST = 1000
 MIN_VOLUME = 100
 MIN_LIQUIDITY_SCORE = Decimal("35")
 MAX_SPREAD_CAP_PCT = Decimal("2.50")
-TOP_CANDIDATES = 12
+TOP_CANDIDATES = 24
 MAX_TEMPLATES = 400
+MAX_MULTI_EXPIRIES = 3
+MULTI_EXPIRY_TEMPLATES_PER_EXPIRY = 250
+MARGIN_FETCH_LIMIT_MOCK = 6
+MARGIN_FETCH_LIMIT_LIVE = 3
+MARGIN_TIMEOUT_SECONDS = 2.5
 
 PRESETS: dict[str, dict[str, Any]] = {
     "SAGAR_50K": {
@@ -227,11 +236,20 @@ def _resolve_constraints(request: GenerateRequest, profile: Any) -> dict[str, An
     capital = request.capital_inr or preset.get("capital_inr") or profile.capital_inr
     capital = _dec(capital) or Decimal("50000")
 
-    tier_budget = (capital * _dec(profile.risk_per_trade_pct) / Decimal("100")).quantize(Decimal("0.01"))
+    risk_pct = _dec(profile.risk_per_trade_pct) or Decimal("0")
+    tier_budget = (capital * risk_pct / Decimal("100")).quantize(Decimal("0.01"))
     if is_small_account_profile(profile) and capital < settings.small_account_capital_threshold_inr:
         ev_ratio = settings.small_account_expectancy_ratio
     else:
         ev_ratio = settings.min_expectancy_to_max_loss_ratio
+
+    w_min = request.wing_width_min_steps
+    w_max = request.wing_width_max_steps
+    if w_min is not None and w_max is not None and w_min > w_max:
+        raise SafetyViolationError(
+            "wing_width_min_steps cannot exceed wing_width_max_steps",
+            code="INVALID_WING_WIDTH",
+        )
 
     return {
         "preset": preset_code,
@@ -239,10 +257,18 @@ def _resolve_constraints(request: GenerateRequest, profile: Any) -> dict[str, An
         "profit_target_pct": profit_target,
         "max_loss_pct": max_loss,
         "capital_inr": capital,
+        "risk_per_trade_pct": risk_pct,
         "ev_ratio_required": ev_ratio,
         "cost_ratio_max": settings.cost_coverage_max_ratio,
         "tier_risk_budget_inr": tier_budget,
         "families": families,
+        "direction": request.direction,
+        "payoff_type": request.payoff_type,
+        "horizon": request.horizon,
+        "expiry_mode": request.expiry_mode,
+        "wing_width_min_steps": w_min,
+        "wing_width_max_steps": w_max,
+        "include_near_misses": bool(request.include_near_misses),
         "stability_weighted": bool(preset.get("stability_weighted")),
         "expiry_date": request.expiry_date,
         "source": request.source,
@@ -260,6 +286,13 @@ def _constraints_payload(resolved: dict[str, Any]) -> dict[str, Any]:
         "cost_ratio_max": _num(resolved["cost_ratio_max"], "0.0001"),
         "tier_risk_budget_inr": _money_str(resolved["tier_risk_budget_inr"]),
         "families": sorted(resolved["families"]) if resolved["families"] else None,
+        "direction": resolved.get("direction", "ALL"),
+        "payoff_type": resolved.get("payoff_type", "ALL"),
+        "horizon": resolved.get("horizon", "AUTO"),
+        "expiry_mode": resolved.get("expiry_mode", "SINGLE"),
+        "wing_width_min_steps": resolved.get("wing_width_min_steps"),
+        "wing_width_max_steps": resolved.get("wing_width_max_steps"),
+        "include_near_misses": bool(resolved.get("include_near_misses", True)),
         "stability_weighted": bool(resolved["stability_weighted"]),
         "source": resolved["source"],
     }
@@ -312,16 +345,49 @@ async def _persist_failed_run(
     return run
 
 
+async def _active_expiries(db: AsyncSession, underlying: str, *, limit: int = 8) -> list[date]:
+    today_ist = to_ist(utc_now()).date()
+    rows = (
+        await db.scalars(
+            select(InstrumentExpiry.expiry_date)
+            .where(
+                InstrumentExpiry.underlying_name == underlying,
+                InstrumentExpiry.instrument_type.in_(["OPTIDX", "OPTSTK"]),
+                InstrumentExpiry.is_active.is_(True),
+                InstrumentExpiry.expiry_date >= today_ist,
+            )
+            .order_by(InstrumentExpiry.expiry_date.asc())
+        )
+    ).all()
+    return sorted(set(rows))[:limit]
+
+
+def _pick_multi_expiries(active: list[date]) -> list[date]:
+    """Select nearest weekly, next weekly, and nearest monthly (deduped, <=3)."""
+    if len(active) <= MAX_MULTI_EXPIRIES:
+        return list(active)
+    selected: list[date] = [active[0], active[1]]
+    first_month = (active[0].year, active[0].month)
+    same_month = [d for d in active if (d.year, d.month) == first_month]
+    monthly = same_month[-1] if same_month else active[2]
+    if monthly not in selected:
+        selected.append(monthly)
+    elif len(active) > 2 and active[2] not in selected:
+        selected.append(active[2])
+    return sorted(set(selected))[:MAX_MULTI_EXPIRIES]
+
+
 async def _load_live_chain(
     db: AsyncSession,
     *,
     user_id: uuid.UUID,
     underlying: str,
     resolved: dict[str, Any],
+    expiry_override: date | None = None,
 ) -> dict[str, Any]:
     broker = get_broker_adapter()
     chain = await AnalyticsService(broker).get_enriched_option_chain(
-        db, underlying, expiry_date=resolved["expiry_date"]
+        db, underlying, expiry_date=expiry_override or resolved["expiry_date"]
     )
     snapshot_ts = _parse_ts(chain.get("snapshot_ts_utc"))
     provenance = str(chain.get("provenance") or "UNKNOWN")
@@ -371,6 +437,7 @@ async def _load_recorded_chain(
     underlying: str,
     resolved: dict[str, Any],
     snapshot_ts: datetime | None,
+    expiry_override: date | None = None,
 ) -> dict[str, Any]:
     cutoff = to_utc(snapshot_ts) if snapshot_ts is not None else utc_now()
     stmt = (
@@ -382,8 +449,9 @@ async def _load_recorded_chain(
         .order_by(desc(OptionChainSnapshot.snapshot_ts))
         .limit(1)
     )
-    if resolved["expiry_date"] is not None:
-        stmt = stmt.where(OptionChainSnapshot.expiry_date == resolved["expiry_date"])
+    target_expiry = expiry_override or resolved["expiry_date"]
+    if target_expiry is not None:
+        stmt = stmt.where(OptionChainSnapshot.expiry_date == target_expiry)
     snap = await db.scalar(stmt)
     if snap is None:
         reason = f"No recorded option chain snapshot for {underlying} at or before the requested time."
@@ -499,8 +567,7 @@ def _delta_sign(legs: list[tuple[str, str, int]]) -> int:
     return (total > 0) - (total < 0)
 
 
-async def _portfolio_state(db: AsyncSession, user_id: uuid.UUID) -> dict[str, Any]:
-    """Open paper baskets: heat (basket stop-loss or reserved margin) + delta signs."""
+async def _paper_book_state(db: AsyncSession, user_id: uuid.UUID) -> dict[str, Any]:
     account = await db.scalar(select(PaperAccount).where(PaperAccount.user_id == user_id))
     if account is None:
         return {"open_positions": 0, "heat_before_inr": Decimal("0"), "basket_delta_signs": {}}
@@ -537,6 +604,63 @@ async def _portfolio_state(db: AsyncSession, user_id: uuid.UUID) -> dict[str, An
         if underlying and sign != 0:
             signs.setdefault(underlying, set()).add(sign)
     return {"open_positions": len(baskets), "heat_before_inr": heat, "basket_delta_signs": signs}
+
+
+async def _live_book_state(db: AsyncSession, user_id: uuid.UUID) -> dict[str, Any]:
+    positions = (
+        await db.scalars(
+            select(Position).where(
+                Position.user_id == user_id,
+                Position.status == "OPEN",
+            )
+        )
+    ).all()
+    baskets: dict[str, list[Position]] = {}
+    for pos in positions:
+        key = str(pos.basket_id) if pos.basket_id else str(pos.id)
+        baskets.setdefault(key, []).append(pos)
+    heat = Decimal("0")
+    signs: dict[str, set[int]] = {}
+    for rows in baskets.values():
+        for r in rows:
+            entry = _dec(r.average_entry_price) or Decimal("0")
+            sl = _dec(r.stop_loss_price) or Decimal("0")
+            qty = abs(int(r.quantity or 0))
+            if sl > Decimal("0") and entry > Decimal("0"):
+                heat += abs(entry - sl) * Decimal(qty)
+            else:
+                heat += entry * Decimal(qty)
+        underlying = str(rows[0].underlying_name or "").upper()
+        legs = [
+            (str(r.side), _symbol_option_type(r.trading_symbol) or "CE", max(1, abs(int(r.quantity or 0))))
+            for r in rows
+        ]
+        sign = _delta_sign(legs)
+        if underlying and sign != 0:
+            signs.setdefault(underlying, set()).add(sign)
+    return {"open_positions": len(baskets), "heat_before_inr": heat, "basket_delta_signs": signs}
+
+
+async def _portfolio_state(db: AsyncSession, user_id: uuid.UUID) -> dict[str, Any]:
+    """Mode-aware open risk heat: keeps PAPER and LIVE books strictly separated."""
+    paper_book = await _paper_book_state(db, user_id)
+    live_book = await _live_book_state(db, user_id)
+    active_mode = "LIVE" if get_settings().live_execution_enabled else "PAPER"
+    active = live_book if active_mode == "LIVE" else paper_book
+    return {
+        "execution_mode": active_mode,
+        "open_positions": active["open_positions"],
+        "heat_before_inr": active["heat_before_inr"],
+        "basket_delta_signs": active["basket_delta_signs"],
+        "paper": {
+            "open_positions": paper_book["open_positions"],
+            "heat_before_inr": paper_book["heat_before_inr"],
+        },
+        "live": {
+            "open_positions": live_book["open_positions"],
+            "heat_before_inr": live_book["heat_before_inr"],
+        },
+    }
 
 
 # ------------------------------------------------------------- eval handling
@@ -590,6 +714,8 @@ def _pop_block(ev: Any, calibrated_pop: float | None) -> dict[str, Any]:
         "pop_spot_down_half_pct": _num(getattr(pop, "pop_spot_down_half_pct", None)),
         "stability_pp": _num(getattr(pop, "stability_pp", None)),
         "managed_pop_pct": _num(getattr(pop, "managed_pop_pct", None)),
+        "horizon_used": getattr(pop, "horizon_used", None),
+        "holding_minutes_used": getattr(pop, "holding_minutes_used", None),
         "warnings": [str(w) for w in (getattr(pop, "warnings", None) or [])],
     }
 
@@ -630,10 +756,26 @@ def _sizing_block(ev: Any) -> dict[str, Any]:
         "loss_pct_of_capital": _num(ev.loss_pct_of_capital),
         "margin_estimate_per_lot_inr": _money_str(ev.margin_estimate_per_lot_inr),
         "margin_is_estimated": bool(ev.margin_is_estimated),
+        "min_capital_for_1_lot_inr": _money_str(getattr(ev, "min_capital_for_1_lot_inr", None)),
     }
 
 
+def _candidate_expiry_from_row(row: GeneratorCandidate, run: GeneratorRun) -> tuple[str | None, int | None]:
+    raw_exp = (row.sizing or {}).get("expiry_date") or (
+        run.expiry_date.isoformat() if run.expiry_date else None
+    )
+    if not raw_exp:
+        return None, None
+    try:
+        exp_d = date.fromisoformat(str(raw_exp)[:10])
+    except ValueError:
+        return str(raw_exp), None
+    ref_day = to_ist(run.chain_snapshot_ts).date() if run.chain_snapshot_ts else to_ist(utc_now()).date()
+    return exp_d.isoformat(), max(0, (exp_d - ref_day).days)
+
+
 def _candidate_payload(row: GeneratorCandidate, run: GeneratorRun) -> dict[str, Any]:
+    exp_iso, dte = _candidate_expiry_from_row(row, run)
     return {
         "candidate_id": str(row.id),
         "rank": row.rank,
@@ -641,6 +783,8 @@ def _candidate_payload(row: GeneratorCandidate, run: GeneratorRun) -> dict[str, 
         "family": row.family,
         "catalog_code": row.catalog_code,
         "direction": row.direction,
+        "expiry_date": exp_iso,
+        "dte": dte,
         "actionable": bool(row.actionable),
         "veto_reasons": list(row.veto_reasons or []),
         "legs": list(row.legs or []),
@@ -695,6 +839,12 @@ def _run_payload(run: GeneratorRun, candidates: list[GeneratorCandidate]) -> dic
         "pareto": list(run.pareto or []),
         "evaluated_count": int(run.evaluated_count),
         "actionable_count": int(run.actionable_count),
+        "expiries_scanned": list(
+            context.get("expiries_scanned") or ([run.expiry_date.isoformat()] if run.expiry_date else [])
+        ),
+        "expiry_mode": (stored.get("resolved") or {}).get("expiry_mode", "SINGLE"),
+        "horizon": (stored.get("resolved") or {}).get("horizon", "AUTO"),
+        "duration_ms": context.get("duration_ms"),
         "generated_at": to_utc(run.created_at).isoformat() if run.created_at else None,
     }
     if run.backtest_report is not None:
@@ -711,51 +861,98 @@ async def run_generation(db: AsyncSession, *, user_id: uuid.UUID, request: Gener
     from app.generator.solver import GeneratorConstraints, evaluate_candidate, rank_and_pareto
     from app.generator.structures import build_chain_view, enumerate_structures, liquid_leg_keys
 
+    t0 = _time_mod.perf_counter()
     underlying = request.underlying.strip().upper()
     profile = await get_or_create_risk_profile(db, user_id)
     resolved = _resolve_constraints(request, profile)
     capital: Decimal = resolved["capital_inr"]
 
-    if resolved["source"] == "RECORDED":
-        chain = await _load_recorded_chain(
-            db, user_id=user_id, underlying=underlying, resolved=resolved, snapshot_ts=request.snapshot_ts
-        )
-        as_of = _parse_ts(chain.get("snapshot_ts_utc")) or utc_now()
+    # Determine target expiries (SINGLE vs MULTI up to 3 active expiries).
+    target_expiries: list[date | None]
+    if resolved["expiry_mode"] == "MULTI" and resolved["expiry_date"] is None:
+        if resolved["source"] == "RECORDED":
+            cutoff = to_utc(request.snapshot_ts) if request.snapshot_ts is not None else utc_now()
+            rec_exp_rows = (
+                await db.scalars(
+                    select(OptionChainSnapshot.expiry_date)
+                    .where(
+                        OptionChainSnapshot.underlying_name == underlying,
+                        OptionChainSnapshot.snapshot_ts <= cutoff,
+                        OptionChainSnapshot.expiry_date >= to_ist(cutoff).date(),
+                    )
+                    .distinct()
+                    .order_by(OptionChainSnapshot.expiry_date.asc())
+                )
+            ).all()
+            picked = _pick_multi_expiries(sorted(set(rec_exp_rows)))
+        else:
+            picked = _pick_multi_expiries(await _active_expiries(db, underlying))
+        target_expiries = list(picked) if picked else [None]
     else:
-        chain = await _load_live_chain(db, user_id=user_id, underlying=underlying, resolved=resolved)
-        as_of = utc_now()
+        target_expiries = [resolved["expiry_date"]]
 
-    try:
-        view = build_chain_view(chain, as_of_utc=as_of)
-    except ValueError as exc:
-        reason = f"Option chain is unusable for generation: {exc}"
+    views: list[Any] = []
+    last_error: SafetyViolationError | None = None
+    for exp_opt in target_expiries:
+        try:
+            if resolved["source"] == "RECORDED":
+                chain = await _load_recorded_chain(
+                    db,
+                    user_id=user_id,
+                    underlying=underlying,
+                    resolved=resolved,
+                    snapshot_ts=request.snapshot_ts,
+                    expiry_override=exp_opt,
+                )
+                as_of = _parse_ts(chain.get("snapshot_ts_utc")) or utc_now()
+            else:
+                chain = await _load_live_chain(
+                    db, user_id=user_id, underlying=underlying, resolved=resolved, expiry_override=exp_opt
+                )
+                as_of = utc_now()
+        except SafetyViolationError as exc:
+            last_error = exc
+            if len(target_expiries) == 1:
+                raise
+            logger.info("popgen_multi_expiry_load_skipped", expiry=str(exp_opt), code=exc.code)
+            continue
+        try:
+            views.append(build_chain_view(chain, as_of_utc=as_of))
+        except ValueError as exc:
+            if len(target_expiries) == 1:
+                reason = f"Option chain is unusable for generation: {exc}"
+                run = await _persist_failed_run(
+                    db,
+                    user_id=user_id,
+                    underlying=underlying,
+                    resolved=resolved,
+                    status="FAILED",
+                    reason=reason,
+                    chain_ts=_parse_ts(chain.get("snapshot_ts_utc")),
+                    provenance=str(chain.get("provenance") or "UNKNOWN"),
+                    spot=_dec(chain.get("spot_price")),
+                )
+                raise SafetyViolationError(reason, code="CHAIN_UNUSABLE", details={"run_id": str(run.id)}) from exc
+            logger.info("popgen_multi_expiry_unusable", expiry=str(exp_opt), error=str(exc))
+
+    if not views:
+        if last_error is not None:
+            raise last_error
+        reason = "No usable option chains were found for generation."
         run = await _persist_failed_run(
-            db,
-            user_id=user_id,
-            underlying=underlying,
-            resolved=resolved,
-            status="FAILED",
-            reason=reason,
-            chain_ts=_parse_ts(chain.get("snapshot_ts_utc")),
-            provenance=str(chain.get("provenance") or "UNKNOWN"),
-            spot=_dec(chain.get("spot_price")),
+            db, user_id=user_id, underlying=underlying, resolved=resolved, status="FAILED", reason=reason
         )
-        raise SafetyViolationError(reason, code="CHAIN_UNUSABLE", details={"run_id": str(run.id)}) from exc
+        raise SafetyViolationError(reason, code="CHAIN_UNUSABLE", details={"run_id": str(run.id)})
 
+    primary_view = views[0]
     realized_vol = await _realized_vol_pct(db, underlying)
     regime = await _regime_context(db, underlying)
     regime_probs = regime["probabilities"]
 
     max_spread = min(_dec(profile.max_bid_ask_spread_pct) or MAX_SPREAD_CAP_PCT, MAX_SPREAD_CAP_PCT)
-    liquid = liquid_leg_keys(
-        view,
-        max_spread_pct=max_spread,
-        min_open_interest=MIN_OPEN_INTEREST,
-        min_volume=MIN_VOLUME,
-        min_liquidity_score=MIN_LIQUIDITY_SCORE,
-    )
-    templates = enumerate_structures(view, liquid=liquid, families=resolved["families"], max_templates=MAX_TEMPLATES)
-
+    per_expiry_cap = MULTI_EXPIRY_TEMPLATES_PER_EXPIRY if len(views) > 1 else MAX_TEMPLATES
+    max_exposure_pct = _dec(profile.max_open_exposure_pct) or Decimal("80")
+    max_exposure_inr = (capital * max_exposure_pct / Decimal("100")).quantize(Decimal("0.01"))
     constraints = GeneratorConstraints(
         pop_target_pct=resolved["pop_target_pct"],
         profit_target_pct=resolved["profit_target_pct"],
@@ -765,30 +962,65 @@ async def run_generation(db: AsyncSession, *, user_id: uuid.UUID, request: Gener
         cost_ratio_max=resolved["cost_ratio_max"],
         tier_risk_budget_inr=resolved["tier_risk_budget_inr"],
         max_lots_cap=20,
+        horizon=resolved["horizon"],
+        payoff_type=resolved["payoff_type"],
+        risk_per_trade_pct=resolved["risk_per_trade_pct"],
+        max_exposure_inr=max_exposure_inr,
     )
 
-    evals: list[Any] = []
-    eval_failures = 0
-    for template in templates:
-        spec = STRATEGY_BY_CODE.get(template.catalog_code)
-        max_holding = int(getattr(spec, "max_holding_minutes", 240) or 240) if spec is not None else 240
-        try:
-            ev = evaluate_candidate(
-                template,
-                view,
-                constraints,
-                realized_vol_pct=realized_vol,
-                regime_probs=regime_probs,
-                max_holding_minutes=max_holding,
+    def _evaluate_views_sync() -> tuple[list[tuple[Any, Any]], int, int]:
+        out_pairs: list[tuple[Any, Any]] = []
+        tpl_total = 0
+        failures = 0
+        payoff_filter = str(resolved["payoff_type"] or "ALL").upper()
+        for v in views:
+            liquid = liquid_leg_keys(
+                v,
+                max_spread_pct=max_spread,
+                min_open_interest=MIN_OPEN_INTEREST,
+                min_volume=MIN_VOLUME,
+                min_liquidity_score=MIN_LIQUIDITY_SCORE,
             )
-        except Exception as exc:  # fail-closed per candidate: skip, never fabricate
-            eval_failures += 1
-            logger.warning("popgen_eval_failed", template=template.label, error=str(exc))
-            continue
-        evals.append(ev)
+            templates = enumerate_structures(
+                v,
+                liquid=liquid,
+                families=resolved["families"],
+                direction=resolved["direction"],
+                wing_width_min_steps=resolved["wing_width_min_steps"],
+                wing_width_max_steps=resolved["wing_width_max_steps"],
+                max_templates=per_expiry_cap,
+            )
+            tpl_total += len(templates)
+            for template in templates:
+                spec = STRATEGY_BY_CODE.get(template.catalog_code)
+                max_holding = int(getattr(spec, "max_holding_minutes", 240) or 240) if spec is not None else 240
+                try:
+                    ev_item = evaluate_candidate(
+                        template,
+                        v,
+                        constraints,
+                        realized_vol_pct=realized_vol,
+                        regime_probs=regime_probs,
+                        max_holding_minutes=max_holding,
+                    )
+                except Exception as exc:  # fail-closed per candidate: skip, never fabricate
+                    failures += 1
+                    logger.warning("popgen_eval_failed", template=template.label, error=str(exc))
+                    continue
+                if payoff_filter == "CREDIT" and ev_item.net_debit_credit_inr >= Decimal("0"):
+                    continue
+                if payoff_filter == "DEBIT" and ev_item.net_debit_credit_inr <= Decimal("0"):
+                    continue
+                out_pairs.append((ev_item, v))
+        return out_pairs, tpl_total, failures
+
+    eval_view_pairs, templates_enumerated, eval_failures = await asyncio.to_thread(_evaluate_views_sync)
+    evals: list[Any] = [pair[0] for pair in eval_view_pairs]
+    view_by_eval: dict[int, Any] = {id(ev_item): v for ev_item, v in eval_view_pairs}
+    view = primary_view
 
     if not evals:
-        reason = "No structures could be evaluated on this chain (liquidity or IV unavailable)."
+        reason = "No structures matched your filters on this chain (check family/direction/payoff/liquidity)."
         run = await _persist_failed_run(
             db,
             user_id=user_id,
@@ -844,6 +1076,7 @@ async def run_generation(db: AsyncSession, *, user_id: uuid.UUID, request: Gener
             if "PORTFOLIO_HEAT_CAP" not in ev.veto_reasons:
                 ev.veto_reasons = [*ev.veto_reasons, "PORTFOLIO_HEAT_CAP"]
         ev.portfolio_impact = {
+            "execution_mode": portfolio["execution_mode"],
             "open_positions": int(portfolio["open_positions"]),
             "heat_before_inr": _money_str(heat_before),
             "heat_after_inr": _money_str(heat_after),
@@ -851,6 +1084,7 @@ async def run_generation(db: AsyncSession, *, user_id: uuid.UUID, request: Gener
             "heat_after_pct": _num(heat_after / capital * Decimal("100")) if capital > 0 else None,
             "heat_cap_pct": _num(profile.daily_loss_limit_pct),
             "concentration_penalty_applied": bool(concentration),
+            "score_penalty": -10.0 if concentration else 0.0,
             "veto": bool(heat_veto),
         }
 
@@ -889,15 +1123,19 @@ async def run_generation(db: AsyncSession, *, user_id: uuid.UUID, request: Gener
     if nearest_index is not None and 0 <= int(nearest_index) < len(evals):
         persist_ids.add(id(evals[int(nearest_index)]))
 
-    # Margin (broker attempt) + Greeks/scenarios/adjustment for the top 12.
+    # Margin (bounded concurrent broker check for top candidates only) + Greeks/scenarios/adjustment.
     broker = get_broker_adapter()
     exchange = "BFO" if underlying == "SENSEX" else "NFO"
-    for ev in payload_evals:
-        legs_norm = _normalize_legs(ev, int(ev.lots))
+    is_live_angel = getattr(broker, "adapter_name", "") == "angel_one"
+    margin_limit = MARGIN_FETCH_LIMIT_LIVE if is_live_angel else MARGIN_FETCH_LIMIT_MOCK
+    sem = asyncio.Semaphore(3)
+
+    async def _fetch_margin_one(ev_item: Any, ev_view: Any) -> None:
+        legs_norm = _normalize_legs(ev_item, int(ev_item.lots))
         margin_reqs: list[MarginLegRequest] = []
         for leg in legs_norm:
             strike = _dec(leg["strike"]) or Decimal("0")
-            chain_leg = view.legs.get((strike, leg["option_type"]))
+            chain_leg = ev_view.legs.get((strike, leg["option_type"]))
             margin_reqs.append(
                 MarginLegRequest(
                     exchange=exchange,
@@ -909,44 +1147,83 @@ async def run_generation(db: AsyncSession, *, user_id: uuid.UUID, request: Gener
                     product_type="INTRADAY",
                     underlying_name=underlying,
                     option_type=leg["option_type"],
-                    expiry_date=view.expiry_date,
+                    expiry_date=ev_view.expiry_date,
                     strike_price=strike,
-                    spot_price=view.spot,
+                    spot_price=ev_view.spot,
                 )
             )
         try:
-            estimate = await broker.get_margin(margin_reqs)
+            async with sem:
+                estimate = await asyncio.wait_for(broker.get_margin(margin_reqs), timeout=MARGIN_TIMEOUT_SECONDS)
             if estimate.total_margin_inr > Decimal("0"):
-                ev.margin_estimate_per_lot_inr = estimate.total_margin_inr
-                ev.margin_is_estimated = bool(estimate.is_estimated)
+                ev_item.margin_estimate_per_lot_inr = estimate.total_margin_inr
+                ev_item.margin_is_estimated = bool(estimate.is_estimated)
+                # Keep sized lots aligned with R11 max open exposure cap using real margin.
+                rem_exposure = max(Decimal("0"), max_exposure_inr - heat_before)
+                exposure_lots = int(rem_exposure // estimate.total_margin_inr)
+                if ev_item.lots > exposure_lots:
+                    ev_item.lots = max(0, exposure_lots)
+                    eff_lots = max(ev_item.lots, 1)
+                    ev_item.capital_feasible = ev_item.lots >= 1
+                    ev_item.max_loss_total_inr = (ev_item.max_loss_per_lot_inr * Decimal(eff_lots)).quantize(
+                        Decimal("0.01")
+                    )
+                    if ev_item.max_profit_per_lot_inr is not None:
+                        ev_item.max_profit_total_inr = (ev_item.max_profit_per_lot_inr * Decimal(eff_lots)).quantize(
+                            Decimal("0.01")
+                        )
+                    if capital > Decimal("0"):
+                        ev_item.loss_pct_of_capital = (
+                            ev_item.max_loss_total_inr / capital * Decimal("100")
+                        ).quantize(Decimal("0.01"))
+                        if ev_item.max_profit_total_inr is not None:
+                            ev_item.profit_pct_of_capital = (
+                                ev_item.max_profit_total_inr / capital * Decimal("100")
+                            ).quantize(Decimal("0.01"))
+                    if ev_item.lots == 0:
+                        ev_item.actionable = False
+                        if "PORTFOLIO_HEAT_CAP" not in ev_item.veto_reasons:
+                            ev_item.veto_reasons = [*ev_item.veto_reasons, "PORTFOLIO_HEAT_CAP"]
         except Exception as exc:
-            logger.info("popgen_margin_estimate_kept", template=ev.template.label, error=str(exc))
+            logger.info("popgen_margin_estimate_kept", template=ev_item.template.label, error=str(exc))
 
-        leg_specs = [
-            OptionLegSpec(
-                option_type=leg["option_type"],
-                side=leg["side"],
-                strike=_dec(leg["strike"]) or Decimal("0"),
-                premium=_dec(leg["entry_price"]) or Decimal("0"),
-                quantity=max(1, leg["ratio"] * leg["lot_size"]),
-            )
-            for leg in legs_norm
-        ]
-        try:
-            ev.greeks = _jsonable(greeks_now_and_target(legs=leg_specs, view=view, target_date=view.expiry_date))
-        except Exception as exc:
-            logger.info("popgen_greeks_unavailable", template=ev.template.label, error=str(exc))
-            ev.greeks = None
-        try:
-            ev.scenarios = _moneyify(scenario_table(legs=leg_specs, view=view))
-        except Exception as exc:
-            logger.info("popgen_scenarios_unavailable", template=ev.template.label, error=str(exc))
-            ev.scenarios = None
-        try:
-            ev.adjustment = _moneyify(adjustment_plan(eval_=ev, view=view, constraints=constraints))
-        except Exception as exc:
-            logger.info("popgen_adjustment_unavailable", template=ev.template.label, error=str(exc))
-            ev.adjustment = None
+    await asyncio.gather(
+        *[_fetch_margin_one(ev_item, view_by_eval[id(ev_item)]) for ev_item in payload_evals[:margin_limit]]
+    )
+
+    def _enrich_analytics_sync() -> None:
+        for ev_item in payload_evals:
+            ev_view = view_by_eval[id(ev_item)]
+            legs_norm = _normalize_legs(ev_item, int(ev_item.lots))
+            leg_specs = [
+                OptionLegSpec(
+                    option_type=leg["option_type"],
+                    side=leg["side"],
+                    strike=_dec(leg["strike"]) or Decimal("0"),
+                    premium=_dec(leg["entry_price"]) or Decimal("0"),
+                    quantity=max(1, leg["ratio"] * leg["lot_size"]),
+                )
+                for leg in legs_norm
+            ]
+            try:
+                ev_item.greeks = _jsonable(
+                    greeks_now_and_target(legs=leg_specs, view=ev_view, target_date=ev_view.expiry_date)
+                )
+            except Exception as exc:
+                logger.info("popgen_greeks_unavailable", template=ev_item.template.label, error=str(exc))
+                ev_item.greeks = None
+            try:
+                ev_item.scenarios = _moneyify(scenario_table(legs=leg_specs, view=ev_view))
+            except Exception as exc:
+                logger.info("popgen_scenarios_unavailable", template=ev_item.template.label, error=str(exc))
+                ev_item.scenarios = None
+            try:
+                ev_item.adjustment = _moneyify(adjustment_plan(eval_=ev_item, view=ev_view, constraints=constraints))
+            except Exception as exc:
+                logger.info("popgen_adjustment_unavailable", template=ev_item.template.label, error=str(exc))
+                ev_item.adjustment = None
+
+    await asyncio.to_thread(_enrich_analytics_sync)
 
     actionable_count = sum(1 for ev in evals if ev.actionable)
     density_method = getattr(getattr(view, "density", None), "method", None) or (
@@ -969,8 +1246,17 @@ async def run_generation(db: AsyncSession, *, user_id: uuid.UUID, request: Gener
         "realized_vol_pct": _num(realized_vol) if realized_vol is not None else None,
     }
     portfolio_block = {
+        "execution_mode": portfolio["execution_mode"],
         "open_positions": int(portfolio["open_positions"]),
         "heat_before_pct": _num(heat_before / capital * Decimal("100")) if capital > 0 else None,
+        "paper": {
+            "open_positions": int(portfolio["paper"]["open_positions"]),
+            "heat_before_inr": _money_str(portfolio["paper"]["heat_before_inr"]),
+        },
+        "live": {
+            "open_positions": int(portfolio["live"]["open_positions"]),
+            "heat_before_inr": _money_str(portfolio["live"]["heat_before_inr"]),
+        },
     }
     calibration_block = _calibration_block(calib_state, n_settled_live=await _settled_popgen_count(db))
 
@@ -989,6 +1275,7 @@ async def run_generation(db: AsyncSession, *, user_id: uuid.UUID, request: Gener
         "explanation": explanation,
         "nearest_candidate_id": nearest_candidate_id,
         "nearest_violations": _jsonable((nearest_raw or {}).get("violations") or {}),
+        "binding_suggestions": list(feasibility_raw.get("binding_suggestions") or []),
     }
     pareto_block = [
         {
@@ -1015,7 +1302,9 @@ async def run_generation(db: AsyncSession, *, user_id: uuid.UUID, request: Gener
                 "regime": regime_block,
                 "portfolio": portfolio_block,
                 "eval_failures": eval_failures,
-                "templates_enumerated": len(templates),
+                "templates_enumerated": templates_enumerated,
+                "expiries_scanned": [v.expiry_date.isoformat() for v in views],
+                "duration_ms": int((_time_mod.perf_counter() - t0) * 1000),
             },
         },
         chain_snapshot_ts=view.snapshot_ts_utc,
@@ -1035,7 +1324,10 @@ async def run_generation(db: AsyncSession, *, user_id: uuid.UUID, request: Gener
     for ev in evals:
         if id(ev) not in persist_ids:
             continue
+        ev_view = view_by_eval[id(ev)]
         cand_id = eval_uuid[id(ev)]
+        sizing_dict = _sizing_block(ev)
+        sizing_dict["expiry_date"] = ev_view.expiry_date.isoformat()
         row = GeneratorCandidate(
             id=cand_id,
             run_id=run.id,
@@ -1049,7 +1341,7 @@ async def run_generation(db: AsyncSession, *, user_id: uuid.UUID, request: Gener
             payoff=_payoff_block(ev),
             pop=_pop_block(ev, calibrated_by_id.get(id(ev))),
             ev=_ev_block(ev, resolved["ev_ratio_required"]),
-            sizing=_sizing_block(ev),
+            sizing=sizing_dict,
             constraint_results=_jsonable(dict(ev.constraint_results or {})),
             veto_reasons=[str(v) for v in (ev.veto_reasons or [])],
             actionable=bool(ev.actionable),
@@ -1072,11 +1364,11 @@ async def run_generation(db: AsyncSession, *, user_id: uuid.UUID, request: Gener
     # Deterministic explanation summaries for the payload candidates.
     persisted_by_id = {row.id: row for row in persisted}
     for ev in payload_evals:
-        row = persisted_by_id.get(eval_uuid[id(ev)])
-        if row is None:
+        persisted_row = persisted_by_id.get(eval_uuid[id(ev)])
+        if persisted_row is None:
             continue
-        payload_dict = _candidate_payload(row, run)
-        row.explanation = {
+        payload_dict = _candidate_payload(persisted_row, run)
+        persisted_row.explanation = {
             "status": "DETERMINISTIC",
             "summary": deterministic_summary(payload_dict),
             "observations": [],
@@ -1097,6 +1389,7 @@ async def run_generation(db: AsyncSession, *, user_id: uuid.UUID, request: Gener
             calibrated_pop=calibrated_by_id.get(id(ev)),
             pop_target=resolved["pop_target_pct"],
             platform_regime=regime["platform_regime"],
+            expiry_date=view_by_eval[id(ev)].expiry_date,
         )
         for ev in evals
     ]
@@ -1151,9 +1444,11 @@ def _shadow_record(
     calibrated_pop: float | None,
     pop_target: Decimal,
     platform_regime: str,
+    expiry_date: date | None = None,
 ) -> dict[str, Any]:
     lots = int(ev.lots)
     legs_norm = _normalize_legs(ev, lots)
+    exp_iso = expiry_date.isoformat() if expiry_date is not None else None
     shadow_legs = [
         {
             "trading_symbol": leg["trading_symbol"],
@@ -1163,9 +1458,12 @@ def _shadow_record(
             "lot_size": leg["lot_size"],
             "lots": leg["ratio"],
             "entry_price": leg["entry_price"],
+            **({"expiry_date": exp_iso} if exp_iso is not None else {}),
         }
         for leg in legs_norm
     ]
+    horizon_used = str(getattr(ev.pop, "horizon_used", "INTRADAY") or "INTRADAY").upper()
+    holding_mode = "SWING" if horizon_used == "TO_EXPIRY" else "INTRADAY"
     lot_size = legs_norm[0]["lot_size"] if legs_norm else 1
     net_per_lot = _dec(ev.net_debit_credit_inr) or Decimal("0")
     net_price = (net_per_lot / Decimal(max(1, lot_size))).quantize(Decimal("0.01"))
@@ -1194,7 +1492,7 @@ def _shadow_record(
         "reward_to_risk": _dec(ev.reward_to_risk),
         "suggested_lots": lots,
         "direction": ev.template.direction,
-        "holding_mode": "INTRADAY",
+        "holding_mode": holding_mode,
         "legs": shadow_legs,
         "score_breakdown": _jsonable(dict(ev.score_breakdown or {})),
         "stop_loss_price": stop_loss,
@@ -1324,10 +1622,38 @@ async def send_to_paper(db: AsyncSession, *, user_id: uuid.UUID, candidate_id: u
 
 
 async def shadow_watch(db: AsyncSession, *, user_id: uuid.UUID, candidate_id: uuid.UUID) -> dict[str, Any]:
-    """Queue the candidate structure into shadow validation (no orders)."""
+    """Queue the candidate structure into shadow validation (duplicate-safe, no orders)."""
     row, run = await _load_candidate(db, user_id=user_id, candidate_id=candidate_id)
+    # Duplicate-safe: reuse an existing StrategyCandidate linked to this generator candidate.
+    existing_rows = (
+        await db.scalars(
+            select(StrategyCandidate)
+            .where(
+                StrategyCandidate.underlying_name == run.underlying_name,
+                StrategyCandidate.status == "SHADOW_QUEUED",
+            )
+            .order_by(desc(StrategyCandidate.created_at))
+            .limit(200)
+        )
+    ).all()
+    for existing in existing_rows:
+        sb = existing.score_breakdown if isinstance(existing.score_breakdown, dict) else {}
+        if sb.get("generator_candidate_id") == str(row.id):
+            if row.action_status != "SENT_TO_PAPER":
+                row.action_status = "SHADOW_WATCH"
+                await db.commit()
+            return {
+                "candidate_id": str(row.id),
+                "shadow_candidate_id": str(existing.id),
+                "strategy_code": row.catalog_code,
+                "status": existing.status,
+                "execution_mode": "SHADOW",
+                "action_status": row.action_status,
+                "duplicate": True,
+            }
     versions = await sync_strategy_catalog(db)
     ver = versions.get(row.catalog_code) or versions.get("IRON_CONDOR") or next(iter(versions.values()))
+    exp_iso, _ = _candidate_expiry_from_row(row, run)
     legs_spec = [
         {
             "trading_symbol": str(leg.get("trading_symbol") or ""),
@@ -1337,6 +1663,7 @@ async def shadow_watch(db: AsyncSession, *, user_id: uuid.UUID, candidate_id: uu
             "lot_size": int(leg.get("lot_size") or 1),
             "lots": int(leg.get("ratio") or 1),
             "entry_price": leg.get("entry_price"),
+            **({"expiry_date": exp_iso} if exp_iso is not None else {}),
         }
         for leg in (row.legs or [])
     ]
@@ -1385,14 +1712,246 @@ async def shadow_watch(db: AsyncSession, *, user_id: uuid.UUID, candidate_id: uu
     }
 
 
-async def save_candidate(db: AsyncSession, *, user_id: uuid.UUID, candidate_id: uuid.UUID) -> dict[str, Any]:
+async def set_candidate_saved(
+    db: AsyncSession, *, user_id: uuid.UUID, candidate_id: uuid.UUID, saved: bool
+) -> dict[str, Any]:
     row, run = await _load_candidate(db, user_id=user_id, candidate_id=candidate_id)
-    row.saved = True
-    if row.action_status == "NONE":
+    row.saved = bool(saved)
+    if saved and row.action_status == "NONE":
         row.action_status = "SAVED"
+    elif not saved and row.action_status == "SAVED":
+        row.action_status = "NONE"
     await db.commit()
     await db.refresh(row)
     return _candidate_payload(row, run)
+
+
+async def save_candidate(db: AsyncSession, *, user_id: uuid.UUID, candidate_id: uuid.UUID) -> dict[str, Any]:
+    return await set_candidate_saved(db, user_id=user_id, candidate_id=candidate_id, saved=True)
+
+
+async def list_runs(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    underlying: str | None = None,
+    run_type: str | None = None,
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    stmt = select(GeneratorRun).where(GeneratorRun.user_id == user_id)
+    if underlying:
+        stmt = stmt.where(GeneratorRun.underlying_name == underlying.strip().upper())
+    if run_type:
+        stmt = stmt.where(GeneratorRun.run_type == run_type.strip().upper())
+    rows = (
+        await db.scalars(stmt.order_by(desc(GeneratorRun.created_at)).limit(max(1, min(int(limit), 100))))
+    ).all()
+    out: list[dict[str, Any]] = []
+    for run in rows:
+        stored = run.constraints or {}
+        context = stored.get("context") or {}
+        resolved = stored.get("resolved") or {}
+        out.append(
+            {
+                "run_id": str(run.id),
+                "run_type": run.run_type,
+                "status": run.status,
+                "underlying": run.underlying_name,
+                "expiry_date": run.expiry_date.isoformat() if run.expiry_date else None,
+                "expiries_scanned": list(context.get("expiries_scanned") or []),
+                "expiry_mode": resolved.get("expiry_mode", "SINGLE"),
+                "horizon": resolved.get("horizon", "AUTO"),
+                "preset": run.preset,
+                "pop_target_pct": resolved.get("pop_target_pct"),
+                "capital_inr": resolved.get("capital_inr"),
+                "max_loss_pct": resolved.get("max_loss_pct"),
+                "profit_target_pct": resolved.get("profit_target_pct"),
+                "evaluated_count": int(run.evaluated_count),
+                "actionable_count": int(run.actionable_count),
+                "binding_constraint": (run.feasibility or {}).get("binding_constraint"),
+                "chain_provenance": run.chain_provenance,
+                "duration_ms": context.get("duration_ms"),
+                "generated_at": to_utc(run.created_at).isoformat() if run.created_at else None,
+            }
+        )
+    return out
+
+
+async def compare_candidates(
+    db: AsyncSession, *, user_id: uuid.UUID, candidate_ids: list[uuid.UUID]
+) -> dict[str, Any]:
+    unique_ids = list(dict.fromkeys(candidate_ids))[:3]
+    items: list[dict[str, Any]] = []
+    for cid in unique_ids:
+        row, run = await _load_candidate(db, user_id=user_id, candidate_id=cid)
+        items.append(_candidate_payload(row, run))
+    return {"candidates": items}
+
+
+async def refresh_candidate_margin(
+    db: AsyncSession, *, user_id: uuid.UUID, candidate_id: uuid.UUID
+) -> dict[str, Any]:
+    """On-demand live broker margin lookup for a persisted candidate."""
+    row, run = await _load_candidate(db, user_id=user_id, candidate_id=candidate_id)
+    legs = list(row.legs or [])
+    if not legs:
+        raise SafetyViolationError("Candidate has no legs.", code="CANDIDATE_NOT_ACTIONABLE")
+    exp_iso, _ = _candidate_expiry_from_row(row, run)
+    exp_date = date.fromisoformat(exp_iso[:10]) if exp_iso else None
+    exchange = "BFO" if run.underlying_name.upper() == "SENSEX" else "NFO"
+    margin_reqs = [
+        MarginLegRequest(
+            exchange=exchange,
+            token=str(leg.get("trading_symbol") or ""),
+            trading_symbol=str(leg.get("trading_symbol") or ""),
+            side=str(leg.get("side") or "BUY").upper(),
+            quantity=max(1, int(leg.get("ratio") or 1) * int(leg.get("lot_size") or 1)),
+            price=_dec(leg.get("entry_price")) or Decimal("0"),
+            product_type="INTRADAY",
+            underlying_name=run.underlying_name,
+            option_type=str(leg.get("option_type") or "CE").upper(),
+            expiry_date=exp_date,
+            strike_price=_dec(leg.get("strike")) or Decimal("0"),
+            spot_price=_dec(run.spot_price) or Decimal("0"),
+        )
+        for leg in legs
+    ]
+    broker = get_broker_adapter()
+    sizing = dict(row.sizing or {})
+    try:
+        estimate = await asyncio.wait_for(broker.get_margin(margin_reqs), timeout=5.0)
+        if estimate.total_margin_inr > Decimal("0"):
+            sizing["margin_estimate_per_lot_inr"] = _money_str(estimate.total_margin_inr)
+            sizing["margin_is_estimated"] = bool(estimate.is_estimated)
+            row.sizing = sizing
+            await db.commit()
+            await db.refresh(row)
+    except Exception as exc:
+        logger.info("popgen_margin_refresh_kept_estimate", candidate_id=str(row.id), error=str(exc))
+    return _candidate_payload(row, run)
+
+
+async def get_preflight(db: AsyncSession, *, user_id: uuid.UUID, underlying: str) -> dict[str, Any]:
+    """Fast read-only preflight snapshot: market status, chain age, expiries, capital, heat, calibration."""
+    u_name = underlying.strip().upper()
+    now = utc_now()
+    now_ist = to_ist(now)
+    mkt = get_nse_market_status(now_ist)
+    profile = await get_or_create_risk_profile(db, user_id)
+    capital = _dec(profile.capital_inr) or Decimal("50000")
+    risk_pct = _dec(profile.risk_per_trade_pct) or Decimal("0")
+    tier_budget = (capital * risk_pct / Decimal("100")).quantize(Decimal("0.01"))
+
+    live_snap = await db.scalar(
+        select(OptionChainSnapshot)
+        .where(OptionChainSnapshot.underlying_name == u_name, OptionChainSnapshot.provenance == "LIVE")
+        .order_by(desc(OptionChainSnapshot.snapshot_ts))
+        .limit(1)
+    )
+    live_ts = to_utc(live_snap.snapshot_ts) if live_snap is not None else None
+    live_age_s = max(0, int((now - live_ts).total_seconds())) if live_ts is not None else None
+    live_stale = (
+        live_snap is None
+        or live_age_s is None
+        or live_age_s > STALE_CHAIN_MAX_AGE_SECONDS
+        or not mkt.is_open
+    )
+
+    rec_snap = await db.scalar(
+        select(OptionChainSnapshot)
+        .where(OptionChainSnapshot.underlying_name == u_name)
+        .order_by(desc(OptionChainSnapshot.snapshot_ts))
+        .limit(1)
+    )
+    rec_count = int(
+        await db.scalar(
+            select(func.count())
+            .select_from(OptionChainSnapshot)
+            .where(OptionChainSnapshot.underlying_name == u_name)
+        )
+        or 0
+    )
+
+    expiries_raw = await _active_expiries(db, u_name, limit=8)
+    last_of_month: dict[tuple[int, int], date] = {}
+    for d in expiries_raw:
+        last_of_month[(d.year, d.month)] = d
+    expiries = [
+        {
+            "expiry_date": d.isoformat(),
+            "dte": max(0, (d - now_ist.date()).days),
+            "tag": "MONTHLY" if last_of_month.get((d.year, d.month)) == d else "WEEKLY",
+        }
+        for d in expiries_raw
+    ]
+
+    portfolio = await _portfolio_state(db, user_id)
+    paper_heat = portfolio["paper"]["heat_before_inr"]
+    live_heat = portfolio["live"]["heat_before_inr"]
+
+    n_open_shadow = int(
+        await db.scalar(
+            select(func.count())
+            .select_from(ShadowCandidate)
+            .where(ShadowCandidate.source == "POP_GENERATOR", ShadowCandidate.status == "OPEN")
+        )
+        or 0
+    )
+    calib = await calibration_status(db)
+    max_bucket_n = max((int(b.get("n") or 0) for b in (calib.get("buckets") or [])), default=0)
+
+    return {
+        "underlying": u_name,
+        "checked_at_utc": now.isoformat(),
+        "market": {
+            "state": mkt.state,
+            "is_open": bool(mkt.is_open),
+            "label": mkt.state.replace("_", " ").title(),
+        },
+        "live_chain": {
+            "available": live_snap is not None,
+            "snapshot_ts_utc": live_ts.isoformat() if live_ts else None,
+            "age_seconds": live_age_s,
+            "is_stale": bool(live_stale),
+            "spot_price": _money_str(live_snap.spot_price) if live_snap is not None else None,
+            "expiry_date": live_snap.expiry_date.isoformat() if live_snap is not None else None,
+        },
+        "recorded_chain": {
+            "available": rec_snap is not None,
+            "latest_snapshot_ts_utc": to_utc(rec_snap.snapshot_ts).isoformat() if rec_snap else None,
+            "provenance": rec_snap.provenance if rec_snap else None,
+            "snapshot_count": rec_count,
+        },
+        "expiries": expiries,
+        "profile": {
+            "capital_inr": _money_str(capital),
+            "risk_per_trade_pct": _num(risk_pct),
+            "tier_risk_budget_inr": _money_str(tier_budget),
+            "daily_loss_limit_pct": _num(profile.daily_loss_limit_pct),
+            "max_bid_ask_spread_pct": _num(
+                min(_dec(profile.max_bid_ask_spread_pct) or MAX_SPREAD_CAP_PCT, MAX_SPREAD_CAP_PCT)
+            ),
+            "execution_mode": portfolio["execution_mode"],
+        },
+        "portfolio": {
+            "paper": {
+                "open_positions": int(portfolio["paper"]["open_positions"]),
+                "heat_before_inr": _money_str(paper_heat),
+                "heat_before_pct": _num(paper_heat / capital * Decimal("100")) if capital > 0 else 0.0,
+            },
+            "live": {
+                "open_positions": int(portfolio["live"]["open_positions"]),
+                "heat_before_inr": _money_str(live_heat),
+                "heat_before_pct": _num(live_heat / capital * Decimal("100")) if capital > 0 else 0.0,
+            },
+        },
+        "calibration_progress": {
+            "n_open": n_open_shadow,
+            "n_settled": int(calib.get("n_settled") or 0),
+            "max_bucket_n": max_bucket_n,
+            "target_per_bucket": 30,
+        },
+    }
 
 
 async def list_saved(db: AsyncSession, *, user_id: uuid.UUID, limit: int = 50) -> list[dict[str, Any]]:
@@ -1407,13 +1966,14 @@ async def list_saved(db: AsyncSession, *, user_id: uuid.UUID, limit: int = 50) -
     out: list[dict[str, Any]] = []
     runs: dict[uuid.UUID, GeneratorRun] = {}
     for row in rows:
-        run = runs.get(row.run_id)
-        if run is None:
-            run = await db.scalar(select(GeneratorRun).where(GeneratorRun.id == row.run_id))
-            if run is None:
+        cached_run = runs.get(row.run_id)
+        if cached_run is None:
+            found_run = await db.scalar(select(GeneratorRun).where(GeneratorRun.id == row.run_id))
+            if found_run is None:
                 continue
-            runs[row.run_id] = run
-        out.append(_candidate_payload(row, run))
+            runs[row.run_id] = found_run
+            cached_run = found_run
+        out.append(_candidate_payload(row, cached_run))
     return out
 
 
@@ -1453,7 +2013,11 @@ async def _settled_popgen_pairs(db: AsyncSession) -> list[tuple[float, int]]:
             )
         )
     ).all()
-    return [(float(r.prob_of_profit_pct), 1 if (r.net_pnl_inr or Decimal("0")) > 0 else 0) for r in rows]
+    return [
+        (float(r.prob_of_profit_pct), 1 if (r.net_pnl_inr or Decimal("0")) > 0 else 0)
+        for r in rows
+        if r.prob_of_profit_pct is not None
+    ]
 
 
 async def _settled_popgen_count(db: AsyncSession) -> int:

@@ -853,7 +853,7 @@ export function PaperProofSection() {
       </ul>
       <p className="text-data text-terminal-muted">
         Meeting every criterion does not place live orders by itself — live CNC still needs your explicit enablement
-        and MFA step-up, and paper expectancy never guarantees live results.
+        and password confirmation, and paper expectancy never guarantees live results.
       </p>
     </SectionShell>
   );
@@ -1147,7 +1147,7 @@ export function AdvanceSettingsForm({
     <SectionShell title="Risk & Paper-Proof Settings" icon={<ShieldCheck className="w-4 h-4 text-info" aria-hidden="true" />}>
       <p className="text-data text-terminal-muted">
         These caps size every plan before entry. Paper-proof mode keeps live CNC locked until the Paper Proof criteria
-        are met — turning it off does not bypass MFA or the risk engine.
+        are met — turning it off does not bypass the risk engine.
       </p>
       {!settingsLoaded && (
         <NoticeBanner tone="warning" message="Delivery settings have not loaded — advance settings stay disabled until they do." />

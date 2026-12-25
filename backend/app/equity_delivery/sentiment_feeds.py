@@ -372,10 +372,16 @@ class NewsAndSocialCollector:
             return bundle
 
     async def _fetch_google_news(self, client: httpx.AsyncClient, symbol: str) -> list[dict[str, str]]:
+        backoff_key = f"rss:gnews_429:{symbol.upper()}"
+        if await shared_cache.get_json(backoff_key) is not None:
+            return []
         q = quote_plus(f"{symbol} NSE share price stock")
         url = f"https://news.google.com/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en"
         try:
             res = await client.get(url)
+            if res.status_code == 429:
+                await shared_cache.set_json(backoff_key, {"backed_off": True}, ttl_seconds=900)
+                return []
             if res.status_code != 200:
                 return []
             return parse_rss_items(res.text, default_source="Google News", limit=6)
@@ -383,16 +389,20 @@ class NewsAndSocialCollector:
             return []
 
     async def _fetch_et_rss(self, client: httpx.AsyncClient, symbol: str) -> list[dict[str, str]]:
-        url = "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"
-        try:
-            res = await client.get(url)
-            if res.status_code != 200:
+        cache_key = "rss:et_markets"
+        items = await shared_cache.get_json(cache_key)
+        if not isinstance(items, list):
+            url = "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"
+            try:
+                res = await client.get(url)
+                if res.status_code != 200:
+                    return []
+                items = parse_rss_items(res.text, default_source="Economic Times", limit=25)
+                await shared_cache.set_json(cache_key, items, ttl_seconds=300)
+            except Exception:
                 return []
-            items = parse_rss_items(res.text, default_source="Economic Times", limit=25)
-            sym_l = symbol.lower()
-            return [it for it in items if sym_l in it["title"].lower()][:4]
-        except Exception:
-            return []
+        sym_l = symbol.lower()
+        return [it for it in items if isinstance(it, dict) and sym_l in str(it.get("title") or "").lower()][:4]
 
     async def _fetch_newsapi(self, client: httpx.AsyncClient, symbol: str) -> list[dict[str, str]]:
         api_key = os.getenv("NEWS_API_KEY", "").strip()

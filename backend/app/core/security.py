@@ -7,11 +7,10 @@ import json
 import os
 import secrets
 import time
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 import jwt
-import pyotp
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -62,42 +61,6 @@ class CryptoVault:
         return data
 
 
-class TOTPManager:
-    @staticmethod
-    def generate_secret() -> str:
-        return pyotp.random_base32()
-
-    @staticmethod
-    def provisioning_uri(secret: str, account_name: str, issuer: str) -> str:
-        return pyotp.TOTP(secret).provisioning_uri(name=account_name, issuer_name=issuer)
-
-    @staticmethod
-    def verify(secret: str, code: str, valid_window: int = 1) -> bool:
-        clean_code = code.strip().replace(" ", "")
-        if not clean_code.isdigit() or len(clean_code) != 6:
-            return False
-        return bool(pyotp.TOTP(secret).verify(clean_code, valid_window=valid_window))
-
-    @staticmethod
-    def verify_with_counter(secret: str, code: str, valid_window: int = 1) -> int | None:
-        """M-11: return the matched RFC 6238 time-step counter, or None.
-
-        Callers persist the counter per user and reject replays
-        (counter regression, login replay, cross-session replay).
-        """
-        clean_code = code.strip().replace(" ", "")
-        if not clean_code.isdigit() or len(clean_code) != 6:
-            return None
-        totp = pyotp.TOTP(secret)
-        now_counter = int(time.time()) // int(totp.interval)
-        for offset in range(-valid_window, valid_window + 1):
-            candidate_counter = now_counter + offset
-            expected = totp.at(candidate_counter * int(totp.interval))
-            if secrets.compare_digest(expected, clean_code):
-                return candidate_counter
-        return None
-
-
 class JWTManager:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
@@ -108,18 +71,13 @@ class JWTManager:
         user_id: str,
         role: str,
         session_id: str,
-        mfa_verified: bool = False,
-        mfa_verified_at: datetime | None = None,
     ) -> tuple[str, str]:
         now = utc_now()
         jti = secrets.token_urlsafe(16)
-        mfa_ts = int((mfa_verified_at or now).timestamp()) if mfa_verified else None
         payload = {
             "sub": user_id,
             "role": role,
             "sid": session_id,
-            "mfa": mfa_verified,
-            "mfa_at": mfa_ts,
             "typ": "access",
             "jti": jti,
             "iat": int(now.timestamp()),

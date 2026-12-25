@@ -4,18 +4,17 @@ Regression coverage for the accuracy upgrade: the tier preset helpers and
 the engine's tier selectivity existed, but no API/UI path could set
 ``profile_tier``, so a small-capital profile stayed on STANDARD 0.5%/trade
 and sized 0 lots. Switching tier must load the server preset, require the
-same confirmation/MFA as other raises, defer loosened values to the next
+same confirmation as other raises, defer loosened values to the next
 session, apply tier selectivity immediately, and supersede queued
 next-session values for preset fields when switching back.
 """
 
 from __future__ import annotations
 
-import pyotp
 from httpx import AsyncClient
 
 
-async def _mfa_headers(client: AsyncClient) -> dict[str, str]:
+async def _auth_headers(client: AsyncClient) -> dict[str, str]:
     await client.post(
         "/api/v1/auth/bootstrap",
         json={
@@ -29,31 +28,12 @@ async def _mfa_headers(client: AsyncClient) -> dict[str, str]:
         "/api/v1/auth/login",
         json={"identifier": "tier_trader", "password": "StrongPassword#2026"},
     )
-    raw_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-    mfa_setup = await client.post("/api/v1/auth/mfa/setup", headers=raw_headers, json={})
-    assert mfa_setup.status_code == 200
-    mfa_secret = mfa_setup.json()["secret"]
-    assert (
-        await client.post(
-            "/api/v1/auth/mfa/verify",
-            headers=raw_headers,
-            json={"code": pyotp.TOTP(mfa_secret).now()},
-        )
-    ).status_code == 200
-    mfa_login = await client.post(
-        "/api/v1/auth/login",
-        json={
-            "identifier": "tier_trader",
-            "password": "StrongPassword#2026",
-            "mfa_code": pyotp.TOTP(mfa_secret).now(),
-        },
-    )
-    assert mfa_login.status_code == 200
-    return {"Authorization": f"Bearer {mfa_login.json()['access_token']}"}
+    assert login.status_code == 200
+    return {"Authorization": f"Bearer {login.json()['access_token']}"}
 
 
 async def test_small_account_tier_switch_defers_loosening_and_revert_supersedes(client: AsyncClient) -> None:
-    headers = await _mfa_headers(client)
+    headers = await _auth_headers(client)
 
     limits = (await client.get("/api/v1/risk/limits", headers=headers)).json()
     assert limits["profile_tier"] == "STANDARD"
@@ -112,7 +92,7 @@ async def test_small_account_tier_switch_defers_loosening_and_revert_supersedes(
 
 
 async def test_invalid_tier_rejected(client: AsyncClient) -> None:
-    headers = await _mfa_headers(client)
+    headers = await _auth_headers(client)
     limits = (await client.get("/api/v1/risk/limits", headers=headers)).json()
     bad = await client.put(
         "/api/v1/risk/limits",

@@ -82,12 +82,13 @@ class AngelOneAdapter(BrokerAdapter):
         self._hist_lock = asyncio.Lock()
         self._quote_lock = asyncio.Lock()
 
-        self._hist_limiter = SharedRedisTokenBucket("angel:hist", rate_per_second=0.75, capacity=1)
+        self._hist_limiter = SharedRedisTokenBucket("angel:hist", rate_per_second=0.5, capacity=1)
         # SmartAPI /market/v1/quote/ enforces 1 req/sec; keep strictly below 1 req/s with capacity=1
         self._quote_limiter = SharedRedisTokenBucket("angel:quote", rate_per_second=0.9, capacity=1)
         self._read_limiter = SharedRedisTokenBucket("angel:read", rate_per_second=2.0, capacity=2)
-        # Pacing across non-order REST endpoints prevents concurrent /quote + getCandleData bursts hitting 403 WAF
-        self._global_read_limiter = SharedRedisTokenBucket("angel:global_read", rate_per_second=1.25, capacity=1)
+        # Pacing across non-order REST endpoints prevents concurrent /quote + getCandleData bursts hitting 403 WAF,
+        # while keeping dedicated per-endpoint buckets (_quote_limiter 0.9/s, _hist_limiter 0.5/s) strictly enforced.
+        self._global_read_limiter = SharedRedisTokenBucket("angel:global_read", rate_per_second=2.5, capacity=2)
         self._ops_cap = max(1, min(10, int(self.settings.angel_ops_limit_per_second)))
         self._order_limiters: dict[str, SharedRedisTokenBucket] = {}
         self._order_limiter = self._get_order_limiter("NFO")

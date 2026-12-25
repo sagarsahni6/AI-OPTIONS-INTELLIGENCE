@@ -5,7 +5,7 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import case, func, select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -609,10 +609,10 @@ async def record_daily_realized_pnl(
         index_elements=["user_id", "trading_date", "execution_mode"],
         set_={
             "realized_pnl_inr": DailyRiskSnapshot.realized_pnl_inr + realized_delta,
-            "consecutive_losses": case(
-                (realized_delta > Decimal("0.00"), 0),
-                (count_loss, DailyRiskSnapshot.consecutive_losses + 1),
-                else_=DailyRiskSnapshot.consecutive_losses,
+            "consecutive_losses": (
+                0
+                if realized_delta > Decimal("0.00")
+                else (DailyRiskSnapshot.consecutive_losses + 1 if count_loss else DailyRiskSnapshot.consecutive_losses)
             ),
             "updated_at": now,
         },

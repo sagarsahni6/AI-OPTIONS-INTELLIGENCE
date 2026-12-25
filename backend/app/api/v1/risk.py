@@ -11,10 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.phase6_governance import evaluate_phase6_governance_report
 from app.audit.service import record_audit_log
-from app.auth.dependencies import get_current_user, require_fresh_mfa, require_roles, verify_fresh_mfa_step_up
+from app.auth.dependencies import get_current_user, require_password_confirmation, require_roles
 from app.brokers.factory import get_broker_adapter
 from app.core.config import UserRole, get_settings
 from app.core.exceptions import SafetyViolationError
+from app.core.locks import acquire_sqlite_write_lock
 from app.core.logging import get_logger
 from app.core.time_utils import IST, utc_now
 from app.database.session import get_db_session
@@ -68,7 +69,7 @@ class UpdateRiskLimitsRequest(BaseModel):
     # Optional preset tier. When it differs from the stored tier, the server
     # loads that tier's preset values for the preset-controlled fields below
     # (client-sent numbers for those fields are ignored) and runs them
-    # through the same confirmation / MFA / next-session loosening rules.
+    # through the same confirmation / next-session loosening rules.
     profile_tier: str | None = Field(default=None, pattern="^(STANDARD|SMALL_ACCOUNT)$")
 
 
@@ -140,6 +141,7 @@ async def get_risk_status(
         user_id=current_user.id,
         execution_mode=settings.trading_mode.value,
         profile=profile,
+        use_funds_cache=True,
     )
     dd_state = compute_drawdown_ladder_state(
         current_equity_inr=live_state.broker_equity_inr,
@@ -148,10 +150,13 @@ async def get_risk_status(
         daily_pnl_inr=live_state.today_realized_pnl_inr + live_state.today_unrealized_pnl_inr,
         weekly_pnl_inr=live_state.weekly_realized_pnl_inr + live_state.today_unrealized_pnl_inr,
     )
-    profile.peak_equity_inr = dd_state["peak_equity_inr"]
-    profile.peak_drawdown_halved = bool(dd_state["peak_drawdown_halved"])
-
-    await db.commit()
+    new_peak = dd_state["peak_equity_inr"]
+    new_halved = bool(dd_state["peak_drawdown_halved"])
+    if profile.peak_equity_inr != new_peak or bool(profile.peak_drawdown_halved) != new_halved:
+        profile.peak_equity_inr = new_peak
+        profile.peak_drawdown_halved = new_halved
+        async with acquire_sqlite_write_lock(db):
+            await db.commit()
     return {
         "capital_inr": str(profile.capital_inr.quantize(Decimal("0.01"))),
         "profile_tier": profile.profile_tier,
@@ -257,7 +262,7 @@ async def update_risk_limits(
 
     # Tier switch: load the target tier's preset values server-side so the
     # preset is authoritative, then let the raise/loosening machinery below
-    # treat them like any other edit (MFA step-up on a raise, loosened
+    # treat them like any other edit (loosened
     # values deferred to the next session). The tier flag itself applies
     # immediately: it only adds selectivity (width cap, credit floors,
     # routing), while any looser numeric limit still waits for its
@@ -266,7 +271,7 @@ async def update_risk_limits(
     tier_change: dict[str, str] | None = None
     # H-16(a): SMALL -> STANDARD removes selectivity (scalp gate, credit
     # floors, routing) and is therefore a loosening: the flag change is
-    # deferred to the next session (and requires MFA below), while the
+    # deferred to the next session, while the
     # tighter STANDARD numerics apply immediately. STANDARD -> SMALL
     # adds selectivity, so the flag applies immediately and only its
     # looser numerics defer.
@@ -299,28 +304,6 @@ async def update_risk_limits(
     if payload.risk_per_trade_pct > payload.max_risk_per_trade_pct:
         raise SafetyViolationError("risk_per_trade_pct cannot exceed max_risk_per_trade_pct")
 
-    is_raise = any(
-        [
-            selectivity_removing,
-            payload.capital_inr > profile.capital_inr,
-            payload.risk_per_trade_pct > profile.risk_per_trade_pct,
-            payload.max_risk_per_trade_pct > profile.max_risk_per_trade_pct,
-            payload.scalping_risk_pct is not None and payload.scalping_risk_pct > profile.scalping_risk_pct,
-            payload.intraday_risk_pct is not None and payload.intraday_risk_pct > profile.intraday_risk_pct,
-            payload.swing_risk_pct is not None and payload.swing_risk_pct > profile.swing_risk_pct,
-            payload.daily_loss_limit_pct > profile.daily_loss_limit_pct,
-            payload.weekly_loss_limit_pct > profile.weekly_loss_limit_pct,
-            payload.max_simultaneous_positions > profile.max_simultaneous_positions,
-            payload.consecutive_loss_pause_count > profile.consecutive_loss_pause_count,
-            payload.max_open_exposure_pct > profile.max_open_exposure_pct,
-            payload.max_bid_ask_spread_pct > profile.max_bid_ask_spread_pct,
-            not profile.allow_naked_short and payload.allow_naked_short,
-            not profile.allow_averaging_losers and payload.allow_averaging_losers,
-        ]
-    )
-    if is_raise:
-        await verify_fresh_mfa_step_up(request, current_user, db)
-
     loosened_fields = detect_loosened_risk_limits(
         profile,
         risk_per_trade_pct=payload.risk_per_trade_pct,
@@ -340,8 +323,8 @@ async def update_risk_limits(
         profile_tier=payload.profile_tier,
     )
     defer_loosening = get_settings().risk_loosening_next_session_only and bool(loosened_fields)
-    if selectivity_removing and not defer_loosening:
-        # Deferral disabled by config: flag applies now (MFA already done).
+    if selectivity_removing and not defer_loosening and payload.profile_tier is not None:
+        # Deferral disabled by config: flag applies now.
         profile.profile_tier = payload.profile_tier
 
     old_capital = profile.capital_inr
@@ -577,7 +560,7 @@ async def activate_kill_switch_endpoint(
 @router.post("/kill-switch/deactivate")
 async def deactivate_kill_switch_endpoint(
     payload: KillSwitchActionRequest,
-    current_user: Annotated[User, Depends(require_fresh_mfa(UserRole.ADMIN, UserRole.TRADER))],
+    current_user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     return await deactivate_kill_switch(db, user_id=current_user.id, reason=payload.reason)
@@ -586,7 +569,7 @@ async def deactivate_kill_switch_endpoint(
 @router.post("/safety-review/clear")
 async def clear_safety_review_endpoint(
     payload: ClearSafetyReviewRequest,
-    current_user: Annotated[User, Depends(require_fresh_mfa(UserRole.ADMIN, UserRole.TRADER))],
+    current_user: Annotated[User, Depends(require_password_confirmation(UserRole.ADMIN, UserRole.TRADER))],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     if not payload.confirmed:
@@ -609,7 +592,7 @@ async def get_risk_cockpit(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    """Single-screen Risk Cockpit: portfolio Greeks, crash stress, margin trajectory, ladders & MFA switches."""
+    """Single-screen Risk Cockpit: portfolio Greeks, crash stress, margin trajectory, ladders & controls."""
     settings = get_settings()
     user_id = current_user.id
     profile = await get_or_create_risk_profile(db, user_id)
@@ -695,11 +678,11 @@ async def get_risk_cockpit(
         "drawdown_ladder": drawdown,
         "scaling_ladders": scaling_ladders,
         "margin_trajectory": margin_trajectory,
-        "mfa_controls": {
-            "kill_switch_deactivate_requires_mfa": True,
-            "safety_review_clear_requires_mfa": True,
-            "proposal_approval_requires_mfa": True,
-            "proposal_rejection_requires_mfa": True,
+        "confirmation_controls": {
+            "kill_switch_deactivate_requires_confirmation": True,
+            "safety_review_clear_requires_password": True,
+            "proposal_approval_requires_confirmation": True,
+            "proposal_rejection_requires_confirmation": True,
         },
     }
 

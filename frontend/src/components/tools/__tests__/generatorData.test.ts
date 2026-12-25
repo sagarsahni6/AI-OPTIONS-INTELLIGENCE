@@ -3,6 +3,8 @@ import {
   PRESETS,
   applyPreset,
   buildGenerateBody,
+  filterAndSortCandidates,
+  normalizeBacktest,
   normalizeCandidate,
   normalizeRun,
   paretoScale,
@@ -344,5 +346,135 @@ describe("popBadgeText", () => {
       message: null,
     });
     expect(text).toBe("calibrated — n=140, Brier 0.21→0.17");
+  });
+});
+
+describe("upgraded wire contracts", () => {
+  it("normalizes backend backtest report shape accurately", () => {
+    const bt = normalizeBacktest({
+      run_id: "bt-1",
+      status: "INSUFFICIENT_DATA",
+      underlying: "NIFTY",
+      start_date: "2026-12-01",
+      end_date: "2026-12-24",
+      report: {
+        status: "INSUFFICIENT_DATA",
+        include_paper: true,
+        provenance_warning: "Includes PAPER snapshots",
+        counts: {
+          evaluations: 19,
+          settled: 19,
+          skipped: 2,
+          data_source: "RECORDED_OPTION_CHAIN_SNAPSHOTS",
+          provenance_mix: { LIVE: 996, PAPER: 4946 },
+        },
+        folds: [
+          {
+            expiry_date: "2026-12-22",
+            n: 8,
+            win_rate_pct: 75.0,
+            mean_r: 0.55,
+            mean_pnl_inr: "2699.00",
+            predicted_pop_mean_pct: 53.68,
+            realised_win_rate_pct: 75.0,
+          },
+        ],
+        pop_buckets: [
+          { bucket: "50-60", n: 8, wins: 6, realized_rate_pct: 75, mean_predicted_pct: 53.68, brier: 0.2 },
+        ],
+        ev_predicted_vs_realised: {
+          predicted_ev_mean_inr: "450.25",
+          realised_mean_pnl_inr: "1200.50",
+          n: 19,
+        },
+        caveats: ["Expiry settlement only."],
+      },
+    });
+    expect(bt.evaluatedCount).toBe(19);
+    expect(bt.settledCount).toBe(19);
+    expect(bt.skippedCount).toBe(2);
+    expect(bt.includePaper).toBe(true);
+    expect(bt.provenanceWarning).toBe("Includes PAPER snapshots");
+    expect(bt.provenanceMix.LIVE).toBe(996);
+    expect(bt.folds).toHaveLength(1);
+    expect(bt.folds[0].meanPnlInr).toBe(2699);
+    expect(bt.folds[0].predictedPopPct).toBeCloseTo(53.68);
+    expect(bt.buckets).toHaveLength(1);
+    expect(bt.evPredictedInr).toBeCloseTo(450.25);
+    expect(bt.evRealisedInr).toBeCloseTo(1200.5);
+    expect(bt.caveats).toEqual(["Expiry settlement only."]);
+  });
+
+  it("normalizes adjustment trigger_levels, adjustment_legs, and exit_cost_inr", () => {
+    const c = normalizeCandidate({
+      candidate_id: "c-adj",
+      label: "Iron Condor",
+      adjustment: {
+        action: "ROLL_TESTED_SIDE",
+        tested_side: "UPSIDE",
+        exit_cost_inr: "450.00",
+        est_cost_inr: "120.00",
+        new_max_loss_inr: "2800.00",
+        new_pop_pct: 68.5,
+        display_only: true,
+        trigger_levels: {
+          upside: { spot: 25800, shock_pct: 1.5, reason: "DELTA_BREACH", pop_pct: 52.1, net_delta: -26.5 },
+          downside: null,
+          pop_floor_pct: 40,
+          delta_cap: 22.75,
+        },
+        adjustment_legs: [
+          { strike: "25800", option_type: "CE", side: "BUY", ratio: 1, action: "CLOSE_SHORT" },
+        ],
+      },
+      portfolio_impact: {
+        execution_mode: "PAPER",
+        open_positions: 2,
+        heat_before_pct: 1.2,
+        heat_after_pct: 2.5,
+        heat_cap_pct: 4.0,
+        concentration_penalty_applied: true,
+        score_penalty: -10,
+        veto: false,
+      },
+    });
+    expect(c.adjustment?.triggers).toHaveLength(1);
+    expect(c.adjustment?.triggers[0].side).toBe("UPSIDE");
+    expect(c.adjustment?.triggers[0].spot).toBe(25800);
+    expect(c.adjustment?.adjustmentLegs).toHaveLength(1);
+    expect(c.adjustment?.exitCostInr).toBe(450);
+    expect(c.portfolioImpact?.sameDirectionOpen).toBe(true);
+    expect(c.portfolioImpact?.scorePenalty).toBe(-10);
+    expect(c.portfolioImpact?.executionMode).toBe("PAPER");
+  });
+
+  it("maps new backend veto codes and supports sorting/filtering", () => {
+    expect(vetoLabel("POP_TARGET_NOT_MET")).toContain("below your POP target");
+    expect(vetoLabel("MAX_LOSS_EXCEEDED")).toContain("max-loss limit");
+    const c1 = normalizeCandidate({ candidate_id: "1", label: "A", actionable: true, pareto: true, pop: { pop_rank_pct: 70 }, ev: { ev_per_lot_inr: "100" }, score: 80 });
+    const c2 = normalizeCandidate({ candidate_id: "2", label: "B", actionable: false, pareto: false, pop: { pop_rank_pct: 45 }, ev: { ev_per_lot_inr: "-50" }, score: 30 });
+    expect(filterAndSortCandidates([c1, c2], "ACTIONABLE", "pop", "desc").map((c) => c.candidateId)).toEqual(["1"]);
+    expect(filterAndSortCandidates([c1, c2], "NEAR_MISS", "pop", "desc").map((c) => c.candidateId)).toEqual(["2"]);
+    expect(filterAndSortCandidates([c1, c2], "ALL", "ev", "asc").map((c) => c.candidateId)).toEqual(["2", "1"]);
+  });
+
+  it("serializes new form filters in buildGenerateBody", () => {
+    const body = buildGenerateBody({
+      ...BASE_FORM,
+      expiryMode: "MULTI",
+      horizon: "TO_EXPIRY",
+      families: ["IRON_CONDOR", "VERTICAL"],
+      direction: "NEUTRAL",
+      payoffType: "CREDIT",
+      wingWidthMinSteps: "1",
+      wingWidthMaxSteps: "3",
+    });
+    expect(body.expiry_mode).toBe("MULTI");
+    expect(body.horizon).toBe("TO_EXPIRY");
+    expect(body.families).toEqual(["IRON_CONDOR", "VERTICAL"]);
+    expect(body.direction).toBe("NEUTRAL");
+    expect(body.payoff_type).toBe("CREDIT");
+    expect(body.wing_width_min_steps).toBe(1);
+    expect(body.wing_width_max_steps).toBe(3);
   });
 });

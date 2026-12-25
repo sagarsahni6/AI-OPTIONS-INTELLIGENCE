@@ -435,9 +435,9 @@ def _chain_microstructure(strikes: list[dict[str, Any]], spot: Decimal) -> dict[
         k2, g2 = strike_gex_pairs[idx + 1]
         if (g1 <= 0 <= g2) or (g1 >= 0 >= g2):
             mid_k = ((k1 + k2) / Decimal("2")).quantize(Decimal("0.01"))
-            dist = abs(mid_k - spot)
-            if best_flip_dist is None or dist < best_flip_dist:
-                best_flip_dist = dist
+            flip_dist = abs(mid_k - spot)
+            if best_flip_dist is None or flip_dist < best_flip_dist:
+                best_flip_dist = flip_dist
                 gamma_flip = mid_k
     call_oi_ranked.sort(key=lambda x: x[0], reverse=True)
     put_oi_ranked.sort(key=lambda x: x[0], reverse=True)

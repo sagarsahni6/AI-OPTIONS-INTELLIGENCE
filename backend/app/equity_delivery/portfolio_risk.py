@@ -139,7 +139,7 @@ def evaluate_portfolio_risk(
         sector_risk_map[sec] = sector_risk_map.get(sec, 0.0) + proposed_risk_inr
         sector_counts[sec] = sector_counts.get(sec, 0) + 1
 
-    sector_risk = tuple(
+    sector_risk: tuple[dict[str, Any], ...] = tuple(
         {
             "sector": sec,
             "risk_pct": round((risk / cap) * 100.0, 2),

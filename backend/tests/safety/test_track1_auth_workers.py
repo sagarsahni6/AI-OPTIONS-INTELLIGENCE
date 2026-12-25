@@ -13,16 +13,14 @@ from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
-import pyotp
 import pytest
 from sqlalchemy import select
 
-from app.auth.mfa_guard import verify_user_totp
 from app.brokers.base import BrokerFunds, BrokerOrderResult, BrokerPositionItem, BrokerQuote, InstrumentSpec
 from app.brokers.factory import assert_primed_credential_user, prime_broker_credentials_from_db
 from app.compliance.service import attest_compliance_check, evaluate_live_compliance_gate
 from app.core.config import DataProvenance, TradingMode, apply_runtime_overrides, get_settings
-from app.core.exceptions import AuthenticationError, BrokerError, SafetyViolationError
+from app.core.exceptions import BrokerError, SafetyViolationError
 from app.core.locks import clear_local_locks, try_acquire_lease
 from app.core.security import CryptoVault, JWTManager, hash_password
 from app.core.time_utils import utc_now
@@ -41,8 +39,7 @@ from app.risk.state import compute_live_risk_state
 PASSWORD = "StrongPassword#2026"
 
 
-async def _seed_user(db, username: str, *, role: str = "TRADER", mfa: bool = False) -> tuple[User, str | None]:
-    settings = get_settings()
+async def _seed_user(db, username: str, *, role: str = "TRADER") -> User:
     user = User(
         email=f"{username}@example.com",
         username=username,
@@ -50,15 +47,9 @@ async def _seed_user(db, username: str, *, role: str = "TRADER", mfa: bool = Fal
         password_hash=hash_password(PASSWORD),
         role=role,
         is_active=True,
-        mfa_enabled=mfa,
     )
     db.add(user)
     await db.flush()
-    secret = None
-    if mfa:
-        secret = pyotp.random_base32()
-        vault = CryptoVault(settings.encryption_master_key)
-        user.mfa_secret_encrypted = vault.encrypt_dict({"secret": secret}, aad=str(user.id))
     db.add(
         RiskProfile(
             user_id=user.id,
@@ -74,48 +65,7 @@ async def _seed_user(db, username: str, *, role: str = "TRADER", mfa: bool = Fal
     )
     await db.commit()
     await db.refresh(user)
-    return user, secret
-
-
-def _code_at(secret: str, offset: int = 0) -> str:
-    counter = int(time.time()) // 30 + offset
-    return pyotp.TOTP(secret).at(counter * 30)
-
-
-# ---------------------------------------------------------------- M-11/M-12
-
-
-@pytest.mark.asyncio
-async def test_totp_replay_and_lockout(db_session) -> None:
-    user, secret = await _seed_user(db_session, "mfa_user", mfa=True)
-    assert secret
-    session_a = str(uuid.uuid4())
-    code = _code_at(secret, 0)
-
-    consumed = await verify_user_totp(db_session, user, secret, code, purpose="login", session_id=session_a)
-    # Login replay of the same counter is rejected.
-    with pytest.raises(AuthenticationError) as replay:
-        await verify_user_totp(db_session, user, secret, code, purpose="login", session_id=str(uuid.uuid4()))
-    assert replay.value.code == "MFA_CODE_REPLAYED"
-    # Cross-session step-up replay is rejected.
-    with pytest.raises(AuthenticationError) as cross:
-        await verify_user_totp(db_session, user, secret, code, purpose="step_up", session_id=str(uuid.uuid4()))
-    assert cross.value.code == "MFA_CODE_REPLAYED"
-    # Same-session step-up reuse is idempotent and does not extend freshness.
-    again = await verify_user_totp(db_session, user, secret, code, purpose="step_up", session_id=session_a)
-    assert again == consumed
-    # Counter regression (older code) is rejected.
-    with pytest.raises(AuthenticationError) as regressed:
-        await verify_user_totp(db_session, user, secret, _code_at(secret, -1), purpose="step_up", session_id=session_a)
-    assert regressed.value.code == "MFA_CODE_REPLAYED"
-
-    # Lockout after 5 failures: even a correct code is refused while locked.
-    for _ in range(5):
-        with pytest.raises(AuthenticationError):
-            await verify_user_totp(db_session, user, secret, "000000", purpose="step_up", session_id=session_a)
-    with pytest.raises(AuthenticationError) as locked:
-        await verify_user_totp(db_session, user, secret, _code_at(secret, 1), purpose="step_up", session_id=session_a)
-    assert locked.value.code == "MFA_LOCKED"
+    return user
 
 
 # ---------------------------------------------------------------- M-13/L-07
@@ -127,8 +77,6 @@ async def _seed_session(db, user: User, *, expires_at, created_at=None, revoked:
         user_id=user.id,
         family_id=f"fam-{uuid.uuid4().hex[:12]}",
         current_jti="jti-1",
-        mfa_verified=True,
-        mfa_verified_at=utc_now(),
         expires_at=expires_at,
         revoked_at=utc_now() if revoked else None,
     )
@@ -141,20 +89,20 @@ async def _seed_session(db, user: User, *, expires_at, created_at=None, revoked:
 
 def _access_token(user: User, sess: UserSession) -> str:
     token, _ = JWTManager(get_settings()).create_access_token(
-        user_id=str(user.id), role=user.role, session_id=str(sess.id), mfa_verified=True, mfa_verified_at=utc_now()
+        user_id=str(user.id), role=user.role, session_id=str(sess.id)
     )
     return token
 
 
 @pytest.mark.asyncio
 async def test_session_expiry_and_binding_enforced(client, db_session) -> None:
-    user, _ = await _seed_user(db_session, "sess_user")
+    user = await _seed_user(db_session, "sess_user")
     expired = await _seed_session(db_session, user, expires_at=utc_now() - timedelta(hours=1))
     resp = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {_access_token(user, expired)}"})
     assert resp.status_code == 401
     assert resp.json()["error"]["code"] == "SESSION_EXPIRED"
 
-    other, _ = await _seed_user(db_session, "other_user")
+    other = await _seed_user(db_session, "other_user")
     foreign = await _seed_session(db_session, other, expires_at=utc_now() + timedelta(days=1))
     resp = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {_access_token(user, foreign)}"})
     assert resp.status_code == 401
@@ -163,7 +111,7 @@ async def test_session_expiry_and_binding_enforced(client, db_session) -> None:
 
 @pytest.mark.asyncio
 async def test_refresh_absolute_cap(client, db_session) -> None:
-    user, _ = await _seed_user(db_session, "refresh_user")
+    user = await _seed_user(db_session, "refresh_user")
     sess = await _seed_session(
         db_session,
         user,
@@ -180,20 +128,21 @@ async def test_refresh_absolute_cap(client, db_session) -> None:
     assert resp.json()["error"]["code"] == "SESSION_EXPIRED"
 
 
-def test_step_up_in_sensitive_rate_limit_bucket() -> None:
+def test_confirm_password_in_sensitive_rate_limit_bucket() -> None:
     from pathlib import Path
 
     main_src = Path("app/main.py").read_text()
-    assert '"/api/v1/auth/mfa/step-up"' in main_src
-    assert 'request.headers.get("x-mfa-code")' in main_src
+    assert 'request.headers.get("x-confirm-password")' in main_src
+    assert "x-mfa-code" not in main_src
+    assert "/api/v1/auth/mfa/" not in main_src
 
 
 # ---------------------------------------------------------------- M-15/M-14
 
 
 @pytest.mark.asyncio
-async def test_admin_creation_requires_fresh_mfa(client, db_session) -> None:
-    admin, _ = await _seed_user(db_session, "root_admin", role="ADMIN", mfa=False)
+async def test_admin_creation_requires_password_confirmation(client, db_session) -> None:
+    admin = await _seed_user(db_session, "root_admin", role="ADMIN")
     sess = await _seed_session(db_session, admin, expires_at=utc_now() + timedelta(days=1))
     headers = {"Authorization": f"Bearer {_access_token(admin, sess)}"}
 
@@ -209,7 +158,20 @@ async def test_admin_creation_requires_fresh_mfa(client, db_session) -> None:
         },
     )
     assert resp.status_code == 403
-    assert resp.json()["error"]["code"] == "MFA_SETUP_REQUIRED"
+    assert resp.json()["error"]["code"] == "PASSWORD_CONFIRMATION_REQUIRED"
+
+    resp = await client.post(
+        "/api/v1/auth/users",
+        headers={**headers, "X-Confirm-Password": PASSWORD},
+        json={
+            "email": "newadmin@example.com",
+            "username": "newadmin",
+            "full_name": "New Admin",
+            "password": PASSWORD,
+            "role": "ADMIN",
+        },
+    )
+    assert resp.status_code == 201
 
     resp = await client.post(
         "/api/v1/auth/users",
@@ -226,30 +188,28 @@ async def test_admin_creation_requires_fresh_mfa(client, db_session) -> None:
 
 
 @pytest.mark.asyncio
-async def test_attest_requires_fresh_mfa_and_ipv4_validated(client, db_session) -> None:
-    admin, secret = await _seed_user(db_session, "attest_admin", role="ADMIN", mfa=True)
-    assert secret
+async def test_attest_requires_password_confirmation_and_ipv4_validated(client, db_session) -> None:
+    admin = await _seed_user(db_session, "attest_admin", role="ADMIN")
     sess = await _seed_session(db_session, admin, expires_at=utc_now() + timedelta(days=1))
-    # Stale MFA claim: session mfa_verified_at is fresh in _seed_session, so
-    # age it beyond the 5-minute step-up TTL.
-    sess.mfa_verified_at = utc_now() - timedelta(minutes=30)
-    await db_session.commit()
-    stale_token, _ = JWTManager(get_settings()).create_access_token(
-        user_id=str(admin.id),
-        role=admin.role,
-        session_id=str(sess.id),
-        mfa_verified=True,
-        mfa_verified_at=utc_now() - timedelta(minutes=30),
-    )
+    base_headers = {"Authorization": f"Bearer {_access_token(admin, sess)}"}
     resp = await client.post(
         "/api/v1/compliance/attest",
-        headers={"Authorization": f"Bearer {stale_token}"},
+        headers=base_headers,
         json={"check_code": "SELF_CODED_RETAIL_ATTESTED", "is_satisfied": True, "evidence_note": "self coded"},
     )
     assert resp.status_code == 403
-    assert resp.json()["error"]["code"] in {"MFA_STEP_UP_REQUIRED", "MFA_STEP_UP_EXPIRED"}
+    assert resp.json()["error"]["code"] == "PASSWORD_CONFIRMATION_REQUIRED"
 
-    fresh_headers = {"Authorization": f"Bearer {_access_token(admin, sess)}", "X-MFA-Code": _code_at(secret, 0)}
+    wrong_headers = {**base_headers, "X-Confirm-Password": "WrongPassword#999"}
+    resp = await client.post(
+        "/api/v1/compliance/attest",
+        headers=wrong_headers,
+        json={"check_code": "SELF_CODED_RETAIL_ATTESTED", "is_satisfied": True, "evidence_note": "self coded"},
+    )
+    assert resp.status_code == 403
+    assert resp.json()["error"]["code"] == "INVALID_PASSWORD_CONFIRMATION"
+
+    fresh_headers = {**base_headers, "X-Confirm-Password": PASSWORD}
     resp = await client.put(
         "/api/v1/compliance/broker-credentials",
         headers=fresh_headers,
@@ -266,7 +226,7 @@ async def test_attest_requires_fresh_mfa_and_ipv4_validated(client, db_session) 
 
 @pytest.mark.asyncio
 async def test_attestation_expiry_and_egress_mismatch(db_session, monkeypatch) -> None:
-    user, _ = await _seed_user(db_session, "gate_user")
+    user = await _seed_user(db_session, "gate_user")
     settings = get_settings()
     vault = CryptoVault(settings.encryption_master_key)
     db_session.add(
@@ -325,8 +285,8 @@ async def test_attestation_expiry_and_egress_mismatch(db_session, monkeypatch) -
 async def test_factory_prime_single_operator(db_session) -> None:
     settings = get_settings()
     vault = CryptoVault(settings.encryption_master_key)
-    user_a, _ = await _seed_user(db_session, "prime_a")
-    user_b, _ = await _seed_user(db_session, "prime_b")
+    user_a = await _seed_user(db_session, "prime_a")
+    user_b = await _seed_user(db_session, "prime_b")
     for u in (user_a, user_b):
         db_session.add(
             EncryptedBrokerCredential(
@@ -460,7 +420,7 @@ async def test_scrip_master_sanity_guard(db_session) -> None:
 
 @pytest.mark.asyncio
 async def test_record_daily_basket_dedupe_and_upsert(db_session) -> None:
-    user, _ = await _seed_user(db_session, "pnl_user")
+    user = await _seed_user(db_session, "pnl_user")
     profile = await get_or_create_risk_profile(db_session, user.id)
     basket = uuid.uuid4()
     snap = await record_daily_realized_pnl(
@@ -535,7 +495,7 @@ class _StateBroker:
 
 @pytest.mark.asyncio
 async def test_live_risk_state_broker_cross_check(db_session) -> None:
-    user, _ = await _seed_user(db_session, "state_user")
+    user = await _seed_user(db_session, "state_user")
     profile = await get_or_create_risk_profile(db_session, user.id)
     db_session.add(
         Position(
@@ -654,7 +614,7 @@ async def _seed_delivery_position(db, user: User, *, mode: str = "LIVE") -> Deli
 
 @pytest.mark.asyncio
 async def test_cnc_t1_single_submission_and_rearm(db_session) -> None:
-    user, _ = await _seed_user(db_session, "cnc_user")
+    user = await _seed_user(db_session, "cnc_user")
     user_id = user.id
     pos = await _seed_delivery_position(db_session, user)
     pos_id = pos.id
@@ -683,7 +643,7 @@ async def test_cnc_t1_single_submission_and_rearm(db_session) -> None:
 
 @pytest.mark.asyncio
 async def test_cnc_monitor_skips_stale_quotes(db_session) -> None:
-    user, _ = await _seed_user(db_session, "cnc_stale_user")
+    user = await _seed_user(db_session, "cnc_stale_user")
     user_id = user.id
     pos = await _seed_delivery_position(db_session, user)
     pos_id = pos.id
@@ -728,7 +688,7 @@ async def _seed_signal(db, user: User, *, entry: str = "100", created_at=None) -
 
 @pytest.mark.asyncio
 async def test_cnc_signal_expiry_and_drift(db_session, monkeypatch) -> None:
-    user, _ = await _seed_user(db_session, "cnc_sig_user")
+    user = await _seed_user(db_session, "cnc_sig_user")
     stale_sig = await _seed_signal(db_session, user, created_at=utc_now() - timedelta(days=2))
     svc = EquityDeliveryService(_CncBroker())  # type: ignore[arg-type]
     with pytest.raises(SafetyViolationError) as expired:
@@ -776,7 +736,7 @@ async def test_cnc_signal_expiry_and_drift(db_session, monkeypatch) -> None:
 async def test_ws_session_validation_and_relay_origin(db_session) -> None:
     from app.websocket.hub import PROCESS_ORIGIN, _validate_ws_session, should_relay_ws_message
 
-    user, _ = await _seed_user(db_session, "ws_user")
+    user = await _seed_user(db_session, "ws_user")
     sess = await _seed_session(db_session, user, expires_at=utc_now() + timedelta(days=1))
     # _validate_ws_session opens its own session factory (app DB), so only
     # the origin logic is asserted here; DB validation is covered by the

@@ -18,6 +18,7 @@ from app.brokers.base import BrokerAdapter
 from app.core.cache import shared_cache
 from app.core.config import TradingMode, get_settings
 from app.core.exceptions import SafetyViolationError
+from app.core.locks import acquire_sqlite_write_lock
 from app.core.logging import get_logger
 from app.core.market_session import get_nse_market_status
 from app.core.time_utils import (
@@ -122,6 +123,7 @@ DEFAULT_AUTO_TRADE_CONFIG: dict[str, Any] = {
     "min_reward_to_risk": 1.2,
     "min_credit_reward_to_risk": 0.30,
     "require_ev_positive": True,
+    "paper_research_mode": False,
     "min_liquidity_score": 25.0,
     "lot_sizing_mode": "CONFIDENCE_SCALED",
     "max_lots_per_trade": 2,
@@ -186,6 +188,7 @@ def _normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         "avoid_midday_chop_ist",
         "enable_vix_kelly_sizing",
         "require_ev_positive",
+        "paper_research_mode",
     ):
         if bool_key in raw:
             data[bool_key] = bool(raw[bool_key])
@@ -274,7 +277,8 @@ async def update_auto_trade_config(
         actor_user_id=user_id,
         details=merged,
     )
-    await db.commit()
+    async with acquire_sqlite_write_lock(db):
+        await db.commit()
     return merged
 
 
@@ -1065,7 +1069,8 @@ async def manage_open_auto_positions(
             lifecycle_actions,
             summary=f"Auto-managed {len(lifecycle_actions)} open position(s)",
         )
-        await db.commit()
+        async with acquire_sqlite_write_lock(db):
+            await db.commit()
         await publish_ws_event(
             f"user:{uid}:positions",
             "PAPER_AUTO_LIFECYCLE_EXIT",
@@ -1242,6 +1247,43 @@ def _is_midday_chop_blocked(
     return True
 
 
+_RESEARCH_RELAXABLE_EV_VETOES = frozenset({"NEGATIVE_EXPECTED_VALUE", "BELOW_EXPECTANCY_HURDLE_15PCT"})
+
+
+def _extract_paper_research_ev(c: dict[str, Any]) -> float | None:
+    raw = c.get("paper_research_ev_inr")
+    if raw is None and isinstance(c.get("score_breakdown"), dict):
+        raw = c["score_breakdown"].get("paper_research_ev_inr")
+    if raw is None or raw == "":
+        return None
+    try:
+        import math
+
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_paper_research_eligible(c: dict[str, Any], *, active: bool) -> bool:
+    """Strictly opt-in PAPER-only eligibility for directional setups blocked solely by risk-neutral EV."""
+    if not active:
+        return False
+    if c.get("status") != "WAIT" or c.get("asset_class") == "FUTURES" or not c.get("legs"):
+        return False
+    if c.get("capital_feasible") is not True:
+        return False
+    if str(c.get("direction") or "").upper() not in {"BULLISH", "BEARISH"}:
+        return False
+    vetos = {str(v).strip() for v in (c.get("veto_reasons") or []) if str(v).strip()}
+    if not vetos or not vetos.issubset(_RESEARCH_RELAXABLE_EV_VETOES):
+        return False
+    if c.get("entry_rule_failures"):
+        return False
+    research_ev = _extract_paper_research_ev(c)
+    return research_ev is not None and research_ev > 0.0
+
+
 def _select_best_candidate_for_symbol(
     *,
     sym: str,
@@ -1252,6 +1294,7 @@ def _select_best_candidate_for_symbol(
     preferred_codes: list[str] | None = None,
     midday_window_active: bool = False,
     now_ist: datetime | None = None,
+    paper_research_mode: bool = False,
 ) -> tuple[dict[str, Any] | None, float, float, bool, list[dict[str, Any]], float | None]:
     """Filter, fail-closed AI gate, and composite-score candidates for one underlying."""
     min_conf = float(config["min_confidence"])
@@ -1275,62 +1318,111 @@ def _select_best_candidate_for_symbol(
     ]
     has_viable_cand = any(bool(c.get("capital_feasible", True)) for c in viable_cands)
 
+    def _build_non_viable_wait_skip() -> tuple[dict[str, Any], float | None]:
+        non_vetoed_cands = [
+            c
+            for c in sym_cands
+            if c.get("status") == "CANDIDATE" and c.get("asset_class") != "FUTURES" and not c.get("veto_reasons")
+        ]
+        best_raw = max((float(c.get("quality_score") or 0.0) for c in non_vetoed_cands), default=0.0)
+        if viable_cands:
+            infeasible = viable_cands[0]
+            infeasible_score = float(infeasible.get("quality_score") or best_raw)
+            return (
+                _build_action_entry(
+                    instrument=sym,
+                    strategy_code=str(infeasible.get("strategy_code") or top_code),
+                    source=source_name,
+                    score_pct=infeasible_score,
+                    status="SKIPPED_RISK_BUDGET",
+                    reason=str(infeasible.get("sizing_note") or "Per-lot risk exceeds trade budget"),
+                ),
+                infeasible_score or None,
+            )
+        vetoed_high = [
+            c
+            for c in sym_cands
+            if c.get("status") == "CANDIDATE"
+            and c.get("asset_class") != "FUTURES"
+            and bool(c.get("veto_reasons"))
+            and float(c.get("quality_score") or 0.0) > min_conf
+        ]
+        if vetoed_high:
+            v_top = max(vetoed_high, key=lambda c: float(c.get("quality_score") or 0.0))
+            v_reasons = ", ".join(str(v) for v in (v_top.get("veto_reasons") or [])[:2])
+            return (
+                _build_action_entry(
+                    instrument=sym,
+                    strategy_code=str(v_top.get("strategy_code") or top_code),
+                    source=source_name,
+                    score_pct=float(v_top.get("quality_score") or 0.0),
+                    status="SKIPPED_RULE_VETO",
+                    reason=f"Blocked by rule veto ({v_reasons})",
+                ),
+                None,
+            )
+        wait_high = [
+            c
+            for c in sym_cands
+            if c.get("asset_class") != "FUTURES" and float(c.get("quality_score") or 0.0) > min_conf
+        ]
+        if wait_high:
+            w_top = max(wait_high, key=lambda c: float(c.get("quality_score") or 0.0))
+            w_code = str(w_top.get("strategy_code") or top_code)
+            w_score = float(w_top.get("quality_score") or 0.0)
+            w_vetos = [str(v) for v in (w_top.get("veto_reasons") or []) if v]
+            w_fails = [str(v) for v in (w_top.get("entry_rule_failures") or []) if v]
+            if w_top.get("status") == "WAIT_CAPITAL" or w_top.get("capital_feasible") is False:
+                return (
+                    _build_action_entry(
+                        instrument=sym,
+                        strategy_code=w_code,
+                        source=source_name,
+                        score_pct=w_score,
+                        status="SKIPPED_RISK_BUDGET",
+                        reason=str(
+                            w_top.get("sizing_note")
+                            or (", ".join(w_vetos[:2]) if w_vetos else "Per-lot risk exceeds trade budget")
+                        ),
+                    ),
+                    w_score or None,
+                )
+            detail_parts = w_vetos[:2] or w_fails[:2] or [str(w_top.get("status") or "WAIT")]
+            return (
+                _build_action_entry(
+                    instrument=sym,
+                    strategy_code=w_code,
+                    source=source_name,
+                    score_pct=w_score,
+                    status="SKIPPED_RULE_VETO",
+                    reason=f"Held in {w_top.get('status') or 'WAIT'} ({', '.join(detail_parts)})",
+                ),
+                w_score or None,
+            )
+        return (
+            _build_action_entry(
+                instrument=sym,
+                strategy_code=top_code,
+                source=source_name,
+                score_pct=best_raw,
+                status="SKIPPED_CONFIDENCE",
+                reason=f"No non-vetoed CANDIDATE above {min_conf:.0f}% threshold",
+            ),
+            best_raw or None,
+        )
+
     if require_ai:
         if ai_ctx is None:
+            if not has_viable_cand:
+                wait_skip, wait_near = _build_non_viable_wait_skip()
+                skip_events.append(wait_skip)
+                return None, 0.0, 0.0, False, skip_events, wait_near
             non_vetoed_cands = [
                 c
                 for c in sym_cands
                 if c.get("status") == "CANDIDATE" and c.get("asset_class") != "FUTURES" and not c.get("veto_reasons")
             ]
             best_raw = max((float(c.get("quality_score") or 0.0) for c in non_vetoed_cands), default=0.0)
-            if not has_viable_cand:
-                if viable_cands:
-                    infeasible = viable_cands[0]
-                    infeasible_score = float(infeasible.get("quality_score") or best_raw)
-                    skip_events.append(
-                        _build_action_entry(
-                            instrument=sym,
-                            strategy_code=str(infeasible.get("strategy_code") or top_code),
-                            source=source_name,
-                            score_pct=infeasible_score,
-                            status="SKIPPED_RISK_BUDGET",
-                            reason=str(infeasible.get("sizing_note") or "Per-lot risk exceeds trade budget"),
-                        )
-                    )
-                    return None, 0.0, 0.0, False, skip_events, infeasible_score or None
-                vetoed_high = [
-                    c
-                    for c in sym_cands
-                    if c.get("status") == "CANDIDATE"
-                    and c.get("asset_class") != "FUTURES"
-                    and bool(c.get("veto_reasons"))
-                    and float(c.get("quality_score") or 0.0) > min_conf
-                ]
-                if vetoed_high:
-                    v_top = max(vetoed_high, key=lambda c: float(c.get("quality_score") or 0.0))
-                    v_reasons = ", ".join(str(v) for v in (v_top.get("veto_reasons") or [])[:2])
-                    skip_events.append(
-                        _build_action_entry(
-                            instrument=sym,
-                            strategy_code=str(v_top.get("strategy_code") or top_code),
-                            source=source_name,
-                            score_pct=float(v_top.get("quality_score") or 0.0),
-                            status="SKIPPED_RULE_VETO",
-                            reason=f"Blocked by rule veto ({v_reasons})",
-                        )
-                    )
-                    return None, 0.0, 0.0, False, skip_events, None
-                skip_events.append(
-                    _build_action_entry(
-                        instrument=sym,
-                        strategy_code=top_code,
-                        source=source_name,
-                        score_pct=best_raw,
-                        status="SKIPPED_CONFIDENCE",
-                        reason=f"No non-vetoed CANDIDATE above {min_conf:.0f}% threshold",
-                    )
-                )
-                return None, 0.0, 0.0, False, skip_events, best_raw or None
             skip_events.append(
                 _build_action_entry(
                     instrument=sym,
@@ -1411,9 +1503,14 @@ def _select_best_candidate_for_symbol(
     liq_skipped: dict[str, Any] | None = None
 
     for c in ordered_cands:
-        if c.get("status") != "CANDIDATE" or c.get("asset_class") == "FUTURES" or not c.get("legs"):
-            continue
-        if c.get("veto_reasons"):
+        is_research_cand = False
+        if c.get("status") == "CANDIDATE" and c.get("asset_class") != "FUTURES" and c.get("legs"):
+            if c.get("veto_reasons"):
+                continue
+        elif paper_research_mode and _is_paper_research_eligible(c, active=True):
+            is_research_cand = True
+            c = {**c, "_paper_research_entry": True}
+        else:
             continue
         strat_code = str(c.get("strategy_code") or "SETUP")
         raw_score = float(c.get("quality_score") or 0.0)
@@ -1447,7 +1544,11 @@ def _select_best_candidate_for_symbol(
                 )
             continue
 
-        if require_ev_positive and c.get("expected_value_inr") is not None:
+        if is_research_cand:
+            research_ev_val = _extract_paper_research_ev(c)
+            if research_ev_val is None or research_ev_val <= 0.0:
+                continue
+        elif require_ev_positive and c.get("expected_value_inr") is not None:
             try:
                 ev_val = float(c["expected_value_inr"])
                 if ev_val <= 0.0:
@@ -1615,6 +1716,11 @@ def _select_best_candidate_for_symbol(
         if skip is not None:
             skip_events.append(skip)
             break
+    if not skip_events and sym_cands:
+        wait_skip, wait_near = _build_non_viable_wait_skip()
+        skip_events.append(wait_skip)
+        if near_miss_score is None:
+            near_miss_score = wait_near
     return None, 0.0, 0.0, False, skip_events, near_miss_score
 
 
@@ -1721,11 +1827,26 @@ async def _shadow_settlement_tick(db: AsyncSession, *, broker: BrokerAdapter, no
     H8: marks are fetched for ALL open candidates (paginated, oldest
     first — matching settlement order) with no symbol cap, and a leg
     without a real bid/ask contributes no mark (no LTP fallback: exits
-    priced at LTP understate spread on illiquid legs).
+    priced at LTP understate spread on illiquid legs). Uses batched
+    ``MarketDataService._fetch_quotes_map`` (SmartWebSocketV2 cache +
+    50-symbol REST batches) and throttles live runs to once per 5 min
+    so settlement never starves the 0.9 req/s broker quote bucket.
     """
     try:
         from app.market_data.ingestion.service import MarketDataService
+        from app.models.market import Instrument
         from app.models.shadow import ShadowCandidate
+
+        settings = get_settings()
+        is_live = getattr(broker, "adapter_name", "mock") == "angel_one" and settings.environment != "test"
+        throttle_key = "shadow:settlement:last_run"
+        if is_live:
+            from app.notifications.scanner import is_scan_in_progress
+
+            if is_scan_in_progress():
+                return
+            if await shared_cache.get_json(throttle_key) is not None:
+                return
 
         open_rows: list[ShadowCandidate] = []
         page_size = 200
@@ -1748,6 +1869,9 @@ async def _shadow_settlement_tick(db: AsyncSession, *, broker: BrokerAdapter, no
             offset += page_size
         if not open_rows:
             return
+        if is_live:
+            await shared_cache.set_json(throttle_key, {"ts": now.isoformat()}, ttl_seconds=300)
+
         symbols = sorted(
             {
                 str(leg.get("trading_symbol") or "")
@@ -1756,30 +1880,63 @@ async def _shadow_settlement_tick(db: AsyncSession, *, broker: BrokerAdapter, no
                 if leg.get("trading_symbol")
             }
         )
-        underlyings = sorted({row.underlying_name for row in open_rows})
+        underlyings = sorted({row.underlying_name for row in open_rows if row.underlying_name})
         svc = MarketDataService(broker)
+
+        # Resolve all option contracts & spot instruments in bulk SQL queries
+        # instead of N+1 get_instrument + single-symbol get_quote calls.
+        sym_inst_by_name: dict[str, Instrument] = {}
+        for i in range(0, len(symbols), 250):
+            chunk = symbols[i : i + 250]
+            rows = (
+                await db.scalars(
+                    select(Instrument).where(
+                        Instrument.trading_symbol.in_(chunk),
+                        Instrument.is_active.is_(True),
+                    )
+                )
+            ).all()
+            for inst in rows:
+                sym_inst_by_name[inst.trading_symbol] = inst
+
+        spot_inst_by_und: dict[str, Instrument] = {}
+        if underlyings:
+            spot_rows = (
+                await db.scalars(
+                    select(Instrument).where(
+                        Instrument.underlying_name.in_(underlyings),
+                        Instrument.instrument_type.in_(["INDEX", "EQ"]),
+                        Instrument.is_active.is_(True),
+                    )
+                )
+            ).all()
+            for inst in spot_rows:
+                spot_inst_by_und.setdefault(inst.underlying_name, inst)
+
+        all_insts = list(
+            {(i.exchange, i.token): i for i in [*sym_inst_by_name.values(), *spot_inst_by_und.values()]}.values()
+        )
+        if not all_insts:
+            return
+        qmap_coro = svc._fetch_quotes_map(all_insts)
+        quote_map = await (asyncio.wait_for(qmap_coro, timeout=45.0) if is_live else qmap_coro)
+
         marks: dict[str, tuple[Decimal, Decimal]] = {}
-        for sym in symbols:
-            try:
-                inst = await svc.get_instrument(db, sym)
-                quote = await broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
-                bid = quote.bid_price
-                ask = quote.ask_price
-                if bid and ask and bid > Decimal("0") and ask >= bid:
-                    marks[sym] = (bid, ask)
-            except Exception:
-                logger.debug("shadow_tick_quote_failed", symbol=sym)
+        for sym, inst in sym_inst_by_name.items():
+            quote = quote_map.get((inst.exchange, inst.token))
+            if quote is None:
                 continue
+            bid = quote.bid_price
+            ask = quote.ask_price
+            if bid and ask and bid > Decimal("0") and ask >= bid:
+                marks[sym] = (bid, ask)
+
         spots: dict[str, Decimal] = {}
-        for und in underlyings:
-            try:
-                inst = await svc.get_instrument(db, und)
-                quote = await broker.get_quote(inst.exchange, inst.token, inst.trading_symbol)
-                if quote.ltp and quote.ltp > Decimal("0"):
-                    spots[und] = quote.ltp
-            except Exception:
-                logger.debug("shadow_tick_spot_failed", underlying=und)
-                continue
+        for und, inst in spot_inst_by_und.items():
+            quote = quote_map.get((inst.exchange, inst.token))
+            if quote is not None and quote.ltp and quote.ltp > Decimal("0"):
+                spots[und] = quote.ltp
+
         if marks or spots:
             await shadow_settle_due(db, marks_by_symbol=marks, spot_by_underlying=spots, now_utc=now)
     except Exception:
@@ -1843,7 +2000,8 @@ async def _maybe_auto_trade_for_user_locked(
         )
         skipped.append(action)
         await _persist_auto_trade_state(db, uid, [action], summary="Skipped: Paper mode not active")
-        await db.commit()
+        async with acquire_sqlite_write_lock(db):
+            await db.commit()
         return {"enabled": True, "executed": [], "skipped": skipped}
 
     now = utc_now()
@@ -1859,7 +2017,8 @@ async def _maybe_auto_trade_for_user_locked(
         )
         skipped.append(action)
         await _persist_auto_trade_state(db, uid, [action], summary=f"Paused: {mkt_status.reason}")
-        await db.commit()
+        async with acquire_sqlite_write_lock(db):
+            await db.commit()
         return {"enabled": True, "executed": [], "skipped": skipped, "market_session": mkt_status.to_dict()}
 
     # Step 1: Close expired time-stop / AI-reversed auto positions BEFORE evaluating new entries
@@ -1877,6 +2036,11 @@ async def _maybe_auto_trade_for_user_locked(
     await _shadow_settlement_tick(db, broker=broker, now=now)
 
     profile = await get_or_create_risk_profile(db, uid)
+    profile_capital_inr = profile.capital_inr
+    profile_risk_pct = min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct)
+    profile_daily_loss_limit_pct = profile.daily_loss_limit_pct
+    profile_max_exposure_pct = profile.max_open_exposure_pct
+    profile_max_simultaneous_positions = int(profile.max_simultaneous_positions)
     if profile.kill_switch_active:
         action = _build_action_entry(
             instrument="SYSTEM",
@@ -1888,7 +2052,8 @@ async def _maybe_auto_trade_for_user_locked(
         )
         skipped.append(action)
         await _persist_auto_trade_state(db, uid, [action], summary="Blocked: Kill switch active")
-        await db.commit()
+        async with acquire_sqlite_write_lock(db):
+            await db.commit()
         return {"enabled": True, "executed": [], "skipped": skipped, "lifecycle_closed": lifecycle_closed}
 
     event_active, blocking = await is_event_risk_active(db)
@@ -1904,7 +2069,8 @@ async def _maybe_auto_trade_for_user_locked(
         )
         skipped.append(action)
         await _persist_auto_trade_state(db, uid, [action], summary=action["reason"])
-        await db.commit()
+        async with acquire_sqlite_write_lock(db):
+            await db.commit()
         return {"enabled": True, "executed": [], "skipped": skipped, "lifecycle_closed": lifecycle_closed}
 
     now_ist = to_ist(now)
@@ -1935,7 +2101,8 @@ async def _maybe_auto_trade_for_user_locked(
             )
             skipped.append(action)
             await _persist_auto_trade_state(db, uid, [action], summary=window_reason)
-            await db.commit()
+            async with acquire_sqlite_write_lock(db):
+                await db.commit()
             return {"enabled": True, "executed": [], "skipped": skipped, "lifecycle_closed": lifecycle_closed}
 
     await apply_due_risk_limit_updates(db, profile, today_ist=now_ist.date())
@@ -1955,9 +2122,11 @@ async def _maybe_auto_trade_for_user_locked(
         daily_pnl_inr=live_state.today_realized_pnl_inr + live_state.today_unrealized_pnl_inr,
         weekly_pnl_inr=live_state.weekly_realized_pnl_inr + live_state.today_unrealized_pnl_inr,
     )
-    profile.peak_equity_inr = dd_ladder["peak_equity_inr"]
-    profile.peak_drawdown_halved = bool(dd_ladder["peak_drawdown_halved"])
+    dd_peak_equity_inr = dd_ladder["peak_equity_inr"]
+    dd_peak_drawdown_halved = bool(dd_ladder["peak_drawdown_halved"])
     if dd_ladder["trading_halted"]:
+        profile.peak_equity_inr = dd_peak_equity_inr
+        profile.peak_drawdown_halved = dd_peak_drawdown_halved
         halt_msg = "; ".join(dd_ladder["reasons"])
         action = _build_action_entry(
             instrument="SYSTEM",
@@ -1969,7 +2138,8 @@ async def _maybe_auto_trade_for_user_locked(
         )
         skipped.append(action)
         await _persist_auto_trade_state(db, uid, [action], summary=action["reason"])
-        await db.commit()
+        async with acquire_sqlite_write_lock(db):
+            await db.commit()
         return {"enabled": True, "executed": [], "skipped": skipped, "lifecycle_closed": lifecycle_closed}
     open_positions = list(
         (
@@ -1992,7 +2162,7 @@ async def _maybe_auto_trade_for_user_locked(
             DailyRiskSnapshot.execution_mode == "PAPER",
         )
     )
-    daily_limit_inr = (profile.capital_inr * profile.daily_loss_limit_pct / Decimal("100")).quantize(Decimal("0.01"))
+    daily_limit_inr = (profile_capital_inr * profile_daily_loss_limit_pct / Decimal("100")).quantize(Decimal("0.01"))
     realized_today = daily_snap.realized_pnl_inr if daily_snap else Decimal("0.00")
     live_overlay = await paper_engine.get_open_positions_live_overlay(db, uid, acc=acc, positions=open_positions)
     unrealized_today = sum((mtm for _, mtm in live_overlay.values()), Decimal("0.00"))
@@ -2013,7 +2183,8 @@ async def _maybe_auto_trade_for_user_locked(
         )
         skipped.append(action)
         await _persist_auto_trade_state(db, uid, [action], summary=action["reason"])
-        await db.commit()
+        async with acquire_sqlite_write_lock(db):
+            await db.commit()
         return {"enabled": True, "executed": [], "skipped": skipped, "lifecycle_closed": lifecycle_closed}
 
     daily_auto_trades = await _count_today_auto_trades(db, uid, now)
@@ -2029,7 +2200,8 @@ async def _maybe_auto_trade_for_user_locked(
         )
         skipped.append(action)
         await _persist_auto_trade_state(db, uid, [action], summary=action["reason"])
-        await db.commit()
+        async with acquire_sqlite_write_lock(db):
+            await db.commit()
         return {"enabled": True, "executed": [], "skipped": skipped, "lifecycle_closed": lifecycle_closed}
 
     cooldown_map = await _compute_cooldown_map(
@@ -2038,24 +2210,6 @@ async def _maybe_auto_trade_for_user_locked(
 
     strat_map = {k.upper(): list(v) for k, v in (candidates_by_symbol or {}).items()}
     ai_map = await _load_recent_ai_map(db, ai_results=ai_results, now=now)
-
-    # S2 shadow ledger: record EVERY generated candidate (taken, vetoed, WAIT,
-    # capital-infeasible) for counterfactual settlement. Best-effort only.
-    try:
-        regime_by_symbol = {sym: str((ai_map.get(sym) or {}).get("market_regime") or "UNKNOWN") for sym in strat_map}
-        all_records = [rec for recs in strat_map.values() for rec in recs]
-        if all_records:
-            await shadow_record_candidates(
-                db,
-                all_records,
-                source="PAPER",
-                user_id=uid,
-                capital_inr=profile.capital_inr,
-                risk_pct=min(profile.risk_per_trade_pct, profile.max_risk_per_trade_pct),
-                regime_by_symbol=regime_by_symbol,
-            )
-    except Exception:
-        logger.warning("shadow_record_candidates_failed", exc_info=True)
     notifier = NotificationService()
     trades_left = int(config["max_trades_per_scan"])
     holding_default = str(config["holding_mode"] or "INTRADAY")
@@ -2076,6 +2230,10 @@ async def _maybe_auto_trade_for_user_locked(
         and time(11, 45) <= now_ist.time() < time(13, 15)
     )
 
+    paper_research_active = (
+        bool(config.get("paper_research_mode", False))
+        and settings.trading_mode == TradingMode.PAPER
+    )
     if config["allow_ai_signals"]:
         for item in ai_results or []:
             analysis = item.get("analysis") or {}
@@ -2146,6 +2304,7 @@ async def _maybe_auto_trade_for_user_locked(
                 preferred_codes=list((ai_ctx_sym or {}).get("recommended_codes") or []),
                 midday_window_active=midday_window_active,
                 now_ist=now_ist,
+                paper_research_mode=paper_research_active,
             )
             if sym_near is not None:
                 near_misses.append((sym_near, sym, "STRATEGY_ENGINE"))
@@ -2159,7 +2318,7 @@ async def _maybe_auto_trade_for_user_locked(
 
     queue.sort(key=lambda item: (item[1], item[0], item[2]), reverse=True)
     processed_symbols: set[str] = set()
-    max_exposure_inr = (profile.capital_inr * profile.max_open_exposure_pct / Decimal("100")).quantize(Decimal("0.01"))
+    max_exposure_inr = (profile_capital_inr * profile_max_exposure_pct / Decimal("100")).quantize(Decimal("0.01"))
     pulse_ctx: dict[str, Any] = {}
     corr_matrix: dict[str, dict[str, float]] = {}
     strategy_perf_by_code: dict[str, dict[str, Any]] = {}
@@ -2241,9 +2400,9 @@ async def _maybe_auto_trade_for_user_locked(
             processed_symbols.add(sym)
             continue
 
-        if open_baskets >= profile.max_simultaneous_positions or trades_left <= 0:
+        if open_baskets >= profile_max_simultaneous_positions or trades_left <= 0:
             cap_msg = (
-                f"Max simultaneous positions/scan cap reached ({open_baskets}/{profile.max_simultaneous_positions})"
+                f"Max simultaneous positions/scan cap reached ({open_baskets}/{profile_max_simultaneous_positions})"
             )
             act = _build_action_entry(
                 instrument=sym,
@@ -2313,8 +2472,25 @@ async def _maybe_auto_trade_for_user_locked(
             processed_symbols.add(sym)
             continue
 
+        is_research_trade = bool(cand.get("_paper_research_entry")) and paper_research_active
+        source_tag = f"{source_name}:PAPER_RESEARCH" if is_research_trade else source_name
         per_lot_loss_dec = Decimal(str(cand.get("max_loss_per_lot_inr") or "0"))
-        if per_lot_loss_dec > Decimal("0") and cand.get("expected_value_inr") is not None:
+        if is_research_trade:
+            research_ev_num = _extract_paper_research_ev(cand)
+            if research_ev_num is None or research_ev_num <= 0.0:
+                act = _build_action_entry(
+                    instrument=sym,
+                    strategy_code=strat_code,
+                    source=source_tag,
+                    score_pct=score_pct,
+                    status="SKIPPED_LOW_EXPECTANCY",
+                    reason="PAPER_RESEARCH drift EV unavailable or <= 0",
+                )
+                skipped.append(act)
+                new_actions.append(act)
+                processed_symbols.add(sym)
+                continue
+        elif per_lot_loss_dec > Decimal("0") and cand.get("expected_value_inr") is not None:
             m_stats = await compute_strategy_expectancy_stats(db, strategy_code=strat_code)
             has_hist_ev = m_stats.net_expectancy_inr is not None and (
                 m_stats.sample_count >= 10 or m_stats.backtest_expectancy_inr is not None
@@ -2401,7 +2577,7 @@ async def _maybe_auto_trade_for_user_locked(
                 act = _build_action_entry(
                     instrument=sym,
                     strategy_code=strat_code,
-                    source=source_name,
+                    source=source_tag,
                     score_pct=score_pct,
                     status="SKIPPED_NON_POSITIVE_KELLY",
                     reason="Fractional Kelly <= 0: no trade permitted",
@@ -2409,6 +2585,9 @@ async def _maybe_auto_trade_for_user_locked(
                 skipped.append(act)
                 new_actions.append(act)
                 continue
+        if is_research_trade:
+            # Strict 1-lot cap for opt-in PAPER_RESEARCH directional exploration trades.
+            target_lots = 1
 
         proj_risk_inr = (per_lot_loss_dec * Decimal(target_lots)).quantize(Decimal("0.01"))
         heat_chk = compute_portfolio_heat_summary(
@@ -2502,16 +2681,20 @@ async def _maybe_auto_trade_for_user_locked(
                 if exec_res.get("basket_id")
                 else f"{exec_res.get('trading_symbol')} × {target_lots}L @ ₹{exec_res.get('average_fill_price') or '-'}"
             )
+            research_prefix = "[PAPER_RESEARCH] " if is_research_trade else ""
             act = _build_action_entry(
                 instrument=sym,
                 strategy_code=strat_code,
-                source=source_name,
+                source=source_tag,
                 score_pct=score_pct,
                 status="EXECUTED",
-                reason=f"Filled in Paper ({eff_holding}, edge={comp_score:.1f}): {fill_detail}",
+                reason=f"{research_prefix}Filled in Paper ({eff_holding}, edge={comp_score:.1f}): {fill_detail}",
             )
+            if is_research_trade:
+                act["paper_research"] = True
             executed.append({**act, "execution": exec_res, "lots": target_lots, "composite_score": comp_score})
-            if cand.get("candidate_id"):
+            # Exclude PAPER_RESEARCH trades from shadow-proof / live promotion linkage.
+            if cand.get("candidate_id") and not is_research_trade:
                 executed_candidate_refs.append(str(cand["candidate_id"]))
                 # H4: record candidate -> basket linkage so shadow
                 # validation can join TradeJournal realized PnL.
@@ -2521,19 +2704,25 @@ async def _maybe_auto_trade_for_user_locked(
             new_actions.append(act)
 
             eff_trail_pct = _effective_trailing_sl_pct(strat_code, trailing_sl_pct)
+            notif_title = (
+                f"Auto Paper Research Trade: {sym} ({strat_code})"
+                if is_research_trade
+                else f"Auto Paper Trade: {sym} ({strat_code})"
+            )
             await notifier.emit(
                 db,
                 user_id=uid,
                 event_type=NotificationType.ORDER_ACCEPTED,
                 severity="INFO",
-                title=f"Auto Paper Trade: {sym} ({strat_code})",
+                title=notif_title,
                 message=(
-                    f"{source_name.replace('_', ' ')} ({score_pct:.1f}% > {min_conf:.0f}%) · "
+                    f"{research_prefix}{source_tag.replace('_', ' ')} ({score_pct:.1f}% > {min_conf:.0f}%) · "
                     f"{fill_detail} · Trail {eff_trail_pct}%"
                 ),
                 dedup_key=f"auto-paper-{sym}-{strat_code}-{utc_now().strftime('%Y%m%d%H%M')}",
                 payload={
                     "mode": "PAPER",
+                    "paper_research": is_research_trade,
                     "auto_traded": True,
                     "instrument": sym,
                     "strategy_code": strat_code,
@@ -2548,18 +2737,19 @@ async def _maybe_auto_trade_for_user_locked(
                     "basket_id": exec_res.get("basket_id"),
                     "paper_position_id": opened_pos_id,
                     "legs": exec_res.get("legs") or cand.get("legs") or [],
-                    "source": source_name,
+                    "source": source_tag,
                 },
             )
             await record_audit_log(
                 db,
-                action="PAPER_AUTO_TRADE_EXECUTED",
+                action="PAPER_AUTO_TRADE_RESEARCH_EXECUTED" if is_research_trade else "PAPER_AUTO_TRADE_EXECUTED",
                 resource_type="paper_order",
                 actor_user_id=uid,
                 details={
                     "instrument": sym,
                     "strategy_code": strat_code,
-                    "source": source_name,
+                    "source": source_tag,
+                    "paper_research": is_research_trade,
                     "score_pct": score_pct,
                     "composite_score": comp_score,
                     "lots": target_lots,
@@ -2591,11 +2781,6 @@ async def _maybe_auto_trade_for_user_locked(
             skipped.append(act)
             new_actions.append(act)
 
-    if executed_candidate_refs:
-        await shadow_mark_executed(
-            db, executed_candidate_refs, journal_linkage=executed_journal_linkage
-        )
-
     if not executed and not skipped and near_misses:
         near_misses.sort(key=lambda x: x[0], reverse=True)
         top_score, top_sym, top_src = near_misses[0]
@@ -2611,8 +2796,39 @@ async def _maybe_auto_trade_for_user_locked(
 
     lifecycle_note = f", closed {len(lifecycle_closed)}" if lifecycle_closed else ""
     summary = f"Executed {len(executed)}{lifecycle_note}, skipped {len(skipped)} (>{min_conf:.0f}% filter)"
-    await _persist_auto_trade_state(db, uid, new_actions, summary=summary)
-    await db.commit()
+    async with acquire_sqlite_write_lock(db):
+        # S2 shadow ledger: record EVERY generated candidate (taken, vetoed, WAIT,
+        # capital-infeasible) for counterfactual settlement inside the same lock
+        # as commit so SQLite write locks are always acquired after _SQLITE_WRITE_LOCKS.
+        try:
+            regime_by_symbol = {
+                sym: str((ai_map.get(sym) or {}).get("market_regime") or "UNKNOWN") for sym in strat_map
+            }
+            all_records = [rec for recs in strat_map.values() for rec in recs]
+            if all_records:
+                await shadow_record_candidates(
+                    db,
+                    all_records,
+                    source="PAPER",
+                    user_id=uid,
+                    capital_inr=profile_capital_inr,
+                    risk_pct=profile_risk_pct,
+                    regime_by_symbol=regime_by_symbol,
+                )
+        except Exception:
+            logger.warning("shadow_record_candidates_failed", exc_info=True)
+
+        if executed_candidate_refs:
+            await shadow_mark_executed(
+                db, executed_candidate_refs, journal_linkage=executed_journal_linkage
+            )
+
+        profile_row = await db.scalar(select(RiskProfile).where(RiskProfile.user_id == uid))
+        if profile_row is not None:
+            profile_row.peak_equity_inr = dd_peak_equity_inr
+            profile_row.peak_drawdown_halved = dd_peak_drawdown_halved
+        await _persist_auto_trade_state(db, uid, new_actions, summary=summary)
+        await db.commit()
 
     if executed:
         await publish_ws_event(

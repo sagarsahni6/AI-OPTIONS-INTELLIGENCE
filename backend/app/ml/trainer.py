@@ -720,7 +720,7 @@ async def evaluate_shadow_model_performance(
             if delta <= 180.0 and (best_delta is None or delta < best_delta):
                 best = cand
                 best_delta = delta
-        return float(best.net_pnl_inr) if best is not None else None
+        return float(best.net_pnl_inr) if (best is not None and best.net_pnl_inr is not None) else None
 
     # Attempt settlement for unevaluated rows: candidate structure first,
     # long-ATM proxy second (labeled; entry snapshot never before prediction).
@@ -831,8 +831,12 @@ async def evaluate_shadow_model_performance(
         )
         return result
 
-    all_pnls = [float(r.realized_pnl_inr) for r in evidence]
-    filt_pnls = [float(r.realized_pnl_inr) for r in evidence if float(r.predicted_prob_pct) >= threshold_pct]
+    all_pnls = [float(r.realized_pnl_inr) for r in evidence if r.realized_pnl_inr is not None]
+    filt_pnls = [
+        float(r.realized_pnl_inr)
+        for r in evidence
+        if r.realized_pnl_inr is not None and float(r.predicted_prob_pct) >= threshold_pct
+    ]
     base_exp = sum(all_pnls) / len(all_pnls)
     filt_exp = (sum(filt_pnls) / len(filt_pnls)) if filt_pnls else base_exp
     delta_exp = filt_exp - base_exp
@@ -887,7 +891,8 @@ def _fit_calibrator(raw: np.ndarray, y: np.ndarray) -> LogisticRegression:
 def _calibrated_probs(calibrator: LogisticRegression, raw: np.ndarray) -> np.ndarray:
     # L5: clip matches serving (models.py clips to [0.05, 0.95]) so reported
     # Brier describes the probabilities actually served.
-    return np.clip(calibrator.predict_proba(raw.reshape(-1, 1))[:, 1], 0.05, 0.95)
+    probs: np.ndarray = np.clip(calibrator.predict_proba(raw.reshape(-1, 1))[:, 1], 0.05, 0.95)
+    return probs
 
 
 def _select_threshold(probs: np.ndarray, y: np.ndarray, r: np.ndarray) -> float:

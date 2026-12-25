@@ -15,8 +15,10 @@ from __future__ import annotations
 import asyncio
 import time
 from datetime import timedelta
+from typing import Any, cast
 
 from sqlalchemy import select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -41,7 +43,7 @@ _pacing_lock = asyncio.Lock()
 def _backoff_seconds(attempts: int, retry_after: float | None) -> float:
     if retry_after is not None:
         return min(max(retry_after, 1.0), 300.0)
-    return min(5.0 * (2 ** max(0, attempts - 1)), 300.0)
+    return float(min(5.0 * (2 ** max(0, attempts - 1)), 300.0))
 
 
 async def _pace() -> None:
@@ -109,7 +111,7 @@ async def _deliver_one(
         )
         .values(status="SENDING", attempts=NotificationDelivery.attempts + 1)
     )
-    if (claim.rowcount or 0) == 0:
+    if (cast("CursorResult[Any]", claim).rowcount or 0) == 0:
         return DeliveryResult(ok=False, error="delivery already claimed by another dispatcher")
     await db.refresh(delivery)
     result = await channel.send(event, db=db)

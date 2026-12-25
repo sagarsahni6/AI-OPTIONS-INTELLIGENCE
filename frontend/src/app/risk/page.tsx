@@ -21,12 +21,12 @@ import {
   StatusPill,
   type NoticeTone,
 } from "@/components/common/TerminalUI";
-import { ApiError, apiRequest, getStoredAccessToken, setStoredTokens } from "@/lib/api";
+import { ApiError, apiRequest, getStoredAccessToken, setCachedUserProfile } from "@/lib/api";
 import { isOutcomeUnknownError } from "@/lib/outcomes";
-import { isValidTotpCode } from "@/lib/totp";
 import { RiskLimitsSchema, RiskStatusSchema, apiRequestParsed } from "@/lib/schemas";
 import { formatCroreInr, formatInr, formatIstDateTime, formatIstTime } from "@/lib/format";
 import { usePolling } from "@/lib/polling";
+import type { UserProfile } from "@/types/trading";
 import type { FiiDiiSnapshotItem,
   IntelSyncHealthResponse, MarketEventsResponse, RiskCockpitResponse, ScalingLadderItem } from "@/types/v2";
 import { Table, TableHead, Tr, Th, Td } from "@/components/common/Table";
@@ -236,7 +236,7 @@ const RAISE_FIELDS: Array<keyof DraftLimits> = [
 ];
 
 /**
- * Mirror of the backend raise test (PUT /risk/limits requires fresh MFA
+ * Mirror of the backend raise test (PUT /risk/limits defers raises to the
  * on any raise). On a tier switch the server applies its own preset, so
  * the preset values are what get judged — compare those, not the draft.
  */
@@ -331,8 +331,6 @@ export default function RiskPage() {
   const [ksReason, setKsReason] = useState("Manual trader safety halt");
   const [confirmEdit, setConfirmEdit] = useState(false);
   const [limitsBusy, setLimitsBusy] = useState(false);
-  const [limitsTotp, setLimitsTotp] = useState("");
-  const [limitsMfaError, setLimitsMfaError] = useState<string | null>(null);
   const [fiiList, setFiiList] = useState<FiiDiiSnapshotItem[]>([]);
   const [intelHealth, setIntelHealth] = useState<IntelSyncHealthResponse | null>(null);
   const [marketEvents, setMarketEvents] = useState<MarketEventsResponse | null>(null);
@@ -371,8 +369,8 @@ export default function RiskPage() {
   const [reviewNotes, setReviewNotes] = useState("Root cause audited; reconciliation and risk controls verified");
   const [confirmReview, setConfirmReview] = useState(false);
   const [safetyBusy, setSafetyBusy] = useState(false);
-  const [safetyTotp, setSafetyTotp] = useState("");
-  const [safetyMfaError, setSafetyMfaError] = useState<string | null>(null);
+  const [safetyPassword, setSafetyPassword] = useState("");
+  const [safetyAuthError, setSafetyAuthError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [noticeTone, setNoticeTone] = useState<NoticeTone>("info");
   const [loading, setLoading] = useState(true);
@@ -383,7 +381,6 @@ export default function RiskPage() {
   const [limitsUpdatedMs, setLimitsUpdatedMs] = useState<number | null>(null);
   const [ksConfirm, setKsConfirm] = useState<"activate" | "deactivate" | null>(null);
   const [ksBusy, setKsBusy] = useState(false);
-  const [ksTotp, setKsTotp] = useState("");
   const [ksError, setKsError] = useState<string | null>(null);
   const draftDirtyRef = useRef(false);
   const fiiDirtyRef = useRef(false);
@@ -399,7 +396,7 @@ export default function RiskPage() {
       setLoading(false);
       return;
     }
-    const [s, l, e, fii, ih, evs, lad, ck, feas] = await Promise.allSettled([
+    const [s, l, e, fii, ih, evs, lad, ck, feas, me] = await Promise.allSettled([
       apiRequestParsed<RiskStatus>("/risk/status", RiskStatusSchema),
       apiRequestParsed<RiskLimits>("/risk/limits", RiskLimitsSchema),
       apiRequest<RiskEventRow[]>("/risk/events"),
@@ -409,7 +406,12 @@ export default function RiskPage() {
       apiRequest<ScalingLadderItem[]>("/strategies/scaling-ladder"),
       apiRequest<RiskCockpitResponse>("/risk/cockpit"),
       apiRequest<FeasibilityResponse>("/risk/feasibility"),
+      apiRequest<UserProfile>("/auth/me"),
     ]);
+
+    if (me.status === "fulfilled") {
+      setCachedUserProfile(me.value);
+    }
 
     if (s.status === "fulfilled") {
       setStatus(s.value);
@@ -624,28 +626,31 @@ export default function RiskPage() {
   async function clearSafetyReview(e: React.FormEvent) {
     e.preventDefault();
     if (safetyBusy || !confirmReview || reviewNotes.trim().length < 5) return;
-    if (safetyTotp.trim() && !isValidTotpCode(safetyTotp)) {
-      setSafetyMfaError("Enter the 6-digit TOTP code from your authenticator app.");
+    if (!safetyPassword.trim()) {
+      setSafetyAuthError("Enter your current account password to clear the safety lock.");
       return;
     }
     setSafetyBusy(true);
     setNotice(null);
-    setSafetyMfaError(null);
+    setSafetyAuthError(null);
     try {
       await apiRequest("/risk/safety-review/clear", {
         method: "POST",
-        headers: safetyTotp.trim() ? { "X-MFA-Code": safetyTotp.trim() } : undefined,
+        headers: { "X-Confirm-Password": safetyPassword.trim() },
         body: JSON.stringify({ resolution_notes: reviewNotes.trim(), confirmed: true }),
       });
       setConfirmReview(false);
-      setSafetyTotp("");
+      setSafetyPassword("");
       await refreshAll();
       showNotice("Manual safety review cleared. Live execution remains OFF until explicit mode switch.", "success");
     } catch (err) {
-      if (err instanceof ApiError && err.code.startsWith("MFA_")) {
-        setSafetyMfaError(
-          "Fresh MFA step-up required — enter a current 6-digit TOTP code above and clear again. The lock is still in place."
-        );
+      if (
+        err instanceof ApiError &&
+        (err.code === "PASSWORD_CONFIRMATION_REQUIRED" || err.code === "INVALID_PASSWORD_CONFIRMATION")
+      ) {
+        const msg = `${err.message}. The lock is still in place.`;
+        setSafetyAuthError(msg);
+        showNotice(`Safety review not cleared: ${msg}`, "warning");
       } else if (isOutcomeUnknownError(err)) {
         await refreshAll();
         showNotice(
@@ -660,35 +665,16 @@ export default function RiskPage() {
     }
   }
 
-  const killDeactRequiresMfa =
-    cockpit?.mfa_controls?.kill_switch_deactivate_requires_mfa !== false;
-
   async function toggleKillSwitch(activate: boolean) {
     if (ksBusy) return;
     if (ksReason.trim().length < 3) {
       setKsError("Enter an audit reason of at least 3 characters before confirming.");
       return;
     }
-    if (!activate && killDeactRequiresMfa && !/^\d{6}$/.test(ksTotp.trim())) {
-      setKsError("Kill-switch deactivation requires a fresh 6-digit TOTP step-up. Enter the code to continue.");
-      return;
-    }
     setKsBusy(true);
     setKsError(null);
     setNotice(null);
     try {
-      if (!activate && ksTotp.trim()) {
-        // Backend verify route: POST /auth/mfa/step-up (fresh TOTP <= 5 min).
-        const res = await apiRequest<{ access_token?: string }>("/auth/mfa/step-up", {
-          method: "POST",
-          body: JSON.stringify({ code: ksTotp.trim() }),
-        });
-        if (res.access_token && typeof window !== "undefined") {
-          const refTok = window.localStorage.getItem("aioi_refresh_token") || "";
-          setStoredTokens(res.access_token, refTok, false);
-        }
-        setKsTotp("");
-      }
       await apiRequest(`/risk/kill-switch/${activate ? "activate" : "deactivate"}`, {
         method: "POST",
         body: JSON.stringify({ reason: ksReason.trim() }),
@@ -738,15 +724,13 @@ export default function RiskPage() {
 
   const draftValid = Object.keys(draftErrors).length === 0;
   const isRaise = Boolean(draft && limits && draftIsRaise(draft, limits, tierChanged, draftTier));
-  const limitsTotpInvalid = limitsTotp.trim() !== "" && !isValidTotpCode(limitsTotp);
   const canSaveLimits = Boolean(
     draft &&
       limits &&
       (draftDiff.length > 0 || tierChanged) &&
       draftValid &&
       confirmEdit &&
-      !limitsBusy &&
-      !limitsTotpInvalid,
+      !limitsBusy,
   );
 
   async function saveLimits(e: React.FormEvent) {
@@ -754,7 +738,6 @@ export default function RiskPage() {
     if (!draft || !limits || !canSaveLimits) return;
     setLimitsBusy(true);
     setNotice(null);
-    setLimitsMfaError(null);
     try {
       const payload: Record<string, unknown> = { ...limits, confirmed: true, profile_tier: draftTier };
       for (const f of DRAFT_FIELDS) {
@@ -762,9 +745,6 @@ export default function RiskPage() {
       }
       const saved = await apiRequestParsed<RiskLimits>("/risk/limits", RiskLimitsSchema, {
         method: "PUT",
-        // Fresh MFA step-up for raises, sent inline so the save cannot
-        // fail five minutes after login with no remedy on this page (H4).
-        headers: limitsTotp.trim() ? { "X-MFA-Code": limitsTotp.trim() } : undefined,
         body: JSON.stringify(payload),
       });
       setLimits(saved);
@@ -773,7 +753,6 @@ export default function RiskPage() {
       setDraftTier(saved.profile_tier ?? draftTier);
       setDraftTouched(false);
       setConfirmEdit(false);
-      setLimitsTotp("");
       await refreshAll();
       showNotice(
         saved.loosening_deferred
@@ -782,12 +761,7 @@ export default function RiskPage() {
         "success",
       );
     } catch (err) {
-      if (err instanceof ApiError && err.code.startsWith("MFA_")) {
-        setLimitsMfaError(
-          "Fresh MFA step-up required for this raise — enter a current 6-digit TOTP code above and save again. Your edits are kept; nothing was saved yet."
-        );
-        showNotice("Risk limits not saved yet: fresh MFA step-up required for a raise.", "warning");
-      } else if (isOutcomeUnknownError(err)) {
+      if (isOutcomeUnknownError(err)) {
         await refreshAll();
         showNotice(
           `Risk-limits save outcome unknown — the request did not complete (${err instanceof Error ? err.message : "request failed"}). The saved values above have been refreshed; verify them before retrying.`,
@@ -988,7 +962,7 @@ export default function RiskPage() {
                   Unified Risk Cockpit (Single-Screen Control)
                 </h2>
                 <p className="text-data text-terminal-muted">
-                  Live portfolio Greeks, spot/vol stress loss, margin utilization, drawdown ladder &amp; MFA controls.
+                  Live portfolio Greeks, spot/vol stress loss, margin utilization, drawdown ladder &amp; governance controls.
                 </p>
               </div>
               <StatusPill tone={cockpit.portfolio_stress.stress_gate_passed ? "profit" : "loss"}>
@@ -1064,23 +1038,23 @@ export default function RiskPage() {
                 </details>
               </div>
               <div className="rounded border border-terminal-border bg-terminal-bg p-3 space-y-1">
-                <div className="text-data text-terminal-muted">MFA GOVERNANCE SWITCHES (server-reported)</div>
+                <div className="text-data text-terminal-muted">CONFIRMATION CONTROLS (server-reported)</div>
                 <div className="text-terminal-text font-semibold">
-                  Kill-switch deactivation MFA:{" "}
-                  {cockpit.mfa_controls?.kill_switch_deactivate_requires_mfa === undefined ? (
+                  Kill-switch deactivation:{" "}
+                  {cockpit.confirmation_controls?.kill_switch_deactivate_requires_confirmation === undefined ? (
                     <span className="text-warn">Unknown</span>
-                  ) : cockpit.mfa_controls.kill_switch_deactivate_requires_mfa ? (
-                    "YES — fresh TOTP required"
+                  ) : cockpit.confirmation_controls.kill_switch_deactivate_requires_confirmation ? (
+                    "Explicit confirmation required"
                   ) : (
                     "NO"
                   )}
                 </div>
                 <div className="text-terminal-text font-semibold">
-                  Approvals MFA:{" "}
-                  {cockpit.mfa_controls?.proposal_approval_requires_mfa === undefined ? (
+                  Safety-review clear:{" "}
+                  {cockpit.confirmation_controls?.safety_review_clear_requires_password === undefined ? (
                     <span className="text-warn">Unknown</span>
-                  ) : cockpit.mfa_controls.proposal_approval_requires_mfa ? (
-                    "YES"
+                  ) : cockpit.confirmation_controls.safety_review_clear_requires_password ? (
+                    "Password confirmation required"
                   ) : (
                     "NO"
                   )}
@@ -1144,7 +1118,7 @@ export default function RiskPage() {
                 Phase 5 Safety-Incident Lock &amp; Scaling Ladder Status
               </h2>
               <p className="text-data text-terminal-muted">
-                Any live safety incident forces live trading OFF until cleared with fresh MFA step-up; trailing 30-trade negative expectancy auto-demotes strategies to shadow.
+                Any live safety incident forces live trading OFF until cleared with password confirmation; trailing 30-trade negative expectancy auto-demotes strategies to shadow.
               </p>
             </div>
             <Link
@@ -1173,30 +1147,26 @@ export default function RiskPage() {
               </label>
               <label className="block space-y-1">
                 <span className="font-medium text-terminal-text">
-                  TOTP code (fresh MFA step-up, required to clear)
+                  Current account password (required to clear)
                 </span>
                 <input
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  aria-label="TOTP code for safety review clear"
-                  aria-invalid={safetyMfaError ? true : undefined}
-                  aria-describedby={safetyMfaError ? "safety-mfa-error" : undefined}
-                  value={safetyTotp}
+                  type="password"
+                  autoComplete="current-password"
+                  aria-label="Current password for safety review clear"
+                  aria-invalid={safetyAuthError ? true : undefined}
+                  aria-describedby={safetyAuthError ? "safety-auth-error" : undefined}
+                  value={safetyPassword}
                   onChange={(e) => {
-                    setSafetyTotp(e.target.value);
-                    if (safetyMfaError) setSafetyMfaError(null);
+                    setSafetyPassword(e.target.value);
+                    if (safetyAuthError) setSafetyAuthError(null);
                   }}
                   className="terminal-input w-full font-mono min-h-[40px]"
-                  placeholder="123456"
+                  placeholder="Enter current password"
                 />
-                <span className="block text-data text-terminal-muted">
-                  Leave blank only if you stepped up within the last 5 minutes.
-                </span>
               </label>
-              {safetyMfaError && (
-                <p id="safety-mfa-error" role="alert" className="text-data font-semibold text-loss">
-                  {safetyMfaError}
+              {safetyAuthError && (
+                <p id="safety-auth-error" role="alert" className="text-data font-semibold text-loss">
+                  {safetyAuthError}
                 </p>
               )}
               <label className="flex items-start gap-2 text-terminal-text cursor-pointer">
@@ -1206,7 +1176,7 @@ export default function RiskPage() {
                   onChange={(e) => setConfirmReview(e.target.checked)}
                   className="mt-0.5"
                 />
-                <span>Confirm manual incident review completed (fresh MFA step-up required by the server)</span>
+                <span>Confirm manual incident review completed (password confirmation required by the server)</span>
               </label>
               <Button
                 type="submit"
@@ -1251,8 +1221,7 @@ export default function RiskPage() {
             </h2>
             <p className="text-xs text-terminal-muted">
               Immediately halts new proposals/orders and cancels open orders with broker confirmation.
-              Deactivation re-arms trading and requires a fresh TOTP step-up
-              {killDeactRequiresMfa ? " (server-reported: required)" : " (server-reported: not required)"}.
+              Deactivation re-arms trading and requires explicit confirmation.
             </p>
             <label className="block space-y-1 text-xs">
               <span className="font-medium text-terminal-text">Audit reason (min 3 characters)</span>
@@ -1415,43 +1384,14 @@ export default function RiskPage() {
               )}
 
               {isRaise && (
-                <div className="rounded-md border border-warn-border bg-warn-bg px-3 py-2 space-y-2">
+                <div className="rounded-md border border-warn-border bg-warn-bg px-3 py-2 space-y-1">
                   <div className="font-semibold text-warn">
-                    This change raises risk limits — fresh MFA step-up required
+                    This change raises risk limits — loosened values defer to the next session
                   </div>
                   <p className="text-data text-terminal-secondary">
-                    The server requires a TOTP verification no older than 5 minutes for any raise
-                    (including the Small-account tier switch). Enter a current 6-digit code; leave
-                    it blank only if you stepped up within the last 5 minutes.
+                    Tightenings apply immediately; loosened values take effect on the next trading
+                    day once audit-logged.
                   </p>
-                  <label className="block space-y-1">
-                    <span className="text-terminal-muted font-medium block">TOTP code (6 digits)</span>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      autoComplete="one-time-code"
-                      aria-label="TOTP code for risk limit raise"
-                      aria-invalid={limitsMfaError || limitsTotpInvalid ? true : undefined}
-                      aria-describedby={limitsMfaError ? "limits-mfa-error" : undefined}
-                      value={limitsTotp}
-                      onChange={(e) => {
-                        setLimitsTotp(e.target.value);
-                        if (limitsMfaError) setLimitsMfaError(null);
-                      }}
-                      className="terminal-input w-full min-h-[40px] font-mono"
-                      placeholder="123456"
-                    />
-                  </label>
-                  {limitsTotpInvalid && (
-                    <p role="alert" className="text-data font-semibold text-loss">
-                      Enter exactly 6 digits.
-                    </p>
-                  )}
-                  {limitsMfaError && (
-                    <p id="limits-mfa-error" role="alert" className="text-data font-semibold text-loss">
-                      {limitsMfaError}
-                    </p>
-                  )}
                 </div>
               )}
 
@@ -1473,9 +1413,7 @@ export default function RiskPage() {
                     ? "No changes to save."
                     : !draftValid
                       ? "Fix the highlighted fields before saving."
-                      : limitsTotpInvalid
-                        ? "Enter a valid 6-digit TOTP code (or clear the field if you stepped up within 5 minutes)."
-                        : "Tick the confirmation above to enable saving."}
+                      : "Tick the confirmation above to enable saving."}
                 </p>
               )}
             </form>
@@ -1908,7 +1846,6 @@ export default function RiskPage() {
           requireCheckboxLabel="I understand deactivation re-arms live trading guards and new orders can be placed again."
           onCancel={() => {
             setKsConfirm(null);
-            setKsTotp("");
             setKsError(null);
           }}
           onConfirm={() => void toggleKillSwitch(false)}
@@ -1920,36 +1857,8 @@ export default function RiskPage() {
               </div>
               <p className="font-mono text-data text-terminal-muted">
                 Reason (audit-logged): {ksReason.trim() || "—"} · Kill-switch state as of{" "}
-                {formatIstTime(lastUpdatedMs)} · Server MFA requirement:{" "}
-                {cockpit?.mfa_controls?.kill_switch_deactivate_requires_mfa === undefined
-                  ? "Unknown (treating as required)"
-                  : killDeactRequiresMfa
-                    ? "Fresh TOTP required"
-                    : "Not required"}
+                {formatIstTime(lastUpdatedMs)}
               </p>
-              <div className="space-y-1.5">
-                <label htmlFor="ks-totp" className="block font-medium text-terminal-text">
-                  6-digit TOTP (fresh MFA step-up{killDeactRequiresMfa ? ", required" : ", optional"})
-                </label>
-                <input
-                  id="ks-totp"
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  pattern="[0-9]*"
-                  maxLength={6}
-                  value={ksTotp}
-                  disabled={ksBusy}
-                  aria-invalid={ksError ? true : undefined}
-                  onChange={(e) => setKsTotp(e.target.value.replace(/[^\d]/g, "").slice(0, 6))}
-                  placeholder="123456"
-                  className="terminal-input w-full font-mono min-h-[44px]"
-                />
-                <p className="text-data text-terminal-muted">
-                  The code is verified via the backend MFA step-up endpoint before the kill
-                  switch is deactivated. A wrong or expired code leaves the kill switch active.
-                </p>
-              </div>
               {ksError && (
                 <p role="alert" className="font-semibold text-loss">
                   {ksError}

@@ -8,7 +8,6 @@ import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
-import pyotp
 from sqlalchemy import select
 
 from app.ai.orchestration.pipeline import MultiAgentOrchestrator
@@ -45,21 +44,8 @@ async def _bootstrap(client, username: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {login.json()['access_token']}"}
 
 
-async def _mfa_headers(client, username: str) -> tuple[dict[str, str], str]:
-    headers = await _bootstrap(client, username)
-    setup = await client.post("/api/v1/auth/mfa/setup", headers=headers, json={})
-    assert setup.status_code == 200, setup.text
-    secret = setup.json()["secret"]
-    verify = await client.post(
-        "/api/v1/auth/mfa/verify", headers=headers, json={"code": pyotp.TOTP(secret).now()}
-    )
-    assert verify.status_code == 200, verify.text
-    login = await client.post(
-        "/api/v1/auth/login",
-        json={"identifier": username, "password": PASSWORD, "mfa_code": pyotp.TOTP(secret).now()},
-    )
-    assert login.status_code == 200, login.text
-    return {"Authorization": f"Bearer {login.json()['access_token']}"}, secret
+async def _auth_headers(client, username: str) -> dict[str, str]:
+    return await _bootstrap(client, username)
 
 
 async def _user_id(db_session, username: str) -> uuid.UUID:
@@ -255,7 +241,7 @@ async def _seed_paper_positions(db_session, uid: uuid.UUID, count: int = 2) -> l
 
 
 async def test_square_off_preview_and_paper_happy_path(client, db_session) -> None:
-    headers, secret = await _mfa_headers(client, "squareoff_trader")
+    headers = await _auth_headers(client, "squareoff_trader")
     uid = await _user_id(db_session, "squareoff_trader")
     positions = await _seed_paper_positions(db_session, uid, count=2)
 
@@ -271,14 +257,14 @@ async def test_square_off_preview_and_paper_happy_path(client, db_session) -> No
     res = await client.post(
         "/api/v1/trading/square-off-all",
         headers=headers,
-        json={"snapshot_hash": body["snapshot_hash"], "mfa_code": pyotp.TOTP(secret).now(), "confirm": False},
+        json={"snapshot_hash": body["snapshot_hash"], "confirm": False},
     )
     assert res.status_code == 422, res.text
 
     res = await client.post(
         "/api/v1/trading/square-off-all",
         headers=headers,
-        json={"snapshot_hash": body["snapshot_hash"], "mfa_code": pyotp.TOTP(secret).now(), "confirm": True},
+        json={"snapshot_hash": body["snapshot_hash"], "confirm": True},
     )
     assert res.status_code == 200, res.text
     out = res.json()
@@ -296,30 +282,28 @@ async def test_square_off_preview_and_paper_happy_path(client, db_session) -> No
     res = await client.post(
         "/api/v1/trading/square-off-all",
         headers=headers,
-        json={"snapshot_hash": body["snapshot_hash"], "mfa_code": pyotp.TOTP(secret).now(), "confirm": True},
+        json={"snapshot_hash": body["snapshot_hash"], "confirm": True},
     )
     assert res.status_code == 409, res.text
 
 
-async def test_square_off_mfa_required(client, db_session) -> None:
-    # MFA required: plain (non-MFA) user is rejected.
-    plain_headers = await _bootstrap(client, "squareoff_plain")
+async def test_square_off_requires_explicit_confirmation(client, db_session) -> None:
+    headers = await _bootstrap(client, "squareoff_plain")
     plain_uid = await _user_id(db_session, "squareoff_plain")
     await _seed_paper_positions(db_session, plain_uid, count=1)
-    preview = await client.get("/api/v1/trading/square-off-all/preview", headers=plain_headers)
+    preview = await client.get("/api/v1/trading/square-off-all/preview", headers=headers)
     assert preview.status_code == 200, preview.text
     res = await client.post(
         "/api/v1/trading/square-off-all",
-        headers=plain_headers,
-        json={"snapshot_hash": preview.json()["snapshot_hash"], "confirm": True},
+        headers=headers,
+        json={"snapshot_hash": preview.json()["snapshot_hash"], "confirm": False},
     )
-    assert res.status_code == 403, res.text
-    assert res.json()["error"]["code"] == "MFA_SETUP_REQUIRED"
+    assert res.status_code == 422, res.text
 
 
 async def test_square_off_hash_mismatch_zero_exits(client, db_session) -> None:
     # Hash mismatch: preview, then mutate state, then POST -> 409 + zero exits.
-    headers, secret = await _mfa_headers(client, "squareoff_stale")
+    headers = await _auth_headers(client, "squareoff_stale")
     uid = await _user_id(db_session, "squareoff_stale")
     positions = await _seed_paper_positions(db_session, uid, count=1)
     preview = await client.get("/api/v1/trading/square-off-all/preview", headers=headers)
@@ -329,7 +313,7 @@ async def test_square_off_hash_mismatch_zero_exits(client, db_session) -> None:
     res = await client.post(
         "/api/v1/trading/square-off-all",
         headers=headers,
-        json={"snapshot_hash": snapshot_hash, "mfa_code": pyotp.TOTP(secret).now(), "confirm": True},
+        json={"snapshot_hash": snapshot_hash, "confirm": True},
     )
     assert res.status_code == 409, res.text
     assert res.json()["error"]["code"] == "SNAPSHOT_HASH_MISMATCH"
@@ -340,7 +324,7 @@ async def test_square_off_hash_mismatch_zero_exits(client, db_session) -> None:
 
 
 async def test_square_off_partial_failure_reporting(client, db_session, monkeypatch) -> None:
-    headers, secret = await _mfa_headers(client, "squareoff_partial")
+    headers = await _auth_headers(client, "squareoff_partial")
     uid = await _user_id(db_session, "squareoff_partial")
     positions = await _seed_paper_positions(db_session, uid, count=2)
     failing_id = positions[0].id
@@ -362,7 +346,6 @@ async def test_square_off_partial_failure_reporting(client, db_session, monkeypa
         headers=headers,
         json={
             "snapshot_hash": preview.json()["snapshot_hash"],
-            "mfa_code": pyotp.TOTP(secret).now(),
             "confirm": True,
         },
     )

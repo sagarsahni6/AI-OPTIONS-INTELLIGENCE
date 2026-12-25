@@ -95,14 +95,18 @@ async def _sync_broker_sl_quantity(
     quantity exists (after modify/cancel-replace if needed), or None
     when no live SL exists and the caller should place a fresh one.
     """
+    sl_oid = pos.sl_broker_order_id
+    if not sl_oid:
+        pos.sl_broker_order_id = None
+        return None
     sl_row = await db.scalar(
-        select(BrokerOrder).where(BrokerOrder.broker_order_id == pos.sl_broker_order_id)
+        select(BrokerOrder).where(BrokerOrder.broker_order_id == sl_oid)
     )
     if sl_row is None or normalize_broker_order_status(sl_row.status) in {"REJECTED", "CANCELLED", "COMPLETE"}:
         pos.sl_broker_order_id = None
         return None
     if sl_row.quantity == pos.quantity:
-        return pos.sl_broker_order_id
+        return sl_oid
 
     sl_side = "SELL" if pos.side.upper() == "BUY" else "BUY"
     trigger_px = _round_to_tick(pos.stop_loss_price)
@@ -134,7 +138,7 @@ async def _sync_broker_sl_quantity(
         idempotency_key=sl_row.idempotency_key,
     )
     try:
-        res = await broker.modify_order(pos.sl_broker_order_id, req)
+        res = await broker.modify_order(sl_oid, req)
     except Exception:  # noqa: BLE001
         res = None
     if res is not None and res.accepted and not res.uncertain:
@@ -149,13 +153,13 @@ async def _sync_broker_sl_quantity(
                 payload={"quantity": pos.quantity},
             )
         )
-        return pos.sl_broker_order_id
+        return sl_oid
 
     # Modify failed/uncertain: cancel the stale SL and let the caller
     # place a fresh correctly-sized one. An over-sized resting SL would
     # over-exit/flip the position on trigger (H-22/H-03).
     with contextlib.suppress(Exception):
-        await broker.cancel_order(pos.sl_broker_order_id, variety="STOPLOSS")
+        await broker.cancel_order(sl_oid, variety="STOPLOSS")
     sl_row.status = "CANCEL_REQUESTED"
     pos.sl_broker_order_id = None
     return None

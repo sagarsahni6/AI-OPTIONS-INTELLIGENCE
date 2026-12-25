@@ -158,12 +158,21 @@ async def run_generator_backtest(
         "max_loss_pct": _num(request.max_loss_pct),
         "capital_inr": _money_str(capital),
         "tier_risk_budget_inr": _money_str(tier_budget),
+        "horizon": request.horizon,
+        "direction": request.direction,
+        "payoff_type": request.payoff_type,
+        "families": sorted({f.strip().upper() for f in (request.families or []) if f.strip()}) or None,
+        "include_paper": bool(request.include_paper),
         "start_date": request.start_date.isoformat(),
         "end_date": request.end_date.isoformat(),
     }
 
     dataset = await load_dataset_from_recorded_history(
-        db, underlying_name=underlying, start_date=request.start_date, end_date=request.end_date
+        db,
+        underlying_name=underlying,
+        start_date=request.start_date,
+        end_date=request.end_date,
+        include_paper=bool(request.include_paper),
     )
     bars = sorted(dataset.underlying_bars, key=lambda b: b.candle_ts_utc) if dataset is not None else []
     option_bar_count = sum(len(v) for v in dataset.option_bars_by_ts.values()) if dataset is not None else 0
@@ -203,7 +212,11 @@ async def run_generator_backtest(
         cost_ratio_max=settings.cost_coverage_max_ratio,
         tier_risk_budget_inr=tier_budget,
         max_lots_cap=20,
+        horizon=request.horizon,
+        payoff_type=request.payoff_type,
+        risk_per_trade_pct=_dec(profile.risk_per_trade_pct),
     )
+    req_families = {f.strip().upper() for f in (request.families or []) if f.strip()} or None
     max_spread = min(_dec(profile.max_bid_ask_spread_pct) or MAX_SPREAD_CAP_PCT, MAX_SPREAD_CAP_PCT)
 
     window = PointInTimeWindow(dataset)
@@ -269,23 +282,32 @@ async def run_generator_backtest(
             min_volume=MIN_VOLUME,
             min_liquidity_score=MIN_LIQUIDITY_SCORE,
         )
-        templates = enumerate_structures(view, liquid=liquid, families=None, max_templates=400)
+        templates = enumerate_structures(
+            view,
+            liquid=liquid,
+            families=req_families,
+            direction=request.direction,
+            max_templates=400,
+        )
         realized_vol = _daily_hv_pct(bars, bar.candle_ts_utc)
         evals: list[Any] = []
         for template in templates:
             spec = STRATEGY_BY_CODE.get(template.catalog_code)
             max_holding = int(getattr(spec, "max_holding_minutes", 240) or 240) if spec is not None else 240
             try:
-                evals.append(
-                    evaluate_candidate(
-                        template,
-                        view,
-                        constraints,
-                        realized_vol_pct=realized_vol,
-                        regime_probs=None,
-                        max_holding_minutes=max_holding,
-                    )
+                cand_ev = evaluate_candidate(
+                    template,
+                    view,
+                    constraints,
+                    realized_vol_pct=realized_vol,
+                    regime_probs=None,
+                    max_holding_minutes=max_holding,
                 )
+                if request.payoff_type == "CREDIT" and cand_ev.net_debit_credit_inr >= Decimal("0"):
+                    continue
+                if request.payoff_type == "DEBIT" and cand_ev.net_debit_credit_inr <= Decimal("0"):
+                    continue
+                evals.append(cand_ev)
             except Exception as exc:
                 logger.info("popgen_backtest_eval_failed", template=template.label, error=str(exc))
                 continue
@@ -344,6 +366,12 @@ async def run_generator_backtest(
     n_settled = len(settled)
     report = {
         "status": "OK" if n_settled >= MIN_SETTLED_FOR_OK else "INSUFFICIENT_DATA",
+        "include_paper": bool(request.include_paper),
+        "provenance_warning": (
+            "Includes non-LIVE (PAPER/backfill) snapshots — results are exploratory only."
+            if request.include_paper
+            else None
+        ),
         "counts": {
             "underlying_bars": len(bars),
             "option_bars": option_bar_count,

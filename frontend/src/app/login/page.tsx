@@ -15,7 +15,6 @@ const ADMIN_EXISTS_KEY = "aioi_admin_exists";
 interface FieldErrors {
   identifier?: string;
   password?: string;
-  mfa?: string;
   email?: string;
   username?: string;
   fullName?: string;
@@ -78,9 +77,6 @@ function LoginFormContent() {
   const [identifier, setIdentifier] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
   const [showLoginPassword, setShowLoginPassword] = useState(false);
-  const [mfaCode, setMfaCode] = useState("");
-  const [needsMfa, setNeedsMfa] = useState(false);
-  const [mfaFailures, setMfaFailures] = useState(0);
   const [email, setEmail] = useState("");
   const [username, setUsername] = useState("");
   const [fullName, setFullName] = useState("");
@@ -92,7 +88,6 @@ function LoginFormContent() {
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const mfaInputRef = useRef<HTMLInputElement | null>(null);
   const loginTabRef = useRef<HTMLButtonElement | null>(null);
   const setupTabRef = useRef<HTMLButtonElement | null>(null);
 
@@ -132,11 +127,6 @@ function LoginFormContent() {
     };
   }, []);
 
-  // H28: move focus to the MFA field as soon as the step appears.
-  useEffect(() => {
-    if (needsMfa) mfaInputRef.current?.focus();
-  }, [needsMfa]);
-
   function markAdminExists() {
     setAdminExists(true);
     try {
@@ -171,8 +161,6 @@ function LoginFormContent() {
     const errors: FieldErrors = {};
     if (identifier.trim().length < 3) errors.identifier = "Enter your username or email (at least 3 characters).";
     if (loginPassword.length < 8) errors.password = "Password must be at least 8 characters.";
-    if (needsMfa && !/^\d{6}$/.test(mfaCode.trim()))
-      errors.mfa = "Enter the 6-digit code from your authenticator app.";
     setFieldErrors(errors);
     if (Object.keys(errors).length > 0) return;
 
@@ -183,7 +171,6 @@ function LoginFormContent() {
         body: JSON.stringify({
           identifier: identifier.trim(),
           password: loginPassword,
-          mfa_code: mfaCode.trim() ? mfaCode.trim() : undefined,
         }),
       });
       markAdminExists();
@@ -191,16 +178,7 @@ function LoginFormContent() {
       setStoredTokens(res.access_token, res.refresh_token);
       router.push(nextPath);
     } catch (err) {
-      if (err instanceof ApiError && err.code === "MFA_REQUIRED") {
-        setNeedsMfa(true);
-        setInfo("This account has MFA enabled. Enter the 6-digit TOTP code from your authenticator app.");
-      } else if (err instanceof ApiError && err.code === "INVALID_MFA_CODE") {
-        setNeedsMfa(true);
-        setMfaFailures((n) => n + 1);
-        setFieldErrors({
-          mfa: "That code was not accepted. Codes rotate every 30 seconds — enter the current one and check your device clock is in sync.",
-        });
-      } else if (err instanceof ApiError && err.status === 429) {
+      if (err instanceof ApiError && err.status === 429) {
         setError("Too many sign-in attempts. Wait a minute, then try again.");
       } else if (err instanceof ApiError && err.status === 401) {
         setFieldErrors({ password: "Sign-in failed. Check your username/email and password." });
@@ -374,42 +352,9 @@ function LoginFormContent() {
               </div>
               <FieldErrorText id="login-password-error" message={fieldErrors.password} />
             </div>
-            {(needsMfa || mfaCode) && (
-              <div>
-                <label
-                  htmlFor="login-mfa"
-                  className="block text-xs font-medium text-terminal-secondary mb-1"
-                >
-                  MFA TOTP Code
-                </label>
-                <input
-                  ref={mfaInputRef}
-                  id="login-mfa"
-                  name="otp"
-                  type="text"
-                  autoComplete="one-time-code"
-                  inputMode="numeric"
-                  pattern="[0-9]*"
-                  maxLength={6}
-                  aria-invalid={fieldErrors.mfa ? true : undefined}
-                  aria-describedby={fieldErrors.mfa ? "login-mfa-error login-mfa-help" : "login-mfa-help"}
-                  value={mfaCode}
-                  onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                  className="terminal-input w-full py-2 text-sm font-mono min-h-[44px]"
-                  placeholder="123456"
-                />
-                <FieldErrorText id="login-mfa-error" message={fieldErrors.mfa} />
-                <p id="login-mfa-help" className="mt-1 text-xs text-terminal-muted">
-                  Backup codes are not supported by this terminal. If you lost your authenticator,
-                  ask an admin to reset MFA for your account.
-                  {mfaFailures >= 3 &&
-                    " Repeated failures can trigger a temporary rate limit — wait minute before retrying."}
-                </p>
-              </div>
-            )}
             <Button variant="primary" className="w-full text-sm" type="submit" busy={submitting} busyLabel="Authenticating…">
               <Lock className="w-4 h-4" aria-hidden="true" />
-              <span>{needsMfa ? "Verify & Sign In" : "Sign In to Terminal"}</span>
+              <span>Sign In to Terminal</span>
             </Button>
           </form>
         ) : (

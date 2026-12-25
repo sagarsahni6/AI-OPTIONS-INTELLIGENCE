@@ -19,7 +19,7 @@ from decimal import Decimal
 
 from app.analytics.payoff import OptionLegSpec, analyze_strategy_payoff
 from app.backtesting.charges import LegChargeSpec, calculate_round_trip_charges
-from app.generator.pop_engine import PopResult, evaluate_pop_ev
+from app.generator.pop_engine import PopResult, evaluate_pop_ev, resolve_holding_minutes
 from app.generator.structures import ChainView, StructureTemplate
 from app.greeks.bsm import time_to_expiry_years
 from app.option_chain.analyzer import score_contract_liquidity
@@ -38,6 +38,10 @@ class GeneratorConstraints:
     cost_ratio_max: Decimal = Decimal("0.15")
     tier_risk_budget_inr: Decimal | None = None  # profile capital x risk%/100
     max_lots_cap: int = 20
+    horizon: str = "AUTO"
+    payoff_type: str = "ALL"
+    risk_per_trade_pct: Decimal | None = None
+    max_exposure_inr: Decimal | None = None
 
 
 @dataclass(slots=True)
@@ -74,6 +78,7 @@ class CandidateEval:
     adjustment: dict | None = None
     rank: int | None = None
     pareto: bool = False
+    min_capital_for_1_lot_inr: Decimal | None = None
 
     def __post_init__(self) -> None:
         if self.constraint_results is None:
@@ -103,15 +108,11 @@ def price_template(
         chain_leg = view.legs.get((strike, opt_type))
         if chain_leg is None:
             raise ValueError(f"LEG_NOT_IN_CHAIN:{strike}{opt_type}")
-        two_sided = (
-            chain_leg.bid is not None
-            and chain_leg.ask is not None
-            and chain_leg.bid > Decimal("0")
-            and chain_leg.ask >= chain_leg.bid
-        )
-        if not two_sided:
+        bid = chain_leg.bid
+        ask = chain_leg.ask
+        if bid is None or ask is None or bid <= Decimal("0") or ask < bid:
             raise ValueError(f"LEG_NOT_TWO_SIDED:{strike}{opt_type}")
-        entry_price = chain_leg.ask if side.upper() == "BUY" else chain_leg.bid
+        entry_price: Decimal = ask if side.upper() == "BUY" else bid
         quantity = int(ratio) * int(chain_leg.lot_size)
         legs.append(
             OptionLegSpec(
@@ -125,8 +126,8 @@ def price_template(
         liq = chain_leg.liquidity_score
         if liq is None:
             liq, _ = score_contract_liquidity(
-                bid_price=chain_leg.bid,
-                ask_price=chain_leg.ask,
+                bid_price=bid,
+                ask_price=ask,
                 volume=chain_leg.volume,
                 open_interest=chain_leg.open_interest,
             )
@@ -137,8 +138,8 @@ def price_template(
                 "side": side.upper(),
                 "ratio": int(ratio),
                 "entry_price": str(entry_price),
-                "bid": str(chain_leg.bid),
-                "ask": str(chain_leg.ask),
+                "bid": str(bid),
+                "ask": str(ask),
                 "trading_symbol": chain_leg.trading_symbol,
                 "token": chain_leg.token,
                 "lot_size": int(chain_leg.lot_size),
@@ -158,7 +159,7 @@ def price_template(
                 hold_to_expiry=True,
             )
         )
-        half_spread = (chain_leg.ask - chain_leg.bid) / Decimal("2")
+        half_spread = (ask - bid) / Decimal("2")
         slippage += half_spread * Decimal(quantity) * Decimal("0.5")
     charges = calculate_round_trip_charges(charge_specs, asset_class="OPTIONS").total_charges_inr
     return legs, details, charges.quantize(_CENT), slippage.quantize(_CENT)
@@ -236,8 +237,11 @@ def evaluate_candidate(
     if constraints.tier_risk_budget_inr is not None:
         budgets.append(constraints.tier_risk_budget_inr)
     budget = min([*budgets, capital]) if budgets else capital
+    est_margin_per_lot = _margin_estimate(legs, max_loss_per_lot)
     if defined_risk and max_loss_per_lot > Decimal("0"):
         lots = int(budget // max_loss_per_lot)
+        if constraints.max_exposure_inr is not None and est_margin_per_lot > Decimal("0"):
+            lots = min(lots, int(constraints.max_exposure_inr // est_margin_per_lot))
         lots = max(0, min(lots, int(constraints.max_lots_cap)))
     else:
         lots = 0
@@ -260,6 +264,12 @@ def evaluate_candidate(
         sl_cap = Decimal("1.00")
 
     t_expiry = time_to_expiry_years(view.expiry_date, as_of_utc=view.snapshot_ts_utc)
+    horizon_used, effective_holding_minutes = resolve_holding_minutes(
+        constraints.horizon,
+        expiry_date=view.expiry_date,
+        as_of_utc=view.snapshot_ts_utc,
+        strategy_default_minutes=max_holding_minutes,
+    )
     pop = evaluate_pop_ev(
         legs=legs,
         view=view,
@@ -268,10 +278,24 @@ def evaluate_candidate(
         t_expiry_years=t_expiry,
         tp_cap_inr=tp_cap,
         sl_cap_inr=sl_cap,
-        max_holding_minutes=max_holding_minutes,
+        max_holding_minutes=effective_holding_minutes,
         realized_vol_pct=realized_vol_pct,
         regime_probs=regime_probs,
+        horizon_used=horizon_used,
     )
+
+    # Minimum capital required to size 1 lot under the active max_loss_pct / tier risk%.
+    effective_pcts: list[Decimal] = []
+    if constraints.max_loss_pct is not None and constraints.max_loss_pct > Decimal("0"):
+        effective_pcts.append(constraints.max_loss_pct)
+    if constraints.risk_per_trade_pct is not None and constraints.risk_per_trade_pct > Decimal("0"):
+        effective_pcts.append(constraints.risk_per_trade_pct)
+    if defined_risk and max_loss_per_lot > Decimal("0"):
+        tight_pct = min(effective_pcts) if effective_pcts else Decimal("100")
+        computed_cap = (max_loss_per_lot * Decimal("100") / tight_pct).quantize(_CENT)
+        min_cap_1_lot: Decimal | None = max(computed_cap, max_loss_per_lot.quantize(_CENT))
+    else:
+        min_cap_1_lot = None
 
     ev_per_lot = pop.managed_ev_inr
     ev_passed, _hurdle, ev_ratio_opt, _ev_detail = evaluate_net_expectancy_hurdle(
@@ -397,19 +421,31 @@ def evaluate_candidate(
         max_profit_total_inr=max_profit_total,
         profit_pct_of_capital=profit_pct,
         loss_pct_of_capital=loss_pct,
-        margin_estimate_per_lot_inr=_margin_estimate(legs, max_loss_per_lot),
+        margin_estimate_per_lot_inr=est_margin_per_lot,
         margin_is_estimated=True,
         constraint_results=constraint_results,
         veto_reasons=veto_reasons,
         actionable=actionable,
         score=score,
         score_breakdown=score_breakdown,
+        min_capital_for_1_lot_inr=min_cap_1_lot,
     )
 
 
 def _violations(ev: CandidateEval, constraints: GeneratorConstraints) -> dict[str, float]:
-    """Normalized constraint shortfalls (POP/profit/loss/EV) for nearest-point search."""
+    """Weighted constraint shortfalls prioritizing POP proximity over sizing gaps.
+
+    Prevents absurd nearest-candidate picks (e.g. a 5% POP debit spread
+    beating a 55% POP credit spread on a 49% POP target purely because
+    lots==0 produced smaller nominal profit/loss excess).
+    """
     pop_short = max(0.0, float(constraints.pop_target_pct) - float(ev.pop.pop_rank_pct)) / 10.0
+    ev_short = max(0.0, float(constraints.ev_ratio_required) - float(ev.ev_ratio)) / 0.05
+    capital_gap = 0.0
+    if not ev.capital_feasible:
+        cap = float(constraints.capital_inr) if constraints.capital_inr > 0 else 50000.0
+        needed = float(ev.min_capital_for_1_lot_inr or ev.max_loss_per_lot_inr)
+        capital_gap = max(0.0, min(3.0, (needed - cap) / max(cap, 1.0)))
     profit_short = 0.0
     if constraints.profit_target_pct is not None:
         actual = float(ev.profit_pct_of_capital) if ev.profit_pct_of_capital is not None else 0.0
@@ -417,8 +453,83 @@ def _violations(ev: CandidateEval, constraints: GeneratorConstraints) -> dict[st
     loss_excess = 0.0
     if constraints.max_loss_pct is not None:
         loss_excess = max(0.0, float(ev.loss_pct_of_capital) - float(constraints.max_loss_pct)) / 2.0
-    ev_short = max(0.0, float(constraints.ev_ratio_required) - float(ev.ev_ratio)) / 0.05
-    return {"POP": pop_short, "PROFIT": profit_short, "MAX_LOSS": loss_excess, "EV": ev_short}
+    return {
+        "POP": pop_short * 2.0,
+        "EV": ev_short * 1.0,
+        "CAPITAL": capital_gap * 0.5,
+        "PROFIT": profit_short * 0.5,
+        "MAX_LOSS": loss_excess * 0.5,
+    }
+
+
+def _binding_suggestions(
+    evals: list[CandidateEval], best_ev: CandidateEval, constraints: GeneratorConstraints, binding: str
+) -> list[dict]:
+    """Concrete, actionable one-click constraint adjustments derived from the evaluated pool."""
+    suggestions: list[dict] = []
+    if evals:
+        best_pop = max(float(e.pop.pop_rank_pct) for e in evals)
+        if binding == "POP" or best_pop < float(constraints.pop_target_pct):
+            suggested_pop = max(5, int(math.floor(best_pop)))
+            if suggested_pop < int(float(constraints.pop_target_pct)):
+                suggestions.append(
+                    {
+                        "code": "LOWER_POP_TARGET",
+                        "label": f"Lower POP target to {suggested_pop}%",
+                        "patch": {"pop_target_pct": suggested_pop},
+                    }
+                )
+        feasible_caps = [
+            e.min_capital_for_1_lot_inr for e in evals if e.min_capital_for_1_lot_inr is not None
+        ]
+        if feasible_caps and not any(e.capital_feasible for e in evals):
+            min_needed = min(feasible_caps)
+            rounded_cap = int(math.ceil(float(min_needed) / 5000.0) * 5000)
+            suggestions.append(
+                {
+                    "code": "RAISE_CAPITAL",
+                    "label": f"Set capital to ₹{rounded_cap:,} (1-lot min)",
+                    "patch": {"capital_inr": rounded_cap},
+                }
+            )
+        if (
+            constraints.max_loss_pct is not None
+            and float(best_ev.loss_pct_of_capital) > float(constraints.max_loss_pct)
+        ):
+            suggested_loss = round(min(100.0, float(best_ev.loss_pct_of_capital) + 0.5), 1)
+            suggestions.append(
+                {
+                    "code": "RAISE_MAX_LOSS",
+                    "label": f"Raise max loss % to {suggested_loss}%",
+                    "patch": {"max_loss_pct": suggested_loss},
+                }
+            )
+        if constraints.profit_target_pct is not None and best_ev.profit_pct_of_capital is not None:
+            if float(best_ev.profit_pct_of_capital) < float(constraints.profit_target_pct):
+                suggested_profit = max(0.5, round(float(best_ev.profit_pct_of_capital), 1))
+                suggestions.append(
+                    {
+                        "code": "LOWER_PROFIT_TARGET",
+                        "label": f"Lower profit target % to {suggested_profit}%",
+                        "patch": {"profit_target_pct": suggested_profit},
+                    }
+                )
+    if constraints.horizon == "INTRADAY":
+        suggestions.append(
+            {
+                "code": "USE_TO_EXPIRY_HORIZON",
+                "label": "Switch horizon to To-Expiry",
+                "patch": {"horizon": "TO_EXPIRY"},
+            }
+        )
+    suggestions.append(
+        {
+            "code": "COMPARE_ALL_EXPIRIES",
+            "label": "Compare all active expiries",
+            "patch": {"expiry_mode": "MULTI"},
+        }
+    )
+    return suggestions[:4]
 
 
 def _binding_explanation(ev: CandidateEval, constraints: GeneratorConstraints, binding: str) -> str:
@@ -427,6 +538,12 @@ def _binding_explanation(ev: CandidateEval, constraints: GeneratorConstraints, b
         detail = (
             f"its probability of profit is {float(ev.pop.pop_rank_pct):.1f}%, "
             f"below your {float(constraints.pop_target_pct):.0f}% target"
+        )
+    elif binding == "CAPITAL":
+        needed = float(ev.min_capital_for_1_lot_inr or ev.max_loss_per_lot_inr)
+        detail = (
+            f"1 lot needs ₹{needed:,.0f} capital under your risk limits "
+            f"(current capital ₹{float(constraints.capital_inr):,.0f})"
         )
     elif binding == "PROFIT":
         actual = float(ev.profit_pct_of_capital) if ev.profit_pct_of_capital is not None else 0.0
@@ -452,10 +569,11 @@ def rank_and_pareto(evals: list[CandidateEval], constraints: GeneratorConstraint
     """Rank actionable candidates, compute the POP/EV Pareto frontier, diagnose infeasibility.
 
     Pareto dominance is over (pop_rank, ev_ratio) among defined-risk
-    evaluations with lots >= 1. When nothing is actionable, ``nearest`` is
-    the candidate minimizing total normalized violation across the
-    POP/profit/loss/EV constraints, ``binding_constraint`` its largest
-    component, with a plain-language explanation.
+    evaluations (preferring lots >= 1, falling back to all defined-risk when
+    capital blocks every template so the scatter remains informative). When
+    nothing is actionable, ``nearest`` minimizes POP-weighted constraint
+    violation across defined-risk candidates so a 5% POP spread is never
+    returned as nearest to a 49% target.
     """
     actionable = [e for e in evals if e.actionable]
     actionable.sort(
@@ -464,9 +582,10 @@ def rank_and_pareto(evals: list[CandidateEval], constraints: GeneratorConstraint
     for i, ev in enumerate(actionable, start=1):
         ev.rank = i
 
-    pareto_pool = [
-        (idx, e) for idx, e in enumerate(evals) if "UNDEFINED_RISK" not in (e.veto_reasons or []) and e.lots >= 1
-    ]
+    defined_pool = [(idx, e) for idx, e in enumerate(evals) if "UNDEFINED_RISK" not in (e.veto_reasons or [])]
+    pareto_pool = [(idx, e) for idx, e in defined_pool if e.lots >= 1]
+    if not pareto_pool:
+        pareto_pool = defined_pool
     pareto_points: list[dict] = []
     for idx, ev in pareto_pool:
         dominated = any(
@@ -494,6 +613,7 @@ def rank_and_pareto(evals: list[CandidateEval], constraints: GeneratorConstraint
     feasible = len(actionable) > 0
     nearest: dict | None = None
     binding: str | None = None
+    suggestions: list[dict] = []
     if feasible:
         explanation = (
             f"Found {len(actionable)} structure{'s' if len(actionable) != 1 else ''} meeting every target, "
@@ -502,13 +622,19 @@ def rank_and_pareto(evals: list[CandidateEval], constraints: GeneratorConstraint
     elif not evals:
         explanation = "No structures could be evaluated on this chain (no liquid defined-risk combinations)."
     else:
-        pool = pareto_pool if pareto_pool else list(enumerate(evals))
+        # Consider ALL defined-risk candidates (preferring POP-closest when POP target is set).
+        pool = defined_pool if defined_pool else list(enumerate(evals))
         best_idx, best_ev, best_viol, best_total = -1, None, None, math.inf
         for idx, ev in pool:
             viol = _violations(ev, constraints)
             total = sum(viol.values())
             better = total < best_total or (
-                total == best_total and best_ev is not None and float(ev.score) > float(best_ev.score)
+                total == best_total
+                and best_ev is not None
+                and (
+                    (1 if ev.capital_feasible else 0, float(ev.score))
+                    > (1 if best_ev.capital_feasible else 0, float(best_ev.score))
+                )
             )
             if better:
                 best_idx, best_ev, best_viol, best_total = idx, ev, viol, total
@@ -530,6 +656,7 @@ def rank_and_pareto(evals: list[CandidateEval], constraints: GeneratorConstraint
                 max(0.0, float(best_ev.loss_pct_of_capital) - float(constraints.max_loss_pct)), 2
             )
         explanation = _binding_explanation(best_ev, constraints, binding)
+        suggestions = _binding_suggestions(evals, best_ev, constraints, binding)
         nearest = {"candidate_index": best_idx, "violations": raw_violations, "explanation": explanation}
 
     return {
@@ -540,5 +667,6 @@ def rank_and_pareto(evals: list[CandidateEval], constraints: GeneratorConstraint
             "binding_constraint": binding,
             "explanation": explanation,
             "nearest": nearest,
+            "binding_suggestions": suggestions,
         },
     }

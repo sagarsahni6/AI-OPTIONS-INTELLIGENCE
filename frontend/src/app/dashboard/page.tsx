@@ -29,15 +29,30 @@ import { formatBrokerName, formatInr, formatIstTime, formatNumber } from "@/lib/
 import { usePolling } from "@/lib/polling";
 import { useLiveStream, type LiveStreamMessage } from "@/hooks/useLiveStream";
 import { isUserPositionsChannel, useUserPositionsChannel } from "@/hooks/useUserPositionsChannel";
-import type { components } from "@/lib/api-types";
 import type { DataProvenance } from "@/types/trading";
-
-// Backend-typed responses use the OpenAPI-generated types (D6); the
-// money-path panels below are runtime-validated by zod schemas instead
-// (their endpoints return untyped dicts server-side today).
-type SystemHealth = components["schemas"]["HealthResponse"];
-type ReadinessStatus = components["schemas"]["ReadinessResponse"];
 import type { PortfolioHeatmapResponse } from "@/types/v2";
+
+// `/system/health` and `/system/readiness` return minimal liveness when
+// unauthenticated and detailed status fields when authenticated.
+interface SystemHealth {
+  status: string;
+  app_name?: string;
+  version?: string;
+  environment?: string;
+  trading_mode?: string;
+  live_execution_enabled?: boolean;
+  timestamp_utc?: string;
+}
+
+interface ReadinessStatus {
+  ready: boolean;
+  database?: string;
+  redis?: string;
+  broker_adapter?: string;
+  trading_mode?: string;
+  live_execution_enabled?: boolean;
+  timestamp_utc?: string;
+}
 
 interface IndexQuoteItem {
   underlying_name: string;

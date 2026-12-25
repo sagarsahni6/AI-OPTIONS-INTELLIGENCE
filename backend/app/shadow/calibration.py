@@ -179,9 +179,9 @@ def _fit_logistic(
 
 
 def _logistic_raw(params: dict[str, Any], vec: list[float]) -> float:
-    z = params["bias"]
+    z = float(params["bias"])
     for j, w in enumerate(params["weights"]):
-        z += w * (vec[j] - params["means"][j]) / params["stds"][j]
+        z += float(w) * (vec[j] - float(params["means"][j])) / float(params["stds"][j])
     return z
 
 
@@ -276,7 +276,7 @@ def _oof_logistic_scores(rows: list[dict[str, Any]], *, n_folds: int = 5) -> lis
         for i, s in enumerate(scores):
             if s is None:
                 scores[i] = _logistic_raw(logistic, _vectorize([rows[i]], medians)[0])
-    return [float(s) for s in scores]
+    return [float(s) if s is not None else 0.0 for s in scores]
 
 
 def _bootstrap_skill_lower_bound(

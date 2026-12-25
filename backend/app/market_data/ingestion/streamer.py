@@ -19,7 +19,12 @@ from app.brokers.angel_one.websocket import (
 from app.brokers.base import BrokerCandle
 from app.core.cache import shared_cache
 from app.core.config import get_settings
-from app.core.locks import release_lease, renew_lease, try_acquire_lease
+from app.core.locks import (
+    acquire_sqlite_write_lock,
+    release_lease,
+    renew_lease,
+    try_acquire_lease,
+)
 from app.core.logging import get_logger
 from app.core.time_utils import IST, to_utc, utc_now
 from app.database.session import get_session_factory
@@ -506,7 +511,16 @@ class AngelOneLiveStreamer:
             self._closed_option_bars = []
 
             async def _flush_all(session: Any) -> int:
-                inserted = await self._tick_writer.flush(session, inst_id_by_token=id_map, provenance="LIVE")
+                inserted = 0
+                async with acquire_sqlite_write_lock(session):
+                    for attempt in range(2):
+                        inserted = await self._tick_writer.flush(
+                            session, inst_id_by_token=id_map, provenance="LIVE"
+                        )
+                        if inserted > 0 or self._tick_writer.pending_count() == 0:
+                            break
+                        if attempt == 0:
+                            await asyncio.sleep(0.06)
                 if closed_bars:
                     from app.market_data.recorder import record_tick_contract_bars
 

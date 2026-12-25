@@ -14,9 +14,11 @@ from typing import Any
 import pytest
 from sqlalchemy import func, select, update
 
+from app.analytics.service import AnalyticsService
 from app.brokers.angel_one.client import UNKNOWN_EXCHANGE_TS, AngelOneAdapter
 from app.brokers.angel_one.websocket import DuplicateTickFilter, TickCandleAggregator, normalize_smartapi_tick
 from app.brokers.base import BrokerQuote, InstrumentSpec
+from app.core.cache import shared_cache
 from app.core.config import DataProvenance
 from app.core.exceptions import NotFoundError
 from app.core.time_utils import IST
@@ -969,3 +971,303 @@ def test_m13_solver_half_tick_tolerance():
         market_price=lower - 0.10, spot=24500, strike=24000, t_years=7 / 365, option_type="CE"
     )
     assert iv2 is None and status2 == "BELOW_NO_ARBITRAGE_BOUND"
+
+
+@pytest.mark.asyncio
+async def test_get_option_chain_raw_max_quote_strikes_shrinks_quotes(db_session):
+    db = db_session
+    broker = _StubBroker()
+    strikes = list(range(24000, 25500, 100))  # 15 strikes = 30 contracts
+    await _seed_chain_master(db, broker, strikes=strikes)
+
+    orig_batch = broker.get_quotes_batch
+    quoted_tokens: list[str] = []
+
+    async def _counting_batch(items: list[tuple[str, str, str]]):
+        quoted_tokens.extend(tok for _, tok, _ in items)
+        return await orig_batch(items)
+
+    broker.get_quotes_batch = _counting_batch  # type: ignore[method-assign]
+    svc = MarketDataService(broker)  # type: ignore[arg-type]
+    raw = await svc.get_option_chain_raw(db, "NIFTY", max_quote_strikes=5)
+    assert len(raw["strikes"]) == 5
+    # 1 spot quote + 5*2 option legs = 11 quotes instead of 31
+    assert len(quoted_tokens) == 11
+
+
+@pytest.mark.asyncio
+async def test_fetch_quotes_map_refreshes_pre_cached_quotes_after_slow_batch(db_session):
+    """Pre-cached ATM WS quotes captured before a slow REST batch must refresh afterward."""
+    db = db_session
+    broker = _StubBroker()
+    broker.adapter_name = "angel_one"  # type: ignore[misc]
+    strikes = [24400, 24500, 24600]
+    await _seed_chain_master(db, broker, strikes=strikes)
+
+    now = datetime.now(UTC)
+    atm_tokens = {"T24500CE", "T24500PE"}
+    for tok in atm_tokens:
+        await shared_cache.set_json(
+            f"quote:{tok}",
+            {
+                "exchange": "NFO",
+                "ltp": "120.00",
+                "bid_price": "119.50",
+                "ask_price": "120.50",
+                "bid_qty": 100,
+                "ask_qty": 100,
+                "volume": 5000,
+                "open_interest": 10000,
+                # Cached timestamp is valid at t=0 (< 4s? wait: older if we advance, or simulate newer push)
+                "quote_ts_utc": (now - timedelta(seconds=2)).isoformat(),
+                "provenance": "LIVE",
+            },
+            ttl_seconds=10,
+        )
+
+    orig_batch = broker.get_quotes_batch
+
+    async def _slow_batch_with_ws_update(items: list[tuple[str, str, str]]):
+        # Verify ATM pre-cached tokens were skipped from initial REST batch
+        req_toks = {tok for _, tok, _ in items}
+        assert not (req_toks & atm_tokens)
+        # Simulate live_streamer pushing fresh ticks while REST batch runs
+        fresh_ts = datetime.now(UTC).isoformat()
+        for tok in atm_tokens:
+            await shared_cache.set_json(
+                f"quote:{tok}",
+                {
+                    "exchange": "NFO",
+                    "ltp": "121.00",
+                    "bid_price": "120.50",
+                    "ask_price": "121.50",
+                    "bid_qty": 100,
+                    "ask_qty": 100,
+                    "volume": 5100,
+                    "open_interest": 10000,
+                    "quote_ts_utc": fresh_ts,
+                    "provenance": "LIVE",
+                },
+                ttl_seconds=10,
+            )
+        return await orig_batch(items)
+
+    broker.get_quotes_batch = _slow_batch_with_ws_update  # type: ignore[method-assign]
+    insts = (
+        await db.scalars(
+            select(Instrument).where(Instrument.underlying_name == "NIFTY", Instrument.instrument_type == "OPTIDX")
+        )
+    ).all()
+    try:
+        svc = MarketDataService(broker)  # type: ignore[arg-type]
+        qmap = await svc._fetch_quotes_map(list(insts))
+        for tok in atm_tokens:
+            assert qmap[("NFO", tok)].ltp == Decimal("121.00")
+            assert qmap[("NFO", tok)].provenance == DataProvenance.LIVE
+    finally:
+        for tok in [*atm_tokens, "T24400CE", "T24400PE", "T24600CE", "T24600PE", "99926000"]:
+            await shared_cache.delete(f"quote:{tok}")
+
+
+@pytest.mark.asyncio
+async def test_get_option_chain_raw_window_fetched_after_outer_and_trimmed_spread(db_session):
+    """Outer OI fetches happen before window quotes, and isolated deep-wing lag does not mark active chain STALE."""
+    db = db_session
+    broker = _StubBroker()
+    strikes = list(range(23500, 25600, 50))  # 42 strikes -> 7 outer + 35 window
+    await _seed_chain_master(db, broker, strikes=strikes)
+
+    # 1) Confirm outer contracts are queried before window contracts, and isolated
+    # zero-volume deep wing timestamp (e.g. 5 min old) stays LIVE while half-stale triggers STALE.
+    batch_order: list[list[str]] = []
+    orig_batch = broker.get_quotes_batch
+
+    async def _recording_batch(items: list[tuple[str, str, str]]):
+        batch_order.append([tok for _, tok, _ in items])
+        return await orig_batch(items)
+
+    broker.get_quotes_batch = _recording_batch  # type: ignore[method-assign]
+    now = datetime.now(UTC)
+    # Mark two far-wing legs (23700) 5 minutes old to emulate illiquid OPTSTK quotes
+    broker.quotes[("NFO", "T23700CE")].quote_ts_utc = now - timedelta(minutes=5)
+    broker.quotes[("NFO", "T23700PE")].quote_ts_utc = now - timedelta(minutes=5)
+
+    svc = MarketDataService(broker)  # type: ignore[arg-type]
+    raw = await svc.get_option_chain_raw(db, "NIFTY")
+    assert raw["pcr_oi_scope"] == "FULL_CHAIN"
+    assert raw["provenance"] == "LIVE"
+    assert len(batch_order) >= 3  # spot, outer, window
+    assert any("T23500CE" in b for b in batch_order[1:-1])
+    assert "T24500CE" in batch_order[-1]
+
+    # Torn/split fetch (>20% of window legs lagged by >90s) must still flip to STALE
+    for k in strikes[7:20]:
+        broker.quotes[("NFO", f"T{k}CE")].quote_ts_utc = now - timedelta(minutes=3)
+    raw_split = await svc.get_option_chain_raw(db, "NIFTY")
+    assert raw_split["provenance"] == "STALE"
+
+
+@pytest.mark.asyncio
+async def test_analytics_never_caches_stale_chain(db_session):
+    """STALE chains must not be cached for 20s so Retry generation can recover immediately."""
+    db = db_session
+    broker = _StubBroker()
+    strikes = [24400, 24500, 24600]
+    await _seed_chain_master(db, broker, strikes=strikes, spot_ts=datetime.now(UTC) - timedelta(minutes=5))
+    cache_key = "chain:NIFTY:nearest:0"
+    await shared_cache.delete(cache_key)
+    try:
+        analytics = AnalyticsService(broker)  # type: ignore[arg-type]
+        stale_chain = await analytics.get_enriched_option_chain(db, "NIFTY", include_term_structure=False)
+        assert stale_chain["provenance"] == "STALE"
+        assert await shared_cache.get_json(cache_key) is None
+
+        # Broker recovers -> immediate retry sees LIVE without waiting 20s for cache expiry
+        broker.quotes[("NSE", "99926000")].quote_ts_utc = datetime.now(UTC)
+        live_chain = await analytics.get_enriched_option_chain(db, "NIFTY", include_term_structure=False)
+        assert live_chain["provenance"] == "LIVE"
+    finally:
+        await shared_cache.delete(cache_key)
+
+
+@pytest.mark.asyncio
+async def test_best_effort_sqlite_write_isolation_prevents_missing_greenlet(db_session):
+    """Best-effort telemetry failures must never roll back or expire caller ORM instances."""
+    from sqlalchemy import text
+
+    from app.core.locks import run_best_effort_sqlite_write
+    from app.models.market import Instrument
+    from app.strategies.registry import sync_strategy_catalog
+
+    db = db_session
+    versions = await sync_strategy_catalog(db)
+    inst = Instrument(
+        exchange="NSE",
+        token="99926099",
+        trading_symbol="NIFTY-ISO-TEST",
+        underlying_name="NIFTY",
+        instrument_type="INDEX",
+        lot_size=65,
+        tick_size=Decimal("0.05"),
+        is_active=True,
+    )
+    db.add(inst)
+    await db.commit()
+
+    async def _failing_write(_wdb):
+        raise RuntimeError("(sqlite3.OperationalError) database is locked")
+
+    # 1. Clean caller session uses isolated AsyncSession so failure never expires loaded ORM rows
+    saved = await run_best_effort_sqlite_write(db, _failing_write)
+    assert saved is False
+    ver = versions["LONG_CALL_MOMENTUM"]
+    assert ver.lifecycle_mode in {"LIVE_ELIGIBLE", "PAPER_ONLY", "PAPER", "SHADOW", "SHADOW_ONLY", "RESEARCH"}
+    assert inst.trading_symbol == "NIFTY-ISO-TEST"
+
+    # 2. Caller session with uncommitted DML uses SAVEPOINT, keeping both flushed writes and ORM state intact
+    await db.execute(text("UPDATE instruments SET lot_size = 75 WHERE id = :iid"), {"iid": inst.id.hex})
+    saved_nested = await run_best_effort_sqlite_write(db, _failing_write)
+    assert saved_nested is False
+    assert ver.lifecycle_mode in {"LIVE_ELIGIBLE", "PAPER_ONLY", "PAPER", "SHADOW", "SHADOW_ONLY", "RESEARCH"}
+    assert inst.trading_symbol == "NIFTY-ISO-TEST"
+    # 3. Re-entrant same-task acquire_sqlite_write_lock must never self-deadlock
+    from app.core.locks import acquire_sqlite_write_lock
+
+    async with acquire_sqlite_write_lock(db):
+        async with acquire_sqlite_write_lock(db):
+            assert inst.trading_symbol == "NIFTY-ISO-TEST"
+    await db.rollback()
+
+
+@pytest.mark.asyncio
+async def test_telemetry_engine_isolated_from_main_pool(monkeypatch):
+    """Telemetry engine must be a distinct small pool so it never deadlocks the main QueuePool."""
+    from app.core.config import clear_runtime_overrides, get_settings
+    from app.database import session as session_mod
+
+    orig_engine = session_mod._engine
+    orig_tel = session_mod._telemetry_engine
+    orig_factory = session_mod._session_factory
+    try:
+        session_mod.reset_engine()
+        settings = get_settings()
+        if settings.database_url.startswith("sqlite") and ":memory:" not in settings.database_url:
+            main_eng = session_mod.get_engine()
+            tel_eng = session_mod.get_telemetry_engine()
+            assert tel_eng is not None
+            assert tel_eng is not main_eng
+            assert main_eng.pool.size() == 25  # type: ignore[attr-defined]
+            assert tel_eng.pool.size() == 3  # type: ignore[attr-defined]
+    finally:
+        session_mod._engine = orig_engine
+        session_mod._telemetry_engine = orig_tel
+        session_mod._session_factory = orig_factory
+        clear_runtime_overrides()
+
+
+@pytest.mark.asyncio
+async def test_shared_rate_bucket_derates_only_in_multiprocess_mode(monkeypatch):
+    """Single-process dev uses full local buckets; prod/multi-worker derates 4x without Redis."""
+    from types import SimpleNamespace
+
+    from app.brokers.angel_one import rate_limiter as rl
+
+    async def _no_redis():
+        return None
+
+    monkeypatch.setattr(rl, "get_redis", _no_redis)
+    rl.clear_shared_rate_limiters()
+
+    import app.core.config as cfg_mod
+
+    orig_get_settings = cfg_mod.get_settings
+    try:
+        # 1. Single-process dev with inprocess monitors -> no 4x derate
+        monkeypatch.setattr(
+            cfg_mod,
+            "get_settings",
+            lambda: SimpleNamespace(
+                environment="development",
+                inprocess_monitors_enabled=True,
+                redis_url="redis://localhost:6379/0",
+            ),
+        )
+        b_dev = rl.SharedRedisTokenBucket("test:dev_single", rate_per_second=1.0, capacity=1)
+        assert await b_dev.try_acquire_wait_seconds() == 0.0
+        wait_dev = await b_dev.try_acquire_wait_seconds()
+        assert 0.8 <= wait_dev <= 1.1
+
+        # 2. Multi-worker dev (inprocess_monitors_enabled=False) -> 4x derate active
+        rl.clear_shared_rate_limiters()
+        monkeypatch.setattr(
+            cfg_mod,
+            "get_settings",
+            lambda: SimpleNamespace(
+                environment="development",
+                inprocess_monitors_enabled=False,
+                redis_url="redis://localhost:6379/0",
+            ),
+        )
+        b_multi = rl.SharedRedisTokenBucket("test:dev_multi", rate_per_second=1.0, capacity=1)
+        assert await b_multi.try_acquire_wait_seconds() == 0.0
+        wait_multi = await b_multi.try_acquire_wait_seconds()
+        assert 3.5 <= wait_multi <= 4.1
+
+        # 3. Production without Redis -> 4x derate active
+        rl.clear_shared_rate_limiters()
+        monkeypatch.setattr(
+            cfg_mod,
+            "get_settings",
+            lambda: SimpleNamespace(
+                environment="production",
+                inprocess_monitors_enabled=True,
+                redis_url="redis://localhost:6379/0",
+            ),
+        )
+        b_prod = rl.SharedRedisTokenBucket("test:prod", rate_per_second=1.0, capacity=1)
+        assert await b_prod.try_acquire_wait_seconds() == 0.0
+        wait_prod = await b_prod.try_acquire_wait_seconds()
+        assert 3.5 <= wait_prod <= 4.1
+    finally:
+        rl.clear_shared_rate_limiters()
+        cfg_mod.get_settings = orig_get_settings

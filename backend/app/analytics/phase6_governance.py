@@ -132,15 +132,17 @@ PHASE6_FEATURE_SPECS: list[dict[str, str]] = [
             "Single-screen visibility into Greeks, -3%/+10pt stress, margin "
             "trajectory, drawdown & scaling stages speeds intervention."
         ),
-        "kill_criterion": "Manual kill-switch or safety-review action unavailable without MFA verification.",
+        "kill_criterion": "Manual kill-switch or safety-review action unavailable without confirmation.",
     },
     {
-        "feature_key": "MOBILE_MFA_APPROVALS",
+        "feature_key": "MOBILE_CONFIRMED_APPROVALS",
         "category": "6D_CONTROL_MONEY",
-        "title": "Mobile MFA Approvals & Action-Linked Alerts",
+        "title": "Mobile Confirmed Approvals & Action-Linked Alerts",
         "profit_term": "BLOW_UPS",
-        "hypothesis": "TOTP step-up + payoff/max-loss/net-EV mobile view prevents accidental one-tap live executions.",
-        "kill_criterion": "Any live approval permitted without fresh <=5m MFA step-up.",
+        "hypothesis": (
+            "In-app confirmation + payoff/max-loss/net-EV mobile view prevents accidental one-tap live executions."
+        ),
+        "kill_criterion": "Any live approval permitted from chat without in-app confirmation.",
     },
     {
         "feature_key": "JOURNAL_TAX_RECONCILIATION",

@@ -230,7 +230,7 @@ async def clear_safety_incident_review(
     actor_user_id: uuid.UUID,
     resolution_notes: str,
 ) -> dict[str, Any]:
-    """Clear the manual safety-review lock after MFA step-up; keeps live trading OFF until explicit mode switch."""
+    """Clear the manual safety-review lock after password confirmation; keeps live trading OFF."""
     note = resolution_notes.strip()
     if len(note) < 5:
         raise SafetyViolationError(

@@ -495,16 +495,16 @@ async def compute_learning_scoreboard(
     for ao in agent_outs:
         if ao.validation_status in {"DEGRADED_WAIT", "UNCONFIGURED_PLACEHOLDER"}:
             continue
-        analysis = analysis_by_run.get(ao.run_id)
-        if analysis is None:
+        matched_analysis = analysis_by_run.get(ao.run_id)
+        if matched_analysis is None:
             continue
         run_key = (ao.agent_key, str(ao.run_id))
         if run_key in seen_outputs:
             continue
-        start_ts = _as_utc(analysis.input_data_ts or analysis.created_at)
+        start_ts = _as_utc(matched_analysis.input_data_ts or matched_analysis.created_at)
         minute_key = (
             ao.agent_key,
-            analysis.instrument.upper(),
+            matched_analysis.instrument.upper(),
             start_ts.strftime("%Y-%m-%dT%H:%M") if start_ts is not None else "",
         )
         if minute_key in seen_minute:
@@ -561,14 +561,14 @@ async def compute_learning_scoreboard(
             bucket["veto_events"].append(
                 {
                     "run_id": str(ao.run_id),
-                    "instrument": analysis.instrument.upper(),
+                    "instrument": matched_analysis.instrument.upper(),
                     "input_data_ts_utc": start_ts.isoformat() if start_ts is not None else None,
                     "vetoed_strategy_codes": vetoed_codes,
                     "validation_verdict": verdict or None,
                 }
             )
 
-        realized = _realized_30m_return_pct(analysis)
+        realized = _realized_30m_return_pct(matched_analysis)
         if realized is None or start_ts is None:
             continue
         bias = str(payload.get("bias") or "NEUTRAL").upper()

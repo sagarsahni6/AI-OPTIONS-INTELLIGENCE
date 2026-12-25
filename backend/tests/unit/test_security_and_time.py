@@ -15,7 +15,6 @@ from app.core.security import (
     CryptoVault,
     JWTManager,
     RefreshTokenFamilyStore,
-    TOTPManager,
     hash_password,
     verify_password,
 )
@@ -45,12 +44,12 @@ def test_crypto_vault_roundtrip_and_aad_binding() -> None:
         vault.decrypt_dict(ciphertext, aad="wrong-user")
 
 
-def test_totp_generation_and_verification() -> None:
-    secret = TOTPManager.generate_secret()
+def test_broker_totp_library_remains_available() -> None:
+    # App-level user MFA is removed, while Angel One broker SmartAPI login still uses pyotp.TOTP.
+    secret = pyotp.random_base32()
     code = pyotp.TOTP(secret).now()
-    assert TOTPManager.verify(secret, code) is True
-    assert TOTPManager.verify(secret, "000000") is False or code == "000000"
-    assert TOTPManager.verify(secret, "bad") is False
+    assert len(code) == 6 and code.isdigit()
+    assert pyotp.TOTP(secret).verify(code) is True
 
 
 async def test_refresh_token_family_rotation_and_reuse_detection() -> None:
@@ -100,12 +99,12 @@ async def test_refresh_token_family_survives_in_memory_restart_with_db_fallback(
 
 def test_jwt_access_and_refresh_type_isolation() -> None:
     mgr = JWTManager()
-    access, _ = mgr.create_access_token(user_id="u1", role="TRADER", session_id="s1", mfa_verified=True)
+    access, _ = mgr.create_access_token(user_id="u1", role="TRADER", session_id="s1")
     refresh, _ = mgr.create_refresh_token(user_id="u1", role="TRADER", session_id="s1", family_id="f1")
 
     claims = mgr.decode_token(access, expected_type="access")
     assert claims["sub"] == "u1"
-    assert claims["mfa"] is True
+    assert "mfa" not in claims
 
     with pytest.raises(AuthenticationError):
         mgr.decode_token(access, expected_type="refresh")

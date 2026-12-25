@@ -271,7 +271,10 @@ function resolveTimeoutMs(path: string, options: ApiRequestOptions): number {
     return 180_000;
   }
   if (method === "GET" && path.startsWith("/equity-delivery/signals") && !path.includes("auto_scan=false")) {
-    return 60_000;
+    return 120_000;
+  }
+  if (method === "GET" && path.startsWith("/market/options/chain")) {
+    return 45_000;
   }
   return 20_000;
 }

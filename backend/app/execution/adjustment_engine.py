@@ -371,9 +371,9 @@ async def scan_adjustment_candidates(
                     )
                 ).all()
             )
-            for p in p_rows:
-                if p.basket_id is not None:
-                    groups.setdefault(str(p.basket_id), []).append(p)
+            for pp in p_rows:
+                if pp.basket_id is not None:
+                    groups.setdefault(str(pp.basket_id), []).append(pp)
 
     out: list[dict[str, Any]] = []
     spot_cache: dict[str, Decimal] = {}
@@ -388,8 +388,9 @@ async def scan_adjustment_candidates(
             (
                 Decimal(str(lg.average_entry_price)) * Decimal(lg.quantity)
                 * (Decimal("1") if str(lg.side).upper() == "SELL" else Decimal("-1"))
-            )
-            for lg in legs
+                for lg in legs
+            ),
+            Decimal("0.00"),
         )
         net_mtm = sum((Decimal(str(lg.unrealized_pnl_inr)) for lg in legs), Decimal("0.00"))
         if entry_credit <= Decimal("0.00"):
@@ -670,7 +671,7 @@ async def _build_adjustment_facts(
 
     # Roll credit + post-roll max loss from live quotes (buy back tested short
     # at ask, sell the roll strike at bid).
-    if tested_pos is not None:
+    if tested_pos is not None and roll_inst.strike_price is not None:
         try:
             qty = Decimal(int(tested_pos.quantity))
             tested_q = await broker.get_quote(tested_inst.exchange, tested_inst.token, tested_inst.trading_symbol)
@@ -880,8 +881,8 @@ async def stage_adjustment_proposal(
         # Buy-to-cover legs first so the basket never sits naked-short.
         legs_override.sort(key=lambda leg: 0 if leg["side"] == "BUY" else 1)
         target_strategy = basket_strategy
-        primary_sym = legs_override[0]["trading_symbol"]
-        primary_side = legs_override[0]["side"]
+        primary_sym = str(legs_override[0]["trading_symbol"])
+        primary_side = str(legs_override[0]["side"])
         replacement_inst = tested_inst
         position_lots = 1  # ratios already carry per-leg lots
     else:  # DELTA_BREACH_HEDGE: buy protective wing only (adds no short risk)

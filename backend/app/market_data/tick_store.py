@@ -211,6 +211,10 @@ class AsyncTickBatchWriter:
             _bump_stat("flushed", inserted)
             return inserted
         except Exception as exc:
+            try:
+                await db.rollback()
+            except Exception:
+                pass
             _bump_stat("flush_failures")
             self.requeue_front(batch)
             logger.warning("tick_batch_flush_failed", count=len(batch), error=str(exc))

@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.locks import acquire_sqlite_write_lock
 from app.models.strategy import StrategyTemplate, StrategyVersion
 from app.strategies.base import StrategySpec
 
@@ -862,61 +863,62 @@ async def sync_strategy_catalog(db: AsyncSession) -> dict[str, StrategyVersion]:
 
 
 async def _sync_strategy_catalog_locked(db: AsyncSession) -> dict[str, StrategyVersion]:
-    existing_templates = {t.strategy_code: t for t in (await db.scalars(select(StrategyTemplate))).all()}
-    versions_by_code: dict[str, StrategyVersion] = {}
+    async with acquire_sqlite_write_lock(db):
+        existing_templates = {t.strategy_code: t for t in (await db.scalars(select(StrategyTemplate))).all()}
+        versions_by_code: dict[str, StrategyVersion] = {}
 
-    for spec in STRATEGY_CATALOG:
-        tpl = existing_templates.get(spec.strategy_code)
-        if tpl is None:
-            tpl = StrategyTemplate(
-                strategy_code=spec.strategy_code,
-                name=spec.name,
-                category=spec.category,
-                trading_style=spec.trading_style,
-                is_defined_risk=spec.is_defined_risk,
-                is_enabled=True,
-                description=spec.description,
-            )
-            db.add(tpl)
-            await db.flush()
-            existing_templates[spec.strategy_code] = tpl
-        else:
-            tpl.name = spec.name
-            tpl.category = spec.category
-            tpl.trading_style = spec.trading_style
-            tpl.is_defined_risk = spec.is_defined_risk
-            tpl.description = spec.description
+        for spec in STRATEGY_CATALOG:
+            tpl = existing_templates.get(spec.strategy_code)
+            if tpl is None:
+                tpl = StrategyTemplate(
+                    strategy_code=spec.strategy_code,
+                    name=spec.name,
+                    category=spec.category,
+                    trading_style=spec.trading_style,
+                    is_defined_risk=spec.is_defined_risk,
+                    is_enabled=True,
+                    description=spec.description,
+                )
+                db.add(tpl)
+                await db.flush()
+                existing_templates[spec.strategy_code] = tpl
+            else:
+                tpl.name = spec.name
+                tpl.category = spec.category
+                tpl.trading_style = spec.trading_style
+                tpl.is_defined_risk = spec.is_defined_risk
+                tpl.description = spec.description
 
-        ver = await db.scalar(
-            select(StrategyVersion).where(
-                StrategyVersion.template_id == tpl.id,
-                StrategyVersion.version == spec.version,
+            ver = await db.scalar(
+                select(StrategyVersion).where(
+                    StrategyVersion.template_id == tpl.id,
+                    StrategyVersion.version == spec.version,
+                )
             )
-        )
-        if ver is None:
-            ver = StrategyVersion(
-                template_id=tpl.id,
-                version=spec.version,
-                eligible_regimes=list(spec.eligible_regimes),
-                required_indicators=list(spec.required_indicators),
-                entry_rules=spec.entry_rules,
-                exit_rules=spec.exit_rules,
-                invalidation_rules={"rules": list(spec.invalidation_rules)},
-                backtest_config=spec.backtest_config,
-                max_holding_minutes=spec.max_holding_minutes,
-                is_active=True,
-            )
-            db.add(ver)
-            await db.flush()
-        else:
-            ver.eligible_regimes = list(spec.eligible_regimes)
-            ver.required_indicators = list(spec.required_indicators)
-            ver.entry_rules = spec.entry_rules
-            ver.exit_rules = spec.exit_rules
-            ver.invalidation_rules = {"rules": list(spec.invalidation_rules)}
-            ver.backtest_config = spec.backtest_config
-            ver.max_holding_minutes = spec.max_holding_minutes
-        versions_by_code[spec.strategy_code] = ver
+            if ver is None:
+                ver = StrategyVersion(
+                    template_id=tpl.id,
+                    version=spec.version,
+                    eligible_regimes=list(spec.eligible_regimes),
+                    required_indicators=list(spec.required_indicators),
+                    entry_rules=spec.entry_rules,
+                    exit_rules=spec.exit_rules,
+                    invalidation_rules={"rules": list(spec.invalidation_rules)},
+                    backtest_config=spec.backtest_config,
+                    max_holding_minutes=spec.max_holding_minutes,
+                    is_active=True,
+                )
+                db.add(ver)
+                await db.flush()
+            else:
+                ver.eligible_regimes = list(spec.eligible_regimes)
+                ver.required_indicators = list(spec.required_indicators)
+                ver.entry_rules = spec.entry_rules
+                ver.exit_rules = spec.exit_rules
+                ver.invalidation_rules = {"rules": list(spec.invalidation_rules)}
+                ver.backtest_config = spec.backtest_config
+                ver.max_holding_minutes = spec.max_holding_minutes
+            versions_by_code[spec.strategy_code] = ver
 
-    await db.commit()
-    return versions_by_code
+        await db.commit()
+        return versions_by_code

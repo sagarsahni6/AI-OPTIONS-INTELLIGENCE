@@ -207,6 +207,7 @@ async def execute_with_smart_limit_chase(
     )
 
     if res.accepted and res.broker_order_id and status_upper not in _TERMINAL_ORDER_STATUSES and not res.uncertain:
+        live_order_id = res.broker_order_id
         started_at = time.monotonic()
         interval_s = _step_interval_for_chase(cfg, max_attempts)
         # max_attempts == 1 means a single placement with no modify (L-02).
@@ -215,7 +216,7 @@ async def execute_with_smart_limit_chase(
                 break
             await asyncio.sleep(interval_s)
             try:
-                st = await broker.get_order_status(res.broker_order_id)
+                st = await broker.get_order_status(live_order_id)
             except Exception as exc:  # noqa: BLE001 - preserve live order id (H-14)
                 steps_audit.append(
                     {
@@ -266,7 +267,7 @@ async def execute_with_smart_limit_chase(
             attempts = attempt_idx
             try:
                 mod_res = await broker.modify_order(
-                    res.broker_order_id,
+                    live_order_id,
                     order.model_copy(update={"order_type": "LIMIT", "duration": "DAY", "price": next_px}),
                 )
             except Exception as exc:  # noqa: BLE001 - preserve live order id (H-14)
@@ -315,7 +316,7 @@ async def execute_with_smart_limit_chase(
                 # (H-01): re-poll and report the original order's live
                 # status. Never overwrite a live order with REJECTED.
                 try:
-                    st_after = await broker.get_order_status(res.broker_order_id)
+                    st_after = await broker.get_order_status(live_order_id)
                 except Exception:  # noqa: BLE001
                     st_after = None
                 live_status = _norm(st_after.status) if st_after is not None else "OPEN"

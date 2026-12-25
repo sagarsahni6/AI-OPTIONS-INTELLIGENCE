@@ -100,6 +100,7 @@ interface AutoTradeConfigPayload {
   holding_mode: "INTRADAY" | "SWING";
   max_trades_per_scan: number;
   require_ai_alignment: boolean;
+  paper_research_mode?: boolean;
   min_reward_to_risk: number;
   min_liquidity_score: number;
   lot_sizing_mode: LotSizingMode;
@@ -233,6 +234,7 @@ interface AutoTradeDiagnostics {
 }
 
 interface AutoTradeStatus {
+  scan_in_progress?: boolean;
   trading_mode: string;
   live_execution_enabled: boolean;
   broker_adapter: string;
@@ -281,6 +283,7 @@ export default function PaperTradingPage() {
   const [autoCooldownMin, setAutoCooldownMin] = useState("15");
   const [autoDdPausePct, setAutoDdPausePct] = useState("60");
   const [autoRequireAiAlign, setAutoRequireAiAlign] = useState(true);
+  const [autoPaperResearch, setAutoPaperResearch] = useState(false);
   const [autoTimeStop, setAutoTimeStop] = useState(true);
   const [autoAiReversal, setAutoAiReversal] = useState(true);
   const [autoSessionGuard, setAutoSessionGuard] = useState(true);
@@ -342,6 +345,7 @@ export default function PaperTradingPage() {
     setAutoCooldownMin(String(cfg.cooldown_minutes ?? 15));
     setAutoDdPausePct(String(cfg.drawdown_pause_pct ?? 60));
     setAutoRequireAiAlign(cfg.require_ai_alignment ?? true);
+    setAutoPaperResearch(cfg.paper_research_mode ?? false);
     setAutoTimeStop(cfg.auto_exit_on_time_stop ?? true);
     setAutoAiReversal(cfg.auto_exit_on_ai_reversal ?? true);
     setAutoSessionGuard(cfg.avoid_opening_closing_window ?? true);
@@ -568,8 +572,10 @@ export default function PaperTradingPage() {
     const controller = new AbortController();
     void refresh(true, controller.signal);
     const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (refreshInFlightRef.current) return;
       void refresh(!symbolSeededRef.current, controller.signal);
-    }, wsConnected ? 10000 : 5000);
+    }, wsConnected ? 20000 : 10000);
     const unsub = subscribeAuthChanges(() => {
       if (getStoredAccessToken()) {
         setAuthRequired(false);
@@ -966,6 +972,7 @@ export default function PaperTradingPage() {
           holding_mode: autoHolding,
           max_trades_per_scan: parsed["Trades per scan"],
           require_ai_alignment: autoRequireAiAlign,
+          paper_research_mode: autoPaperResearch,
           min_reward_to_risk: parsed["Min R:R"],
           min_liquidity_score: parsed["Min liquidity score"],
           lot_sizing_mode: autoLotMode,
@@ -1008,7 +1015,11 @@ export default function PaperTradingPage() {
       const res = await apiRequest<
         AutoTradeStatus & {
           market_closed_warning?: string;
-          scan_summary?: { auto_traded_count?: number; scanned_instruments?: string[] };
+          scan_summary?: {
+            auto_traded_count?: number;
+            scanned_instruments?: string[];
+            skipped_reason?: string | null;
+          };
         }
       >("/paper/auto-trade/run", {
         method: "POST",
@@ -1018,6 +1029,14 @@ export default function PaperTradingPage() {
       if (res.market_closed_warning) {
         setNoticeTone("warning");
         setNotice(res.market_closed_warning);
+      } else if (res.scan_summary?.skipped_reason === "SCAN_ALREADY_IN_PROGRESS") {
+        setNoticeTone("warning");
+        setNotice(
+          "Background scan already in progress — waiting for it to finish. Refreshing to show latest evaluations once committed."
+        );
+        window.setTimeout(() => {
+          void refresh(false);
+        }, 8000);
       } else {
         const count = res.scan_summary?.auto_traded_count ?? 0;
         setNoticeTone("success");
@@ -1028,8 +1047,16 @@ export default function PaperTradingPage() {
       }
       await refresh();
     } catch (err) {
-      setNoticeTone("error");
-      setNotice(err instanceof Error ? err.message : "Auto-trade scan failed");
+      if (isOutcomeUnknownError(err)) {
+        setNoticeTone("warning");
+        setNotice(
+          "Auto-trade scan exceeded client wait window — refreshing evaluations below to show latest scan progress."
+        );
+        await refresh();
+      } else {
+        setNoticeTone("error");
+        setNotice(err instanceof Error ? err.message : "Auto-trade scan failed");
+      }
     } finally {
       setAutoBusy(false);
     }
@@ -1672,9 +1699,15 @@ export default function PaperTradingPage() {
                     <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
                   )}
                 </Button>
-                <Button variant="success" onClick={() => void runAutoTradeNow()} disabled={autoBusy || !autoStatus.paper_mode_active || killSwitch.active || Boolean(autoStatus.diagnostics?.kill_switch_active)}>
+                <Button variant="success" onClick={() => void runAutoTradeNow()} disabled={autoBusy || Boolean(autoStatus.scan_in_progress) || !autoStatus.paper_mode_active || killSwitch.active || Boolean(autoStatus.diagnostics?.kill_switch_active)}>
                   <Play className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>{autoBusy ? "Scanning Signals..." : "Scan & Auto-Trade Now"}</span>
+                  <span>
+                    {autoBusy
+                      ? "Scanning Signals..."
+                      : autoStatus.scan_in_progress
+                        ? "Background Scan Running..."
+                        : "Scan & Auto-Trade Now"}
+                  </span>
                 </Button>
               </div>
             </div>
@@ -1985,6 +2018,17 @@ export default function PaperTradingPage() {
                         onChange={(e) => setAutoRequireAiAlign(e.target.checked)}
                       />
                       <span>Require AI Alignment / Veto</span>
+                    </label>
+                    <label
+                      className="inline-flex items-center gap-1.5 cursor-pointer text-amber-700 dark:text-amber-400"
+                      title="PAPER-only opt-in: evaluates directional WAIT setups blocked only by risk-neutral EV vetoes using trend_conditional_drift EV > 0. Capped at 1 lot, excluded from live shadow proof, and hard-blocked in LIVE mode."
+                    >
+                      <input
+                        type="checkbox"
+                        checked={autoPaperResearch}
+                        onChange={(e) => setAutoPaperResearch(e.target.checked)}
+                      />
+                      <span>Paper Research Mode (PAPER-only · drift EV, max 1 lot)</span>
                     </label>
                     <label className="inline-flex items-center gap-1.5 cursor-pointer">
                       <input
