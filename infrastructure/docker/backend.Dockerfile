@@ -1,7 +1,7 @@
 # Multi-stage build (Track 4 L1/L9): compilers and dev headers stay in the
 # builder stage; the runtime image carries only the venv, app source, and
 # libpq5. uv is pinned so rebuilds resolve identically.
-FROM python:3.11-slim-bookworm AS builder
+FROM python:3.15-slim-bookworm AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -26,7 +26,7 @@ COPY backend /app/backend
 COPY workers /app/workers
 RUN uv sync --locked --no-dev --no-editable
 
-FROM python:3.11-slim-bookworm AS runtime
+FROM python:3.15-slim-bookworm AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
